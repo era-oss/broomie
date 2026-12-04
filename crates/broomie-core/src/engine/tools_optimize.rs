@@ -518,15 +518,19 @@ impl RealCoreBackend {
         repo: String,
         target_package: UpdatePackage,
         force: bool,
+        current_version: Option<String>,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
         let paths = self.paths.clone();
         let profile = self.profile.clone();
+        let effective_version = current_version
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
         let result = tokio::task::spawn_blocking(move || {
             check_github_release_cached(
                 &paths,
                 &repo,
-                env!("CARGO_PKG_VERSION"),
+                &effective_version,
                 &profile,
                 target_package,
                 force,

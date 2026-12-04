@@ -2,12 +2,14 @@
 //! hierarchical harness/helper tree, full Agent Inspector, and `last_reap` outcome card.
 
 use broomie_core::Language;
-use broomie_core::monitor::{AgentNode, AgentRole, AgentState, ReapAction, ReapReport};
+use broomie_core::monitor::{AgentRole, AgentState, ReapAction, ReapReport};
 use broomie_i18n::tr;
 use rune::{Cx, El, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, SplitPane, glyphs};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize};
 
-use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
+use crate::components::inspector::{
+    bento_card, empty_state, kv_row, neutral_badge, section_card, status_pill,
+};
 use crate::state::{
     FlatAgentRow, GuiAction, GuiListKind, GuiState, format_agent_role, format_agent_state,
     format_bytes,
@@ -64,24 +66,12 @@ pub fn render<S: GuiHost>(
 ) -> El {
     let lang = state.config.lang;
     let toolbar = render_summary_toolbar(state, theme, lang, dispatch);
-    let left_tree = render_agent_tree_list(state, theme, lang, dispatch);
-    let right_pane = render_inspector_column(state, theme, lang, dispatch);
-
-    let split = SplitPane::horizontal(
-        state.widgets.split_agents_ratio,
-        col().w_full().min_h(0.0).child(left_tree),
-        col().w_full().min_h(0.0).gap(12.0).child(right_pane),
-    )
-    .key("agents-split")
-    .min_sizes(320.0, 280.0)
-    .on_change(|s: &mut S, r: f32| {
-        s.gui_mut().widgets.split_agents_ratio = r;
-    })
-    .build(&theme.kit);
+    let tree_list = render_agent_tree_list(state, theme, lang, dispatch);
 
     let mut out = col()
         .key("view-agents")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(toolbar);
@@ -94,7 +84,8 @@ pub fn render<S: GuiHost>(
             .role("alert")
             .label(tr(lang, "agents.duplicate_mcp_storm"))
             .w_full()
-            .padding(10.0)
+            .min_w(0.0)
+            .padding(12.0)
             .gap(6.0)
             .radius(theme.kit.radius.md)
             .fill(theme.kit.c.danger.bg)
@@ -102,8 +93,10 @@ pub fn render<S: GuiHost>(
             .child(
                 row()
                     .w_full()
+                    .min_w(0.0)
                     .gap(8.0)
                     .center_y()
+                    .flex_wrap()
                     .child(
                         text(tr(lang, "agents.duplicate_mcp_storm"))
                             .font(theme.kit.ty.ui_medium)
@@ -128,7 +121,7 @@ pub fn render<S: GuiHost>(
             };
             storm_box = storm_box.child(
                 text(format!(
-                    "{} • {} instances • {} RSS • harnesses: [{harness_list}] • PIDs: [{pid_list}]",
+                    "{} · {} instances · {} RSS · harnesses: [{harness_list}] · PIDs: [{pid_list}]",
                     alert.server_signature,
                     alert.pids.len(),
                     format_bytes(alert.total_rss_bytes),
@@ -142,7 +135,25 @@ pub fn render<S: GuiHost>(
         out = out.child(storm_box);
     }
 
-    out.child(split)
+    out = out.child(bento_card(
+        theme,
+        "agents-tree-card",
+        tr(lang, "agents.title"),
+        Some(match lang {
+            Language::En => "Select any coding agent process to inspect PID, Git branch, ports, and safe reap controls in the Inspector.".to_string(),
+            Language::Vi => "Chọn một tiến trình coding agent để xem PID, nhánh Git, cổng và thao tác dọn trong bảng Chi tiết bên phải.".to_string(),
+        }),
+        None,
+        None,
+        vec![],
+        tree_list,
+    ));
+
+    if let Some(report) = &state.last_reap {
+        out = out.child(render_last_reap_card(theme, lang, report));
+    }
+
+    out
 }
 
 fn render_summary_toolbar<S: GuiHost>(
@@ -402,228 +413,6 @@ fn render_agent_row<S: GuiHost>(
             k.c.layer_02,
             st_color.alpha(0.45),
         ))
-}
-
-fn render_inspector_column<S: GuiHost>(
-    state: &GuiState,
-    theme: &BroomieTheme,
-    lang: Language,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    let mut col_out = col().w_full().min_h(0.0).gap(12.0);
-    if let Some(node) = state.selected_agent_node() {
-        col_out = col_out.child(render_selected_inspector(theme, lang, node, dispatch));
-    } else {
-        col_out = col_out.child(empty_state(
-            theme,
-            "agent-inspector-empty",
-            tr(lang, "agents.detail"),
-            tr(lang, "gui.agents.empty"),
-        ));
-    }
-    if let Some(report) = &state.last_reap {
-        col_out = col_out.child(render_last_reap_card(theme, lang, report));
-    }
-    col_out
-}
-
-fn render_selected_inspector<S: GuiHost>(
-    theme: &BroomieTheme,
-    lang: Language,
-    node: &AgentNode,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    let k = &theme.kit;
-    let pid = node.pid;
-    let ppid_str = node
-        .ppid
-        .map(|p| p.to_string())
-        .unwrap_or_else(|| "—".to_string());
-    let cwd_str = node
-        .cwd
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "—".to_string());
-    let git_str = match &node.git_branch {
-        Some(branch) if node.is_git_worktree => {
-            format!("{branch} ({})", tr(lang, "gui.agents.linked_worktree"))
-        }
-        Some(branch) => branch.clone(),
-        None => "—".to_string(),
-    };
-    let ports_str = if node.listening_ports.is_empty() {
-        "—".to_string()
-    } else {
-        node.listening_ports
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    let mut actions = row()
-        .w_full()
-        .gap(6.0)
-        .flex_wrap()
-        .child(
-            Button::new(tr(lang, "gui.agents.graceful_kill"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::RequestReapAgents {
-                            action: ReapAction::GracefulKill { pid },
-                            dry_run: false,
-                        },
-                    );
-                })
-                .build(k)
-                .key("agent-graceful-kill-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "gui.agents.force_tree_kill"))
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::RequestReapAgents {
-                            action: ReapAction::ForceTreeKill { pid },
-                            dry_run: false,
-                        },
-                    );
-                })
-                .build(k)
-                .key("agent-force-kill-btn"),
-        );
-
-    if let Some(parent_pid) = node.ppid {
-        actions = actions.child(
-            Button::new(tr(lang, "gui.agents.reap_zombie_parent"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .disabled(node.state != AgentState::TrueZombie)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::RequestReapAgents {
-                            action: ReapAction::ReapZombieParent {
-                                zombie_pid: pid,
-                                parent_pid,
-                                force_parent_kill: false,
-                            },
-                            dry_run: false,
-                        },
-                    );
-                })
-                .build(k)
-                .key("agent-reap-zombie-parent-btn"),
-        );
-    }
-
-    actions = actions.child(
-        Button::new(tr(lang, "gui.agents.dry_run_signal"))
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(
-                    s,
-                    tx,
-                    GuiAction::RequestReapAgents {
-                        action: ReapAction::GracefulKill { pid },
-                        dry_run: true,
-                    },
-                );
-            })
-            .build(k)
-            .key("agent-dry-run-btn"),
-    );
-
-    let state_color = theme.agent_state_color(node.state);
-    let mut header_pills = vec![status_pill(
-        theme,
-        format_agent_state(node.state),
-        state_color,
-        k.c.layer_02,
-        state_color.alpha(0.45),
-    )];
-    if let Some(rb) = role_badge_el(theme, lang, node.role) {
-        header_pills.push(rb.key("agent-inspector-role-badge"));
-    }
-    section_card(
-        theme,
-        "agent-inspector",
-        format!("{} (PID {pid})", node.name),
-        Some(format!(
-            "{}: {}",
-            tr(lang, "gui.agents.field_harness"),
-            node.harness_id
-        )),
-        Some(state_color),
-        Some(&glyphs::FILE_CODE),
-        header_pills,
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(kv_row(
-                theme,
-                tr(lang, "gui.agents.field_pid_ppid"),
-                format!("{pid} / {ppid_str}"),
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "gui.agents.field_role"),
-                localized_agent_role(lang, node.role),
-                false,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "gui.agents.field_state"),
-                format_agent_state(node.state),
-                false,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "gui.agents.field_reason"),
-                &node.reason,
-                false,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "gui.agents.field_cwd"),
-                cwd_str,
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "gui.agents.field_git"),
-                git_str,
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "gui.agents.field_ports"),
-                ports_str,
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "gui.agents.field_resources"),
-                format!(
-                    "{:.1}% CPU  •  {}  •  {}s",
-                    node.cpu_percent,
-                    format_bytes(node.memory_bytes),
-                    node.age_secs
-                ),
-                true,
-            ))
-            .child(actions),
-    )
 }
 
 fn render_last_reap_card(theme: &BroomieTheme, lang: Language, report: &ReapReport) -> El {

@@ -3,15 +3,20 @@
 //! - Sentinel Trash-Watcher (read-only safety banner, Watch Paths, status, Acknowledge, Inspect in Apps)
 //! - Audit History (Mode/Outcome filter pills, clickable audit rows, Detail Inspector)
 
+use std::borrow::Cow;
+
 use broomie_core::Language;
 use broomie_core::monitor::JunkReport;
 use broomie_core::storage::{AuditRecord, SentinelEventRecord};
 use broomie_i18n::tr;
-use rune::{Cx, El, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Progress, SegmentedControl, SplitPane, glyphs};
+use rune::{Align, Cx, El, Tx, col, el, row, spacer, text};
+use rune_kit::{
+    Button, ButtonVariant, Cell, ControlSize, Progress, SegmentedControl, SplitPane, Table,
+    TableColumn, TableStyle, glyphs,
+};
 
 use crate::components::inspector::{
-    copyable_command_box, empty_state, kv_row, section_card, status_pill,
+    copyable_command_box, empty_state, hub_tabs_bar, kv_row, section_card, status_pill,
 };
 use crate::state::{
     GuiAction, GuiState, RadarSubView, RadarWindow, format_bytes, format_rate, format_signed_bytes,
@@ -21,7 +26,7 @@ use crate::widgets::GuiHost;
 
 /// Renders the Junk Radar & Sentinel view.
 pub fn render<S: GuiHost>(
-    _host: &S,
+    host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
     _cx: &mut Cx<S>,
@@ -33,7 +38,7 @@ pub fn render<S: GuiHost>(
     let content = match state.radar_subview {
         RadarSubView::WritersGrowth => render_writers_growth(state, theme, lang, dispatch),
         RadarSubView::Sentinel => render_sentinel(state, theme, lang, dispatch),
-        RadarSubView::Audit => render_audit(state, theme, lang, dispatch),
+        RadarSubView::Audit => render_audit(host, state, theme, lang, dispatch),
     };
 
     col()
@@ -52,35 +57,31 @@ fn render_top_bar<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let sub_labels: Vec<&str> = RadarSubView::ALL
+    let tab_specs: Vec<(&str, bool, GuiAction)> = RadarSubView::ALL
         .iter()
-        .map(|s| tr(lang, s.i18n_key()))
+        .map(|&s| {
+            (
+                tr(lang, s.i18n_key()),
+                state.radar_subview == s,
+                GuiAction::SetRadarSubView(s),
+            )
+        })
         .collect();
-    let sub_idx = RadarSubView::ALL
-        .iter()
-        .position(|&s| s == state.radar_subview);
 
     let mut bar = row()
         .key("junk-summary")
         .w_full()
-        .padding(10.0)
+        .min_w(0.0)
         .gap(10.0)
         .flex_wrap()
         .center_y()
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .child(
-            SegmentedControl::new(&sub_labels, sub_idx)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&sv) = RadarSubView::ALL.get(idx) {
-                        dispatch(s, tx, GuiAction::SetRadarSubView(sv));
-                    }
-                })
-                .build(k)
-                .key("radar-subview-tabs"),
-        );
+        .child(hub_tabs_bar(
+            theme,
+            "radar-subview-tabs",
+            &tab_specs,
+            None,
+            dispatch,
+        ));
 
     match state.radar_subview {
         RadarSubView::WritersGrowth => {
@@ -779,6 +780,7 @@ fn render_sentinel_event_row<S: GuiHost>(
 }
 
 fn render_audit<S: GuiHost>(
+    host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
@@ -874,83 +876,94 @@ fn render_audit<S: GuiHost>(
         .and_then(|id| records.iter().copied().find(|r| r.id == Some(id)))
         .or_else(|| records.first().copied());
 
-    let mut list = col().key("radar-audit-list").w_full().min_h(0.0).gap(6.0);
-    for (i, rec) in records.iter().take(60).enumerate() {
-        let rec_id = rec.id;
-        let is_selected = selected.is_some_and(|s| s.id == rec.id && s.path == rec.path);
-        let outcome_color = match rec.outcome.as_str() {
-            "Failed" => k.c.danger.fg,
-            "Skipped" => k.c.warning.fg,
-            "DryRun" => k.c.info.fg,
-            _ => k.c.success.fg,
+    let theme_cell = theme.clone();
+    let table = Table::new(
+        |s: &S| &s.gui().widgets.audit_table,
+        |s: &mut S| &mut s.gui_mut().widgets.audit_table,
+        |s: &S| s.gui().filtered_audit_logs().len(),
+        |s: &S, i| {
+            s.gui()
+                .filtered_audit_logs()
+                .get(i)
+                .map(|r| Cow::Owned(r.id.map_or_else(|| i.to_string(), |id| id.to_string())))
+                .unwrap_or(Cow::Borrowed(""))
+        },
+    )
+    .column(TableColumn::new("time", "Time").width(128.0).min(104.0))
+    .column(
+        TableColumn::new("cleaner", "Cleaner")
+            .width(126.0)
+            .min(96.0),
+    )
+    .column(TableColumn::new("path", "Path").flex(2.0).min(150.0))
+    .column(
+        TableColumn::new("outcome", "Outcome")
+            .width(128.0)
+            .min(96.0),
+    )
+    .column(
+        TableColumn::new("size", "Size")
+            .width(92.0)
+            .min(72.0)
+            .align(Align::End),
+    )
+    .style(TableStyle {
+        row_height: 36.0,
+        ..TableStyle::from_kit(k)
+    })
+    .scroll_bar(true)
+    .cell(move |s: &S, i, col_id| {
+        let recs = s.gui().filtered_audit_logs();
+        let Some(rec) = recs.get(i) else {
+            return Cell::text("");
         };
-        list = list.child(
-            row()
-                .key(format!("audit-row-{i}"))
-                .role("button")
-                .label(format!(
-                    "{} • {} • {} • {}",
-                    rec.cleaner_id,
-                    rec.outcome,
-                    format_bytes(rec.size_bytes),
-                    rec.path
-                ))
-                .w_full()
-                .padding(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(if is_selected {
-                    k.c.layer_02
-                } else {
-                    k.c.layer_01
-                })
-                .border(
-                    1.0,
-                    if is_selected {
-                        k.c.border_focus
-                    } else {
-                        k.c.border_muted
-                    },
-                )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SelectAuditRecord(rec_id));
-                })
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(2.0)
-                        .child(
-                            text(format!(
-                                "{} • {}",
-                                rec.timestamp.format("%Y-%m-%d %H:%M"),
-                                rec.cleaner_id
-                            ))
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base),
-                        )
-                        .child(
-                            text(&rec.path)
-                                .font(k.ty.mono)
-                                .color(k.c.text_muted)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    text(format_bytes(rec.size_bytes))
-                        .font(k.ty.mono)
-                        .color(k.c.text_base),
-                )
-                .child(status_pill(
-                    theme,
+        let kc = &theme_cell.kit;
+        match col_id {
+            "time" => Cell::text(rec.timestamp.format("%Y-%m-%d %H:%M").to_string())
+                .muted()
+                .mono(),
+            "cleaner" => Cell::el(
+                text(&rec.cleaner_id)
+                    .key(format!("audit-row-{i}"))
+                    .font(kc.ty.small)
+                    .color(kc.c.text_base)
+                    .truncate(),
+            ),
+            "path" => Cell::text(&rec.path).mono().muted(),
+            "outcome" => {
+                let outcome_color = match rec.outcome.as_str() {
+                    "Failed" => kc.c.danger.fg,
+                    "Skipped" => kc.c.warning.fg,
+                    "DryRun" => kc.c.info.fg,
+                    _ => kc.c.success.fg,
+                };
+                Cell::el(status_pill(
+                    &theme_cell,
                     format!("{} ({})", rec.outcome, rec.deletion_mode),
                     outcome_color,
-                    k.c.layer_02,
+                    kc.c.layer_02,
                     outcome_color.alpha(0.45),
-                )),
-        );
-    }
+                ))
+            }
+            _ => Cell::text(format_bytes(rec.size_bytes)).mono(),
+        }
+    })
+    .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
+        if let Ok(parsed) = row_id.parse::<i64>() {
+            dispatch(s, tx, GuiAction::SelectAuditRecord(Some(parsed)));
+        }
+    })
+    .build(host, k);
+
+    let table_h = (records.len() as f32 * 36.0 + 38.0).clamp(180.0, 420.0);
+    let list = el()
+        .key("radar-audit-list")
+        .w_full()
+        .h(table_h)
+        .min_h(0.0)
+        .radius(k.radius.md)
+        .border(1.0, k.c.border_weak)
+        .child(table.h_full());
 
     let detail_panel = match selected {
         Some(rec) => render_audit_inspector(theme, lang, rec, dispatch),

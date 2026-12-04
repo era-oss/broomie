@@ -20,14 +20,16 @@ use broomie_core::storage::VaultEntryRecord;
 pub enum RecoverySubTab {
     #[default]
     TrashUndo,
+    Vault,
     Snapshots,
     DeepScan,
     Imaging,
 }
 
 impl RecoverySubTab {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::TrashUndo,
+        Self::Vault,
         Self::Snapshots,
         Self::DeepScan,
         Self::Imaging,
@@ -36,6 +38,7 @@ impl RecoverySubTab {
     pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::TrashUndo => "recovery.tab.trash_undo",
+            Self::Vault => "vault.title",
             Self::Snapshots => "recovery.tab.snapshots",
             Self::DeepScan => "recovery.tab.deep_scan",
             Self::Imaging => "recovery.tab.imaging",

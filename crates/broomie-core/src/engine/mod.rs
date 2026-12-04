@@ -382,8 +382,9 @@ impl CoreBackend for RealCoreBackend {
                 repo,
                 target_package,
                 force,
+                current_version,
             } => {
-                self.cmd_check_update(repo, target_package, force, events)
+                self.cmd_check_update(repo, target_package, force, current_version, events)
                     .await
             }
             CoreCommand::ApplyUpdate {

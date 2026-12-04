@@ -1,5 +1,6 @@
 //! Apps & Startup view: Uninstaller & Remnants, Orphaned App Data, Outdated Packages, Startup Manager.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use broomie_core::analyzer::{
@@ -7,14 +8,14 @@ use broomie_core::analyzer::{
 };
 use broomie_core::platform::TrustStatus;
 use broomie_i18n::tr;
-use rune::{Cx, El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{Align, Cx, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, SegmentedControl, SplitPane, Switch, TextInput,
-    glyphs,
+    Button, ButtonVariant, Cell, Checkbox, ControlSize, SortDir, Switch, Table, TableColumn,
+    TableStyle, TextInput, glyphs,
 };
 
 use crate::components::inspector::{
-    copyable_command_box, deletion_mode_bar, empty_state, kv_row, neutral_badge, section_card,
+    copyable_command_box, empty_state, hub_tabs_bar, kv_row, neutral_badge, section_card,
     status_pill,
 };
 use crate::state::{
@@ -22,7 +23,7 @@ use crate::state::{
     RemnantConfidenceFilter, format_bytes, format_remnant_confidence, format_remnant_kind,
 };
 use crate::theme::BroomieTheme;
-use crate::views::{pagination_bar, pagination_bar_with_page_size, responsive_list_page_size};
+use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
 
 fn format_startup_backend(backend: StartupBackend) -> &'static str {
@@ -36,7 +37,7 @@ fn format_startup_backend(backend: StartupBackend) -> &'static str {
 }
 
 pub fn render<S: GuiHost>(
-    _host: &S,
+    host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
     cx: &mut Cx<S>,
@@ -47,18 +48,21 @@ pub fn render<S: GuiHost>(
     let lang = state.config.lang;
     let (_win_w, win_h) = cx.window_size();
 
-    let sub_labels: Vec<&str> = AppsSubView::ALL
+    let tab_specs: Vec<(&str, bool, GuiAction)> = AppsSubView::ALL
         .iter()
-        .map(|v| tr(lang, v.i18n_key()))
+        .map(|&v| {
+            (
+                tr(lang, v.i18n_key()),
+                state.apps_subview == v,
+                GuiAction::SetAppsSubView(v),
+            )
+        })
         .collect();
-    let sub_idx = AppsSubView::ALL
-        .iter()
-        .position(|&v| v == state.apps_subview);
 
     let counts_pill = neutral_badge(
         theme,
         format!(
-            "{} apps • {} orphans • {} updates • {} startup • {} ext",
+            "{} apps · {} orphans · {} updates · {} startup · {} ext",
             state.installed_apps.len(),
             state.orphaned_app_data.len(),
             state
@@ -70,23 +74,10 @@ pub fn render<S: GuiHost>(
         ),
     );
 
-    let header = row()
-        .key("apps-summary")
-        .w_full()
+    let trailing = row()
         .gap(8.0)
-        .flex_wrap()
         .center_y()
-        .child(
-            SegmentedControl::new(&sub_labels, sub_idx)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&sv) = AppsSubView::ALL.get(idx) {
-                        dispatch(s, tx, GuiAction::SetAppsSubView(sv));
-                    }
-                })
-                .build(k)
-                .key("apps-subview-tabs"),
-        )
+        .flex_wrap()
         .child(counts_pill)
         .child(
             Button::new(tr(lang, "jobs.refresh"))
@@ -99,8 +90,20 @@ pub fn render<S: GuiHost>(
                 .key("apps-refresh-btn"),
         );
 
+    let header = el()
+        .key("apps-summary")
+        .w_full()
+        .min_w(0.0)
+        .child(hub_tabs_bar(
+            theme,
+            "apps-subview-tabs",
+            &tab_specs,
+            Some(trailing),
+            dispatch,
+        ));
+
     let body = match state.apps_subview {
-        AppsSubView::Uninstaller => render_uninstaller(state, theme, win_h, dispatch),
+        AppsSubView::Uninstaller => render_uninstaller(host, state, theme, win_h, dispatch),
         AppsSubView::Orphans => render_orphans(state, theme, dispatch),
         AppsSubView::Outdated => render_outdated(state, theme, dispatch),
         AppsSubView::Startup => render_startup(state, theme, dispatch),
@@ -111,6 +114,7 @@ pub fn render<S: GuiHost>(
     col()
         .key("view-apps-startup")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(header)
@@ -118,6 +122,7 @@ pub fn render<S: GuiHost>(
 }
 
 fn render_uninstaller<S: GuiHost>(
+    host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
     win_h: f32,
@@ -126,26 +131,28 @@ fn render_uninstaller<S: GuiHost>(
     let k = &theme.kit;
     let lang = state.config.lang;
     let apps = state.filtered_installed_apps();
-    let page_size = responsive_list_page_size(win_h, 310.0, 56.0);
-    let list_max_h = (win_h - 300.0).clamp(240.0, 1400.0);
+    let table_max_h = (win_h - 330.0).clamp(220.0, 560.0);
 
-    let search_input = TextInput::new(&state.widgets.apps_search_edit)
-        .placeholder("Search apps by name, identifier, version, or path...")
-        .label("Search installed apps")
-        .leading_icon(&glyphs::SEARCH)
-        .clear_button()
-        .width(Some(280.0))
-        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.apps_search_edit)
-        .on_change(move |s: &mut S, tx: &mut Tx| {
-            let q = s.gui().widgets.apps_search_edit.text.clone();
-            dispatch(s, tx, GuiAction::SetAppsSearchQuery(q));
-        })
-        .build(k)
-        .key("apps-search-input");
+    let search_input = el().w(260.0).shrink().min_w(160.0).child(
+        TextInput::new(&state.widgets.apps_search_edit)
+            .placeholder("Search apps by name, identifier, version, or path...")
+            .label("Search installed apps")
+            .leading_icon(&glyphs::SEARCH)
+            .clear_button()
+            .width(None)
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.apps_search_edit)
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                let q = s.gui().widgets.apps_search_edit.text.clone();
+                dispatch(s, tx, GuiAction::SetAppsSearchQuery(q));
+            })
+            .build(k)
+            .key("apps-search-input"),
+    );
 
     let mut search_sort_row = row()
         .key("apps-search-sort-bar")
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .flex_wrap()
         .center_y()
@@ -209,6 +216,7 @@ fn render_uninstaller<S: GuiHost>(
     let mut filter_row = row()
         .key("apps-source-filters")
         .w_full()
+        .min_w(0.0)
         .gap(6.0)
         .flex_wrap()
         .center_y()
@@ -251,527 +259,141 @@ fn render_uninstaller<S: GuiHost>(
         );
     }
 
-    let (start, end, page_bar) = pagination_bar_with_page_size(
-        theme,
-        "apps-installed",
-        GuiListKind::AppsInstalled,
-        apps.len(),
-        page_size,
-        state,
-        dispatch,
-    );
-    let mut list_inner = col().w_full().gap(6.0);
-    if apps.is_empty() {
-        list_inner = list_inner.child(empty_state(
+    let table_section = if apps.is_empty() {
+        empty_state(
             theme,
             "apps-empty",
             tr(lang, "gui.apps.tab_uninstaller"),
             "No installed applications match the current filter (or refresh Apps & Startup).",
-        ));
+        )
     } else {
-        let selected_app_id = state
-            .selected_installed_app()
-            .map(|cur| cur.identifier.as_str());
-        for (offset, app) in apps[start..end].iter().enumerate() {
-            let i = start + offset;
-            let id = app.identifier.clone();
-            let selected = selected_app_id == Some(app.identifier.as_str());
-            let source_label = format!("{:?}", app.source);
-            let ver_label = app.version.as_deref().unwrap_or("—");
-            let date_label = app.installed_at.map(|dt| dt.format("%Y-%m-%d").to_string());
-            let size_label = app
-                .estimated_size_bytes
-                .map(format_bytes)
-                .unwrap_or_else(|| "Unknown".to_string());
-            let a11y_label = format!(
-                "{} • {} • v{} • {}{}",
-                app.name,
-                source_label,
-                ver_label,
-                size_label,
-                date_label
-                    .as_deref()
-                    .map(|d| format!(" • {d}"))
-                    .unwrap_or_default()
-            );
-
-            let mut row_el = row()
-                .key(format!("installed-app-{i}"))
-                .role("button")
-                .label(a11y_label)
-                .w_full()
-                .padding(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
-                .border(
-                    1.0,
-                    if selected {
-                        k.c.border_focus
-                    } else {
-                        k.c.border_muted
-                    },
-                )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SelectInstalledApp(Some(id.clone())));
-                })
-                .child(
+        let theme_cell = theme.clone();
+        let accent = k.c.text_accent;
+        let table = Table::new(
+            |s: &S| &s.gui().widgets.apps_table,
+            |s: &mut S| &mut s.gui_mut().widgets.apps_table,
+            |s: &S| s.gui().filtered_installed_apps().len(),
+            |s: &S, i| {
+                s.gui()
+                    .filtered_installed_apps()
+                    .get(i)
+                    .map(|a| Cow::Owned(a.identifier.clone()))
+                    .unwrap_or(Cow::Borrowed(""))
+            },
+        )
+        .column(
+            TableColumn::new("name", "Application")
+                .flex(2.2)
+                .min(180.0)
+                .sortable(),
+        )
+        .column(TableColumn::new("version", "Version").width(92.0).min(72.0))
+        .column(
+            TableColumn::new("installed", "Installed")
+                .width(104.0)
+                .min(84.0)
+                .sortable(),
+        )
+        .column(
+            TableColumn::new("source", "Source")
+                .width(96.0)
+                .min(76.0)
+                .sortable(),
+        )
+        .column(
+            TableColumn::new("size", "Size")
+                .width(104.0)
+                .min(80.0)
+                .align(Align::End)
+                .sortable(),
+        )
+        .style(TableStyle {
+            row_height: 44.0,
+            ..TableStyle::from_kit(k)
+        })
+        .scroll_bar(true)
+        .cell(move |s: &S, i, col_id| {
+            let list = s.gui().filtered_installed_apps();
+            let Some(app) = list.get(i) else {
+                return Cell::text("");
+            };
+            match col_id {
+                "name" => Cell::el(
                     col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(2.0)
+                        .key(format!("installed-app-{i}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(1.0)
                         .child(
                             text(&app.name)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base)
+                                .font(theme_cell.kit.ty.ui_medium)
+                                .color(theme_cell.kit.c.text_base)
                                 .truncate(),
                         )
                         .child(
-                            text(format!("{} • v{ver_label}", app.identifier))
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
+                            text(&app.identifier)
+                                .font(theme_cell.kit.ty.small)
+                                .color(theme_cell.kit.c.text_faint)
                                 .truncate(),
                         ),
-                );
-            if let Some(d) = date_label {
-                row_el =
-                    row_el.child(neutral_badge(theme, d).key(format!("installed-app-date-{i}")));
+                ),
+                "version" => Cell::text(app.version.as_deref().unwrap_or("—"))
+                    .muted()
+                    .mono(),
+                "installed" => Cell::text(
+                    app.installed_at
+                        .map(|dt| dt.format("%Y-%m-%d").to_string())
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .muted()
+                .mono(),
+                "source" => Cell::el(neutral_badge(&theme_cell, format!("{:?}", app.source))),
+                _ => Cell::text(
+                    app.estimated_size_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .mono()
+                .color(accent),
             }
-            row_el = row_el
-                .child(neutral_badge(theme, source_label))
-                .child(text(size_label).font(k.ty.mono).color(k.c.text_accent));
-            list_inner = list_inner.child(row_el);
-        }
-    }
-
-    let list_col = col()
-        .w_full()
-        .min_h(0.0)
-        .max_h(list_max_h)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
         })
-        .child(list_inner);
-
-    let mut list_pane = col().w_full().min_h(0.0).gap(6.0);
-    if let Some(bar) = page_bar {
-        list_pane = list_pane.child(bar);
-    }
-    list_pane = list_pane.child(list_col);
-
-    let inspector_inner = if let Some(app) = state.selected_installed_app() {
-        let remnants = state.remnants_for_app(app);
-        let remnants_total: u64 = remnants
-            .iter()
-            .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
-        let mut rcol = col().w_full().gap(10.0);
-
-        rcol = rcol
-            .child(kv_row(theme, "Identifier", &app.identifier, true))
-            .child(kv_row(theme, "Source", format!("{:?}", app.source), false))
-            .child(kv_row(
-                theme,
-                "Version",
-                app.version.as_deref().unwrap_or("—"),
-                true,
-            ));
-
-        if let Some(install_path) = &app.install_path {
-            rcol = rcol.child(kv_row(
-                theme,
-                "Install Path",
-                install_path.display().to_string(),
-                true,
-            ));
-        }
-        let app_size_label = app
-            .estimated_size_bytes
-            .map(format_bytes)
-            .unwrap_or_else(|| "Unknown".to_string());
-        let remnants_label = format!(
-            "{} item(s) • {}",
-            remnants.len(),
-            format_bytes(remnants_total)
-        );
-        let total_footprint_label = match app.estimated_size_bytes {
-            Some(bytes) => format_bytes(bytes.saturating_add(remnants_total)),
-            None if remnants_total > 0 => {
-                format!("{} (+ unknown app size)", format_bytes(remnants_total))
-            }
-            None => "Unknown".to_string(),
-        };
-        let installed_date_label = app
-            .installed_at
-            .map(|dt| dt.format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|| "Unknown".to_string());
-
-        rcol = rcol
-            .child(kv_row(theme, "App Size", app_size_label, true))
-            .child(kv_row(theme, "Remnants Size", remnants_label, true))
-            .child(kv_row(
-                theme,
-                "Total Footprint",
-                total_footprint_label,
-                true,
-            ))
-            .child(kv_row(theme, "Installed Date", installed_date_label, true));
-
-        // Deletion Mode & Uninstall toggles
-        rcol = rcol
-            .child(deletion_mode_bar(
-                theme,
-                lang,
-                state.deletion_mode,
-                dispatch,
-            ))
-            .child(
-                row()
-                    .w_full()
-                    .gap(16.0)
-                    .flex_wrap()
-                    .center_y()
-                    .child(
-                        Switch::new(state.uninstall_keep_data)
-                            .label(tr(lang, "gui.apps.keep_personal_data"))
-                            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::ToggleUninstallKeepData);
-                            })
-                            .build(k)
-                            .key("apps-keep-personal-data"),
-                    )
-                    .child(
-                        Switch::new(state.uninstall_remnants_only)
-                            .label(tr(lang, "gui.apps.remnants_only"))
-                            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::ToggleUninstallRemnantsOnly);
-                            })
-                            .build(k)
-                            .key("apps-remnants-only"),
-                    ),
-            )
-            .child({
-                let mut action_btns = row()
-                    .w_full()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .center_y()
-                    .child(
-                        Button::new(if state.uninstall_remnants_only {
-                            tr(lang, "gui.apps.remove_remnants")
-                        } else {
-                            tr(lang, "gui.apps.uninstall_app")
-                        })
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::RequestUninstallApp);
-                        })
-                        .build(k)
-                        .key("apps-uninstall-btn"),
-                    )
-                    .child(
-                        Button::new(tr(lang, "apps.factory_reset"))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::ScanAppFactoryReset);
-                            })
-                            .build(k)
-                            .key("apps-factory-reset-btn"),
-                    );
-                if let Some(inst_path) = app.install_path.clone() {
-                    action_btns = action_btns.child(
-                        Button::new(tr(lang, "apps.forced_uninstall"))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::ScanForcedUninstall(inst_path.clone()));
-                            })
-                            .build(k)
-                            .key("apps-forced-uninstall-btn"),
-                    );
-                }
-                action_btns
-            });
-
-        if let Some((reset_app, reset_remnants)) = &state.factory_reset_preview
-            && reset_app.identifier == app.identifier
-        {
-            let reset_total: u64 = reset_remnants
-                .iter()
-                .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
-            let mut fcol = col().w_full().gap(6.0);
-            if reset_remnants.is_empty() {
-                fcol = fcol.child(
-                    text("No factory-reset config/cache remnants detected.")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                );
-            } else {
-                for (ri, rem) in reset_remnants.iter().enumerate() {
-                    fcol = fcol.child(
-                        row()
-                            .key(format!("factory-reset-remnant-{ri}"))
-                            .w_full()
-                            .padding(6.0)
-                            .gap(8.0)
-                            .center_y()
-                            .radius(k.radius.xs)
-                            .fill(k.c.layer_02)
-                            .child(neutral_badge(theme, format_remnant_kind(rem.kind)))
-                            .child(el_wrap_mono(theme, rem.path.display().to_string()))
-                            .child(
-                                text(format_bytes(rem.size_bytes))
-                                    .font(k.ty.mono)
-                                    .color(k.c.text_accent),
-                            ),
-                    );
-                }
-            }
-            let clean_reset_btn = Button::new(tr(lang, "apps.sentinel_clean_leftovers"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .disabled(reset_remnants.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestCleanFactoryResetRemnants);
-                })
-                .build(k)
-                .key("apps-factory-reset-clean-btn");
-            rcol = rcol.child(section_card(
-                theme,
-                "app-factory-reset-card",
-                tr(lang, "apps.factory_reset"),
-                Some(format!(
-                    "{} remnant(s) • {}",
-                    reset_remnants.len(),
-                    format_bytes(reset_total)
-                )),
-                Some(k.c.warning.fg),
-                None,
-                vec![clean_reset_btn],
-                fcol,
-            ));
-        }
-
-        if let Some((target_path, forced_remnants)) = &state.forced_uninstall_preview {
-            let forced_total: u64 = forced_remnants
-                .iter()
-                .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
-            let mut ucol = col().w_full().gap(6.0);
-            for (ri, rem) in forced_remnants.iter().enumerate() {
-                ucol = ucol.child(
-                    row()
-                        .key(format!("forced-uninstall-remnant-{ri}"))
-                        .w_full()
-                        .padding(6.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(k.radius.xs)
-                        .fill(k.c.layer_02)
-                        .child(neutral_badge(theme, format_remnant_kind(rem.kind)))
-                        .child(el_wrap_mono(theme, rem.path.display().to_string()))
-                        .child(
-                            text(format_bytes(rem.size_bytes))
-                                .font(k.ty.mono)
-                                .color(k.c.text_accent),
-                        ),
-                );
-            }
-            let clean_forced_btn = Button::new(tr(lang, "apps.sentinel_clean_leftovers"))
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Small)
-                .disabled(forced_remnants.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestCleanForcedUninstallRemnants);
-                })
-                .build(k)
-                .key("apps-forced-uninstall-clean-btn");
-            rcol = rcol.child(section_card(
-                theme,
-                "app-forced-uninstall-card",
-                tr(lang, "apps.forced_uninstall"),
-                Some(format!(
-                    "{} • {} remnant(s) ({})",
-                    target_path.display(),
-                    forced_remnants.len(),
-                    format_bytes(forced_total)
-                )),
-                Some(k.c.danger.fg),
-                None,
-                vec![clean_forced_btn],
-                ucol,
-            ));
-        }
-
-        // Correlated Remnants list
-        let mut rem_col = col().w_full().gap(6.0);
-        if remnants.is_empty() {
-            rem_col = rem_col.child(
-                text("No correlated leftover caches, config, or LaunchAgent remnants detected.")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .wrap(),
+        .on_sort(move |s: &mut S, col_id: &str, dir: SortDir, tx: &mut Tx| {
+            let sort = match col_id {
+                "size" => AppSortBy::Size,
+                "installed" => AppSortBy::InstallDate,
+                "source" => AppSortBy::Source,
+                _ => AppSortBy::Name,
+            };
+            s.gui_mut().apps_sort_by = sort;
+            s.gui_mut().apps_sort_desc = matches!(dir, SortDir::Descending);
+            let _ = tx;
+        })
+        .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::SelectInstalledApp(Some(row_id.to_string())),
             );
-        } else {
-            for (ri, rem) in remnants.iter().enumerate() {
-                let mut row_el = row()
-                    .key(format!("app-remnant-{ri}"))
-                    .role("group")
-                    .label(format!(
-                        "{}: {} ({})",
-                        format_remnant_kind(rem.kind),
-                        rem.path.display(),
-                        format_bytes(rem.size_bytes)
-                    ))
-                    .w_full()
-                    .padding(6.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(k.radius.xs)
-                    .fill(k.c.layer_02)
-                    .child(neutral_badge(theme, format_remnant_kind(rem.kind)));
-                if rem.is_system_scoped() {
-                    row_el = row_el.child(status_pill(
-                        theme,
-                        "System",
-                        k.c.warning.fg,
-                        k.c.warning.bg,
-                        k.c.warning.border,
-                    ));
-                }
-                row_el = row_el
-                    .child(el_wrap_mono(theme, rem.path.display().to_string()))
-                    .child(
-                        text(format_bytes(rem.size_bytes))
-                            .font(k.ty.mono)
-                            .color(k.c.text_accent),
-                    );
-                rem_col = rem_col.child(row_el);
-            }
-        }
-        rcol = rcol.child(section_card(
-            theme,
-            "app-remnants-card",
-            format!("Correlated Remnants ({})", remnants.len()),
-            Some(format!("Total footprint: {}", format_bytes(remnants_total))),
-            None,
-            None,
-            vec![],
-            rem_col,
-        ));
+        })
+        .build(host, k);
 
-        // Official uninstaller warning & post-uninstall ConfigReferences card
-        if let Some((ref_app, refs, warning)) = &state.last_uninstall_refs {
-            let mut ref_col = col().key("app-uninstall-refs-card").w_full().gap(6.0);
-            if let Some(warn_msg) = warning {
-                ref_col = ref_col.child(
-                    row()
-                        .key("app-official-uninstaller-warning")
-                        .role("alert")
-                        .label(warn_msg.clone())
-                        .w_full()
-                        .padding(8.0)
-                        .gap(8.0)
-                        .radius(k.radius.sm)
-                        .fill(k.c.warning.bg)
-                        .border(1.0, k.c.warning.border)
-                        .child(
-                            text(warn_msg)
-                                .font(k.ty.small_medium)
-                                .color(k.c.warning.fg)
-                                .wrap()
-                                .w_full(),
-                        ),
-                );
-            }
-            if refs.is_empty() {
-                ref_col = ref_col.child(
-                    text("No remaining dotfiles/config references matched.")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                );
-            } else {
-                for (ci, cfg_ref) in refs.iter().enumerate() {
-                    ref_col = ref_col.child(
-                        row()
-                            .key(format!("app-config-ref-{ci}"))
-                            .role("group")
-                            .label(format!(
-                                "{}:{} ({})",
-                                cfg_ref.file.display(),
-                                cfg_ref.line,
-                                cfg_ref.matched_token
-                            ))
-                            .w_full()
-                            .padding(6.0)
-                            .gap(8.0)
-                            .center_y()
-                            .radius(k.radius.xs)
-                            .fill(k.c.layer_02)
-                            .child(el_wrap_mono(
-                                theme,
-                                format!("{}:{}", cfg_ref.file.display(), cfg_ref.line),
-                            ))
-                            .child(neutral_badge(theme, &cfg_ref.matched_token)),
-                    );
-                }
-            }
-            rcol = rcol.child(section_card(
-                theme,
-                "app-post-uninstall-refs",
-                format!("Post-Uninstall References ({ref_app})"),
-                Some(format!("{} config reference(s) found", refs.len())),
-                Some(k.c.warning.fg),
-                None,
-                vec![],
-                ref_col,
-            ));
-        }
-
-        section_card(
-            theme,
-            "app-inspector",
-            &app.name,
-            Some(app.identifier.clone()),
-            None,
-            None,
-            vec![],
-            rcol,
-        )
-    } else {
-        empty_state(
-            theme,
-            "app-inspector-empty",
-            "App Inspector",
-            "Select an application to inspect remnants, config references, and uninstall options.",
-        )
+        let table_h = (apps.len() as f32 * 42.0 + 38.0).clamp(160.0, table_max_h);
+        el().w_full()
+            .h(table_h)
+            .min_h(0.0)
+            .radius(k.radius.md)
+            .border(1.0, k.c.border_weak)
+            .child(table.h_full())
     };
-
-    let inspector = col()
-        .w_full()
-        .min_h(0.0)
-        .max_h(list_max_h)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(inspector_inner);
-
-    let split = SplitPane::horizontal(state.widgets.split_apps_ratio, list_pane, inspector)
-        .key("apps-split")
-        .min_sizes(300.0, 280.0)
-        .on_change(|s: &mut S, r: f32| {
-            s.gui_mut().widgets.split_apps_ratio = r;
-        })
-        .build(k);
 
     col()
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(search_sort_row)
         .child(filter_row)
-        .child(split)
+        .child(table_section)
         .child(render_install_trace_card(state, theme, dispatch))
 }
 
@@ -1013,14 +635,6 @@ fn render_install_trace_card<S: GuiHost>(
         )],
         body,
     )
-}
-
-fn el_wrap_mono(theme: &BroomieTheme, value: String) -> El {
-    let k = &theme.kit;
-    rune::el()
-        .grow(1.0)
-        .shrink()
-        .child(text(value).font(k.ty.mono).color(k.c.text_base).truncate())
 }
 
 fn render_orphans<S: GuiHost>(

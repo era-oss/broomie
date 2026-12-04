@@ -2,31 +2,38 @@
 //! Memory & Swap, Thermals & GPU, Disks & I/O, Hardware S.M.A.R.T. + Battery, Top Processes,
 //! and Active Network Processes.
 
+use std::borrow::Cow;
+
 use broomie_core::Language;
 use broomie_core::monitor::{
     BandwidthCaptureMode, BootPhaseKind, BootProfileReport, DeepSensorsSnapshot, DiskSmartHealth,
     DiskStats, HardwareHealthSnapshot, ProcessBandwidthSnapshot, ProcessSocketSummary,
     PsiResourceMetrics, ResourceSnapshot, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
-    SmartTrendDelta, SystemHealthScore, TopProcessEntry,
+    SmartTrendDelta, SystemHealthScore,
 };
 use broomie_i18n::tr;
-use rune::{Cx, El, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Progress, SegmentedControl, Switch};
+use rune::{Align, Cx, El, Tx, col, el, row, spacer, text};
+use rune_kit::{
+    Button, ButtonVariant, Cell, ControlSize, Progress, SegmentedControl, SortDir, Switch, Table,
+    TableColumn, TableStyle,
+};
 
 use crate::components::charts::sparkline_chart;
-use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
+use crate::components::inspector::{
+    empty_state, hub_tabs_bar, kv_row, neutral_badge, section_card, status_pill,
+};
 use crate::state::{
-    GuiAction, GuiSection, GuiState, ProcessSort, RecoverySubTab, format_bytes, format_rate,
+    GuiAction, GuiSection, GuiState, MonitorSubView, ProcessSort, RecoverySubTab, format_bytes,
+    format_rate,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
 const MAX_RENDERED_CORES: usize = 32;
-const MAX_RENDERED_PROCESSES: usize = 25;
 
-/// Renders the Live System Monitor view.
+/// Renders the Live System Monitor view organized into 4 focused sub-tabs.
 pub fn render<S: GuiHost>(
-    _host: &S,
+    host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
     _cx: &mut Cx<S>,
@@ -37,70 +44,100 @@ pub fn render<S: GuiHost>(
     let health = state.health_score();
     let controls = render_controls_bar(state, theme, lang, health.as_ref(), dispatch);
 
+    let sub_tabs: Vec<(&str, bool, GuiAction)> = MonitorSubView::ALL
+        .iter()
+        .map(|&sv| {
+            (
+                sv.label(lang),
+                state.monitor_subview == sv,
+                GuiAction::SetMonitorSubView(sv),
+            )
+        })
+        .collect();
+
+    let tab_bar = hub_tabs_bar(theme, "monitor-subview-tabs", &sub_tabs, None, dispatch);
+
     let mut root_col = col()
         .key("view-monitor")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
+        .child(tab_bar)
         .child(controls);
 
-    if let Some(res) = &state.resources {
-        root_col = root_col
-            .child(render_summary_strip(theme, lang, res, health.as_ref()))
-            .child(render_charts_row(state, theme, lang, res))
-            .child(render_compute_memory_thermals(theme, lang, res))
-            .child(render_disks_section(theme, lang, &res.disks))
-            .child(render_processes_section(state, theme, lang, dispatch));
-    } else {
-        root_col = root_col.child(empty_state(
-            theme,
-            "monitor-empty",
-            tr(lang, "nav.section.monitor"),
-            tr(lang, "monitor.no_telemetry"),
-        ));
+    match state.monitor_subview {
+        MonitorSubView::Overview => {
+            if let Some(res) = &state.resources {
+                root_col = root_col
+                    .child(render_summary_strip(theme, lang, res, health.as_ref()))
+                    .child(render_charts_row(state, theme, lang, res))
+                    .child(render_compute_memory_thermals(theme, lang, res))
+                    .child(render_disks_section(theme, lang, &res.disks));
+            } else {
+                root_col = root_col.child(empty_state(
+                    theme,
+                    "monitor-empty",
+                    tr(lang, "nav.section.monitor"),
+                    tr(lang, "monitor.no_telemetry"),
+                ));
+            }
+        }
+        MonitorSubView::Processes => {
+            if state.resources.is_some() {
+                root_col =
+                    root_col.child(render_processes_section(host, state, theme, lang, dispatch));
+            } else {
+                root_col = root_col.child(empty_state(
+                    theme,
+                    "monitor-empty",
+                    tr(lang, "monitor.processes"),
+                    tr(lang, "monitor.no_telemetry"),
+                ));
+            }
+            root_col = root_col.child(render_bandwidth_section(
+                theme,
+                lang,
+                state.process_bandwidth.as_ref(),
+                dispatch,
+            ));
+        }
+        MonitorSubView::Hardware => {
+            if let Some(hw) = &state.hardware_health {
+                root_col = root_col.child(render_hardware_health(theme, lang, hw));
+            }
+            if !state.predictive_smart_reports.is_empty() {
+                root_col = root_col.child(render_predictive_smart_section(
+                    theme,
+                    lang,
+                    &state.predictive_smart_reports,
+                    &state.predictive_smart_trends,
+                    dispatch,
+                ));
+            }
+            root_col = root_col.child(render_deep_sensors_section(
+                theme,
+                lang,
+                state.deep_sensors.as_ref(),
+                dispatch,
+            ));
+        }
+        MonitorSubView::NetworkBoot => {
+            if !state.process_network.is_empty() || state.resources.is_some() {
+                root_col = root_col.child(render_network_processes(
+                    theme,
+                    lang,
+                    &state.process_network,
+                ));
+            }
+            root_col = root_col.child(render_boot_profile_section(
+                theme,
+                lang,
+                state.boot_profile.as_ref(),
+                dispatch,
+            ));
+        }
     }
-
-    if let Some(hw) = &state.hardware_health {
-        root_col = root_col.child(render_hardware_health(theme, lang, hw));
-    }
-
-    if !state.predictive_smart_reports.is_empty() {
-        root_col = root_col.child(render_predictive_smart_section(
-            theme,
-            lang,
-            &state.predictive_smart_reports,
-            &state.predictive_smart_trends,
-            dispatch,
-        ));
-    }
-
-    if !state.process_network.is_empty() || state.resources.is_some() {
-        root_col = root_col.child(render_network_processes(
-            theme,
-            lang,
-            &state.process_network,
-        ));
-    }
-
-    root_col = root_col
-        .child(render_bandwidth_section(
-            theme,
-            lang,
-            state.process_bandwidth.as_ref(),
-            dispatch,
-        ))
-        .child(render_deep_sensors_section(
-            theme,
-            lang,
-            state.deep_sensors.as_ref(),
-            dispatch,
-        ))
-        .child(render_boot_profile_section(
-            theme,
-            lang,
-            state.boot_profile.as_ref(),
-            dispatch,
-        ));
 
     root_col
 }
@@ -620,6 +657,7 @@ fn render_disks_section(theme: &BroomieTheme, lang: Language, disks: &[DiskStats
 }
 
 fn render_processes_section<S: GuiHost>(
+    host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
@@ -627,72 +665,111 @@ fn render_processes_section<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let procs = state.sorted_processes();
-    let header_bar = row()
-        .w_full()
-        .padding(8.0)
-        .gap(8.0)
-        .center_y()
-        .radius(k.radius.xs)
-        .fill(k.c.layer_02)
-        .child(sort_header_button(
-            theme,
-            tr(lang, "gui.monitor.col_pid"),
-            state.process_sort == ProcessSort::Pid,
-            76.0,
-            ProcessSort::Pid,
-            dispatch,
-        ))
-        .child(
-            el().grow(1.0).min_w(140.0).child(
-                text(tr(lang, "monitor.col_process"))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_muted),
-            ),
-        )
-        .child(sort_header_button(
-            theme,
-            tr(lang, "gui.monitor.col_cpu"),
-            state.process_sort == ProcessSort::Cpu,
-            96.0,
-            ProcessSort::Cpu,
-            dispatch,
-        ))
-        .child(sort_header_button(
-            theme,
-            tr(lang, "gui.monitor.col_ram"),
-            state.process_sort == ProcessSort::Ram,
-            96.0,
-            ProcessSort::Ram,
-            dispatch,
-        ))
-        .child(sort_header_button(
-            theme,
-            tr(lang, "monitor.col_disk_write"),
-            state.process_sort == ProcessSort::DiskWrite,
-            116.0,
-            ProcessSort::DiskWrite,
-            dispatch,
-        ));
 
-    let mut proc_rows_col = col().w_full().min_h(0.0).gap(4.0).child(header_bar);
-    if procs.is_empty() {
-        proc_rows_col = proc_rows_col.child(
-            text(tr(lang, "monitor.no_telemetry"))
-                .font(k.ty.body)
-                .color(k.c.text_muted),
-        );
+    let body = if procs.is_empty() {
+        text(tr(lang, "monitor.no_telemetry"))
+            .font(k.ty.body)
+            .color(k.c.text_muted)
     } else {
-        for (i, p) in procs.iter().take(MAX_RENDERED_PROCESSES).enumerate() {
-            proc_rows_col = proc_rows_col.child(render_process_row(theme, i, p));
-        }
-    }
+        let theme_cell = theme.clone();
+        let table = Table::new(
+            |s: &S| &s.gui().widgets.processes_table,
+            |s: &mut S| &mut s.gui_mut().widgets.processes_table,
+            |s: &S| s.gui().sorted_processes().len(),
+            |s: &S, i| {
+                s.gui()
+                    .sorted_processes()
+                    .get(i)
+                    .map(|p| Cow::Owned(p.pid.to_string()))
+                    .unwrap_or(Cow::Borrowed(""))
+            },
+        )
+        .column(
+            TableColumn::new("pid", tr(lang, "gui.monitor.col_pid"))
+                .width(76.0)
+                .min(60.0)
+                .sortable(),
+        )
+        .column(
+            TableColumn::new("name", tr(lang, "monitor.col_process"))
+                .flex(2.2)
+                .min(160.0),
+        )
+        .column(
+            TableColumn::new("cpu", tr(lang, "gui.monitor.col_cpu"))
+                .width(108.0)
+                .min(84.0)
+                .align(Align::End)
+                .sortable(),
+        )
+        .column(
+            TableColumn::new("ram", tr(lang, "gui.monitor.col_ram"))
+                .width(104.0)
+                .min(80.0)
+                .align(Align::End)
+                .sortable(),
+        )
+        .column(
+            TableColumn::new("disk", tr(lang, "monitor.col_disk_write"))
+                .width(116.0)
+                .min(90.0)
+                .align(Align::End)
+                .sortable(),
+        )
+        .style(TableStyle {
+            row_height: 36.0,
+            ..TableStyle::from_kit(k)
+        })
+        .scroll_bar(true)
+        .cell(move |s: &S, i, col_id| {
+            let list = s.gui().sorted_processes();
+            let Some(p) = list.get(i) else {
+                return Cell::text("");
+            };
+            match col_id {
+                "pid" => Cell::text(p.pid.to_string()).muted().mono(),
+                "name" => Cell::el(
+                    text(&p.name)
+                        .key(format!("proc-{i}"))
+                        .font(theme_cell.kit.ty.small)
+                        .color(theme_cell.kit.c.text_base)
+                        .truncate(),
+                ),
+                "cpu" => Cell::text(format!("{:.1}%", p.cpu_percent)).mono().color(
+                    if p.cpu_percent >= 50.0 {
+                        theme_cell.kit.c.warning.fg
+                    } else {
+                        theme_cell.kit.c.text_base
+                    },
+                ),
+                "ram" => Cell::text(format_bytes(p.mem_bytes)).mono(),
+                _ => Cell::text(format_rate(p.disk_write_bytes_per_sec))
+                    .muted()
+                    .mono(),
+            }
+        })
+        .on_sort(move |s: &mut S, col_id: &str, _dir: SortDir, tx: &mut Tx| {
+            let sort = match col_id {
+                "pid" => ProcessSort::Pid,
+                "ram" => ProcessSort::Ram,
+                "disk" => ProcessSort::DiskWrite,
+                _ => ProcessSort::Cpu,
+            };
+            dispatch(s, tx, GuiAction::SetProcessSort(sort));
+        })
+        .build(host, k);
+
+        let table_h = (procs.len() as f32 * 36.0 + 38.0).clamp(180.0, 420.0);
+        el().w_full()
+            .h(table_h)
+            .min_h(0.0)
+            .radius(k.radius.sm)
+            .border(1.0, k.c.border_weak)
+            .child(table.h_full())
+    };
 
     let filter_note = if state.search_query.trim().is_empty() {
-        format!(
-            "{} {}",
-            tr(lang, "gui.monitor.showing_procs"),
-            procs.len().min(MAX_RENDERED_PROCESSES)
-        )
+        format!("{} {}", tr(lang, "gui.monitor.showing_procs"), procs.len())
     } else {
         format!(
             "{} \"{}\" ({} {})",
@@ -711,97 +788,8 @@ fn render_processes_section<S: GuiHost>(
         None,
         None,
         vec![],
-        proc_rows_col,
+        body,
     )
-}
-
-fn sort_header_button<S: GuiHost>(
-    theme: &BroomieTheme,
-    label: &str,
-    active: bool,
-    width: f32,
-    sort: ProcessSort,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    let k = &theme.kit;
-    el().w(width).child(
-        Button::new(if active {
-            format!("{label} ▼")
-        } else {
-            label.to_string()
-        })
-        .variant(if active {
-            ButtonVariant::Neutral
-        } else {
-            ButtonVariant::Ghost
-        })
-        .control_size(ControlSize::Mini)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::SetProcessSort(sort));
-        })
-        .build(k),
-    )
-}
-
-fn render_process_row(theme: &BroomieTheme, idx: usize, p: &TopProcessEntry) -> El {
-    let k = &theme.kit;
-    let cpu_frac = (p.cpu_percent / 100.0).clamp(0.0, 1.0);
-    row()
-        .key(format!("proc-{idx}"))
-        .role("group")
-        .label(format!(
-            "{} — PID {} • {:.1}% CPU • {} RAM",
-            p.name,
-            p.pid,
-            p.cpu_percent,
-            format_bytes(p.mem_bytes)
-        ))
-        .w_full()
-        .padding(8.0)
-        .gap(8.0)
-        .center_y()
-        .radius(k.radius.xs)
-        .fill(if idx.is_multiple_of(2) {
-            k.c.layer_02
-        } else {
-            k.c.layer_01
-        })
-        .child(
-            el().w(76.0).child(
-                text(format!("{}", p.pid))
-                    .font(k.ty.mono)
-                    .color(k.c.text_muted),
-            ),
-        )
-        .child(
-            el().grow(1.0).min_w(140.0).child(
-                text(&p.name)
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base)
-                    .truncate(),
-            ),
-        )
-        .child(
-            el().w(96.0).child(
-                Progress::new(Some(cpu_frac))
-                    .label(format!("{:.1}%", p.cpu_percent))
-                    .build(k),
-            ),
-        )
-        .child(
-            el().w(96.0).child(
-                text(format_bytes(p.mem_bytes))
-                    .font(k.ty.mono)
-                    .color(k.c.text_base),
-            ),
-        )
-        .child(
-            el().w(116.0).child(
-                text(format_rate(p.disk_write_bytes_per_sec))
-                    .font(k.ty.mono)
-                    .color(k.c.text_muted),
-            ),
-        )
 }
 
 fn render_hardware_health(theme: &BroomieTheme, lang: Language, hw: &HardwareHealthSnapshot) -> El {

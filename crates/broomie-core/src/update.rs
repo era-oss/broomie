@@ -801,6 +801,10 @@ pub fn check_github_release_for_package(
         "-H".to_string(),
         "Accept: application/vnd.github+json".to_string(),
         "-H".to_string(),
+        "X-GitHub-Api-Version: 2022-11-28".to_string(),
+        "-H".to_string(),
+        "Cache-Control: no-cache".to_string(),
+        "-H".to_string(),
         "User-Agent: broomie".to_string(),
         url,
     ];
@@ -2735,5 +2739,76 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
             res.sha256_url.as_deref(),
             Some("https://example.invalid/sha256.sum")
         );
+    }
+
+    #[test]
+    fn forced_recheck_bypasses_stale_up_to_date_cache_after_new_release() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = test_paths(tmp.path());
+        let t0 = Utc::now();
+
+        // Simulate startup auto-check on v0.3.2 before v0.4.0 is published -> cached "up to date".
+        let initial = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.3.2",
+            UpdatePackage::Gui,
+            false,
+            false,
+            t0,
+            || Ok(sample_live_result("0.3.2", "0.3.2", "gui")),
+        )
+        .expect("initial check");
+        assert!(!initial.update_available);
+        assert!(!initial.from_cache);
+
+        // 3 hours later v0.4.0 is released on GitHub:
+        // - Non-forced background check still uses 12h cache
+        let t1 = t0 + ChronoDuration::hours(3);
+        let cached = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.3.2",
+            UpdatePackage::Gui,
+            false,
+            false,
+            t1,
+            || panic!("background check must stay cached within 12h"),
+        )
+        .expect("cached check");
+        assert!(cached.from_cache);
+        assert!(!cached.update_available);
+
+        // - Manual Check for Updates (`force: true`) hits GitHub live and detects v0.4.0 immediately,
+        //   updating disk cache so subsequent views also see v0.4.0.
+        let forced = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.3.2",
+            UpdatePackage::Gui,
+            true,
+            false,
+            t1,
+            || Ok(sample_live_result("0.3.2", "0.4.0", "gui")),
+        )
+        .expect("forced live recheck");
+        assert!(!forced.from_cache);
+        assert!(forced.update_available);
+        assert_eq!(forced.latest_version, "0.4.0");
+
+        let after_force = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.3.2",
+            UpdatePackage::Gui,
+            false,
+            false,
+            t1 + ChronoDuration::seconds(30),
+            || panic!("post-force cache must now hold v0.4.0"),
+        )
+        .expect("post-force cached");
+        assert!(after_force.from_cache);
+        assert!(after_force.update_available);
+        assert_eq!(after_force.latest_version, "0.4.0");
     }
 }

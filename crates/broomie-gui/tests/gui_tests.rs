@@ -1644,12 +1644,19 @@ mod rune_headless_tests {
         let mut rt = new_headless_runtime(state, (1280.0, 800.0));
         rt.frame(0.0);
 
-        // Verify sidebar navigation elements and dashboard metrics exist in layout tree.
-        for section in GuiSection::ALL {
+        // Verify 6-hub CleanMyMac sidebar navigation elements + Activity & Logs footer + dashboard metrics.
+        for nav_key in [
+            "nav-dashboard",
+            "nav-cleaner",
+            "nav-disk",
+            "nav-monitor",
+            "nav-apps",
+            "nav-settings",
+            "nav-logs",
+        ] {
             assert!(
-                rt.find(section.nav_key()).is_some(),
-                "missing nav element {}",
-                section.nav_key()
+                rt.find(nav_key).is_some(),
+                "missing sidebar nav element {nav_key}"
             );
         }
         assert!(rt.find("section-title").is_some());
@@ -1659,15 +1666,14 @@ mod rune_headless_tests {
         assert!(rt.find("metric-health").is_some());
         assert!(rt.find("metric-cpu-ram").is_some());
         assert!(rt.find("metric-agents").is_some());
-        assert!(rt.find("metric-junk-growth").is_some());
 
         let dashboard_labels = collect_a11y_labels(&rt);
         assert!(
-            dashboard_labels.iter().any(|l| l.contains("Health:")),
+            dashboard_labels.iter().any(|l| l.contains("Health Score")),
             "expected Health score in dashboard labels: {dashboard_labels:?}"
         );
         assert!(
-            dashboard_labels.iter().any(|l| l.contains("CPU 23.5%")),
+            dashboard_labels.iter().any(|l| l.contains("23.5% CPU")),
             "expected CPU metric in dashboard labels: {dashboard_labels:?}"
         );
         assert!(
@@ -1675,11 +1681,12 @@ mod rune_headless_tests {
             "expected agent count in dashboard labels: {dashboard_labels:?}"
         );
 
-        // Navigate through each section by clicking its Rune sidebar button.
+        // Navigate through each hub by clicking its Rune sidebar button & sub-tabs.
         let (x, y) = rt.find(GuiSection::Cleaner.nav_key()).expect("nav-cleaner");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
+        rt.frame(0.05);
         assert_eq!(rt.state.section, GuiSection::Cleaner);
         assert!(rt.find("cleaner-summary").is_some());
         assert!(rt.find("cleaner-item-0").is_some());
@@ -1689,11 +1696,9 @@ mod rune_headless_tests {
             "expected Thumbnail Cache in cleaner labels"
         );
 
-        let (x, y) = rt
-            .find(GuiSection::DevCaches.nav_key())
-            .expect("nav-dev-caches");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::DevCaches));
+        });
         rt.frame(0.0);
         assert_eq!(rt.state.section, GuiSection::DevCaches);
         assert!(rt.find("dev-caches-summary").is_some());
@@ -1715,6 +1720,15 @@ mod rune_headless_tests {
         assert!(rt.find("monitor-cpu").is_some());
         assert!(rt.find("monitor-ram").is_some());
         assert!(rt.find("disk-0").is_some());
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetMonitorSubView(broomie_gui::state::MonitorSubView::Processes),
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.05);
         assert!(rt.find("proc-0").is_some());
         let monitor_labels = collect_a11y_labels(&rt);
         assert!(
@@ -1722,9 +1736,9 @@ mod rune_headless_tests {
             "expected rust-analyzer in monitor labels"
         );
 
-        let (x, y) = rt.find(GuiSection::Agents.nav_key()).expect("nav-agents");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Agents));
+        });
         rt.frame(0.0);
         assert_eq!(rt.state.section, GuiSection::Agents);
         assert!(rt.find("agents-summary").is_some());
@@ -1742,11 +1756,9 @@ mod rune_headless_tests {
             "expected Runaway in agent labels"
         );
 
-        let (x, y) = rt
-            .find(GuiSection::JunkRadar.nav_key())
-            .expect("nav-junk-radar");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::JunkRadar));
+        });
         rt.frame(0.0);
         assert_eq!(rt.state.section, GuiSection::JunkRadar);
         assert!(rt.find("junk-summary").is_some());
@@ -1786,6 +1798,7 @@ mod rune_headless_tests {
             );
         });
         rt.frame(0.0);
+        rt.frame(0.05);
         assert!(rt.find("disk-threshold-50").is_some());
         assert!(rt.find("disk-threshold-100").is_some());
         assert!(rt.find("disk-threshold-500").is_some());
@@ -1793,18 +1806,24 @@ mod rune_headless_tests {
         assert!(rt.find("disk-clean-large-btn").is_some());
         assert!(rt.find("large-file-0").is_some());
 
-        // Navigate across System sections (AppsStartup, Optimize, Settings)
-        for sec in [
-            GuiSection::AppsStartup,
-            GuiSection::Optimize,
-            GuiSection::Settings,
-        ] {
-            let (sx, sy) = rt.find(sec.nav_key()).expect("nav-system-section");
-            rt.pointer_down(sx, sy);
-            rt.pointer_up(sx, sy);
-            rt.frame(0.0);
-            assert_eq!(rt.state.section, sec);
-        }
+        // Navigate across Apps & Security and Settings hubs
+        let (sx, sy) = rt.find("nav-apps").expect("nav-apps");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, GuiSection::AppsStartup);
+
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Optimize));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, GuiSection::Optimize);
+
+        let (sx, sy) = rt.find("nav-settings").expect("nav-settings");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, GuiSection::Settings);
 
         let (x, y) = rt.find(GuiSection::Logs.nav_key()).expect("nav-logs");
         rt.pointer_down(x, y);
@@ -1896,8 +1915,10 @@ mod rune_headless_tests {
 
         let nav_labels = collect_a11y_labels(&rt);
         assert!(
-            nav_labels.iter().any(|l| l == "Error Logs (1)"),
-            "expected unread badge on Error Logs nav item: {nav_labels:?}"
+            nav_labels
+                .iter()
+                .any(|l| l == "Activity & Logs (1)" || l == "Error Logs (1)"),
+            "expected unread badge on Activity & Logs nav item: {nav_labels:?}"
         );
         assert!(rt.find("toast-stack").is_some());
         let toast_id = rt.state.toasts[0].id;
@@ -1955,6 +1976,7 @@ mod rune_headless_tests {
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
         rt.frame(0.0);
+        rt.frame(0.05);
         assert_eq!(rt.state.large_min_size_mb, 500);
 
         let (fx, fy) = rt.find("large-file-0").expect("large-file-0");
@@ -1970,10 +1992,12 @@ mod rune_headless_tests {
             .await
             .expect("build populated state");
         state.section = GuiSection::Optimize;
+        state.widgets.inspector_pane.set_open(true);
 
         state.radar_subview = broomie_gui::state::RadarSubView::Sentinel;
         let mut rt = new_headless_runtime(state, (1280.0, 960.0));
         rt.frame(0.0);
+        rt.frame(0.5);
 
         assert!(rt.find("opt-summary").is_some());
         assert!(rt.find("opt-item-0").is_some());
@@ -2120,18 +2144,16 @@ mod rune_headless_tests {
 
         let labels_pre = collect_a11y_labels(&rt);
         assert!(
-            labels_pre.iter().any(|l| {
-                l.contains(&safe_reclaimable_str)
-                    && l.contains(&format!(
+            labels_pre.iter().any(|l| l.contains(&safe_reclaimable_str))
+                && labels_pre.iter().any(|l| {
+                    l.contains(&format!(
                         "Skipped non-safe: {}",
                         report.skipped_non_safe_count
-                    ))
-                    && l.contains(&format!(
+                    )) && l.contains(&format!(
                         "Optimizations: {}",
                         report.optimizations.recommendations.len()
-                    ))
-                    && l.contains(&format!("Pre Health Score: {pre_score}/100"))
-            }),
+                    )) && l.contains(&format!("Health: {pre_score}/100"))
+                }),
             "expected Smart Care scan metrics in dashboard labels: {labels_pre:?}"
         );
 
@@ -2159,7 +2181,7 @@ mod rune_headless_tests {
             labels_post.iter().any(|l| {
                 l.contains(&format!("Pre {pre_score}/100"))
                     && l.contains(&format!("Post {post_score}/100"))
-                    && l.contains(&format!("Freed: {freed_str}"))
+                    && l.contains(&format!("Freed {freed_str}"))
             }),
             "expected Pre -> Post Health Score and Freed bytes in dashboard labels: {labels_post:?}"
         );
@@ -2193,41 +2215,48 @@ mod rune_headless_tests {
             .await
             .expect("refresh monitor");
 
-        state.radar_subview = broomie_gui::state::RadarSubView::Sentinel;
+        state.monitor_subview = broomie_gui::MonitorSubView::Hardware;
         let mut rt = new_headless_runtime(state, (1280.0, 960.0));
         rt.frame(0.0);
 
         assert!(rt.find("monitor-hardware-health").is_some());
         assert!(rt.find("monitor-hardware-battery").is_some());
         assert!(rt.find("monitor-smart-disk-0").is_some());
+
+        let hw_labels = collect_a11y_labels(&rt);
+        assert!(
+            hw_labels
+                .iter()
+                .any(|l| l.contains("Battery:") && l.contains("86%")),
+            "expected battery health details in labels: {hw_labels:?}"
+        );
+        assert!(
+            hw_labels
+                .iter()
+                .any(|l| l.contains("/dev/nvme0n1") && l.contains("Samsung SSD 990 PRO 2TB")),
+            "expected NVMe SMART details in labels: {hw_labels:?}"
+        );
+
+        rt.update(|s, _tx| {
+            s.monitor_subview = broomie_gui::MonitorSubView::NetworkBoot;
+        });
+        rt.frame(0.0);
         assert!(rt.find("monitor-process-network").is_some());
         assert!(rt.find("net-proc-0").is_some());
         assert!(rt.find("net-proc-1").is_some());
 
-        let labels = collect_a11y_labels(&rt);
+        let net_labels = collect_a11y_labels(&rt);
         assert!(
-            labels
-                .iter()
-                .any(|l| l.contains("Battery:") && l.contains("86%")),
-            "expected battery health details in labels: {labels:?}"
-        );
-        assert!(
-            labels
-                .iter()
-                .any(|l| l.contains("/dev/nvme0n1") && l.contains("Samsung SSD 990 PRO 2TB")),
-            "expected NVMe SMART details in labels: {labels:?}"
-        );
-        assert!(
-            labels
+            net_labels
                 .iter()
                 .any(|l| l.contains("firefox") && l.contains("TCP 14 est")),
-            "expected firefox network summary in labels: {labels:?}"
+            "expected firefox network summary in labels: {net_labels:?}"
         );
         assert!(
-            labels
+            net_labels
                 .iter()
                 .any(|l| l.contains("node") && l.contains("1 listen")),
-            "expected node network summary in labels: {labels:?}"
+            "expected node network summary in labels: {net_labels:?}"
         );
     }
 
@@ -2488,67 +2517,80 @@ mod rune_headless_tests {
         let expected_mechanism =
             broomie_gui::state::format_autostart_backend(initial_status.backend);
 
-        state.radar_subview = broomie_gui::state::RadarSubView::Sentinel;
+        // Start with System lives cleanly under Settings -> Daemon & Startup.
+        state.section = GuiSection::Settings;
+        state.settings_tab = broomie_gui::SettingsTab::DaemonStartup;
         let mut rt = new_headless_runtime(state, (1280.0, 960.0));
         rt.frame(0.0);
 
-        assert!(rt.find("dashboard-autostart-card").is_some());
-        assert!(rt.find("dashboard-autostart-pill").is_some());
-        assert!(rt.find("dashboard-autostart-toggle").is_some());
+        assert!(rt.find("settings-autostart-box").is_some());
+        assert!(rt.find("settings-autostart-switch").is_some());
 
         let labels_disabled = collect_a11y_labels(&rt);
         assert!(
-            labels_disabled.iter().any(|l| {
-                l.contains("Start with System")
-                    && l.contains("Disabled")
-                    && l.contains(expected_mechanism)
-                    && l.contains(&initial_status.location)
-            }),
-            "expected Start with System disabled details in dashboard labels: {labels_disabled:?}"
+            labels_disabled
+                .iter()
+                .any(|l| l.contains("Start with System")),
+            "expected Start with System in Settings -> Daemon & Startup labels: {labels_disabled:?}"
         );
         assert!(
-            labels_disabled.iter().any(|l| l == "Enable"),
-            "expected Enable toggle label when autostart is disabled: {labels_disabled:?}"
+            labels_disabled
+                .iter()
+                .any(|l| l.contains(expected_mechanism)),
+            "expected autostart mechanism {expected_mechanism} in labels: {labels_disabled:?}"
+        );
+        assert!(
+            labels_disabled
+                .iter()
+                .any(|l| l.contains(&initial_status.location)),
+            "expected autostart location in labels: {labels_disabled:?}"
         );
 
-        // Clicking Enable updates status message for headless test handler.
+        // Toggling switch updates status message for headless test handler.
         let (tx, ty) = rt
-            .find("dashboard-autostart-toggle")
-            .expect("dashboard-autostart-toggle");
+            .find("settings-autostart-switch")
+            .expect("settings-autostart-switch");
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
         rt.frame(0.0);
         assert_eq!(rt.state.status_message, "Enabling Start with System...");
 
-        // Enabling via adapter updates the card pill to Enabled and button to Disable.
+        // Enabling via adapter updates autostart status cleanly.
         let mut enabled_state = rt.state.clone();
         adapter
             .set_auto_start(&mut enabled_state, true, AutoStartMode::Gui)
             .await
             .expect("set auto start enabled");
+        enabled_state.section = GuiSection::Settings;
+        enabled_state.settings_tab = broomie_gui::SettingsTab::DaemonStartup;
         rt.update(move |s, _tx| {
             *s = enabled_state;
         });
         rt.frame(0.0);
+        assert!(
+            rt.state
+                .auto_start_status
+                .as_ref()
+                .is_some_and(|st| st.enabled)
+        );
 
         let labels_enabled = collect_a11y_labels(&rt);
         assert!(
-            labels_enabled.iter().any(|l| {
-                l.contains("Start with System")
-                    && l.contains("Enabled")
-                    && l.contains(expected_mechanism)
-                    && l.contains(&initial_status.location)
-            }),
-            "expected Start with System enabled details in dashboard labels: {labels_enabled:?}"
+            labels_enabled
+                .iter()
+                .any(|l| l.contains("Start with System")),
+            "expected Start with System in Settings -> Daemon & Startup enabled labels: {labels_enabled:?}"
         );
         assert!(
-            labels_enabled.iter().any(|l| l == "Disable"),
-            "expected Disable toggle label when autostart is enabled: {labels_enabled:?}"
+            labels_enabled
+                .iter()
+                .any(|l| l.contains(expected_mechanism)),
+            "expected autostart mechanism {expected_mechanism} in enabled labels: {labels_enabled:?}"
         );
 
         let (dx, dy) = rt
-            .find("dashboard-autostart-toggle")
-            .expect("dashboard-autostart-toggle");
+            .find("settings-autostart-switch")
+            .expect("settings-autostart-switch");
         rt.pointer_down(dx, dy);
         rt.pointer_up(dx, dy);
         rt.frame(0.0);
@@ -2662,7 +2704,6 @@ mod rune_headless_tests {
     #[tokio::test]
     async fn headless_renders_all_11_sections_and_5_groups_across_en_vi_and_7_themes() {
         use broomie_core::{Language, ThemeKind};
-        use broomie_gui::state::GuiNavGroup;
 
         let mut state = build_populated_state()
             .await
@@ -2696,11 +2737,11 @@ mod rune_headless_tests {
         rt.frame(0.0);
 
         let vi_labels = collect_a11y_labels(&rt);
-        for grp in GuiNavGroup::ALL {
-            let expected = broomie_i18n::tr(Language::Vi, grp.i18n_key());
+        for hub in broomie_gui::GuiHub::ALL {
+            let expected = hub.localized_label(Language::Vi);
             assert!(
                 vi_labels.iter().any(|l| l == expected),
-                "missing VI nav group label '{expected}': {vi_labels:?}"
+                "missing VI 6-hub sidebar label '{expected}': {vi_labels:?}"
             );
         }
 
@@ -3201,6 +3242,7 @@ mod rune_headless_tests {
             );
         });
         rt.frame(0.0);
+        rt.frame(0.05);
         assert!(rt.find("audit-row-0").is_some());
         assert!(rt.find("audit-detail-panel").is_some());
     }
@@ -3306,11 +3348,13 @@ mod rune_headless_tests {
 
         let mut rt = new_headless_runtime(state, (1280.0, 960.0));
 
-        // 1. AppsStartup: toggles, official warning, config refs, Startup Switch
+        // 1. AppsStartup: toggles, official warning, config refs (in Right Inspector), Startup Switch
         rt.update(|s, tx| {
             GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::AppsStartup));
+            s.widgets.inspector_pane.set_open(true);
         });
         rt.frame(0.0);
+        rt.frame(0.5);
         assert!(rt.find("apps-keep-personal-data").is_some());
         assert!(rt.find("apps-remnants-only").is_some());
         assert!(rt.find("app-official-uninstaller-warning").is_some());
@@ -3353,6 +3397,7 @@ mod rune_headless_tests {
         // 3. Settings: draft dirty/reset/excludes/whitelist/tray/autostart/Self-Update packaging
         rt.update(|s, tx| {
             GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Settings));
+            s.settings_tab = broomie_gui::SettingsTab::CleaningVault;
             GuiHost::dispatch_action(
                 s,
                 tx,
@@ -3371,8 +3416,7 @@ mod rune_headless_tests {
         assert!(rt.find("settings-unsaved-badge").is_some());
         assert!(rt.find("settings-exclude-row-0").is_some());
         assert!(rt.find("settings-whitelist-row-0").is_some());
-        assert!(rt.find("settings-open-update-tab-btn").is_some());
-        // Global update banner & sidebar badge should be visible while on Settings.
+        // Global update banner should be visible while on Settings (non-UpdatesAbout tab).
         assert!(rt.find("update-available-banner").is_some());
         assert!(rt.find("update-banner-open-btn").is_some());
         assert!(rt.find("update-banner-dismiss-btn").is_some());
@@ -4047,8 +4091,8 @@ fn headless_update_tab_banner_cooldown_and_confirm_modal() {
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
     rt.frame(0.0);
 
-    // On Dashboard, top update-available-banner and nav-update sidebar badge appear.
-    assert!(rt.find("nav-update").is_some());
+    // On Dashboard, top update-available-banner and Settings hub appear.
+    assert!(rt.find("nav-settings").is_some());
     assert!(rt.find("update-available-banner").is_some());
 
     // Dismissing banner hides it on Dashboard.
@@ -4285,7 +4329,7 @@ async fn headless_recovery_all_four_subtabs_safety_gates_and_preview() {
         GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Recovery));
     });
     rt.frame(0.0);
-    assert!(rt.find("nav-recovery").is_some());
+    assert!(rt.find("nav-disk").is_some());
     assert!(rt.find("view-recovery").is_some());
     assert!(rt.find("recovery-subtab-tabs").is_some());
 

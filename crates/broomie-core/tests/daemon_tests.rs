@@ -1386,6 +1386,7 @@ async fn gui_client_shares_daemon_control_and_falls_back_cleanly() {
         repo: "era-oss/broomie".to_string(),
         target_package: UpdatePackage::Gui,
         force: false,
+        current_version: None,
     }));
     assert!(is_background_job_allowed(&CoreCommand::GetTouchIdStatus));
     assert!(is_background_job_allowed(&CoreCommand::ScanUniversalApps {

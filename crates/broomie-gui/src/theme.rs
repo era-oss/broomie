@@ -4,16 +4,21 @@ use broomie_core::ThemeKind;
 use broomie_core::cleaners::RiskLevel;
 use broomie_core::monitor::{AgentState, HealthGrade};
 use broomie_core::{DiagnosticLevel, OptimizationSeverity};
-use rune::{Color, ColorScheme};
+use rune::{Color, ColorScheme, Family, TextStyle};
 use rune_kit::{Kit, PaletteFocus, PaletteSeed, StateColors};
 
-/// Complete Broomie design tokens wrapping [`rune_kit::Kit`] plus semantic status,
-/// chart, and squarified treemap palettes.
+/// Complete Broomie design tokens wrapping [`rune_kit::Kit`] plus semantic typography scale,
+/// status, chart, and squarified treemap palettes.
 #[derive(Clone, Debug)]
 pub struct BroomieTheme {
     pub kind: ThemeKind,
     pub dark: bool,
     pub kit: Kit,
+    pub ty_hero: TextStyle,
+    pub ty_kpi: TextStyle,
+    pub ty_page_title: TextStyle,
+    pub ty_section: TextStyle,
+    pub ty_mono_num: TextStyle,
     pub chart_palette: [Color; 8],
     pub treemap_palette: [Color; 8],
 }
@@ -163,21 +168,90 @@ impl BroomieTheme {
             rgb(45, 212, 191),
             rgb(251, 146, 60),
         ];
-        let treemap_palette = [
-            seed.accent.alpha(0.85),
-            info_fg.alpha(0.85),
-            success_fg.alpha(0.85),
-            warn_fg.alpha(0.85),
-            rgb(168, 85, 247).alpha(0.82),
-            rgb(20, 184, 166).alpha(0.82),
-            rgb(249, 115, 22).alpha(0.82),
-            danger_fg.alpha(0.82),
-        ];
+        let treemap_palette = if dark {
+            [
+                rgb(56, 139, 200),
+                rgb(99, 102, 201),
+                rgb(45, 156, 134),
+                rgb(180, 120, 48),
+                rgb(147, 88, 198),
+                rgb(196, 86, 114),
+                rgb(64, 152, 82),
+                rgb(198, 104, 58),
+            ]
+        } else {
+            [
+                rgb(37, 118, 178),
+                rgb(86, 89, 190),
+                rgb(28, 138, 118),
+                rgb(186, 118, 28),
+                rgb(134, 72, 188),
+                rgb(190, 68, 98),
+                rgb(46, 138, 68),
+                rgb(194, 92, 42),
+            ]
+        };
+
+        let ty_hero = TextStyle {
+            size: 28.0,
+            weight: 600.0,
+            family: Family::Sans,
+            line_height: 32.0,
+            tracking: -0.5,
+            variations: "",
+            features: "'tnum' 1",
+            ..kit.ty.ui
+        };
+        let ty_kpi = TextStyle {
+            size: 22.0,
+            weight: 600.0,
+            family: Family::Sans,
+            line_height: 26.0,
+            tracking: -0.3,
+            variations: "",
+            features: "'tnum' 1",
+            ..kit.ty.ui
+        };
+        let ty_page_title = TextStyle {
+            size: 16.0,
+            weight: 600.0,
+            family: Family::Sans,
+            line_height: 22.0,
+            tracking: -0.2,
+            variations: "",
+            features: "",
+            ..kit.ty.ui
+        };
+        let ty_section = TextStyle {
+            size: 13.5,
+            weight: 600.0,
+            family: Family::Sans,
+            line_height: 18.0,
+            tracking: 0.0,
+            variations: "",
+            features: "",
+            ..kit.ty.ui
+        };
+        let ty_mono_num = TextStyle {
+            size: 12.5,
+            weight: 500.0,
+            family: Family::Mono,
+            line_height: 18.0,
+            tracking: 0.0,
+            variations: "",
+            features: "'tnum' 1",
+            ..kit.ty.mono
+        };
 
         Self {
             kind,
             dark,
             kit,
+            ty_hero,
+            ty_kpi,
+            ty_page_title,
+            ty_section,
+            ty_mono_num,
             chart_palette,
             treemap_palette,
         }

@@ -642,7 +642,8 @@ pub async fn run_update(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let paths = backend.paths();
-    let force = args.force;
+    // Explicit `--apply` must never be blocked by a stale 12h "up to date" cache.
+    let force = args.force || args.apply;
     run_update_with_handlers(
         args,
         backend,
@@ -824,6 +825,14 @@ pub fn write_update_result(
             out,
             "Next auto-check: {}",
             format_duration_until_timestamp(next_check_at.timestamp())
+        )
+        .into_diagnostic()?;
+    }
+
+    if result.from_cache && !result.update_available {
+        writeln!(
+            out,
+            "Tip:             Run `broomie update --force` to query GitHub Releases live now."
         )
         .into_diagnostic()?;
     }

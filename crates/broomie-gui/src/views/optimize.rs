@@ -7,12 +7,10 @@ use broomie_core::{
 };
 use broomie_i18n::tr;
 use rune::{Cx, El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, SegmentedControl, SplitPane, Switch, glyphs,
-};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Switch, glyphs};
 
 use crate::components::inspector::{
-    copyable_command_box, empty_state, kv_row, neutral_badge, section_card, status_pill,
+    empty_state, hub_tabs_bar, kv_row, neutral_badge, section_card, status_pill,
 };
 use crate::state::{
     FolderPickTarget, GuiAction, GuiState, OptimizeSubView, format_bytes, format_cleaner_category,
@@ -66,13 +64,16 @@ pub fn render<S: GuiHost>(
     let k = &theme.kit;
     let lang = state.active_lang();
 
-    let sub_labels: Vec<&str> = OptimizeSubView::ALL
+    let tab_specs: Vec<(&str, bool, GuiAction)> = OptimizeSubView::ALL
         .iter()
-        .map(|s| tr(lang, s.i18n_key()))
+        .map(|&s| {
+            (
+                tr(lang, s.i18n_key()),
+                state.optimize_subview == s,
+                GuiAction::SetOptimizeSubView(s),
+            )
+        })
         .collect();
-    let sub_idx = OptimizeSubView::ALL
-        .iter()
-        .position(|&s| s == state.optimize_subview);
 
     let summary_text = state
         .optimizations
@@ -86,23 +87,10 @@ pub fn render<S: GuiHost>(
         })
         .unwrap_or_else(|| "Not scanned yet".to_string());
 
-    let top_bar = row()
-        .key("opt-summary")
-        .w_full()
-        .gap(10.0)
+    let trailing = row()
+        .gap(8.0)
         .center_y()
         .flex_wrap()
-        .child(
-            SegmentedControl::new(&sub_labels, sub_idx)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&sv) = OptimizeSubView::ALL.get(idx) {
-                        dispatch(s, tx, GuiAction::SetOptimizeSubView(sv));
-                    }
-                })
-                .build(k)
-                .key("opt-subview-tabs"),
-        )
         .child(
             text(summary_text)
                 .font(k.ty.small_medium)
@@ -117,6 +105,18 @@ pub fn render<S: GuiHost>(
                 })
                 .build(k),
         );
+
+    let top_bar = rune::el()
+        .key("opt-summary")
+        .w_full()
+        .min_w(0.0)
+        .child(hub_tabs_bar(
+            theme,
+            "opt-subview-tabs",
+            &tab_specs,
+            Some(trailing),
+            dispatch,
+        ));
 
     let body = match state.optimize_subview {
         OptimizeSubView::Rules => render_rules(state, theme, dispatch),
@@ -374,6 +374,7 @@ fn render_rules<S: GuiHost>(
 
     let list_col = col()
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .max_h(560.0)
         .scroll(ScrollSpec {
@@ -381,217 +382,7 @@ fn render_rules<S: GuiHost>(
         })
         .child(list_inner);
 
-    let detail_inner = if let Some(rec) = state.selected_optimization() {
-        let mut dcol = col()
-            .key("opt-detail")
-            .w_full()
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .flex_wrap()
-                    .child(neutral_badge(
-                        theme,
-                        format_optimization_category(rec.category),
-                    ))
-                    .child(neutral_badge(theme, format_optimization_risk(rec.risk)))
-                    .child(neutral_badge(
-                        theme,
-                        if rec.reversible {
-                            "Reversible"
-                        } else {
-                            "Not automatic"
-                        },
-                    )),
-            )
-            .child(col().key("opt-detail-root-cause").child(kv_row(
-                theme,
-                "Root Cause",
-                &rec.summary.root_cause,
-                false,
-            )))
-            .child(col().key("opt-detail-evidence").child(kv_row(
-                theme,
-                "Evidence",
-                rec.summary.evidence.join("\n"),
-                true,
-            )))
-            .child(col().key("opt-detail-why").child(kv_row(
-                theme,
-                "Why It Matters",
-                &rec.summary.why_it_matters,
-                false,
-            )))
-            .child(col().key("opt-detail-outcome").child(kv_row(
-                theme,
-                "Expected Outcome",
-                &rec.summary.expected_outcome,
-                false,
-            )))
-            .child(col().key("opt-detail-rollback").child(kv_row(
-                theme,
-                "Rollback",
-                rec.summary.rollback_note.as_deref().unwrap_or("—"),
-                false,
-            )));
-
-        match &rec.action {
-            OptimizationAction::Advisory {
-                manual_steps,
-                docs_hint,
-            } => {
-                let mut adv_col = col().key("opt-detail-advisory").w_full().gap(6.0);
-                if let Some(hint) = docs_hint {
-                    adv_col = adv_col.child(kv_row(theme, "Docs Hint", hint, false));
-                }
-                let steps = manual_steps.join("\n");
-                adv_col = adv_col.child(copyable_command_box(
-                    theme,
-                    "opt-advisory-steps",
-                    &steps,
-                    "Advisory steps copied",
-                    dispatch,
-                ));
-                dcol = dcol.child(adv_col);
-            }
-            OptimizationAction::Command {
-                program,
-                args,
-                requires_elevation,
-            } => {
-                let cmd_str = if let Some(plan) = requires_elevation {
-                    plan.command.clone()
-                } else {
-                    format!("{program} {}", args.join(" "))
-                };
-                let id_dry = rec.id.clone();
-                let id_apply = rec.id.clone();
-                dcol = dcol.child(copyable_command_box(
-                    theme,
-                    "opt-command-box",
-                    &cmd_str,
-                    "Optimization command copied",
-                    dispatch,
-                ));
-
-                if state
-                    .pending_opt_confirm
-                    .as_ref()
-                    .is_some_and(|p| p.id == rec.id)
-                {
-                    dcol = dcol.child(
-                        row()
-                            .key("opt-confirm-box")
-                            .w_full()
-                            .padding(10.0)
-                            .gap(8.0)
-                            .center_y()
-                            .radius(k.radius.sm)
-                            .fill(k.c.warning.bg)
-                            .border(1.0, k.c.warning.border)
-                            .child(
-                                text("Review the command above, then confirm execution:")
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.warning.fg)
-                                    .grow(1.0),
-                            )
-                            .child(
-                                Button::new("Confirm & Apply")
-                                    .variant(ButtonVariant::Submit)
-                                    .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                        dispatch(s, tx, GuiAction::ConfirmPendingOptimization);
-                                    })
-                                    .build(k)
-                                    .key("opt-confirm-apply"),
-                            )
-                            .child(
-                                Button::new(tr(lang, "modal.btn_cancel"))
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                        dispatch(s, tx, GuiAction::CancelPendingOptimization);
-                                    })
-                                    .build(k)
-                                    .key("opt-confirm-cancel"),
-                            ),
-                    );
-                } else {
-                    dcol = dcol.child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .child(
-                                Button::new(tr(lang, "gui.opt.dry_run"))
-                                    .variant(ButtonVariant::Outline)
-                                    .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                        dispatch(
-                                            s,
-                                            tx,
-                                            GuiAction::DryRunOptimization(id_dry.clone()),
-                                        );
-                                    })
-                                    .build(k)
-                                    .key("opt-dry-run-btn"),
-                            )
-                            .child(
-                                Button::new(tr(lang, "gui.opt.apply"))
-                                    .variant(ButtonVariant::Submit)
-                                    .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                        dispatch(
-                                            s,
-                                            tx,
-                                            GuiAction::RequestApplyOptimization(id_apply.clone()),
-                                        );
-                                    })
-                                    .build(k)
-                                    .key("opt-apply-btn"),
-                            ),
-                    );
-                }
-            }
-        }
-
-        section_card(
-            theme,
-            "opt-detail-card",
-            &rec.title,
-            Some(rec.summary.why_it_matters.clone()),
-            Some(theme.opt_severity_color(rec.severity)),
-            None,
-            vec![],
-            dcol,
-        )
-    } else {
-        empty_state(
-            theme,
-            "opt-detail-empty",
-            "Optimization Detail",
-            "Select a recommendation on the left to review its root cause and rollback plan.",
-        )
-    };
-
-    let detail = col()
-        .w_full()
-        .min_h(0.0)
-        .max_h(560.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(detail_inner);
-
-    let split = SplitPane::horizontal(state.widgets.split_optimize_ratio, list_col, detail)
-        .key("opt-split")
-        .min_sizes(300.0, 280.0)
-        .on_change(|s: &mut S, r: f32| {
-            s.gui_mut().widgets.split_optimize_ratio = r;
-        })
-        .build(k);
-
-    out.child(split)
+    out.child(list_col)
 }
 
 fn render_hygiene<S: GuiHost>(

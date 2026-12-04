@@ -1,0 +1,8 @@
+# Rune CLI (`rune dev`) live watch-and-restart / hot-patch configuration for broomie-gui.
+[dev]
+bin = "broomie-gui"
+patch = [
+  "crates/broomie-gui/src/views/**/*.rs",
+  "crates/broomie-gui/src/components/**/*.rs",
+  "crates/broomie-gui/src/theme.rs",
+]

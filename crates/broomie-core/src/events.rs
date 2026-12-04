@@ -256,6 +256,10 @@ pub enum CoreCommand {
         target_package: UpdatePackage,
         #[serde(default)]
         force: bool,
+        /// Optional client binary version (e.g. `broomie-gui` vs `broomie-daemon` skew).
+        /// When omitted, the backend falls back to its own `CARGO_PKG_VERSION`.
+        #[serde(default)]
+        current_version: Option<String>,
     },
     ApplyUpdate {
         repo: String,

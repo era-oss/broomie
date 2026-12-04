@@ -1,49 +1,288 @@
-//! Reusable cards, badges, key-value inspector rows, empty states, and Deletion Mode bar.
+//! Reusable Broomie design-system surfaces (`bento_card`, `grouped_section`, `setting_row`,
+//! `callout_banner`, `hub_tabs_bar`), KPI tiles, badges, wrap-safe key-value rows, and
+//! Deletion Mode selector bar.
 
 use broomie_core::cleaners::RiskLevel;
 use broomie_core::{DeletionMode, Language};
 use broomie_i18n::tr;
-use rune::{Color, El, Icon, Tx, col, el, row, spacer, text};
-use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Card, ControlSize, Divider, SegmentedControl,
-    glyphs,
-};
+use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, glyphs};
 
 use crate::state::{GuiAction, format_risk_level};
 use crate::theme::BroomieTheme;
 
-/// Renders a themed section card with an optional left accent bar and header action.
+/// Renders a clean Apple/OpenCode-style Bento card surface (`layer_01`, subtle `border_weak`,
+/// generous padding, crisp title/subtitle header with optional icon and trailing actions, and
+/// zero double borders or noisy vertical accent bars).
+pub fn bento_card(
+    theme: &BroomieTheme,
+    key: &str,
+    title: impl Into<String>,
+    subtitle: Option<String>,
+    accent: Option<Color>,
+    title_icon: Option<&'static Icon>,
+    actions: Vec<El>,
+    body: El,
+) -> El {
+    let k = &theme.kit;
+    let title = title.into();
+    let icon_color = accent.unwrap_or(k.c.text_muted);
+
+    let mut title_row = row().gap(8.0).center_y().shrink().min_w(0.0);
+    if let Some(ic) = title_icon {
+        title_row = title_row.child(
+            el().size(18.0, 18.0)
+                .center()
+                .child(icon(ic, 14.0).color(icon_color))
+                .a11y_hidden(),
+        );
+    }
+    title_row = title_row.child(
+        text(title.clone())
+            .font(theme.ty_section)
+            .color(k.c.text_base)
+            .truncate(),
+    );
+
+    let mut header_left = col()
+        .gap(2.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(title_row);
+    if let Some(desc) = subtitle {
+        header_left = header_left.child(
+            text(desc)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .items_start()
+        .flex_wrap()
+        .child(header_left);
+
+    if !actions.is_empty() {
+        header = header.child(row().gap(6.0).center_y().flex_wrap().children(actions));
+    }
+
+    col()
+        .key(key.to_string())
+        .role("group")
+        .label(title)
+        .w_full()
+        .min_w(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .child(header)
+        .child(el().w_full().min_w(0.0).child(body))
+}
+
+/// Backward-compatible alias delegating all legacy `section_card(...)` call sites to our clean
+/// [`bento_card`] surface.
+#[allow(clippy::too_many_arguments)]
 pub fn section_card(
     theme: &BroomieTheme,
     key: &str,
     title: impl Into<String>,
     subtitle: Option<String>,
     accent: Option<Color>,
-    icon: Option<&'static Icon>,
+    title_icon: Option<&'static Icon>,
     actions: Vec<El>,
     body: El,
 ) -> El {
-    let k = &theme.kit;
-    let mut card = Card::new().title(title, icon);
-    if let Some(c) = accent {
-        card = card.accent(c);
-    }
-    if let Some(desc) = subtitle {
-        card = card.description(desc);
-    }
-    for act in actions {
-        card = card.action(act);
-    }
-    card = card.child(body);
-    el().key(key.to_string())
-        .w_full()
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .child(card.build(k))
+    bento_card(
+        theme, key, title, subtitle, accent, title_icon, actions, body,
+    )
 }
 
-/// Renders a compact KPI metric card with accessible label.
+/// Apple System Settings-style grouped section: muted section heading *above* a clean rounded
+/// surface containing rows separated by crisp 1px hairline dividers.
+pub fn grouped_section(
+    theme: &BroomieTheme,
+    key: &str,
+    heading: impl Into<String>,
+    rows: Vec<El>,
+) -> El {
+    let k = &theme.kit;
+    let heading = heading.into();
+    let mut group_box = col()
+        .w_full()
+        .min_w(0.0)
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak);
+
+    let total = rows.len();
+    for (idx, item) in rows.into_iter().enumerate() {
+        group_box = group_box.child(item);
+        if idx + 1 < total {
+            group_box = group_box.child(el().w_full().px(16.0).child(h_divider(theme)));
+        }
+    }
+
+    col()
+        .key(key.to_string())
+        .role("group")
+        .label(heading.clone())
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            text(heading)
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .px(4.0),
+        )
+        .child(group_box)
+}
+
+/// Single clean horizontal setting row inside a [`grouped_section`].
+pub fn setting_row(
+    theme: &BroomieTheme,
+    key: &str,
+    title: impl Into<String>,
+    description: Option<String>,
+    control: El,
+) -> El {
+    let k = &theme.kit;
+    let title = title.into();
+    let mut left = col().gap(2.0).grow(1.0).shrink().min_w(0.0).child(
+        text(title.clone())
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+            .wrap(),
+    );
+    if let Some(desc) = description {
+        left = left.child(
+            text(desc)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    row()
+        .key(key.to_string())
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(12.0)
+        .gap(12.0)
+        .center_y()
+        .flex_wrap()
+        .child(left)
+        .child(el().shrink().min_w(0.0).child(control))
+}
+
+/// Semantic callout banner reserved strictly for real alerts (Low Disk, Smart Care Deferred,
+/// Duplicate MCP Storm, Irreversible Deletion Mode, Update Available).
+#[allow(clippy::too_many_arguments)]
+pub fn callout_banner(
+    theme: &BroomieTheme,
+    key: &str,
+    title: impl Into<String>,
+    detail: impl Into<String>,
+    fg: Color,
+    bg: Color,
+    border: Color,
+    actions: Vec<El>,
+) -> El {
+    let k = &theme.kit;
+    let title = title.into();
+    let detail = detail.into();
+    let mut inner = row()
+        .key(key.to_string())
+        .role("status")
+        .label(format!("{title}: {detail}"))
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(12.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(bg)
+        .border(1.0, border)
+        .child(el().w(3.0).h(28.0).radius(2.0).fill(fg).a11y_hidden())
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title).font(k.ty.ui_medium).color(fg).wrap())
+                .child(text(detail).font(k.ty.small).color(k.c.text_base).wrap()),
+        );
+    if !actions.is_empty() {
+        inner = inner.child(row().gap(6.0).center_y().children(actions));
+    }
+    inner
+}
+
+/// Renders a sleek, wrap-safe hub navigation tab strip at the top of multi-domain workspaces.
+/// Uses compact pill buttons inside a recessed bar so tabs NEVER clip past narrow viewports.
+pub fn hub_tabs_bar<S: 'static>(
+    theme: &BroomieTheme,
+    key: &str,
+    tabs: &[(&str, bool, GuiAction)],
+    trailing: Option<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let mut tab_strip = row()
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .padding(3.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .flex_wrap();
+
+    for (idx, (label, active, action)) in tabs.iter().enumerate() {
+        let act = action.clone();
+        let btn = Button::new(*label)
+            .variant(if *active {
+                ButtonVariant::Neutral
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, act.clone());
+            })
+            .build(k)
+            .key(format!("{key}-tab-{idx}"));
+        tab_strip = tab_strip.child(btn);
+    }
+
+    let mut bar = row()
+        .key(key.to_string())
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
+        .child(tab_strip);
+
+    if let Some(right) = trailing {
+        bar = bar.child(spacer()).child(right);
+    }
+    bar
+}
+
+/// Renders a refined KPI metric tile with clear typographic hierarchy (22px semibold hero metric).
 pub fn metric_tile(
     theme: &BroomieTheme,
     key: &str,
@@ -61,14 +300,14 @@ pub fn metric_tile(
         .role("group")
         .label(format!("{title}: {value} ({detail})"))
         .grow(1.0)
-        .min_w(160.0)
-        .padding(12.0)
-        .gap(4.0)
-        .radius(k.radius.md)
+        .min_w(165.0)
+        .padding(14.0)
+        .gap(6.0)
+        .radius(k.radius.lg)
         .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
+        .border(1.0, k.c.border_weak)
         .child(text(title).font(k.ty.small_medium).color(k.c.text_muted))
-        .child(text(value).font(k.ty.body_medium).color(accent_color))
+        .child(text(value).font(theme.ty_kpi).color(accent_color))
         .child(text(detail).font(k.ty.small).color(k.c.text_faint).wrap())
 }
 
@@ -88,7 +327,7 @@ pub fn status_pill(
         .h(20.0)
         .px(8.0)
         .center()
-        .radius(k.radius.xs)
+        .radius(k.radius.sm)
         .fill(bg)
         .border(1.0, border)
         .child(text(label).font(k.ty.small_medium).color(fg).a11y_hidden())
@@ -119,7 +358,7 @@ pub fn neutral_badge(theme: &BroomieTheme, label: impl Into<String>) -> El {
         .build(&theme.kit)
 }
 
-/// Renders a key-value detail row inside an inspector pane.
+/// Renders a wrap-safe key-value detail row inside cards and inspector panes.
 pub fn kv_row(theme: &BroomieTheme, label: &str, value: impl Into<String>, mono: bool) -> El {
     let k = &theme.kit;
     let val = value.into();
@@ -128,16 +367,18 @@ pub fn kv_row(theme: &BroomieTheme, label: &str, value: impl Into<String>, mono:
         .role("group")
         .label(format!("{label}: {val}"))
         .w_full()
+        .min_w(0.0)
         .gap(12.0)
         .items_start()
         .child(
-            el().w(130.0)
+            el().w(118.0)
                 .child(text(label).font(k.ty.small_medium).color(k.c.text_muted)),
         )
         .child(
             el().grow(1.0)
                 .shrink()
-                .child(text(val).font(font).color(k.c.text_base).wrap()),
+                .min_w(0.0)
+                .child(text(val).font(font).color(k.c.text_base).wrap().w_full()),
         )
 }
 
@@ -155,16 +396,21 @@ pub fn copyable_command_box<S: 'static>(
     row()
         .key(key.to_string())
         .w_full()
+        .min_w(0.0)
         .padding(8.0)
         .gap(8.0)
         .center_y()
         .radius(k.radius.sm)
         .fill(k.c.layer_02)
-        .border(1.0, k.c.border_muted)
+        .border(1.0, k.c.border_weak)
         .child(
-            el().grow(1.0)
-                .shrink()
-                .child(text(command).font(k.ty.mono).color(k.c.text_base).wrap()),
+            el().grow(1.0).shrink().min_w(0.0).child(
+                text(command)
+                    .font(k.ty.mono)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full(),
+            ),
         )
         .child(
             Button::new("Copy")
@@ -185,23 +431,26 @@ pub fn copyable_command_box<S: 'static>(
         )
 }
 
-/// Renders an empty-state placeholder panel.
+/// Renders a calm empty-state placeholder panel.
 pub fn empty_state(theme: &BroomieTheme, key: &str, title: &str, hint: &str) -> El {
     let k = &theme.kit;
     col()
         .key(key.to_string())
         .w_full()
+        .min_w(0.0)
         .padding(24.0)
         .gap(6.0)
         .center()
-        .radius(k.radius.md)
+        .radius(k.radius.lg)
         .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
+        .border(1.0, k.c.border_weak)
         .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-        .child(text(hint).font(k.ty.body).color(k.c.text_muted).wrap())
+        .child(text(hint).font(k.ty.small).color(k.c.text_muted).wrap())
 }
 
 /// Renders the shared 4-way Deletion Mode selector bar (`Dry-Run`, `Trash`, `Permanent`, `Shred`).
+/// Uses compact wrap-safe pill buttons so it fits cleanly inside both wide toolbars and narrow
+/// 330px right-hand inspector drawers without horizontal overflow.
 pub fn deletion_mode_bar<S: 'static>(
     theme: &BroomieTheme,
     lang: Language,
@@ -210,38 +459,57 @@ pub fn deletion_mode_bar<S: 'static>(
 ) -> El {
     let k = &theme.kit;
     let modes = [
-        DeletionMode::DryRun,
-        DeletionMode::Trash,
-        DeletionMode::Permanent,
-        DeletionMode::Shred,
+        (DeletionMode::DryRun, tr(lang, "delete_mode.dry_run")),
+        (DeletionMode::Trash, tr(lang, "delete_mode.trash")),
+        (DeletionMode::Permanent, tr(lang, "delete_mode.permanent")),
+        (DeletionMode::Shred, tr(lang, "delete_mode.shred")),
     ];
-    let labels = [
-        tr(lang, "delete_mode.dry_run"),
-        tr(lang, "delete_mode.trash"),
-        tr(lang, "delete_mode.permanent"),
-        tr(lang, "delete_mode.shred"),
-    ];
-    let selected = modes.iter().position(|&m| m == current);
+
+    let mut pills = row()
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .padding(3.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .flex_wrap();
+
+    for (mode, label) in modes {
+        let active = mode == current;
+        let variant = if active {
+            if matches!(mode, DeletionMode::Permanent | DeletionMode::Shred) {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Submit
+            }
+        } else {
+            ButtonVariant::Ghost
+        };
+        pills = pills.child(
+            Button::new(label)
+                .variant(variant)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDeletionMode(mode));
+                })
+                .build(k),
+        );
+    }
 
     let mut wrap = row()
         .key("deletion-mode-bar")
-        .gap(10.0)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
         .center_y()
+        .flex_wrap()
         .child(
             text(tr(lang, "delete_mode.label"))
                 .font(k.ty.small_medium)
                 .color(k.c.text_muted),
         )
-        .child(
-            SegmentedControl::new(&labels, selected)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&mode) = modes.get(idx) {
-                        dispatch(s, tx, GuiAction::SetDeletionMode(mode));
-                    }
-                })
-                .build(k),
-        );
+        .child(pills);
 
     if matches!(current, DeletionMode::Permanent | DeletionMode::Shred) {
         wrap = wrap.child(status_pill(
@@ -258,9 +526,4 @@ pub fn deletion_mode_bar<S: 'static>(
 /// Renders a horizontal divider using the kit's tokens.
 pub fn h_divider(theme: &BroomieTheme) -> El {
     Divider::horizontal().build(&theme.kit)
-}
-
-/// Renders a flexible spacer.
-pub fn flex_spacer() -> El {
-    spacer()
 }

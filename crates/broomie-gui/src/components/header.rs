@@ -1,47 +1,42 @@
-//! Adaptive native WindowTitlebar + section Toolbar header with search and Jobs trigger.
+//! Single unified `SplitView` Toolbar header (eliminating duplicate stacked toolbars).
+//!
+//! Renders the active Hub/Section title, quick Command Palette trigger, Background Jobs pill,
+//! Refresh/Cancel control, and contextual Right Inspector toggle (`⌥⌘I`).
 
 use broomie_core::Language;
 use broomie_i18n::tr;
-use rune::{Cx, El, Tx, col, row, text};
-use rune_kit::shell::{Toolbar, WindowTitlebar};
-use rune_kit::{Button, ButtonVariant, ControlSize, Spinner, TextInput, glyphs};
+use rune::{Tx, row, text};
+use rune_kit::shell::{self, Toolbar};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Spinner, glyphs,
+};
 
-use crate::state::{GuiAction, GuiState};
+use crate::state::{GuiAction, GuiHub, GuiState};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
-/// Renders the optional adaptive [`WindowTitlebar`] (only when `cx.chrome_insets().height > 0.0`)
-/// and the content section [`Toolbar`].
-pub fn render_header<S: GuiHost>(
+/// Builds the single unified [`Toolbar`] passed directly into `SplitView::toolbar(...)` with
+/// `.toolbar_in_panel()`.
+pub fn build_toolbar<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
-    cx: &Cx<S>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
+) -> Toolbar {
     let k = &theme.kit;
-    let insets = cx.chrome_insets();
+
+    let title_str = match GuiHub::from_section(state.section) {
+        Some(hub) => hub.localized_label(lang),
+        None => tr(lang, state.section.i18n_key()),
+    };
 
     let title_el = row().gap(8.0).center_y().child(
-        text(tr(lang, state.section.i18n_key()))
+        text(title_str)
             .key("section-title")
-            .font(k.ty.body_medium)
-            .color(k.c.text_base),
+            .font(theme.ty_page_title)
+            .color(k.c.text_base)
+            .truncate(),
     );
-
-    let search_input = TextInput::new(&state.widgets.search_edit)
-        .placeholder(tr(lang, "gui.cleaner.search_placeholder"))
-        .label("Search")
-        .leading_icon(&glyphs::SEARCH)
-        .clear_button()
-        .width(Some(220.0))
-        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.search_edit)
-        .on_change(move |s: &mut S, tx: &mut Tx| {
-            let q = s.gui().widgets.search_edit.text.clone();
-            dispatch(s, tx, GuiAction::SetSearchQuery(q));
-        })
-        .build(k)
-        .key("header-search-input");
 
     let active_jobs = state
         .background_jobs
@@ -51,10 +46,17 @@ pub fn render_header<S: GuiHost>(
     let jobs_label = if active_jobs > 0 {
         format!("{} ({active_jobs})", tr(lang, "nav.open_jobs_drawer"))
     } else {
-        tr(lang, "nav.open_jobs_drawer").to_string()
+        match lang {
+            Language::En => "Jobs".to_string(),
+            Language::Vi => "Tác vụ".to_string(),
+        }
     };
     let jobs_btn = Button::new(jobs_label)
-        .variant(ButtonVariant::Ghost)
+        .variant(if active_jobs > 0 {
+            ButtonVariant::Outline
+        } else {
+            ButtonVariant::Ghost
+        })
         .control_size(ControlSize::Small)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleJobsDrawer);
@@ -100,29 +102,56 @@ pub fn render_header<S: GuiHost>(
         )
     };
 
-    let toolbar = Toolbar::new()
-        .leading(title_el)
-        .trailing(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(search_input)
-                .child(jobs_btn)
-                .child(refresh_or_cancel),
+    let mut trailing = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            IconButton::new(&glyphs::SEARCH)
+                .variant(IconButtonVariant::GhostMuted)
+                .help(tr(lang, "nav.palette_btn"))
+                .shortcut(if cfg!(target_os = "macos") {
+                    "⌘K"
+                } else {
+                    "Ctrl+K"
+                })
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleCommandPalette);
+                })
+                .build(k)
+                .key("toolbar-search-palette"),
         )
-        .build(k);
+        .child(jobs_btn)
+        .child(refresh_or_cancel);
 
-    let mut header_col = col().key("app-header").w_full();
-    if insets.height > 0.0 {
-        let titlebar = WindowTitlebar::from_insets(insets)
-            .fill(k.c.bg_deep)
-            .leading(
-                text("broomie")
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_muted),
-            )
-            .build(k);
-        header_col = header_col.child(titlebar);
+    if state.section.supports_inspector() {
+        let insp_open = state.widgets.inspector_pane.is_open();
+        let insp_label = match (insp_open, lang) {
+            (true, Language::En) => "Hide inspector",
+            (false, Language::En) => "Show inspector",
+            (true, Language::Vi) => "Ẩn thanh chi tiết",
+            (false, Language::Vi) => "Hiện thanh chi tiết",
+        };
+        trailing = trailing.child(
+            IconButton::new(&shell::INSPECTOR)
+                .variant(if insp_open {
+                    IconButtonVariant::Ghost
+                } else {
+                    IconButtonVariant::GhostMuted
+                })
+                .expanded(insp_open)
+                .label(insp_label)
+                .shortcut(if cfg!(target_os = "macos") {
+                    "⌥⌘I"
+                } else {
+                    "Ctrl+Alt+I"
+                })
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleInspector);
+                })
+                .build(k)
+                .key("action-toggle-inspector"),
+        );
     }
-    header_col.child(toolbar)
+
+    Toolbar::new().leading(title_el).trailing(trailing)
 }

@@ -2252,12 +2252,16 @@ impl CoreBackend for MockCoreBackend {
                 repo,
                 target_package,
                 force: _,
+                current_version,
             } => {
                 let now = Utc::now();
                 let next = now + ChronoDuration::seconds(UPDATE_CHECK_INTERVAL_SECS as i64);
+                let cur = current_version
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
                 let result = UpdateCheckResult {
-                    current_version: env!("CARGO_PKG_VERSION").to_string(),
-                    latest_version: env!("CARGO_PKG_VERSION").to_string(),
+                    current_version: cur.clone(),
+                    latest_version: cur,
                     update_available: false,
                     release_url: format!("https://github.com/{repo}/releases"),
                     asset_name: None,

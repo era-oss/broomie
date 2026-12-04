@@ -17,17 +17,19 @@ use broomie_core::{
 use broomie_i18n::tr;
 use rune::{
     App, AppSpec, CloseResponse, Cx, El, Env, FieldMenuRequest, PopupMenuRequest, Runtime,
-    ScrollSpec, Titlebar, Tx, col, el, row, spacer, text,
+    ScrollSpec, Spring, Titlebar, Tx, col, el, row, text,
 };
-use rune_kit::shell::SplitView;
-use rune_kit::{Button, ButtonVariant, ControlSize, glyphs};
+use rune_kit::shell::{PaneMotion, SidebarPeek, SidebarToggle, SplitView};
+use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, glyphs};
 
 use crate::adapter::GuiAdapter;
-use crate::components::header::render_header;
+use crate::components::detail_inspector::render_inspector;
+use crate::components::header::build_toolbar;
+use crate::components::inspector::hub_tabs_bar;
 use crate::components::modals::{OverlayMenuState, mount_global_overlays};
 use crate::components::sidebar::render_sidebar;
 use crate::components::toasts::render_toast_region;
-use crate::state::{GuiAction, GuiSection, GuiState};
+use crate::state::{GuiAction, GuiHub, GuiSection, GuiState};
 use crate::theme::BroomieTheme;
 use crate::views;
 use crate::widgets::GuiHost;
@@ -64,6 +66,106 @@ fn resolve_cached_theme(kind: ThemeKind, system_dark: bool) -> Arc<BroomieTheme>
     })
 }
 
+fn render_hub_subbar<S: GuiHost>(
+    gui: &GuiState,
+    theme: &BroomieTheme,
+    lang: broomie_core::Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> Option<El> {
+    let hub = GuiHub::from_section(gui.section)?;
+    let tabs: Vec<(&str, bool, GuiAction)> = match hub {
+        GuiHub::Home | GuiHub::Settings => return None,
+        GuiHub::Cleanup => vec![
+            (
+                match lang {
+                    broomie_core::Language::En => "System & Junk",
+                    broomie_core::Language::Vi => "Hệ thống & Rác",
+                },
+                gui.section == GuiSection::Cleaner,
+                GuiAction::Navigate(GuiSection::Cleaner),
+            ),
+            (
+                match lang {
+                    broomie_core::Language::En => "Dev & AI Caches",
+                    broomie_core::Language::Vi => "Dev & Bộ nhớ AI",
+                },
+                gui.section == GuiSection::DevCaches,
+                GuiAction::Navigate(GuiSection::DevCaches),
+            ),
+        ],
+        GuiHub::StorageRecovery => vec![
+            (
+                match lang {
+                    broomie_core::Language::En => "Space Lens & Dupes",
+                    broomie_core::Language::Vi => "Không gian & Trùng lặp",
+                },
+                gui.section == GuiSection::Disk,
+                GuiAction::Navigate(GuiSection::Disk),
+            ),
+            (
+                match lang {
+                    broomie_core::Language::En => "Recovery & CoW Vault",
+                    broomie_core::Language::Vi => "Khôi phục & Kho CoW",
+                },
+                gui.section == GuiSection::Recovery,
+                GuiAction::Navigate(GuiSection::Recovery),
+            ),
+        ],
+        GuiHub::MonitorAgents => vec![
+            (
+                match lang {
+                    broomie_core::Language::En => "Live Telemetry",
+                    broomie_core::Language::Vi => "Giám sát trực tiếp",
+                },
+                gui.section == GuiSection::Monitor,
+                GuiAction::Navigate(GuiSection::Monitor),
+            ),
+            (
+                match lang {
+                    broomie_core::Language::En => "Coding Agents",
+                    broomie_core::Language::Vi => "Coding Agents",
+                },
+                gui.section == GuiSection::Agents,
+                GuiAction::Navigate(GuiSection::Agents),
+            ),
+            (
+                match lang {
+                    broomie_core::Language::En => "Junk Radar & Sentinel",
+                    broomie_core::Language::Vi => "Radar rác & Sentinel",
+                },
+                gui.section == GuiSection::JunkRadar,
+                GuiAction::Navigate(GuiSection::JunkRadar),
+            ),
+        ],
+        GuiHub::AppsSecurity => vec![
+            (
+                match lang {
+                    broomie_core::Language::En => "Apps, Upgrades & Startup",
+                    broomie_core::Language::Vi => "Ứng dụng & Khởi động",
+                },
+                gui.section == GuiSection::AppsStartup,
+                GuiAction::Navigate(GuiSection::AppsStartup),
+            ),
+            (
+                match lang {
+                    broomie_core::Language::En => "Optimize & Security",
+                    broomie_core::Language::Vi => "Tối ưu & Bảo mật",
+                },
+                gui.section == GuiSection::Optimize,
+                GuiAction::Navigate(GuiSection::Optimize),
+            ),
+        ],
+    };
+
+    Some(el().w_full().px(20.0).pt(8.0).pb(4.0).child(hub_tabs_bar(
+        theme,
+        "hub-section-tabs",
+        &tabs,
+        None,
+        dispatch,
+    )))
+}
+
 fn render_shell<S: GuiHost>(
     host: &S,
     cx: &mut Cx<S>,
@@ -90,7 +192,7 @@ fn render_shell<S: GuiHost>(
 
     let mut layer = Vec::new();
     let sidebar_el = render_sidebar(gui, theme, active_lang, dispatch);
-    let header_el = render_header(gui, theme, active_lang, cx, dispatch);
+    let toolbar = build_toolbar(gui, theme, active_lang, dispatch);
     let content_el = views::render_active_section(host, gui, theme, cx, &mut layer, dispatch);
 
     let mut main_pane = col()
@@ -98,13 +200,19 @@ fn render_shell<S: GuiHost>(
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(k.c.bg_base)
-        .child(header_el);
+        .min_w(0.0)
+        .fill(k.c.bg_base);
+
+    if let Some(hub_bar) = render_hub_subbar(gui, theme, active_lang, dispatch) {
+        main_pane = main_pane.child(hub_bar);
+    }
 
     if let Some(upd) = &gui.update_check
         && upd.update_available
         && !gui.update_banner_dismissed
         && gui.section != GuiSection::Update
+        && !(gui.section == GuiSection::Settings
+            && gui.settings_tab == crate::state::SettingsTab::UpdatesAbout)
     {
         let banner_text = format!(
             "{} — v{} ({} v{})",
@@ -118,7 +226,7 @@ fn render_shell<S: GuiHost>(
             .role("status")
             .label(banner_text.clone())
             .w_full()
-            .px(16.0)
+            .px(20.0)
             .py(8.0)
             .gap(10.0)
             .center_y()
@@ -128,9 +236,10 @@ fn render_shell<S: GuiHost>(
                 text(banner_text)
                     .font(k.ty.small_medium)
                     .color(k.c.info.fg)
+                    .truncate()
+                    .grow(1.0)
                     .a11y_hidden(),
             )
-            .child(spacer())
             .child(
                 Button::new(tr(active_lang, "update.banner_action"))
                     .variant(ButtonVariant::Outline)
@@ -161,23 +270,57 @@ fn render_shell<S: GuiHost>(
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .padding(16.0)
+            .min_w(0.0)
+            .px(20.0)
+            .pt(12.0)
+            .pb(24.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(content_el),
+            .child(content_el)
+            .scroll_bar(k)
+            .clip_fade(0.0, 6.0, 0.0, 12.0),
     );
 
-    let shell = SplitView::new(main_pane)
+    let has_unread = gui.unread_error_count > 0
+        || gui
+            .background_jobs
+            .iter()
+            .any(|j| j.state == broomie_core::BackgroundJobState::Running);
+
+    let mut split = SplitView::new(main_pane)
         .sidebar(
             &gui.widgets.sidebar_pane,
             |s: &mut S| &mut s.gui_mut().widgets.sidebar_pane,
             sidebar_el,
         )
+        .toolbar(toolbar)
+        .toolbar_in_panel()
+        .frame_inset(8.0)
         .titlebar_inset(cx.titlebar_inset())
-        .flat_main(true)
-        .reduced_motion(cx.is_reduced_motion())
-        .build(k);
+        .sidebar_toggle(
+            SidebarToggle::new()
+                .size(ControlSize::Large)
+                .past_lights(14.0)
+                .edge(14.0)
+                .gap(6.0)
+                .in_header()
+                .unread(has_unread),
+        )
+        .pane_motion(PaneMotion::new().spring(Spring::new(0.28, 0.0)))
+        .sidebar_peek(SidebarPeek::new())
+        .reduced_motion(cx.is_reduced_motion());
+
+    if gui.section.supports_inspector() {
+        let inspector_el = render_inspector(gui, theme, active_lang, dispatch);
+        split = split.inspector(
+            &gui.widgets.inspector_pane,
+            |s: &mut S| &mut s.gui_mut().widgets.inspector_pane,
+            inspector_el,
+        );
+    }
+
+    let shell = split.build(k);
 
     mount_global_overlays(
         gui,
@@ -197,7 +340,13 @@ fn render_shell<S: GuiHost>(
         layer.push(toast_overlay);
     }
 
-    rune_kit::root(el().w_full().h_full().fill(k.c.bg_base).child(shell), layer)
+    el().key("broomie-root")
+        .w_full()
+        .h_full()
+        .child(rune_kit::root(
+            el().w_full().h_full().fill(k.c.bg_deep).child(shell),
+            layer,
+        ))
 }
 
 /// Pure Rune view function rendering [`GuiState`] directly (usable in headless [`Runtime`] tests).
@@ -253,6 +402,66 @@ pub fn run_gui(backend: Arc<dyn CoreBackend>) -> ! {
     run_gui_with_handle(backend, handle)
 }
 
+/// Launches `broomie-gui` in deterministic headless agent-preview mode (`--snap`, `--tree`,
+/// `--scene`, `--html`, `--script`) without acquiring `single_instance` or spawning OS/daemon I/O.
+pub fn run_gui_headless_preview() -> ! {
+    let mut spec = AppSpec::new(
+        "broomie",
+        (1280.0, 820.0),
+        || crate::preview::build_standalone_preview_state("dashboard-dark"),
+        view_gui,
+    );
+    spec.min_size = Some((960.0, 620.0));
+    spec.scenes = &[
+        ("default", |s| {
+            crate::preview::apply_scene_preset(s, "dashboard-dark")
+        }),
+        ("dashboard-dark", |s| {
+            crate::preview::apply_scene_preset(s, "dashboard-dark")
+        }),
+        ("dashboard-light", |s| {
+            crate::preview::apply_scene_preset(s, "dashboard-light")
+        }),
+        ("dashboard-vi", |s| {
+            crate::preview::apply_scene_preset(s, "dashboard-vi")
+        }),
+        ("cleaner", |s| {
+            crate::preview::apply_scene_preset(s, "cleaner")
+        }),
+        ("dev-caches", |s| {
+            crate::preview::apply_scene_preset(s, "dev-caches")
+        }),
+        ("disk", |s| crate::preview::apply_scene_preset(s, "disk")),
+        ("recovery", |s| {
+            crate::preview::apply_scene_preset(s, "recovery")
+        }),
+        ("monitor", |s| {
+            crate::preview::apply_scene_preset(s, "monitor")
+        }),
+        ("agents", |s| {
+            crate::preview::apply_scene_preset(s, "agents")
+        }),
+        ("apps", |s| crate::preview::apply_scene_preset(s, "apps")),
+        ("optimize", |s| {
+            crate::preview::apply_scene_preset(s, "optimize")
+        }),
+        ("settings", |s| {
+            crate::preview::apply_scene_preset(s, "settings")
+        }),
+        ("logs", |s| crate::preview::apply_scene_preset(s, "logs")),
+        ("narrow-960", |s| {
+            crate::preview::apply_scene_preset(s, "narrow-960")
+        }),
+    ];
+
+    App::new(spec)
+        .app_id("dev.broomie.app")
+        .titlebar(Titlebar::new(38.0))
+        .tab_visits_controls(true)
+        .run();
+    std::process::exit(0);
+}
+
 /// Launches the native GPU desktop UI wired to `backend` and an existing Tokio [`tokio::runtime::Handle`].
 pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runtime::Handle) -> ! {
     if let Err(err) = rune::set_app_icon(EMBEDDED_APP_PNG.to_vec()) {
@@ -273,6 +482,53 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
     );
     spec.min_size = Some((960.0, 620.0));
     spec.poll = Some(poll_app_state);
+    spec.scenes = &[
+        ("default", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "dashboard-dark")
+        }),
+        ("dashboard-dark", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "dashboard-dark")
+        }),
+        ("dashboard-light", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "dashboard-light")
+        }),
+        ("dashboard-vi", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "dashboard-vi")
+        }),
+        ("cleaner", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "cleaner")
+        }),
+        ("dev-caches", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "dev-caches")
+        }),
+        ("disk", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "disk")
+        }),
+        ("recovery", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "recovery")
+        }),
+        ("monitor", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "monitor")
+        }),
+        ("agents", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "agents")
+        }),
+        ("apps", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "apps")
+        }),
+        ("optimize", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "optimize")
+        }),
+        ("settings", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "settings")
+        }),
+        ("logs", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "logs")
+        }),
+        ("narrow-960", |s| {
+            crate::preview::apply_scene_preset(&mut s.gui, "narrow-960")
+        }),
+    ];
 
     let app = App::new(spec)
         .app_id("dev.broomie.app")
@@ -315,13 +571,14 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
 
     let handle = app.handle();
     let init_handle = handle.clone();
+    let ready_handle = handle.clone();
     let init_backend = Arc::clone(&backend);
     let init_rt = rt_handle.clone();
     let init_home = home_dir.clone();
     let init_diag = Arc::clone(&last_diag_id);
 
-    let app = app.init(move || {
-        let mut state = RuneAppState {
+    let app = app
+        .init(move || RuneAppState {
             gui: initial_gui,
             backend: Arc::clone(&init_backend),
             rt_handle: init_rt.clone(),
@@ -343,24 +600,29 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             last_auto_fetched_snapshot: None,
             last_auto_fetched_source: None,
             app_handle: init_handle,
-        };
-        state.ensure_tray();
-        let (slot, cmds) =
-            build_section_commands(&state.gui, &state.home_dir, GuiSection::Dashboard);
-        state.gui.busy = true;
-        state.spawn_commands(slot, cmds);
-        state.spawn_command(
-            TaskSlot::Update,
-            CoreCommand::CheckUpdate {
-                repo: DEFAULT_UPDATE_REPO.to_string(),
-                target_package: UpdatePackage::Gui,
-                force: false,
-            },
-        );
-        state.gui.update_checking = true;
-        state.gui.active_slot_count = state.tasks.active_count();
-        state
-    });
+        })
+        .on_ready(move |_| {
+            let ready_handle = ready_handle.clone();
+            ready_handle.update(|state, tx| {
+                state.ensure_tray();
+                let (slot, cmds) =
+                    build_section_commands(&state.gui, &state.home_dir, GuiSection::Dashboard);
+                state.gui.busy = true;
+                state.spawn_commands(slot, cmds);
+                state.spawn_command(
+                    TaskSlot::Update,
+                    CoreCommand::CheckUpdate {
+                        repo: DEFAULT_UPDATE_REPO.to_string(),
+                        target_package: UpdatePackage::Gui,
+                        force: false,
+                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    },
+                );
+                state.gui.update_checking = true;
+                state.gui.active_slot_count = state.tasks.active_count();
+                tx.instant();
+            });
+        });
 
     app.run();
     std::process::exit(0);

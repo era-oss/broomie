@@ -4713,10 +4713,11 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
             repo,
             target_package: UpdatePackage::Cli,
             force: false,
+            ..
         }) if repo == DEFAULT_UPDATE_REPO
     )));
 
-    // Re-checking with [r] sets cooldown notice if cached result comes back
+    // Manual re-check with [r] forces a live GitHub check (bypasses 12h cache)
     let recheck_act = map_key_event(
         KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
         &state,
@@ -4725,7 +4726,7 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
     let recheck_eff = state.apply_action(recheck_act);
     assert!(recheck_eff.iter().any(|e| matches!(
         e,
-        TuiEffect::DispatchCore(CoreCommand::CheckUpdate { force: false, .. })
+        TuiEffect::DispatchCore(CoreCommand::CheckUpdate { force: true, .. })
     )));
     let mut cached_res = sample_check.clone();
     cached_res.from_cache = true;

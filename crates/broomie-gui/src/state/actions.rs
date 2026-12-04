@@ -17,7 +17,7 @@ use super::monitor::ProcessSort;
 use super::radar::{RadarSubView, RadarWindow};
 use super::recovery::{RecoverySubTab, RecoveryViewMode};
 use super::tools::{AppSortBy, AppsSubView, OptimizeSubView, RemnantConfidenceFilter};
-use super::{GuiListKind, GuiNavGroup, GuiSection};
+use super::{GuiListKind, GuiNavGroup, GuiSection, MonitorSubView, SettingsTab};
 
 /// Unified action enum dispatched by all 13 views, global overlays, keyboard shortcuts, and tray.
 #[derive(Debug, Clone)]
@@ -451,6 +451,12 @@ pub enum GuiAction {
         dry_run: bool,
     },
     InspectPackageDiskOwnership,
+
+    // Redesigned Shell & Navigation Controls
+    SetSettingsTab(SettingsTab),
+    SetMonitorSubView(MonitorSubView),
+    ToggleSidebarVibrancy,
+    ToggleInspector,
 }
 
 /// Target slot for a native folder-picker dialog.

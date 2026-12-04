@@ -94,9 +94,12 @@ pub fn health_radial_gauge(theme: &BroomieTheme, health: Option<&SystemHealthSco
                 .w(124.0)
                 .h(124.0)
                 .center()
-                .child(text(format!("{score}")).font(k.ty.body_medium).color(color))
-                .child(text("/ 100").font(k.ty.small).color(k.c.text_muted))
-                .child(text(grade_label).font(k.ty.small_medium).color(color)),
+                .child(text(format!("{score}")).font(theme.ty_hero).color(color))
+                .child(
+                    text(grade_label)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                ),
         )
 }
 
@@ -155,15 +158,23 @@ fn treemap_tile_color(
     let k = &theme.kit;
     let palette = theme.treemap_palette;
     match color_mode {
-        DiskColorMode::ByType => match classify_file_visual_category(&rect.path) {
-            FileVisualCategory::Media => palette[0 % palette.len()],
-            FileVisualCategory::Archive => palette[1 % palette.len()],
-            FileVisualCategory::Code => palette[2 % palette.len()],
-            FileVisualCategory::Document => palette[3 % palette.len()],
-            FileVisualCategory::AppOrBinary => palette[4 % palette.len()],
-            FileVisualCategory::SystemOrCache => k.c.warning.fg,
-            FileVisualCategory::Other => palette[idx % palette.len()],
-        },
+        DiskColorMode::ByType => {
+            if rect.is_dir {
+                // Give sibling directories distinct vibrant jewel tones so neighboring tiles
+                // never collapse into the same flat hue.
+                palette[idx % palette.len()]
+            } else {
+                match classify_file_visual_category(&rect.path) {
+                    FileVisualCategory::Media => palette[0 % palette.len()],
+                    FileVisualCategory::Archive => palette[1 % palette.len()],
+                    FileVisualCategory::Code => palette[2 % palette.len()],
+                    FileVisualCategory::Document => palette[3 % palette.len()],
+                    FileVisualCategory::AppOrBinary => palette[4 % palette.len()],
+                    FileVisualCategory::SystemOrCache => palette[6 % palette.len()],
+                    FileVisualCategory::Other => palette[idx % palette.len()],
+                }
+            }
+        }
         DiskColorMode::ByAge => match classify_file_age_bucket(modified_at, now) {
             FileAgeBucket::FreshLt30d => k.c.success.fg,
             FileAgeBucket::Recent30To180d => k.c.info.fg,
@@ -174,11 +185,11 @@ fn treemap_tile_color(
         DiskColorMode::BySize => {
             let ratio = rect.size_bytes as f32 / max_bytes.max(1) as f32;
             if ratio >= 0.45 {
-                k.c.danger.fg
+                palette[5 % palette.len()]
             } else if ratio >= 0.18 {
-                k.c.warning.fg
+                palette[3 % palette.len()]
             } else if ratio >= 0.06 {
-                k.c.info.fg
+                palette[0 % palette.len()]
             } else {
                 palette[idx % palette.len()]
             }
@@ -292,6 +303,18 @@ pub fn interactive_treemap<S: GuiHost>(
                 dispatch(s, tx, GuiAction::DrillIntoDiskPath(path_click.clone()));
             });
 
+        let tile_fg = Color {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.96,
+        };
+        let tile_sub_fg = Color {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.80,
+        };
         if r.w >= 80.0 && r.h >= 38.0 {
             tile = tile.child(
                 col()
@@ -299,23 +322,18 @@ pub fn interactive_treemap<S: GuiHost>(
                     .child(
                         text(&r.name)
                             .font(k.ty.small_medium)
-                            .color(k.c.text_contrast)
+                            .color(tile_fg)
                             .truncate(),
                     )
                     .child(
                         text(format!("{} ({pct:.0}%)", format_bytes(r.size_bytes)))
                             .font(k.ty.small)
-                            .color(k.c.text_contrast.alpha(0.88))
+                            .color(tile_sub_fg)
                             .truncate(),
                     ),
             );
         } else if r.w >= 48.0 && r.h >= 22.0 {
-            tile = tile.child(
-                text(&r.name)
-                    .font(k.ty.small)
-                    .color(k.c.text_contrast)
-                    .truncate(),
-            );
+            tile = tile.child(text(&r.name).font(k.ty.small).color(tile_fg).truncate());
         }
         container = container.child(tile);
     }

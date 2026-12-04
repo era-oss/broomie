@@ -11,8 +11,8 @@ use rune_kit::{
 };
 
 use crate::components::inspector::{
-    copyable_command_box, deletion_mode_bar, empty_state, kv_row, neutral_badge, risk_badge,
-    section_card, status_pill,
+    copyable_command_box, deletion_mode_bar, empty_state, hub_tabs_bar, kv_row, neutral_badge,
+    risk_badge, section_card, status_pill,
 };
 use crate::state::{
     CargoSweepOption, DevCachesSubView, GuiAction, GuiListKind, GuiState, format_activity,
@@ -32,34 +32,30 @@ pub fn render<S: GuiHost>(
     _layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    let k = &theme.kit;
     let lang = state.active_lang();
 
-    let sub_labels: Vec<&str> = DevCachesSubView::ALL
+    let tab_specs: Vec<(&str, bool, GuiAction)> = DevCachesSubView::ALL
         .iter()
-        .map(|sv| tr(lang, sv.i18n_key()))
+        .map(|&sv| {
+            (
+                tr(lang, sv.i18n_key()),
+                state.dev_caches_subview == sv,
+                GuiAction::SetDevCachesSubView(sv),
+            )
+        })
         .collect();
-    let sub_idx = DevCachesSubView::ALL
-        .iter()
-        .position(|&sv| sv == state.dev_caches_subview);
 
-    let subview_bar = row()
+    let subview_bar = rune::el()
         .key("dev-caches-subview-bar")
         .w_full()
-        .gap(8.0)
-        .flex_wrap()
-        .center_y()
-        .child(
-            SegmentedControl::new(&sub_labels, sub_idx)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&sv) = DevCachesSubView::ALL.get(idx) {
-                        dispatch(s, tx, GuiAction::SetDevCachesSubView(sv));
-                    }
-                })
-                .build(k)
-                .key("dev-caches-subview-tabs"),
-        );
+        .min_w(0.0)
+        .child(hub_tabs_bar(
+            theme,
+            "dev-caches-subview-tabs",
+            &tab_specs,
+            None,
+            dispatch,
+        ));
 
     let body = match state.dev_caches_subview {
         DevCachesSubView::DevCaches => render_dev_caches_tab(state, theme, dispatch),

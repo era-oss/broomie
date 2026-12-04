@@ -4,17 +4,20 @@
 //! 3. Duplicates & Hygiene: Exact BLAKE3 vs Perceptual Media (Hamming distance 0..=16, Video switch, cache stats, `[Keep]` guard)
 //!    + Empty Dirs & Broken Symlinks + Broken Files & Bad Extensions inspector & caution clean.
 
+use std::borrow::Cow;
+
 use broomie_core::analyzer::{DedupeAction, DiskColorMode};
 use broomie_i18n::tr;
-use rune::{Cx, El, Tx, col, row, spacer, text};
+use rune::{Align, Cx, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Progress, SegmentedControl, Switch, Tree,
-    TreeItem,
+    Button, ButtonVariant, Cell, Checkbox, ControlSize, Progress, SegmentedControl, Switch, Table,
+    TableColumn, TableStyle, Tree, TreeItem,
 };
 
 use crate::components::charts::interactive_treemap;
 use crate::components::inspector::{
-    deletion_mode_bar, empty_state, kv_row, neutral_badge, risk_badge, section_card, status_pill,
+    deletion_mode_bar, empty_state, hub_tabs_bar, kv_row, neutral_badge, risk_badge, section_card,
+    status_pill,
 };
 use crate::state::{
     AgeThresholdFilter, DiskSubView, DupesMode, FolderPickTarget, GUI_LARGE_FILE_THRESHOLDS_MB,
@@ -37,13 +40,16 @@ pub fn render<S: GuiHost>(
     let k = &theme.kit;
     let lang = state.config.lang;
 
-    let sub_labels: Vec<&str> = DiskSubView::ALL
+    let tab_specs: Vec<(&str, bool, GuiAction)> = DiskSubView::ALL
         .iter()
-        .map(|v| tr(lang, v.i18n_key()))
+        .map(|&v| {
+            (
+                tr(lang, v.i18n_key()),
+                state.disk_subview == v,
+                GuiAction::SetDiskSubView(v),
+            )
+        })
         .collect();
-    let sub_idx = DiskSubView::ALL
-        .iter()
-        .position(|&v| v == state.disk_subview);
 
     let root_label = if state.disk_root.as_os_str().is_empty() {
         tr(lang, "picker.home_root").to_string()
@@ -51,23 +57,10 @@ pub fn render<S: GuiHost>(
         state.disk_root.display().to_string()
     };
 
-    let header_bar = row()
-        .key("disk-summary")
-        .w_full()
+    let trailing = row()
         .gap(8.0)
-        .flex_wrap()
         .center_y()
-        .child(
-            SegmentedControl::new(&sub_labels, sub_idx)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&sv) = DiskSubView::ALL.get(idx) {
-                        dispatch(s, tx, GuiAction::SetDiskSubView(sv));
-                    }
-                })
-                .build(k)
-                .key("disk-subview-tabs"),
-        )
+        .flex_wrap()
         .child(
             Button::new(tr(lang, "picker.choose_folder"))
                 .variant(ButtonVariant::Outline)
@@ -97,13 +90,26 @@ pub fn render<S: GuiHost>(
                 .truncate(),
         );
 
+    let header_bar = el()
+        .key("disk-summary")
+        .w_full()
+        .min_w(0.0)
+        .child(hub_tabs_bar(
+            theme,
+            "disk-subview-tabs",
+            &tab_specs,
+            Some(trailing),
+            dispatch,
+        ));
+
     let (win_w, _) = cx.window_size();
     let sidebar_w = state.widgets.sidebar_pane.shown_width();
-    let treemap_w = (win_w - sidebar_w - 84.0).clamp(320.0, 960.0);
+    let inspector_w = state.widgets.inspector_pane.shown_width();
+    let treemap_w = (win_w - sidebar_w - inspector_w - 92.0).clamp(320.0, 960.0);
 
     let body = match state.disk_subview {
         DiskSubView::SpaceLens => render_space_lens(host, state, theme, treemap_w, dispatch),
-        DiskSubView::LargeOld => render_large_old(state, theme, dispatch),
+        DiskSubView::LargeOld => render_large_old(host, state, theme, dispatch),
         DiskSubView::Duplicates => render_dupes_hygiene(state, theme, dispatch),
     };
 
@@ -388,7 +394,7 @@ fn render_space_lens<S: GuiHost>(
                     .padding(6.0)
                     .radius(k.radius.sm)
                     .fill(k.c.layer_02)
-                    .child(tree_el),
+                    .child(tree_el.h(208.0).min_h(0.0)),
             );
         }
 
@@ -1107,6 +1113,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
 }
 
 fn render_large_old<S: GuiHost>(
+    host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
@@ -1184,75 +1191,108 @@ fn render_large_old<S: GuiHost>(
         );
 
     let files = state.filtered_large_files();
-    let mut list_col = col().w_full().min_h(0.0).gap(6.0);
-    if files.is_empty() {
-        list_col = list_col.child(empty_state(
+    let list_col = if files.is_empty() {
+        empty_state(
             theme,
             "disk-large-empty",
             tr(lang, "gui.disk.tab_large"),
             "No files match the current size and age filters.",
-        ));
+        )
     } else {
-        let max_bytes = files.iter().map(|f| f.size_bytes).max().unwrap_or(1).max(1);
-        for (idx, entry) in files.iter().enumerate() {
-            let p = entry.path.clone();
-            let selected = state.is_large_file_selected(&p);
-            let ratio = (entry.size_bytes as f32 / max_bytes as f32).clamp(0.0, 1.0);
-            list_col = list_col.child(
-                row()
-                    .key(format!("large-file-{idx}"))
-                    .role("checkbox")
-                    .label(format!(
-                        "{} ({}, {}d)",
-                        entry.path.display(),
-                        format_bytes(entry.size_bytes),
-                        entry.age_days
-                    ))
-                    .w_full()
-                    .padding(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
-                    .border(
-                        1.0,
-                        if selected {
-                            k.c.border_focus
-                        } else {
-                            k.c.border_muted
-                        },
+        let theme_cell = theme.clone();
+        let accent = k.c.text_accent;
+        let table = Table::new(
+            |s: &S| &s.gui().widgets.large_files_table,
+            |s: &mut S| &mut s.gui_mut().widgets.large_files_table,
+            |s: &S| s.gui().filtered_large_files().len(),
+            |s: &S, i| {
+                s.gui()
+                    .filtered_large_files()
+                    .get(i)
+                    .map(|f| Cow::Owned(f.path.display().to_string()))
+                    .unwrap_or(Cow::Borrowed(""))
+            },
+        )
+        .column(
+            TableColumn::new("sel", "")
+                .label("Select")
+                .width(36.0)
+                .min(36.0)
+                .max(36.0)
+                .resizable(false),
+        )
+        .column(TableColumn::new("path", "File Path").flex(2.4).min(180.0))
+        .column(
+            TableColumn::new("age", "Age")
+                .width(84.0)
+                .min(64.0)
+                .align(Align::End),
+        )
+        .column(TableColumn::new("risk", "Risk").width(88.0).min(76.0))
+        .column(
+            TableColumn::new("size", "Size")
+                .width(104.0)
+                .min(80.0)
+                .align(Align::End),
+        )
+        .style(TableStyle {
+            row_height: 36.0,
+            ..TableStyle::from_kit(k)
+        })
+        .scroll_bar(true)
+        .cell(move |s: &S, i, col_id| {
+            let entries = s.gui().filtered_large_files();
+            let Some(entry) = entries.get(i) else {
+                return Cell::text("");
+            };
+            match col_id {
+                "sel" => {
+                    let selected = s.gui().is_large_file_selected(&entry.path);
+                    let p = entry.path.clone();
+                    Cell::el(
+                        Checkbox::new(selected)
+                            .label(entry.path.display().to_string())
+                            .hide_label()
+                            .on_toggle_tx(move |st: &mut S, tx: &mut Tx| {
+                                dispatch(st, tx, GuiAction::ToggleLargeFile(p.clone()));
+                            })
+                            .build(&theme_cell.kit),
                     )
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleLargeFile(p.clone()));
-                    })
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .gap(3.0)
-                            .child(
-                                text(entry.path.display().to_string())
-                                    .font(k.ty.mono)
-                                    .color(k.c.text_base)
-                                    .truncate(),
-                            )
-                            .child(Progress::new(Some(ratio)).build(k)),
-                    )
-                    .child(
-                        text(format!(
-                            "{} • {}d",
-                            format_bytes(entry.size_bytes),
-                            entry.age_days
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                    )
-                    .child(risk_badge(
-                        theme,
-                        broomie_core::cleaners::RiskLevel::Caution,
-                    )),
+                }
+                "path" => Cell::el(
+                    text(entry.path.display().to_string())
+                        .key(format!("large-file-{i}"))
+                        .font(theme_cell.kit.ty.mono)
+                        .color(theme_cell.kit.c.text_base)
+                        .truncate(),
+                ),
+                "age" => Cell::text(format!("{}d", entry.age_days)).muted().mono(),
+                "risk" => Cell::el(risk_badge(
+                    &theme_cell,
+                    broomie_core::cleaners::RiskLevel::Caution,
+                )),
+                _ => Cell::text(format_bytes(entry.size_bytes))
+                    .mono()
+                    .color(accent),
+            }
+        })
+        .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::ToggleLargeFile(std::path::PathBuf::from(row_id)),
             );
-        }
-    }
+        })
+        .build(host, k);
+
+        let table_h = (files.len() as f32 * 36.0 + 36.0).clamp(180.0, 420.0);
+        el().w_full()
+            .h(table_h)
+            .min_h(0.0)
+            .radius(k.radius.md)
+            .border(1.0, k.c.border_weak)
+            .child(table.h_full())
+    };
 
     let large_inspector = files
         .iter()

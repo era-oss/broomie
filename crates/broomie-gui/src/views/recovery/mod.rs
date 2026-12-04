@@ -12,10 +12,10 @@ mod trash_undo;
 use broomie_core::Language;
 use broomie_core::recovery::{ConflictPolicy, Recoverability, supported_carving_format_count};
 use broomie_i18n::tr;
-use rune::{Cx, El, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, SegmentedControl};
+use rune::{Cx, El, Tx, col, row, text};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize};
 
-use crate::components::inspector::{neutral_badge, status_pill};
+use crate::components::inspector::{hub_tabs_bar, neutral_badge, status_pill};
 use crate::state::{GuiAction, GuiState, RecoverySubTab};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -33,11 +33,16 @@ pub fn render<S: GuiHost>(
     let lang = state.active_lang();
     let rec = &state.recovery;
 
-    let sub_labels: Vec<&str> = RecoverySubTab::ALL
+    let tab_specs: Vec<(&str, bool, GuiAction)> = RecoverySubTab::ALL
         .iter()
-        .map(|tab| tr(lang, tab.i18n_key()))
+        .map(|&tab| {
+            (
+                tr(lang, tab.i18n_key()),
+                rec.sub_tab == tab,
+                GuiAction::SetRecoverySubTab(tab),
+            )
+        })
         .collect();
-    let sub_idx = RecoverySubTab::ALL.iter().position(|&t| t == rec.sub_tab);
 
     let policy_label = match rec.conflict_policy {
         ConflictPolicy::Rename => "Conflict: Rename",
@@ -48,27 +53,10 @@ pub fn render<S: GuiHost>(
         ConflictPolicy::Skip => ConflictPolicy::Rename,
     };
 
-    let mut top_bar = row()
-        .key("recovery-top-bar")
-        .w_full()
-        .padding(10.0)
-        .gap(10.0)
-        .flex_wrap()
+    let mut trailing = row()
+        .gap(8.0)
         .center_y()
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .child(
-            SegmentedControl::new(&sub_labels, sub_idx)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&tab) = RecoverySubTab::ALL.get(idx) {
-                        dispatch(s, tx, GuiAction::SetRecoverySubTab(tab));
-                    }
-                })
-                .build(k)
-                .key("recovery-subtab-tabs"),
-        )
+        .flex_wrap()
         .child(
             neutral_badge(
                 theme,
@@ -80,7 +68,6 @@ pub fn render<S: GuiHost>(
             )
             .key("recovery-carver-formats-badge"),
         )
-        .child(spacer())
         .child(
             Checkbox::new(rec.dry_run)
                 .label(tr(lang, "recovery.confirm.dry_run"))
@@ -108,7 +95,7 @@ pub fn render<S: GuiHost>(
             k.c.success
         };
         let tag = if exp.dry_run { " [Dry-Run]" } else { "" };
-        top_bar = top_bar.child(
+        trailing = trailing.child(
             status_pill(
                 theme,
                 format!(
@@ -123,8 +110,23 @@ pub fn render<S: GuiHost>(
         );
     }
 
+    let top_bar = rune::el()
+        .key("recovery-top-bar")
+        .w_full()
+        .min_w(0.0)
+        .child(hub_tabs_bar(
+            theme,
+            "recovery-subtab-tabs",
+            &tab_specs,
+            Some(trailing),
+            dispatch,
+        ));
+
     let body = match rec.sub_tab {
-        RecoverySubTab::TrashUndo => trash_undo::render_trash_undo(state, theme, lang, dispatch),
+        RecoverySubTab::TrashUndo => {
+            trash_undo::render_trash_undo(host, state, theme, lang, dispatch)
+        }
+        RecoverySubTab::Vault => trash_undo::render_cow_vault(state, theme, lang, dispatch),
         RecoverySubTab::Snapshots => snapshots::render_snapshots(state, theme, lang, dispatch),
         RecoverySubTab::DeepScan => deep_scan::render_deep_scan(host, state, theme, lang, dispatch),
         RecoverySubTab::Imaging => drive_imaging::render_imaging(state, theme, lang, dispatch),

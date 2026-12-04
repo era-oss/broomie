@@ -1903,6 +1903,7 @@ async fn phase0_new_core_commands_and_cargo_sweep_parity() {
                 repo: "era-oss/broomie".to_string(),
                 target_package: UpdatePackage::Gui,
                 force: false,
+                current_version: None,
             }
         )
         .await

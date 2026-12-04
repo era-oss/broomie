@@ -859,7 +859,7 @@ i18n_entries! {
     "update.next_check_in" => { en: "Next auto-check in", vi: "Lần kiểm tra tiếp theo sau" },
     "update.cached_badge" => { en: "Cached (12h limit)", vi: "Đã lưu đệm (12h)" },
     "update.fresh_badge" => { en: "Checked live", vi: "Vừa kiểm tra" },
-    "update.cooldown_notice" => { en: "Already checked within the last 12 hours — showing cached result.", vi: "Đã kiểm tra trong vòng 12 giờ qua — đang hiển thị kết quả đã lưu." },
+    "update.cooldown_notice" => { en: "Already checked within the last 12 hours — showing cached result. Click Check for Updates to fetch live.", vi: "Đã kiểm tra trong vòng 12 giờ qua — đang hiển thị kết quả đã lưu. Bấm Kiểm tra cập nhật để kiểm tra trực tiếp ngay." },
     "update.release_notes" => { en: "Release Notes", vi: "Ghi chú phát hành" },
     "update.sha256_verified_note" => { en: "Mandatory SHA-256 checksum verification + atomic binary swap with automatic rollback.", vi: "Bắt buộc xác minh SHA-256 + thay thế nhị phân nguyên tử có tự động hoàn tác." },
     "update.open_tab_hint" => { en: "Press [0] for Update", vi: "Nhấn [0] mở Cập nhật" },

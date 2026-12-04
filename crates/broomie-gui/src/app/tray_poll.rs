@@ -450,12 +450,22 @@ fn surface_file_dialog_error(app: &mut RuneAppState, title: &str, detail: &str, 
 }
 
 pub(super) fn handle_global_key_capture(s: &mut RuneAppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if Chord::parse("mod+p").is_ok_and(|c| c.matches_tx(ev, tx)) {
+    if Chord::parse("mod+p").is_ok_and(|c| c.matches_tx(ev, tx))
+        || Chord::parse("mod+k").is_ok_and(|c| c.matches_tx(ev, tx))
+    {
         dispatch_live(s, tx, GuiAction::ToggleCommandPalette);
         return true;
     }
+    if rune_kit::shell::is_sidebar_toggle(ev) {
+        s.gui.widgets.sidebar_pane.toggle();
+        return true;
+    }
+    if ev.is_command('i') && ev.mods.alt {
+        dispatch_live(s, tx, GuiAction::ToggleInspector);
+        return true;
+    }
     if Chord::parse("mod+f").is_ok_and(|c| c.matches_tx(ev, tx)) {
-        tx.focus("header-search-input", true);
+        tx.focus("apps-search-input", true);
         return true;
     }
     if Chord::parse("mod+shift+r").is_ok_and(|c| c.matches_tx(ev, tx)) {

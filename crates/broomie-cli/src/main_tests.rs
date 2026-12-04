@@ -3854,6 +3854,7 @@ async fn cli_update_force_flag_and_stderr_notice_guards() {
             repo: DEFAULT_UPDATE_REPO.to_string(),
             target_package: UpdatePackage::Cli,
             force: false,
+            current_version: None,
         },
     )
     .await

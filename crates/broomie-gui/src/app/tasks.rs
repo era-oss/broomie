@@ -163,7 +163,10 @@ impl GuiTaskManager {
                                 s.gui.apply_recovery_candidate_batch(candidates);
                             }
                             if let Some(ev) = ev {
-                                s.gui.apply_event(ev);
+                                s.gui.apply_event(reconcile_live_update_event(
+                                    ev,
+                                    env!("CARGO_PKG_VERSION"),
+                                ));
                             }
                             if has_ev {
                                 schedule_toast_prune(&s.gui, tx);
@@ -543,11 +546,30 @@ pub(super) fn build_section_commands(
                 repo: DEFAULT_UPDATE_REPO.to_string(),
                 target_package: UpdatePackage::Gui,
                 force: false,
+                current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             }],
         ),
         GuiSection::Logs => (
             TaskSlot::DaemonJobs,
             vec![CoreCommand::ListDiagnosticLogs { limit: 200 }],
         ),
+    }
+}
+
+/// Reconciles live `UpdateCheckReady` events against this GUI binary's own version so a
+/// version-skewed background `broomie-daemon` never masks available GUI updates.
+pub(super) fn reconcile_live_update_event(ev: CoreEvent, local_version: &str) -> CoreEvent {
+    match ev {
+        CoreEvent::UpdateCheckReady(mut res) => {
+            let local_norm = local_version.trim().trim_start_matches(['v', 'V']);
+            let reported_norm = res.current_version.trim().trim_start_matches(['v', 'V']);
+            if !local_norm.is_empty() && reported_norm != local_norm {
+                res.current_version = local_norm.to_string();
+                res.update_available =
+                    broomie_core::is_newer_version(local_norm, &res.latest_version);
+            }
+            CoreEvent::UpdateCheckReady(res)
+        }
+        other => other,
     }
 }

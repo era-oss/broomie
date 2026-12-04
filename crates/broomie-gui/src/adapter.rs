@@ -305,6 +305,7 @@ impl GuiAdapter {
                             repo: broomie_core::DEFAULT_UPDATE_REPO.to_string(),
                             target_package: broomie_core::UpdatePackage::Gui,
                             force: false,
+                            current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
                         },
                         cancel,
                     )
@@ -765,7 +766,8 @@ impl GuiAdapter {
             CoreCommand::CheckUpdate {
                 repo,
                 target_package: UpdatePackage::Gui,
-                force: false,
+                force: true,
+                current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             },
             CancellationToken::new(),
         )

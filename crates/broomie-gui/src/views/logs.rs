@@ -1,14 +1,11 @@
-//! Error Logs view: severity filters, search status, scrollable entries, SplitPane detail
-//! inspector, Markdown Bug Report preview + Copy, Reload, and Clear.
+//! Error Logs view: severity filters, search status, scrollable entries, and collapsible
+//! Right-Hand Diagnostic Inspector with Markdown Bug Report preview + Copy, Reload, and Clear.
 
-use broomie_core::format_bug_report;
 use broomie_i18n::tr;
 use rune::{Cx, El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, SplitPane, glyphs};
+use rune_kit::{Button, ButtonVariant, ControlSize};
 
-use crate::components::inspector::{
-    copyable_command_box, empty_state, kv_row, neutral_badge, section_card, status_pill,
-};
+use crate::components::inspector::{empty_state, neutral_badge, status_pill};
 use crate::state::{GuiAction, GuiListKind, GuiLogFilter, GuiState};
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar;
@@ -228,121 +225,18 @@ pub fn render<S: GuiHost>(
         })
         .child(list_inner);
 
-    let mut list_pane = col().w_full().min_h(0.0).gap(6.0);
+    let mut list_pane = col().w_full().min_w(0.0).min_h(0.0).gap(6.0);
     if let Some(bar) = page_bar {
         list_pane = list_pane.child(bar);
     }
     list_pane = list_pane.child(list_col);
 
-    let detail_inner = if let Some(entry) = selected_entry {
-        let report_md = format_bug_report(entry, &state.profile);
-        let lvl_color = theme.diagnostic_color(entry.level);
-        section_card(
-            theme,
-            "log-detail-panel",
-            &entry.source,
-            Some(entry.timestamp.to_rfc3339()),
-            Some(lvl_color),
-            None,
-            vec![
-                status_pill(
-                    theme,
-                    entry.level.as_str(),
-                    lvl_color,
-                    k.c.layer_02,
-                    lvl_color.alpha(0.4),
-                ),
-                Button::new(tr(lang, "gui.logs.copy_bug_report"))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .icon(&glyphs::COPY)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::CopyBugReport);
-                    })
-                    .build(k)
-                    .key("log-copy-bug-report-btn"),
-            ],
-            col()
-                .gap(8.0)
-                .child(kv_row(
-                    theme,
-                    tr(lang, "logs.col_level"),
-                    entry.level.as_str(),
-                    true,
-                ))
-                .child(kv_row(
-                    theme,
-                    tr(lang, "radar.field_timestamp"),
-                    entry.timestamp.to_rfc3339(),
-                    true,
-                ))
-                .child(kv_row(
-                    theme,
-                    tr(lang, "logs.col_source"),
-                    &entry.source,
-                    true,
-                ))
-                .child(kv_row(
-                    theme,
-                    tr(lang, "logs.col_message"),
-                    &entry.message,
-                    false,
-                ))
-                .child(kv_row(
-                    theme,
-                    tr(lang, "logs.field_detail"),
-                    entry.detail.as_deref().unwrap_or("—"),
-                    true,
-                ))
-                .child(
-                    col()
-                        .key("log-bug-report-preview")
-                        .gap(4.0)
-                        .child(
-                            text(tr(lang, "gui.logs.copy_bug_report"))
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_muted),
-                        )
-                        .child(copyable_command_box(
-                            theme,
-                            "log-bug-report-box",
-                            &report_md,
-                            tr(lang, "gui.logs.copied_toast"),
-                            dispatch,
-                        )),
-                ),
-        )
-    } else {
-        empty_state(
-            theme,
-            "log-detail-panel",
-            tr(lang, "logs.detail_title"),
-            tr(lang, "gui.logs.inspector_empty"),
-        )
-    };
-
-    let detail_panel = col()
-        .w_full()
-        .min_h(0.0)
-        .max_h(560.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(detail_inner);
-
-    let split = SplitPane::horizontal(state.widgets.split_logs_ratio, list_pane, detail_panel)
-        .key("logs-split")
-        .min_sizes(320.0, 280.0)
-        .on_change(|s: &mut S, r: f32| {
-            s.gui_mut().widgets.split_logs_ratio = r;
-        })
-        .build(k);
-
     col()
         .key("view-logs")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(toolbar)
-        .child(split)
+        .child(list_pane)
 }

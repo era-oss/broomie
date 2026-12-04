@@ -2514,6 +2514,7 @@ impl AppState {
                     repo: DEFAULT_UPDATE_REPO.to_string(),
                     target_package: UpdatePackage::Cli,
                     force: false,
+                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 })]
             }
             TabId::Recovery => self.effects_for_recovery_subview(),
@@ -2767,7 +2768,8 @@ impl AppState {
                 vec![TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
                     repo: DEFAULT_UPDATE_REPO.to_string(),
                     target_package: UpdatePackage::Cli,
-                    force: false,
+                    force: true,
+                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 })]
             }
             TabId::Recovery => match self.recovery_subview {
@@ -4157,6 +4159,7 @@ impl AppState {
                 repo: DEFAULT_UPDATE_REPO.to_string(),
                 target_package: UpdatePackage::Cli,
                 force: false,
+                current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             })];
         };
 

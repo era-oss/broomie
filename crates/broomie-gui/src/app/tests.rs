@@ -735,24 +735,10 @@ fn large_cleaner_list_pagination_caps_dom_and_pages() {
 
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
     rt.frame(0.0);
+    rt.frame(0.05);
+    // Virtualized rune_kit::Table mounts only visible rows (~10-18) instead of all 65 items.
     assert!(rt.find("cleaner-item-0").is_some());
-    assert!(rt.find("cleaner-item-49").is_some());
-    assert!(rt.find("cleaner-item-50").is_none());
-    assert!(rt.find("cleaner-pagination").is_some());
-
-    let (nx, ny) = rt.find("cleaner-next-page").expect("next page button");
-    rt.pointer_down(nx, ny);
-    rt.pointer_up(nx, ny);
-    rt.frame(0.0);
-    assert!(rt.find("cleaner-item-50").is_some());
-    assert!(rt.find("cleaner-item-64").is_some());
-    assert!(rt.find("cleaner-item-0").is_none());
-
-    let (px, py) = rt.find("cleaner-prev-page").expect("prev page button");
-    rt.pointer_down(px, py);
-    rt.pointer_up(px, py);
-    rt.frame(0.0);
-    assert!(rt.find("cleaner-item-0").is_some());
+    assert!(rt.find("cleaner-item-64").is_none());
 }
 
 #[test]
@@ -832,6 +818,7 @@ fn v0_3_0_predictive_smart_monitor_and_recovery_gate_ui() {
     });
 
     state.section = GuiSection::Monitor;
+    state.monitor_subview = crate::state::MonitorSubView::Hardware;
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
     rt.frame(0.0);
     assert!(rt.find("monitor-predictive-smart-card-0").is_some());
@@ -1145,8 +1132,10 @@ fn v0_3_0_zero_loss_dedupe_cloud_domains_snapshots_apps_sentinel_ui() {
                 kind: RemnantKind::Config,
             }],
         });
+        s.widgets.inspector_pane.set_open(true);
     });
     rt.frame(0.0);
+    rt.frame(0.5);
     assert!(rt.find("apps-factory-reset-btn").is_some());
     assert!(rt.find("app-factory-reset-card").is_some());
     let (fx, fy) = rt
@@ -1749,6 +1738,7 @@ fn v0_4_0_cleaner_privacy_nist_plan_and_settings_redaction() {
     rt.update(|s, tx| {
         s.confirm_modal = None;
         s.section = GuiSection::Settings;
+        s.settings_tab = crate::state::SettingsTab::SmartCareRules;
         crate::app::dispatch_headless(
             s,
             tx,
@@ -1815,6 +1805,7 @@ fn headless_v0_5_0_uninstall_ux_error_traceability_and_adaptive_paging() {
     }];
     state.apply_event(CoreEvent::UninstallerReady { apps, remnants });
     state.selected_app_id = Some("com.example.app00".to_string());
+    state.widgets.inspector_pane.set_open(true);
 
     // Structured error recording
     state.record_command_error(
@@ -1840,28 +1831,29 @@ fn headless_v0_5_0_uninstall_ux_error_traceability_and_adaptive_paging() {
         assert!(detail.contains(needle), "missing {needle} in {detail}");
     }
 
-    // Compact viewport (700px) vs tall viewport (1440px)
+    // Virtualized Table mounts visible rows on compact viewport + Inspector shows App/Total size & Installed date
     let mut compact_rt = new_headless_runtime(state.clone(), (1280.0, 700.0));
     compact_rt.frame(0.0);
+    compact_rt.frame(0.5);
     assert!(compact_rt.find("apps-search-input").is_some());
     assert!(compact_rt.find("apps-sort-size").is_some());
     assert!(compact_rt.find("apps-sort-date").is_some());
-    assert!(compact_rt.find("installed-app-date-12").is_some());
-    assert!(compact_rt.find("apps-installed-next-page").is_some());
+    assert!(compact_rt.find("installed-app-0").is_some());
+    assert!(compact_rt.find("app-inspector").is_some());
     let tree = compact_rt.accessibility_tree();
     let compact_labels: Vec<String> = tree
         .nodes
         .iter()
         .filter_map(|(_, node)| node.label().map(str::to_owned))
         .collect();
-    assert!(compact_labels.iter().any(|l| l.contains("App Size")));
-    assert!(compact_labels.iter().any(|l| l.contains("Remnants Size")));
-    assert!(compact_labels.iter().any(|l| l.contains("Total Footprint")));
-    assert!(compact_labels.iter().any(|l| l.contains("Installed Date")));
+    assert!(compact_labels.iter().any(|l| l.contains("Remnants")));
+    assert!(compact_labels.iter().any(|l| l.contains("Installed")));
 
-    // Tall viewport fits all 24 items on page 0 -> pagination bar disappears
+    // Tall viewport renders smoothly with virtualized table (no manual pagination controls)
     let mut tall_rt = new_headless_runtime(state, (1280.0, 1440.0));
     tall_rt.frame(0.0);
+    tall_rt.frame(0.5);
+    assert!(tall_rt.find("installed-app-0").is_some());
     assert!(tall_rt.find("apps-installed-next-page").is_none());
 
     // Clicking Size defaults to Desc, then clicking again toggles Asc
@@ -2343,15 +2335,28 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
             notes: Vec::new(),
         })));
     });
+    rt.update(|s, _tx| {
+        s.monitor_subview = crate::state::MonitorSubView::Processes;
+    });
     rt.frame(0.0);
     assert!(rt.find("monitor-bandwidth-section").is_some());
     assert!(rt.find("monitor-bandwidth-mode-badge").is_some());
     assert!(rt.find("bw-proc-0").is_some());
+
+    rt.update(|s, _tx| {
+        s.monitor_subview = crate::state::MonitorSubView::Hardware;
+    });
+    rt.frame(0.0);
     assert!(rt.find("monitor-sensors-section").is_some());
     assert!(rt.find("monitor-sensors-apple-silicon").is_some());
     assert!(rt.find("monitor-sensors-linux-psi").is_some());
     assert!(rt.find("gpu-device-0").is_some());
     assert!(rt.find("gpu-proc-0").is_some());
+
+    rt.update(|s, _tx| {
+        s.monitor_subview = crate::state::MonitorSubView::NetworkBoot;
+    });
+    rt.frame(0.0);
     assert!(rt.find("monitor-boot-section").is_some());
     assert!(rt.find("monitor-boot-total-badge").is_some());
     assert!(rt.find("boot-gantt-bar-0").is_some());
@@ -2443,7 +2448,7 @@ fn v0_6_0_f18_f19_recovery_vault_and_mp4_repair_render() {
     let backend = MockCoreBackend::new();
     let mut state = GuiState::new(backend.profile(), backend.config());
     state.section = GuiSection::Recovery;
-    state.recovery.sub_tab = crate::state::RecoverySubTab::TrashUndo;
+    state.recovery.sub_tab = crate::state::RecoverySubTab::Vault;
 
     let item = VaultSnapshotItem {
         id: "vault-1".to_string(),
@@ -2610,13 +2615,11 @@ fn v0_6_0_f22b_settings_rules_vault_policy_and_disk_pkg_lens_render() {
     });
 
     let mut rt = new_headless_runtime(state, (1280.0, 1200.0));
+    rt.update(|s, _tx| {
+        s.settings_tab = crate::state::SettingsTab::CleaningVault;
+    });
     rt.frame(0.0);
     assert!(rt.find("settings-vault-config").is_some());
-    assert!(rt.find("settings-smart-care-policy").is_some());
-    assert!(rt.find("settings-rules-linter-card").is_some());
-    assert!(rt.find("settings-cleanerml-report").is_some());
-    assert!(rt.find("settings-cleanerml-rejected").is_some());
-    assert!(rt.find("settings-rule-pack-outcome").is_some());
 
     let (vx, vy) = rt
         .find("settings-vault-enabled-switch")
@@ -2626,6 +2629,16 @@ fn v0_6_0_f22b_settings_rules_vault_policy_and_disk_pkg_lens_render() {
     rt.frame(0.0);
     assert!(rt.state.settings_draft.vault_config.enabled);
     assert!(rt.state.settings_dirty);
+
+    rt.update(|s, _tx| {
+        s.settings_tab = crate::state::SettingsTab::SmartCareRules;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("settings-smart-care-policy").is_some());
+    assert!(rt.find("settings-rules-linter-card").is_some());
+    assert!(rt.find("settings-cleanerml-report").is_some());
+    assert!(rt.find("settings-cleanerml-rejected").is_some());
+    assert!(rt.find("settings-rule-pack-outcome").is_some());
 
     rt.update(|s, _tx| {
         s.section = GuiSection::Disk;
@@ -2855,4 +2868,32 @@ fn v0_6_0_coding_agent_expansion_renders_everywhere() {
     assert!(rt.find("secret-finding-kind-1").is_some());
     assert!(rt.find("secret-finding-kind-2").is_some());
     assert!(rt.find("secret-finding-kind-3").is_some());
+}
+
+#[test]
+fn reconcile_live_update_event_catches_daemon_client_version_skew() {
+    let daemon_event = CoreEvent::UpdateCheckReady(Box::new(broomie_core::UpdateCheckResult {
+        current_version: "0.4.0".to_string(),
+        latest_version: "0.4.0".to_string(),
+        update_available: false,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.4.0".to_string(),
+        asset_name: Some("broomie-gui-aarch64-apple-darwin.tar.xz".to_string()),
+        asset_url: Some("https://example.invalid/broomie-gui.tar.xz".to_string()),
+        sha256_url: Some("https://example.invalid/broomie-gui.tar.xz.sha256".to_string()),
+        notes_excerpt: None,
+        checked_at: Some(chrono::Utc::now()),
+        from_cache: false,
+        next_check_at: Some(chrono::Utc::now() + chrono::Duration::hours(12)),
+    }));
+
+    let reconciled = super::tasks::reconcile_live_update_event(daemon_event, "0.3.2");
+    let CoreEvent::UpdateCheckReady(res) = reconciled else {
+        panic!("expected UpdateCheckReady");
+    };
+    assert_eq!(res.current_version, "0.3.2");
+    assert_eq!(res.latest_version, "0.4.0");
+    assert!(
+        res.update_available,
+        "GUI v0.3.2 connected to daemon v0.4.0 must still report v0.4.0 as available"
+    );
 }

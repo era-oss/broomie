@@ -1292,6 +1292,16 @@ pub(super) fn apply_tagged_core_msg(
                         enriched_msg,
                     );
                 }
+                CoreEvent::UpdateCheckReady(mut res) => {
+                    let local_ver = env!("CARGO_PKG_VERSION");
+                    let reported = res.current_version.trim().trim_start_matches(['v', 'V']);
+                    if reported != local_ver {
+                        res.current_version = local_ver.to_string();
+                        res.update_available =
+                            broomie_core::is_newer_version(local_ver, &res.latest_version);
+                    }
+                    state.apply_event(CoreEvent::UpdateCheckReady(res));
+                }
                 other => state.apply_event(other),
             }
             true
@@ -1387,6 +1397,7 @@ pub async fn run_tui(
                 repo: DEFAULT_UPDATE_REPO.to_string(),
                 target_package: UpdatePackage::Cli,
                 force: false,
+                current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             },
             core_tx.clone(),
         );

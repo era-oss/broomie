@@ -100,6 +100,10 @@ async fn connect_gui_backend(standalone: bool) -> Arc<dyn CoreBackend> {
 
 #[cfg(feature = "rune-ui")]
 fn main() {
+    if rune::is_headless() {
+        broomie_gui::run_gui_headless_preview();
+    }
+
     init_startup_exe();
     let paths = StandardPaths::resolve().ok();
     init_tracing(paths.as_ref());

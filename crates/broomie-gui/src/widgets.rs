@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use broomie_core::analyzer::DiskTreeNode;
 use broomie_core::recovery::{PreviewKind, PreviewPayload, VirtualTreeNode};
 use rune::{Pixels, TextEdit, Tx};
-use rune_kit::TreeModel;
 use rune_kit::shell::PaneState;
+use rune_kit::{TableState, TreeModel};
 use zeroize::Zeroize;
 
 use crate::state::{GuiAction, GuiState, format_bytes};
@@ -57,6 +57,13 @@ impl GuiHost for GuiState {
 /// `PaneState`) kept cleanly separated from UI-framework-agnostic core state.
 pub struct GuiWidgets {
     pub sidebar_pane: PaneState,
+    pub inspector_pane: PaneState,
+    pub apps_table: TableState,
+    pub cleaner_table: TableState,
+    pub processes_table: TableState,
+    pub large_files_table: TableState,
+    pub recovery_trash_table: TableState,
+    pub audit_table: TableState,
     pub search_edit: TextEdit,
     pub apps_search_edit: TextEdit,
     pub palette_edit: TextEdit,
@@ -97,7 +104,14 @@ pub struct GuiWidgets {
 impl Default for GuiWidgets {
     fn default() -> Self {
         Self {
-            sidebar_pane: PaneState::new(236.0).range(190.0, 320.0),
+            sidebar_pane: PaneState::new(228.0).range(188.0, 300.0),
+            inspector_pane: PaneState::new(330.0).range(260.0, 460.0).collapsed(),
+            apps_table: TableState::new(),
+            cleaner_table: TableState::new(),
+            processes_table: TableState::new(),
+            large_files_table: TableState::new(),
+            recovery_trash_table: TableState::new(),
+            audit_table: TableState::new(),
             search_edit: TextEdit::default(),
             apps_search_edit: TextEdit::default(),
             palette_edit: TextEdit::default(),
@@ -137,6 +151,13 @@ impl Clone for GuiWidgets {
     fn clone(&self) -> Self {
         Self {
             sidebar_pane: self.sidebar_pane,
+            inspector_pane: self.inspector_pane,
+            apps_table: TableState::new(),
+            cleaner_table: TableState::new(),
+            processes_table: TableState::new(),
+            large_files_table: TableState::new(),
+            recovery_trash_table: TableState::new(),
+            audit_table: TableState::new(),
             search_edit: self.search_edit.clone(),
             apps_search_edit: self.apps_search_edit.clone(),
             palette_edit: self.palette_edit.clone(),

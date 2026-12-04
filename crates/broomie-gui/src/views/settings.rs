@@ -1,5 +1,11 @@
-//! Settings view: Appearance (7 themes + EN/VI), Scanning & Safety, Agents & Radar,
-//! Daemon / Auto-Start / Tray / Live Daemon Control, and About & Self-Update.
+//! Settings view: Apple System Settings-style 5-tab layout (`max_w(780.0)`).
+//!
+//! Tabs:
+//! 1. Appearance (7 Themes, EN/VI, Native Sidebar Vibrancy)
+//! 2. Cleaning & Vault (Scan Profile, Stale Dev Idle Days, Excludes, Whitelist, Opt-In CoW Vault)
+//! 3. Smart Care & Rules (Schedule Policy, Runaway/Radar/Upgrades, VirusTotal, CleanerML Linter)
+//! 4. Daemon & Startup (Start with System, Daemon Auto-Start, Idle Timeout, Tray, Live Daemon Control)
+//! 5. Updates & About (Self-Updater, Environment & Safety Summary, About/License)
 
 use broomie_core::{
     AutoStartMode, BackendMode, InstallPackaging, Language, ScanProfile, ThemeKind,
@@ -8,12 +14,16 @@ use broomie_i18n::tr;
 use rune::{Color, Cx, El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl, Switch, TextInput, glyphs};
 
-use crate::components::inspector::{kv_row, neutral_badge, section_card, status_pill};
+use crate::components::inspector::{
+    bento_card, grouped_section, hub_tabs_bar, kv_row, neutral_badge, setting_row, status_pill,
+};
 use crate::state::{
-    FilePickTarget, FolderPickTarget, GuiAction, GuiSection, GuiState, format_autostart_backend,
-    format_autostart_mode, format_runtime_mode_badge, theme_i18n_key,
+    FilePickTarget, FolderPickTarget, GuiAction, GuiState, SettingsTab, format_autostart_backend,
+    format_autostart_mode, format_deletion_mode, format_os, format_privilege_level,
+    format_runtime_mode_badge, format_scan_profile, theme_i18n_key,
 };
 use crate::theme::BroomieTheme;
+use crate::views::update;
 use crate::widgets::GuiHost;
 
 const ALL_THEMES: [ThemeKind; 7] = [
@@ -97,48 +107,34 @@ fn theme_swatch(kind: ThemeKind, system_dark: bool) -> ThemeSwatch {
 }
 
 pub fn render<S: GuiHost>(
-    _host: &S,
+    host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
     cx: &mut Cx<S>,
-    _layer: &mut Vec<El>,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
-    let draft = &state.settings_draft;
 
-    let mut action_row = row()
+    let tab_specs: Vec<(&str, bool, GuiAction)> = SettingsTab::ALL
+        .iter()
+        .map(|&tab| {
+            (
+                tab.label(lang),
+                state.settings_tab == tab,
+                GuiAction::SetSettingsTab(tab),
+            )
+        })
+        .collect();
+
+    let mut save_controls = row()
         .key("settings-header-bar")
-        .w_full()
         .gap(8.0)
         .center_y()
-        .flex_wrap()
-        .child(
-            Button::new(tr(lang, "settings.save"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .disabled(!state.settings_dirty)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SaveSettings);
-                })
-                .build(k)
-                .key("settings-save-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "settings.reset"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .disabled(!state.settings_dirty)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ResetSettingsDraft);
-                })
-                .build(k)
-                .key("settings-reset-btn"),
-        );
-
+        .flex_wrap();
     if state.settings_dirty {
-        action_row = action_row.child(
+        save_controls = save_controls.child(
             status_pill(
                 theme,
                 tr(lang, "settings.unsaved"),
@@ -149,13 +145,74 @@ pub fn render<S: GuiHost>(
             .key("settings-unsaved-badge"),
         );
     }
+    save_controls = save_controls
+        .child(
+            Button::new(tr(lang, "settings.reset"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(!state.settings_dirty)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ResetSettingsDraft);
+                })
+                .build(k)
+                .key("settings-reset-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "settings.save"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(!state.settings_dirty)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SaveSettings);
+                })
+                .build(k)
+                .key("settings-save-btn"),
+        );
 
-    // 1. Appearance & Language (7 themes with color swatch preview + EN/VI)
-    let system_dark = cx.system_dark();
+    let top_bar = hub_tabs_bar(
+        theme,
+        "settings-tabs",
+        &tab_specs,
+        Some(save_controls),
+        dispatch,
+    );
+
+    let active_body = match state.settings_tab {
+        SettingsTab::Appearance => render_appearance_tab(state, theme, cx.system_dark(), dispatch),
+        SettingsTab::CleaningVault => render_cleaning_vault_tab(state, theme, dispatch),
+        SettingsTab::SmartCareRules => render_smart_care_rules_tab(state, theme, dispatch),
+        SettingsTab::DaemonStartup => render_daemon_startup_tab(state, theme, dispatch),
+        SettingsTab::UpdatesAbout => {
+            render_updates_about_tab(host, state, theme, cx, layer, dispatch)
+        }
+    };
+
+    col()
+        .key("view-settings")
+        .w_full()
+        .max_w(820.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(16.0)
+        .child(top_bar)
+        .child(active_body)
+}
+
+fn render_appearance_tab<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    system_dark: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let draft = &state.settings_draft;
     let color_motion = k.motion.control;
+
     let mut theme_cards_row = row()
         .key("settings-theme-cards")
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .flex_wrap();
     for tk in ALL_THEMES {
@@ -167,17 +224,18 @@ pub fn render<S: GuiHost>(
                 .key(format!("settings-theme-{tk:?}"))
                 .role("button")
                 .label(label)
-                .padding(8.0)
-                .gap(6.0)
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
                 .center_y()
-                .radius(k.radius.sm)
+                .radius(k.radius.md)
                 .fill(if active { k.c.layer_02 } else { swatch.bg })
                 .border(
                     if active { 2.0 } else { 1.0 },
                     if active {
                         k.c.border_focus
                     } else {
-                        k.c.border_muted
+                        k.c.border_weak
                     },
                 )
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -202,13 +260,7 @@ pub fn render<S: GuiHost>(
         );
     }
 
-    let lang_labels = ["English (EN)", "Tiếng Việt (VI)"];
-    let lang_idx = Some(match draft.lang {
-        Language::En => 0,
-        Language::Vi => 1,
-    });
-
-    let appearance_card = section_card(
+    let theme_card = bento_card(
         theme,
         "settings-appearance",
         tr(lang, "settings.sec_appearance"),
@@ -216,31 +268,85 @@ pub fn render<S: GuiHost>(
         None,
         None,
         vec![],
-        col().gap(10.0).child(theme_cards_row).child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text(tr(lang, "settings.lang_desc"))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                )
-                .child(
-                    SegmentedControl::new(&lang_labels, lang_idx)
-                        .fit()
-                        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                            let next = if idx == 1 { Language::Vi } else { Language::En };
-                            dispatch(s, tx, GuiAction::SetLanguagePreview(next));
-                        })
-                        .build(k)
-                        .key("settings-language-picker"),
-                ),
-        ),
+        theme_cards_row,
     );
 
-    // 2. Scanning & Safety
+    let lang_labels = ["English (EN)", "Tiếng Việt (VI)"];
+    let lang_idx = Some(match draft.lang {
+        Language::En => 0,
+        Language::Vi => 1,
+    });
+
+    let prefs_group = grouped_section(
+        theme,
+        "settings-appearance-prefs",
+        match lang {
+            Language::En => "Language & Window Material",
+            Language::Vi => "Ngôn ngữ & Chất liệu cửa sổ",
+        },
+        vec![
+            setting_row(
+                theme,
+                "settings-row-language",
+                match lang {
+                    Language::En => "Display Language",
+                    Language::Vi => "Ngôn ngữ hiển thị",
+                },
+                Some(tr(lang, "settings.lang_desc").to_string()),
+                SegmentedControl::new(&lang_labels, lang_idx)
+                    .fit()
+                    .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                        let next = if idx == 1 { Language::Vi } else { Language::En };
+                        dispatch(s, tx, GuiAction::SetLanguagePreview(next));
+                    })
+                    .build(k)
+                    .key("settings-language-picker"),
+            ),
+            setting_row(
+                theme,
+                "settings-row-vibrancy",
+                match lang {
+                    Language::En => "Native Sidebar Vibrancy",
+                    Language::Vi => "Hiệu ứng trong mờ thanh bên (OS Vibrancy)",
+                },
+                Some(
+                    match lang {
+                        Language::En => "Apply translucent OS sidebar material (macOS vibrancy / Windows Mica) behind navigation.",
+                        Language::Vi => "Áp dụng nền kính mờ hệ thống (macOS Vibrancy / Windows Mica) cho thanh điều hướng.",
+                    }
+                    .to_string(),
+                ),
+                Switch::new(state.sidebar_vibrancy)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleSidebarVibrancy);
+                    })
+                    .build(k)
+                    .label(match lang {
+                        Language::En => "Native Sidebar Vibrancy",
+                        Language::Vi => "Hiệu ứng trong mờ thanh bên",
+                    })
+                    .key("settings-sidebar-vibrancy-switch"),
+            ),
+        ],
+    );
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0)
+        .child(theme_card)
+        .child(prefs_group)
+}
+
+fn render_cleaning_vault_tab<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let draft = &state.settings_draft;
+
     let profile_labels = [
         tr(lang, "settings.profile_quick"),
         tr(lang, "settings.profile_dev"),
@@ -250,17 +356,9 @@ pub fn render<S: GuiHost>(
         .iter()
         .position(|&p| p == draft.default_profile);
 
-    let mut idle_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(format!(
-            "{}: {}d",
-            tr(lang, "settings.idle_days_label"),
-            draft.idle_days
-        ))
-        .font(k.ty.ui_medium)
-        .color(k.c.text_base),
-    );
+    let mut idle_btns = row().gap(6.0).center_y().flex_wrap();
     for &days in &[7u64, 14, 30, 60] {
-        idle_row = idle_row.child(
+        idle_btns = idle_btns.child(
             Button::new(format!("{days}d"))
                 .variant(if draft.idle_days == days {
                     ButtonVariant::Submit
@@ -276,7 +374,7 @@ pub fn render<S: GuiHost>(
     }
     let dec_idle = draft.idle_days.saturating_sub(1).max(1);
     let inc_idle = draft.idle_days.saturating_add(1);
-    idle_row = idle_row
+    idle_btns = idle_btns
         .child(
             Button::new("-1d")
                 .variant(ButtonVariant::Ghost)
@@ -294,17 +392,48 @@ pub fn render<S: GuiHost>(
                     dispatch(s, tx, GuiAction::SetSettingsIdleDays(inc_idle));
                 })
                 .build(k),
-        )
-        .child(
-            text(tr(lang, "settings.idle_days_desc"))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
         );
 
+    let defaults_group = grouped_section(
+        theme,
+        "settings-scanning",
+        tr(lang, "settings.sec_scanning"),
+        vec![
+            setting_row(
+                theme,
+                "settings-row-profile",
+                tr(lang, "settings.default_profile"),
+                Some(tr(lang, "settings.default_profile_desc").to_string()),
+                SegmentedControl::new(&profile_labels, prof_idx)
+                    .fit()
+                    .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                        if let Some(&p) = ALL_PROFILES.get(idx) {
+                            dispatch(s, tx, GuiAction::SetDefaultScanProfile(p));
+                        }
+                    })
+                    .build(k)
+                    .key("settings-profile-picker"),
+            ),
+            setting_row(
+                theme,
+                "settings-row-idle-days",
+                format!(
+                    "{} ({}d)",
+                    tr(lang, "settings.idle_days_label"),
+                    draft.idle_days
+                ),
+                Some(tr(lang, "settings.idle_days_desc").to_string()),
+                idle_btns,
+            ),
+        ],
+    );
+
+    // Excludes & Domain Whitelist (flex-safe input rows: NEVER overflow!)
     let mut excludes_col = col()
         .key("settings-excludes-editor")
         .w_full()
-        .gap(6.0)
+        .min_w(0.0)
+        .gap(8.0)
         .child(
             text(tr(lang, "settings.excludes_desc"))
                 .font(k.ty.small)
@@ -314,22 +443,26 @@ pub fn render<S: GuiHost>(
         .child(
             row()
                 .w_full()
-                .gap(6.0)
+                .min_w(0.0)
+                .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .child(
-                    TextInput::new(&state.widgets.exclude_edit)
-                        .placeholder(tr(lang, "settings.add_exclude_placeholder"))
-                        .width(None)
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.exclude_edit)
-                        .on_submit(move |s: &mut S, tx: &mut Tx| {
-                            let val = s.gui().widgets.exclude_edit.text.trim().to_string();
-                            if !val.is_empty() {
-                                s.gui_mut().widgets.exclude_edit.clear();
-                                dispatch(s, tx, GuiAction::AddExcludePattern(val));
-                            }
-                        })
-                        .build(k)
-                        .key("settings-exclude-input"),
+                    el().grow(1.0).shrink().min_w(180.0).child(
+                        TextInput::new(&state.widgets.exclude_edit)
+                            .placeholder(tr(lang, "settings.add_exclude_placeholder"))
+                            .width(None)
+                            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.exclude_edit)
+                            .on_submit(move |s: &mut S, tx: &mut Tx| {
+                                let val = s.gui().widgets.exclude_edit.text.trim().to_string();
+                                if !val.is_empty() {
+                                    s.gui_mut().widgets.exclude_edit.clear();
+                                    dispatch(s, tx, GuiAction::AddExcludePattern(val));
+                                }
+                            })
+                            .build(k)
+                            .key("settings-exclude-input"),
+                    ),
                 )
                 .child(
                     Button::new(tr(lang, "settings.add_item"))
@@ -363,12 +496,20 @@ pub fn render<S: GuiHost>(
             row()
                 .key(format!("settings-exclude-row-{i}"))
                 .w_full()
-                .padding(6.0)
+                .min_w(0.0)
+                .px(10.0)
+                .py(6.0)
                 .gap(8.0)
                 .center_y()
-                .radius(k.radius.xs)
+                .radius(k.radius.sm)
                 .fill(k.c.layer_02)
-                .child(text(pat).font(k.ty.mono).color(k.c.text_base).grow(1.0))
+                .child(
+                    text(pat)
+                        .font(k.ty.mono)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0),
+                )
                 .child(
                     Button::new(format!("× {}", tr(lang, "settings.remove_item")))
                         .variant(ButtonVariant::Ghost)
@@ -384,7 +525,8 @@ pub fn render<S: GuiHost>(
     let mut whitelist_col = col()
         .key("settings-whitelist-editor")
         .w_full()
-        .gap(6.0)
+        .min_w(0.0)
+        .gap(8.0)
         .child(
             text(tr(lang, "settings.whitelist_desc"))
                 .font(k.ty.small)
@@ -394,22 +536,26 @@ pub fn render<S: GuiHost>(
         .child(
             row()
                 .w_full()
-                .gap(6.0)
+                .min_w(0.0)
+                .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .child(
-                    TextInput::new(&state.widgets.whitelist_edit)
-                        .placeholder(tr(lang, "settings.add_domain_placeholder"))
-                        .width(None)
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.whitelist_edit)
-                        .on_submit(move |s: &mut S, tx: &mut Tx| {
-                            let val = s.gui().widgets.whitelist_edit.text.trim().to_string();
-                            if !val.is_empty() {
-                                s.gui_mut().widgets.whitelist_edit.clear();
-                                dispatch(s, tx, GuiAction::AddWhitelistDomain(val));
-                            }
-                        })
-                        .build(k)
-                        .key("settings-whitelist-input"),
+                    el().grow(1.0).shrink().min_w(180.0).child(
+                        TextInput::new(&state.widgets.whitelist_edit)
+                            .placeholder(tr(lang, "settings.add_domain_placeholder"))
+                            .width(None)
+                            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.whitelist_edit)
+                            .on_submit(move |s: &mut S, tx: &mut Tx| {
+                                let val = s.gui().widgets.whitelist_edit.text.trim().to_string();
+                                if !val.is_empty() {
+                                    s.gui_mut().widgets.whitelist_edit.clear();
+                                    dispatch(s, tx, GuiAction::AddWhitelistDomain(val));
+                                }
+                            })
+                            .build(k)
+                            .key("settings-whitelist-input"),
+                    ),
                 )
                 .child(
                     Button::new(tr(lang, "settings.add_item"))
@@ -430,12 +576,20 @@ pub fn render<S: GuiHost>(
             row()
                 .key(format!("settings-whitelist-row-{i}"))
                 .w_full()
-                .padding(6.0)
+                .min_w(0.0)
+                .px(10.0)
+                .py(6.0)
                 .gap(8.0)
                 .center_y()
-                .radius(k.radius.xs)
+                .radius(k.radius.sm)
                 .fill(k.c.layer_02)
-                .child(text(dom).font(k.ty.mono).color(k.c.text_base).grow(1.0))
+                .child(
+                    text(dom)
+                        .font(k.ty.mono)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0),
+                )
                 .child(
                     Button::new(format!("× {}", tr(lang, "settings.remove_item")))
                         .variant(ButtonVariant::Ghost)
@@ -448,46 +602,245 @@ pub fn render<S: GuiHost>(
         );
     }
 
-    let scanning_card = section_card(
+    let protection_card = bento_card(
         theme,
-        "settings-scanning",
-        tr(lang, "settings.sec_scanning"),
-        Some(tr(lang, "settings.default_profile_desc").to_string()),
+        "settings-protection-card",
+        match lang {
+            Language::En => "Exclusions & Cookie Allowlist",
+            Language::Vi => "Đường dẫn loại trừ & Miền được giữ lại",
+        },
+        None,
         None,
         None,
         vec![],
         col()
-            .gap(10.0)
-            .child(
-                SegmentedControl::new(&profile_labels, prof_idx)
-                    .fit()
-                    .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                        if let Some(&p) = ALL_PROFILES.get(idx) {
-                            dispatch(s, tx, GuiAction::SetDefaultScanProfile(p));
-                        }
-                    })
-                    .build(k),
-            )
-            .child(idle_row)
+            .w_full()
+            .min_w(0.0)
+            .gap(14.0)
             .child(excludes_col)
             .child(whitelist_col),
     );
 
-    // 3. Agents & Junk Radar Thresholds
-    let mut cpu_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(format!(
-            "{}: {:.0}%",
-            tr(lang, "settings.runaway_cpu_label"),
-            draft.runaway_cpu_percent
-        ))
-        .font(k.ty.ui_medium)
-        .color(k.c.text_base),
+    // Opt-In CoW Recovery Vault Policy
+    let quota_mb = (draft.vault_config.max_total_bytes / (1024 * 1024)).max(64);
+    let mut quota_btns = row().gap(6.0).center_y().flex_wrap();
+    for &mb in &[1024u64, 5120, 10240, 20480] {
+        quota_btns = quota_btns.child(
+            Button::new(format!("{mb} MB"))
+                .variant(if quota_mb == mb {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetVaultMaxQuotaMb(mb));
+                })
+                .build(k)
+                .key(format!("settings-vault-quota-{mb}mb")),
+        );
+    }
+
+    let mut retention_btns = row().gap(6.0).center_y().flex_wrap();
+    for &days in &[7u32, 14, 30, 90] {
+        retention_btns = retention_btns.child(
+            Button::new(format!("{days}d"))
+                .variant(if draft.vault_config.retention_days == days {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetVaultRetentionDays(days));
+                })
+                .build(k)
+                .key(format!("settings-vault-retention-{days}d")),
+        );
+    }
+
+    let vault_group = grouped_section(
+        theme,
+        "settings-vault-config",
+        tr(lang, "vault.title"),
+        vec![
+            setting_row(
+                theme,
+                "settings-vault-row-enabled",
+                tr(lang, "vault.title"),
+                Some(tr(lang, "vault.subtitle").to_string()),
+                Switch::new(draft.vault_config.enabled)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleVaultEnabled);
+                    })
+                    .build(k)
+                    .label(tr(lang, "vault.title"))
+                    .key("settings-vault-enabled-switch"),
+            ),
+            setting_row(
+                theme,
+                "settings-vault-row-quota",
+                format!("Max Quota ({quota_mb} MB)"),
+                None,
+                quota_btns,
+            ),
+            setting_row(
+                theme,
+                "settings-vault-row-retention",
+                format!("Retention ({}d)", draft.vault_config.retention_days),
+                None,
+                retention_btns,
+            ),
+            el().w_full().px(16.0).py(10.0).child(kv_row(
+                theme,
+                "Vault Root",
+                draft.vault_config.vault_root.display().to_string(),
+                true,
+            )),
+        ],
     );
-    for &pct in &[75.0f32, 85.0, 90.0, 95.0] {
-        let active = (draft.runaway_cpu_percent - pct).abs() < 0.5;
-        cpu_row = cpu_row.child(
-            Button::new(format!("{pct:.0}%"))
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0)
+        .child(defaults_group)
+        .child(protection_card)
+        .child(vault_group)
+}
+
+fn render_smart_care_rules_tab<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let draft = &state.settings_draft;
+    let sched = &draft.smart_care_schedule;
+
+    let quiet_presets: [(&str, Option<u8>, Option<u8>); 4] = [
+        ("Off", None, None),
+        ("22:00–07:00", Some(22), Some(7)),
+        ("23:00–08:00", Some(23), Some(8)),
+        ("00:00–06:00", Some(0), Some(6)),
+    ];
+    let mut quiet_btns = row().gap(6.0).center_y().flex_wrap();
+    for (idx, (lbl, qs, qe)) in quiet_presets.into_iter().enumerate() {
+        let active = sched.quiet_hours_start == qs && sched.quiet_hours_end == qe;
+        quiet_btns = quiet_btns.child(
+            Button::new(lbl)
                 .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetSmartCareQuietHours { start: qs, end: qe },
+                    );
+                })
+                .build(k)
+                .key(format!("settings-quiet-hours-{idx}")),
+        );
+    }
+
+    let mut threshold_btns = row().gap(6.0).center_y().flex_wrap();
+    for &pct in &[0u8, 5, 10, 15, 20] {
+        threshold_btns = threshold_btns.child(
+            Button::new(if pct == 0 {
+                "Off".to_string()
+            } else {
+                format!("{pct}%")
+            })
+            .variant(if sched.low_disk_alert_free_percent == pct {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetSmartCareLowDiskThreshold(pct));
+            })
+            .build(k)
+            .key(format!("settings-low-disk-threshold-{pct}")),
+        );
+    }
+
+    let smart_care_group = grouped_section(
+        theme,
+        "settings-smart-care-policy",
+        tr(lang, "dash.smart_care_label"),
+        vec![
+            setting_row(
+                theme,
+                "settings-row-sc-enabled",
+                "Scheduled Smart Care",
+                Some(tr(lang, "smart_care.context_deferred").to_string()),
+                Switch::new(sched.enabled)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleSmartCareScheduleEnabled);
+                    })
+                    .build(k)
+                    .label("Scheduled Smart Care")
+                    .key("settings-smart-care-enabled"),
+            ),
+            setting_row(
+                theme,
+                "settings-row-sc-battery",
+                tr(lang, "smart_care.defer_battery"),
+                None,
+                Switch::new(sched.defer_on_battery)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleSmartCareDeferBattery);
+                    })
+                    .build(k)
+                    .label(tr(lang, "smart_care.defer_battery"))
+                    .key("settings-smart-care-battery"),
+            ),
+            setting_row(
+                theme,
+                "settings-row-sc-agents",
+                tr(lang, "smart_care.defer_active_agents"),
+                None,
+                Switch::new(sched.defer_when_agents_active)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleSmartCareDeferActiveAgents);
+                    })
+                    .build(k)
+                    .label(tr(lang, "smart_care.defer_active_agents"))
+                    .key("settings-smart-care-agents"),
+            ),
+            setting_row(
+                theme,
+                "settings-row-sc-quiet",
+                tr(lang, "smart_care.defer_quiet_hours"),
+                None,
+                quiet_btns,
+            ),
+            setting_row(
+                theme,
+                "settings-row-sc-lowdisk",
+                format!(
+                    "{} ({}%)",
+                    tr(lang, "smart_care.low_disk_alert"),
+                    sched.low_disk_alert_free_percent
+                ),
+                None,
+                threshold_btns,
+            ),
+        ],
+    );
+
+    // Agents, Radar & Upgrade Policy
+    let mut cpu_btns = row().gap(6.0).center_y().flex_wrap();
+    for &pct in &[50.0f32, 70.0, 85.0, 95.0] {
+        cpu_btns = cpu_btns.child(
+            Button::new(format!("{pct:.0}%"))
+                .variant(if (draft.runaway_cpu_percent - pct).abs() < 0.5 {
                     ButtonVariant::Submit
                 } else {
                     ButtonVariant::Outline
@@ -499,23 +852,10 @@ pub fn render<S: GuiHost>(
                 .build(k),
         );
     }
-    cpu_row = cpu_row.child(
-        text(tr(lang, "settings.runaway_cpu_desc"))
-            .font(k.ty.small)
-            .color(k.c.text_muted),
-    );
 
-    let mut rss_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(format!(
-            "{}: {} MiB",
-            tr(lang, "settings.runaway_ram_label"),
-            draft.runaway_rss_mb
-        ))
-        .font(k.ty.ui_medium)
-        .color(k.c.text_base),
-    );
+    let mut rss_btns = row().gap(6.0).center_y().flex_wrap();
     for &mb in &[1024u64, 2048, 4096, 8192] {
-        rss_row = rss_row.child(
+        rss_btns = rss_btns.child(
             Button::new(format!("{mb} MiB"))
                 .variant(if draft.runaway_rss_mb == mb {
                     ButtonVariant::Submit
@@ -529,23 +869,10 @@ pub fn render<S: GuiHost>(
                 .build(k),
         );
     }
-    rss_row = rss_row.child(
-        text(tr(lang, "settings.runaway_ram_desc"))
-            .font(k.ty.small)
-            .color(k.c.text_muted),
-    );
 
-    let mut radar_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(format!(
-            "{}: {}m",
-            tr(lang, "settings.radar_interval_label"),
-            draft.radar_interval_minutes
-        ))
-        .font(k.ty.ui_medium)
-        .color(k.c.text_base),
-    );
+    let mut radar_btns = row().gap(6.0).center_y().flex_wrap();
     for &mins in &[15u64, 30, 60, 120] {
-        radar_row = radar_row.child(
+        radar_btns = radar_btns.child(
             Button::new(format!("{mins}m"))
                 .variant(if draft.radar_interval_minutes == mins {
                     ButtonVariant::Submit
@@ -559,284 +886,100 @@ pub fn render<S: GuiHost>(
                 .build(k),
         );
     }
-    radar_row = radar_row.child(
-        text(tr(lang, "settings.radar_interval_desc"))
-            .font(k.ty.small)
-            .color(k.c.text_muted),
-    );
 
-    let agents_radar_card = section_card(
-        theme,
-        "settings-agents-radar",
-        tr(lang, "settings.sec_agents_radar"),
-        None,
-        None,
-        None,
-        vec![],
-        col()
-            .gap(8.0)
-            .child(cpu_row)
-            .child(rss_row)
-            .child(radar_row),
-    );
-
-    // 4. Daemon, Auto-Start, System Tray & Live Daemon Control
-    let timeout_options = [
-        (60u64, "60s"),
-        (300, "300s"),
-        (900, "900s"),
-        (0, tr(lang, "settings.timeout_persistent")),
-    ];
-    let mut timeout_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(tr(lang, "settings.daemon_idle_timeout_desc"))
-            .font(k.ty.small)
-            .color(k.c.text_muted),
-    );
-    for (secs, label) in timeout_options {
-        timeout_row = timeout_row.child(
-            Button::new(label)
-                .variant(if draft.daemon_idle_timeout_secs == secs {
+    let mut cooldown_btns = row().gap(6.0).center_y().flex_wrap();
+    for &days in &[0u32, 3, 7, 14] {
+        cooldown_btns = cooldown_btns.child(
+            Button::new(format!("{days}d"))
+                .variant(if draft.min_release_age_days == days {
                     ButtonVariant::Submit
                 } else {
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetDaemonIdleTimeoutSecs(secs));
+                    dispatch(s, tx, GuiAction::SetMinReleaseAgeDays(days));
                 })
-                .build(k),
+                .build(k)
+                .key(format!("settings-cooldown-{days}d")),
         );
     }
 
-    let auto_enabled = state
-        .auto_start_status
-        .as_ref()
-        .map(|s| s.enabled)
-        .unwrap_or(draft.start_with_system);
-    let autostart_modes = [
-        AutoStartMode::Daemon,
-        AutoStartMode::Gui,
-        AutoStartMode::Sentinel,
-    ];
-    let autostart_mode_labels = [
-        tr(lang, "gui.dash.autostart_daemon"),
-        tr(lang, "gui.dash.autostart_gui"),
-        tr(lang, "gui.dash.autostart_sentinel"),
-    ];
-    let current_as_mode = state.selected_autostart_mode;
-    let as_mode_idx = autostart_modes.iter().position(|&m| m == current_as_mode);
-
-    let mut autostart_box = col()
-        .key("settings-autostart-box")
-        .w_full()
-        .padding(10.0)
-        .gap(8.0)
-        .radius(k.radius.sm)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_muted)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    Switch::new(auto_enabled)
-                        .label(tr(lang, "tools.start_with_system"))
-                        .description(tr(lang, "settings.start_with_system_desc"))
-                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleAutoStart);
-                        })
-                        .build(k)
-                        .key("settings-autostart-switch"),
-                )
-                .child(
-                    SegmentedControl::new(&autostart_mode_labels, as_mode_idx)
-                        .fit()
-                        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                            if let Some(&m) = autostart_modes.get(idx) {
-                                dispatch(s, tx, GuiAction::SetAutoStartMode(m));
-                            }
-                        })
-                        .build(k),
-                ),
-        );
-    if let Some(st) = &state.auto_start_status {
-        autostart_box = autostart_box
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.autostart_mechanism"),
-                format!(
-                    "{} ({})",
-                    format_autostart_backend(st.backend),
-                    format_autostart_mode(st.mode)
-                ),
-                false,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "tools.autostart_location_label"),
-                &st.location,
-                true,
-            ));
-    }
-
-    let daemon_tray_card = section_card(
+    let agents_upgrade_group = grouped_section(
         theme,
-        "settings-daemon-tray",
-        tr(lang, "settings.sec_daemon_tray"),
-        None,
-        None,
-        None,
-        vec![],
-        col()
-            .gap(10.0)
-            .child(
-                Switch::new(draft.daemon_auto_start)
-                    .label(tr(lang, "settings.daemon_auto_start"))
-                    .description(tr(lang, "settings.daemon_auto_start_desc"))
+        "settings-agents-radar",
+        tr(lang, "settings.sec_agents_radar"),
+        vec![
+            setting_row(
+                theme,
+                "settings-row-cpu",
+                format!(
+                    "{} ({:.0}%)",
+                    tr(lang, "settings.runaway_cpu_label"),
+                    draft.runaway_cpu_percent
+                ),
+                Some(tr(lang, "settings.runaway_cpu_desc").to_string()),
+                cpu_btns,
+            ),
+            setting_row(
+                theme,
+                "settings-row-rss",
+                format!(
+                    "{} ({} MiB)",
+                    tr(lang, "settings.runaway_ram_label"),
+                    draft.runaway_rss_mb
+                ),
+                Some(tr(lang, "settings.runaway_ram_desc").to_string()),
+                rss_btns,
+            ),
+            setting_row(
+                theme,
+                "settings-row-radar",
+                format!(
+                    "{} ({}m)",
+                    tr(lang, "settings.radar_interval_label"),
+                    draft.radar_interval_minutes
+                ),
+                Some(tr(lang, "settings.radar_interval_desc").to_string()),
+                radar_btns,
+            ),
+            setting_row(
+                theme,
+                "settings-row-cooldown",
+                format!("Supply-chain cooldown ({}d)", draft.min_release_age_days),
+                Some(tr(lang, "upgrade.cooldown_note").to_string()),
+                cooldown_btns,
+            ),
+            setting_row(
+                theme,
+                "settings-row-pre-upgrade",
+                tr(lang, "upgrade.snapshot_hook"),
+                None,
+                Switch::new(draft.pre_upgrade_snapshot)
                     .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleDaemonAutoStart);
-                    })
-                    .build(k),
-            )
-            .child(timeout_row)
-            .child(
-                Switch::new(draft.daemon_embed_sentinel)
-                    .label(tr(lang, "settings.daemon_embed_sentinel"))
-                    .description(tr(lang, "settings.daemon_embed_sentinel_desc"))
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleDaemonEmbedSentinel);
-                    })
-                    .build(k),
-            )
-            .child(autostart_box)
-            .child(
-                Switch::new(draft.minimize_to_tray)
-                    .label(tr(lang, "settings.minimize_to_tray"))
-                    .description(tr(lang, "settings.minimize_to_tray_desc"))
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleMinimizeToTray);
+                        dispatch(s, tx, GuiAction::TogglePreUpgradeSnapshot);
                     })
                     .build(k)
-                    .key("settings-minimize-to-tray"),
+                    .label(tr(lang, "upgrade.snapshot_hook"))
+                    .key("settings-pre-upgrade-snapshot"),
             ),
-    );
-
-    // Live Daemon Control Card
-    let is_daemon = matches!(state.runtime_info.mode, BackendMode::Daemon { .. });
-    let mut daemon_ctrl_col = col().w_full().gap(6.0).child(kv_row(
-        theme,
-        tr(lang, "gui.modal.confirm_mode"),
-        format_runtime_mode_badge(&state.runtime_info.mode),
-        false,
-    ));
-    if let Some(info) = &state.daemon_status {
-        daemon_ctrl_col = daemon_ctrl_col
-            .child(kv_row(
+            setting_row(
                 theme,
-                tr(lang, "settings.daemon_pid_uptime"),
-                format!(
-                    "PID {} • {}s {}",
-                    info.pid,
-                    info.uptime_secs,
-                    tr(lang, "settings.uptime_unit")
-                ),
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.daemon_clients_jobs"),
-                format!(
-                    "{} {} • {} {} / {} {}",
-                    info.connected_clients,
-                    tr(lang, "settings.clients_unit"),
-                    info.active_jobs,
-                    tr(lang, "settings.active_unit"),
-                    info.total_jobs,
-                    tr(lang, "settings.total_jobs_unit")
-                ),
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.daemon_socket"),
-                &info.socket_path,
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.daemon_warm_telemetry"),
-                if info.warm_telemetry_ready {
-                    tr(lang, "settings.warm_ready")
-                } else {
-                    tr(lang, "settings.warm_warming")
-                },
-                false,
-            ));
-    } else if let BackendMode::Daemon {
-        pid,
-        uptime_secs,
-        active_jobs,
-        socket_path,
-        ..
-    } = &state.runtime_info.mode
-    {
-        daemon_ctrl_col = daemon_ctrl_col
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.daemon_pid_uptime_active"),
-                format!(
-                    "PID {pid} • {uptime_secs}s • {active_jobs} {}",
-                    tr(lang, "settings.active_unit")
-                ),
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.daemon_socket"),
-                socket_path,
-                true,
-            ));
-    }
-    let daemon_control_card = section_card(
-        theme,
-        "settings-daemon-control",
-        tr(lang, "settings.sec_daemon_control"),
-        None,
-        Some(if is_daemon {
-            k.c.success.fg
-        } else {
-            k.c.border_base
-        }),
-        None,
-        vec![
-            Button::new(tr(lang, "jobs.refresh"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RefreshDaemonJobs);
-                })
-                .build(k),
-            Button::new(tr(lang, "nav.open_jobs_drawer"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleJobsDrawer);
-                })
-                .build(k),
-            Button::new(tr(lang, "jobs.stop_daemon"))
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Small)
-                .disabled(!is_daemon)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestStopDaemon);
-                })
-                .build(k),
+                "settings-row-packet-probe",
+                tr(lang, "telemetry.bandwidth.cap_net_raw"),
+                None,
+                Switch::new(draft.enable_packet_bandwidth_probe)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::TogglePacketBandwidthProbe);
+                    })
+                    .build(k)
+                    .label(tr(lang, "telemetry.bandwidth.cap_net_raw"))
+                    .key("settings-packet-bandwidth-probe"),
+            ),
         ],
-        daemon_ctrl_col,
     );
 
+    // VirusTotal API Key (flex-safe!)
     let vt_configured = draft
         .virustotal_api_key
         .as_deref()
@@ -853,7 +996,8 @@ pub fn render<S: GuiHost>(
     } else {
         neutral_badge(theme, "Not configured (Opt-In)").key("settings-vt-status-pill")
     };
-    let security_card = section_card(
+
+    let security_card = bento_card(
         theme,
         "settings-virustotal",
         "VirusTotal API Key (Opt-In)",
@@ -862,6 +1006,8 @@ pub fn render<S: GuiHost>(
         Some(&glyphs::LOCK),
         vec![vt_status_badge],
         col()
+            .w_full()
+            .min_w(0.0)
             .gap(8.0)
             .child(
                 text("Optional VirusTotal v3 API key used only when you explicitly click SHA-256 lookup in Persistence Audit. Raw keys are masked and never written to logs or diagnostics.")
@@ -872,21 +1018,25 @@ pub fn render<S: GuiHost>(
             .child(
                 row()
                     .w_full()
-                    .gap(6.0)
+                    .min_w(0.0)
+                    .gap(8.0)
                     .center_y()
+                    .flex_wrap()
                     .child(
-                        TextInput::new(&state.widgets.vt_api_key_edit)
-                            .placeholder("•••••••• (enter new API key)")
-                            .secure()
-                            .width(None)
-                            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.vt_api_key_edit)
-                            .on_submit(move |s: &mut S, tx: &mut Tx| {
-                                let val = s.gui().widgets.vt_api_key_edit.text.clone();
-                                s.gui_mut().widgets.clear_vt_api_key();
-                                dispatch(s, tx, GuiAction::SetVirusTotalApiKey(val));
-                            })
-                            .build(k)
-                            .key("settings-vt-api-key-input"),
+                        el().grow(1.0).shrink().min_w(180.0).child(
+                            TextInput::new(&state.widgets.vt_api_key_edit)
+                                .placeholder("•••••••• (enter new API key)")
+                                .secure()
+                                .width(None)
+                                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.vt_api_key_edit)
+                                .on_submit(move |s: &mut S, tx: &mut Tx| {
+                                    let val = s.gui().widgets.vt_api_key_edit.text.clone();
+                                    s.gui_mut().widgets.clear_vt_api_key();
+                                    dispatch(s, tx, GuiAction::SetVirusTotalApiKey(val));
+                                })
+                                .build(k)
+                                .key("settings-vt-api-key-input"),
+                        ),
                     )
                     .child(
                         Button::new(tr(lang, "settings.add_item"))
@@ -914,335 +1064,10 @@ pub fn render<S: GuiHost>(
             ),
     );
 
-    // 5. Upgrades & Telemetry Policy (v0.5.0)
-    let mut cooldown_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(format!(
-            "Supply-chain cooldown: {}d",
-            draft.min_release_age_days
-        ))
-        .font(k.ty.ui_medium)
-        .color(k.c.text_base),
-    );
-    for &days in &[0u32, 3, 7, 14] {
-        cooldown_row = cooldown_row.child(
-            Button::new(format!("{days}d"))
-                .variant(if draft.min_release_age_days == days {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetMinReleaseAgeDays(days));
-                })
-                .build(k)
-                .key(format!("settings-cooldown-{days}d")),
-        );
-    }
-    cooldown_row = cooldown_row.child(
-        text(tr(lang, "upgrade.cooldown_note"))
-            .font(k.ty.small)
-            .color(k.c.text_muted),
-    );
-
-    let upgrades_telemetry_card = section_card(
-        theme,
-        "settings-upgrades-telemetry",
-        tr(lang, "upgrade.title"),
-        None,
-        None,
-        None,
-        vec![],
-        col()
-            .gap(8.0)
-            .child(cooldown_row)
-            .child(
-                Switch::new(draft.pre_upgrade_snapshot)
-                    .label(tr(lang, "upgrade.snapshot_hook"))
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::TogglePreUpgradeSnapshot);
-                    })
-                    .build(k)
-                    .key("settings-pre-upgrade-snapshot"),
-            )
-            .child(
-                Switch::new(draft.enable_packet_bandwidth_probe)
-                    .label(tr(lang, "telemetry.bandwidth.cap_net_raw"))
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::TogglePacketBandwidthProbe);
-                    })
-                    .build(k)
-                    .key("settings-packet-bandwidth-probe"),
-            ),
-    );
-
-    // 6. About
-    let open_update_actions = vec![
-        Button::new(tr(lang, "update.banner_action"))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .icon(&glyphs::ARROW_RIGHT)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::Navigate(GuiSection::Update));
-            })
-            .build(k)
-            .key("settings-open-update-tab-btn"),
-    ];
-
-    let mut about_col = col()
-        .gap(6.0)
-        .child(kv_row(
-            theme,
-            tr(lang, "update.current_version"),
-            env!("CARGO_PKG_VERSION"),
-            true,
-        ))
-        .child(kv_row(
-            theme,
-            tr(lang, "update.build_fingerprint"),
-            &state.runtime_info.build_id,
-            true,
-        ))
-        .child(kv_row(
-            theme,
-            tr(lang, "settings.about_license"),
-            "GPL-3.0-only (Broomie Contributors)",
-            false,
-        ))
-        .child(kv_row(
-            theme,
-            tr(lang, "settings.about_packaging"),
-            match state.update_packaging {
-                InstallPackaging::StandaloneBinary => tr(lang, "settings.packaging_standalone"),
-                InstallPackaging::PackagedBundle => tr(lang, "settings.packaging_bundle"),
-            },
-            false,
-        ));
-
-    if let Some(upd) = &state.update_check {
-        about_col = about_col.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(neutral_badge(
-                    theme,
-                    if upd.update_available {
-                        format!("{}: v{}", tr(lang, "update.available"), upd.latest_version)
-                    } else {
-                        tr(lang, "update.up_to_date").to_string()
-                    },
-                ))
-                .child(
-                    text(tr(lang, "gui.update.open_tab_hint"))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                ),
-        );
-    } else {
-        about_col = about_col.child(
-            text(tr(lang, "gui.update.open_tab_hint"))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        );
-    }
-
-    let about_card = section_card(
-        theme,
-        "settings-about",
-        tr(lang, "settings.sec_about"),
-        Some(tr(lang, "gui.update.open_tab_hint").to_string()),
-        None,
-        Some(&glyphs::SPARKLE),
-        open_update_actions,
-        about_col,
-    );
-
-    // 5b. Opt-In CoW Recovery Vault Policy (F18)
-    let quota_mb = (draft.vault_config.max_total_bytes / (1024 * 1024)).max(64);
-    let mut quota_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(format!("Max Quota: {quota_mb} MB"))
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base),
-    );
-    for &mb in &[1024u64, 5120, 10240, 20480] {
-        quota_row = quota_row.child(
-            Button::new(format!("{mb} MB"))
-                .variant(if quota_mb == mb {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetVaultMaxQuotaMb(mb));
-                })
-                .build(k)
-                .key(format!("settings-vault-quota-{mb}mb")),
-        );
-    }
-
-    let mut retention_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(format!("Retention: {}d", draft.vault_config.retention_days))
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base),
-    );
-    for &days in &[7u32, 14, 30, 90] {
-        retention_row = retention_row.child(
-            Button::new(format!("{days}d"))
-                .variant(if draft.vault_config.retention_days == days {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetVaultRetentionDays(days));
-                })
-                .build(k)
-                .key(format!("settings-vault-retention-{days}d")),
-        );
-    }
-
-    let vault_config_card = section_card(
-        theme,
-        "settings-vault-config",
-        tr(lang, "vault.title"),
-        Some(tr(lang, "vault.subtitle").to_string()),
-        None,
-        None,
-        vec![],
-        col()
-            .gap(8.0)
-            .child(
-                Switch::new(draft.vault_config.enabled)
-                    .label(tr(lang, "vault.title"))
-                    .description(tr(lang, "vault.subtitle"))
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleVaultEnabled);
-                    })
-                    .build(k)
-                    .key("settings-vault-enabled-switch"),
-            )
-            .child(quota_row)
-            .child(retention_row)
-            .child(kv_row(
-                theme,
-                "Vault Root",
-                draft.vault_config.vault_root.display().to_string(),
-                true,
-            )),
-    );
-
-    // 5c. Context-Aware Smart Care Schedule Policy (F21)
-    let sched = &draft.smart_care_schedule;
-    let quiet_presets: [(&str, Option<u8>, Option<u8>); 4] = [
-        ("Off", None, None),
-        ("22:00–07:00", Some(22), Some(7)),
-        ("23:00–08:00", Some(23), Some(8)),
-        ("00:00–06:00", Some(0), Some(6)),
-    ];
-    let mut quiet_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(tr(lang, "smart_care.defer_quiet_hours"))
-            .font(k.ty.ui_medium)
-            .color(k.c.text_base),
-    );
-    for (idx, (lbl, qs, qe)) in quiet_presets.into_iter().enumerate() {
-        let active = sched.quiet_hours_start == qs && sched.quiet_hours_end == qe;
-        quiet_row = quiet_row.child(
-            Button::new(lbl)
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetSmartCareQuietHours { start: qs, end: qe },
-                    );
-                })
-                .build(k)
-                .key(format!("settings-quiet-hours-{idx}")),
-        );
-    }
-
-    let mut threshold_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        text(format!(
-            "{}: {}%",
-            tr(lang, "smart_care.low_disk_alert"),
-            sched.low_disk_alert_free_percent
-        ))
-        .font(k.ty.ui_medium)
-        .color(k.c.text_base),
-    );
-    for &pct in &[0u8, 5, 10, 15, 20] {
-        threshold_row = threshold_row.child(
-            Button::new(if pct == 0 {
-                "Off".to_string()
-            } else {
-                format!("{pct}%")
-            })
-            .variant(if sched.low_disk_alert_free_percent == pct {
-                ButtonVariant::Submit
-            } else {
-                ButtonVariant::Outline
-            })
-            .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SetSmartCareLowDiskThreshold(pct));
-            })
-            .build(k)
-            .key(format!("settings-low-disk-threshold-{pct}")),
-        );
-    }
-
-    let smart_care_policy_card = section_card(
-        theme,
-        "settings-smart-care-policy",
-        tr(lang, "dash.smart_care_label"),
-        Some(tr(lang, "smart_care.context_deferred").to_string()),
-        None,
-        None,
-        vec![],
-        col()
-            .gap(8.0)
-            .child(
-                Switch::new(sched.enabled)
-                    .label("Scheduled Smart Care")
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleSmartCareScheduleEnabled);
-                    })
-                    .build(k)
-                    .key("settings-smart-care-enabled"),
-            )
-            .child(
-                Switch::new(sched.defer_on_battery)
-                    .label(tr(lang, "smart_care.defer_battery"))
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleSmartCareDeferBattery);
-                    })
-                    .build(k)
-                    .key("settings-smart-care-battery"),
-            )
-            .child(
-                Switch::new(sched.defer_when_agents_active)
-                    .label(tr(lang, "smart_care.defer_active_agents"))
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleSmartCareDeferActiveAgents);
-                    })
-                    .build(k)
-                    .key("settings-smart-care-agents"),
-            )
-            .child(quiet_row)
-            .child(threshold_row),
-    );
-
-    // 5d. CleanerML & Community Rule Pack Linter Card (F22b)
+    // CleanerML & Community Rule Pack Linter
     let mut rules_body = col()
         .w_full()
+        .min_w(0.0)
         .gap(10.0)
         .child(
             text(tr(lang, "rules.import_cleanerml"))
@@ -1252,23 +1077,28 @@ pub fn render<S: GuiHost>(
         .child(
             row()
                 .w_full()
-                .gap(6.0)
+                .min_w(0.0)
+                .gap(8.0)
                 .center_y()
                 .flex_wrap()
                 .child(
-                    TextInput::new(&state.widgets.cleanerml_xml_edit)
-                        .placeholder("<cleaner id=\"custom\"><label>Custom</label>...</cleaner>")
-                        .width(Some(320.0))
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.cleanerml_xml_edit)
-                        .on_change(move |s: &mut S, tx: &mut Tx| {
-                            let val = s.gui().widgets.cleanerml_xml_edit.text.clone();
-                            dispatch(s, tx, GuiAction::SetCleanerMlXml(val));
-                        })
-                        .build(k)
-                        .key("settings-cleanerml-xml-input"),
+                    el().grow(1.0).shrink().min_w(200.0).child(
+                        TextInput::new(&state.widgets.cleanerml_xml_edit)
+                            .placeholder(
+                                "<cleaner id=\"custom\"><label>Custom</label>...</cleaner>",
+                            )
+                            .width(None)
+                            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.cleanerml_xml_edit)
+                            .on_change(move |s: &mut S, tx: &mut Tx| {
+                                let val = s.gui().widgets.cleanerml_xml_edit.text.clone();
+                                dispatch(s, tx, GuiAction::SetCleanerMlXml(val));
+                            })
+                            .build(k)
+                            .key("settings-cleanerml-xml-input"),
+                    ),
                 )
                 .child(
-                    Button::new(tr(lang, "picker.choose_folder"))
+                    Button::new(tr(lang, "picker.choose_file"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1302,16 +1132,17 @@ pub fn render<S: GuiHost>(
         let mut rep_col = col()
             .key("settings-cleanerml-report")
             .w_full()
-            .padding(8.0)
+            .min_w(0.0)
+            .padding(10.0)
             .gap(6.0)
             .radius(k.radius.sm)
             .fill(k.c.layer_02)
-            .border(1.0, k.c.border_muted)
+            .border(1.0, k.c.border_weak)
             .child(kv_row(
                 theme,
                 &rep.source_label,
                 format!(
-                    "{} imported • {} warning(s) • {} rejected",
+                    "{} imported · {} warning(s) · {} rejected",
                     rep.imported_rules.len(),
                     rep.warnings.len(),
                     rep.rejected_entries.len(),
@@ -1327,7 +1158,8 @@ pub fn render<S: GuiHost>(
                     rule.targets.len()
                 ))
                 .font(k.ty.mono)
-                .color(k.c.success.fg),
+                .color(k.c.success.fg)
+                .wrap(),
             );
         }
         for warn in &rep.warnings {
@@ -1342,6 +1174,7 @@ pub fn render<S: GuiHost>(
             let mut rej_box = col()
                 .key("settings-cleanerml-rejected")
                 .w_full()
+                .min_w(0.0)
                 .padding(8.0)
                 .gap(4.0)
                 .radius(k.radius.xs)
@@ -1369,32 +1202,39 @@ pub fn render<S: GuiHost>(
         .child(
             row()
                 .w_full()
-                .gap(6.0)
+                .min_w(0.0)
+                .gap(8.0)
                 .center_y()
                 .flex_wrap()
                 .child(
-                    TextInput::new(&state.widgets.community_rule_filename_edit)
-                        .placeholder("pack-name.toml")
-                        .width(Some(180.0))
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.community_rule_filename_edit)
-                        .on_change(move |s: &mut S, tx: &mut Tx| {
-                            let val = s.gui().widgets.community_rule_filename_edit.text.clone();
-                            dispatch(s, tx, GuiAction::SetCommunityRuleFilename(val));
-                        })
-                        .build(k)
-                        .key("settings-rule-pack-filename-input"),
+                    el().w(170.0).shrink().min_w(120.0).child(
+                        TextInput::new(&state.widgets.community_rule_filename_edit)
+                            .placeholder("pack-name.toml")
+                            .width(None)
+                            .on_edit(|s: &mut S| {
+                                &mut s.gui_mut().widgets.community_rule_filename_edit
+                            })
+                            .on_change(move |s: &mut S, tx: &mut Tx| {
+                                let val = s.gui().widgets.community_rule_filename_edit.text.clone();
+                                dispatch(s, tx, GuiAction::SetCommunityRuleFilename(val));
+                            })
+                            .build(k)
+                            .key("settings-rule-pack-filename-input"),
+                    ),
                 )
                 .child(
-                    TextInput::new(&state.widgets.community_rule_toml_edit)
-                        .placeholder("TOML rule definition...")
-                        .width(Some(280.0))
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.community_rule_toml_edit)
-                        .on_change(move |s: &mut S, tx: &mut Tx| {
-                            let val = s.gui().widgets.community_rule_toml_edit.text.clone();
-                            dispatch(s, tx, GuiAction::SetCommunityRuleToml(val));
-                        })
-                        .build(k)
-                        .key("settings-rule-pack-toml-input"),
+                    el().grow(1.0).shrink().min_w(180.0).child(
+                        TextInput::new(&state.widgets.community_rule_toml_edit)
+                            .placeholder("TOML rule definition...")
+                            .width(None)
+                            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.community_rule_toml_edit)
+                            .on_change(move |s: &mut S, tx: &mut Tx| {
+                                let val = s.gui().widgets.community_rule_toml_edit.text.clone();
+                                dispatch(s, tx, GuiAction::SetCommunityRuleToml(val));
+                            })
+                            .build(k)
+                            .key("settings-rule-pack-toml-input"),
+                    ),
                 )
                 .child(
                     Button::new(tr(lang, "recovery.confirm.dry_run"))
@@ -1446,6 +1286,7 @@ pub fn render<S: GuiHost>(
         let mut out_box = col()
             .key("settings-rule-pack-outcome")
             .w_full()
+            .min_w(0.0)
             .padding(8.0)
             .gap(4.0)
             .radius(k.radius.sm)
@@ -1467,7 +1308,7 @@ pub fn render<S: GuiHost>(
         rules_body = rules_body.child(out_box);
     }
 
-    let rules_linter_card = section_card(
+    let rules_linter_card = bento_card(
         theme,
         "settings-rules-linter-card",
         tr(lang, "rules.community_packs"),
@@ -1479,20 +1320,406 @@ pub fn render<S: GuiHost>(
     );
 
     col()
-        .key("view-settings")
         .w_full()
-        .min_h(0.0)
-        .gap(12.0)
-        .child(action_row)
-        .child(appearance_card)
-        .child(scanning_card)
-        .child(agents_radar_card)
-        .child(daemon_tray_card)
-        .child(daemon_control_card)
-        .child(vault_config_card)
-        .child(smart_care_policy_card)
-        .child(rules_linter_card)
+        .min_w(0.0)
+        .gap(16.0)
+        .child(smart_care_group)
+        .child(agents_upgrade_group)
         .child(security_card)
-        .child(upgrades_telemetry_card)
+        .child(rules_linter_card)
+}
+
+fn render_daemon_startup_tab<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let draft = &state.settings_draft;
+
+    // Start with System (moved cleanly from Home!)
+    let auto_enabled = state
+        .auto_start_status
+        .as_ref()
+        .map(|s| s.enabled)
+        .unwrap_or(draft.start_with_system);
+    let autostart_modes = [
+        AutoStartMode::Daemon,
+        AutoStartMode::Gui,
+        AutoStartMode::Sentinel,
+    ];
+    let autostart_mode_labels = [
+        tr(lang, "gui.dash.autostart_daemon"),
+        tr(lang, "gui.dash.autostart_gui"),
+        tr(lang, "gui.dash.autostart_sentinel"),
+    ];
+    let current_as_mode = state.selected_autostart_mode;
+    let as_mode_idx = autostart_modes.iter().position(|&m| m == current_as_mode);
+
+    let mut autostart_rows = vec![
+        setting_row(
+            theme,
+            "settings-autostart-row",
+            tr(lang, "tools.start_with_system"),
+            Some(tr(lang, "settings.start_with_system_desc").to_string()),
+            Switch::new(auto_enabled)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleAutoStart);
+                })
+                .build(k)
+                .label(tr(lang, "tools.start_with_system"))
+                .key("settings-autostart-switch"),
+        ),
+        setting_row(
+            theme,
+            "settings-autostart-mode-row",
+            tr(lang, "gui.dash.autostart_mode"),
+            None,
+            SegmentedControl::new(&autostart_mode_labels, as_mode_idx)
+                .fit()
+                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                    if let Some(&m) = autostart_modes.get(idx) {
+                        dispatch(s, tx, GuiAction::SetAutoStartMode(m));
+                    }
+                })
+                .build(k),
+        ),
+    ];
+
+    if let Some(st) = &state.auto_start_status {
+        autostart_rows.push(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .px(16.0)
+                .py(10.0)
+                .gap(6.0)
+                .child(kv_row(
+                    theme,
+                    tr(lang, "settings.autostart_mechanism"),
+                    format!(
+                        "{} ({})",
+                        format_autostart_backend(st.backend),
+                        format_autostart_mode(st.mode)
+                    ),
+                    false,
+                ))
+                .child(kv_row(
+                    theme,
+                    tr(lang, "tools.autostart_location_label"),
+                    &st.location,
+                    true,
+                )),
+        );
+    }
+
+    let autostart_group = grouped_section(
+        theme,
+        "settings-autostart-box",
+        tr(lang, "tools.start_with_system"),
+        autostart_rows,
+    );
+
+    // Background Daemon & System Tray
+    let timeout_options = [
+        (60u64, "60s"),
+        (300, "300s"),
+        (900, "900s"),
+        (0, tr(lang, "settings.timeout_persistent")),
+    ];
+    let mut timeout_btns = row().gap(6.0).center_y().flex_wrap();
+    for (secs, label) in timeout_options {
+        timeout_btns = timeout_btns.child(
+            Button::new(label)
+                .variant(if draft.daemon_idle_timeout_secs == secs {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDaemonIdleTimeoutSecs(secs));
+                })
+                .build(k),
+        );
+    }
+
+    let daemon_tray_group = grouped_section(
+        theme,
+        "settings-daemon-tray",
+        tr(lang, "settings.sec_daemon_tray"),
+        vec![
+            setting_row(
+                theme,
+                "settings-row-daemon-autostart",
+                tr(lang, "settings.daemon_auto_start"),
+                Some(tr(lang, "settings.daemon_auto_start_desc").to_string()),
+                Switch::new(draft.daemon_auto_start)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleDaemonAutoStart);
+                    })
+                    .build(k)
+                    .label(tr(lang, "settings.daemon_auto_start")),
+            ),
+            setting_row(
+                theme,
+                "settings-row-daemon-timeout",
+                "Daemon Idle Timeout",
+                Some(tr(lang, "settings.daemon_idle_timeout_desc").to_string()),
+                timeout_btns,
+            ),
+            setting_row(
+                theme,
+                "settings-row-daemon-sentinel",
+                tr(lang, "settings.daemon_embed_sentinel"),
+                Some(tr(lang, "settings.daemon_embed_sentinel_desc").to_string()),
+                Switch::new(draft.daemon_embed_sentinel)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleDaemonEmbedSentinel);
+                    })
+                    .build(k)
+                    .label(tr(lang, "settings.daemon_embed_sentinel")),
+            ),
+            setting_row(
+                theme,
+                "settings-row-tray",
+                tr(lang, "settings.minimize_to_tray"),
+                Some(tr(lang, "settings.minimize_to_tray_desc").to_string()),
+                Switch::new(draft.minimize_to_tray)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleMinimizeToTray);
+                    })
+                    .build(k)
+                    .label(tr(lang, "settings.minimize_to_tray"))
+                    .key("settings-minimize-to-tray"),
+            ),
+        ],
+    );
+
+    // Live Daemon Control
+    let is_daemon = matches!(state.runtime_info.mode, BackendMode::Daemon { .. });
+    let mut daemon_ctrl_col = col().w_full().min_w(0.0).gap(6.0).child(kv_row(
+        theme,
+        tr(lang, "gui.modal.confirm_mode"),
+        format_runtime_mode_badge(&state.runtime_info.mode),
+        false,
+    ));
+    if let Some(info) = &state.daemon_status {
+        daemon_ctrl_col = daemon_ctrl_col
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.daemon_pid_uptime"),
+                format!(
+                    "PID {} · {}s {}",
+                    info.pid,
+                    info.uptime_secs,
+                    tr(lang, "settings.uptime_unit")
+                ),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.daemon_clients_jobs"),
+                format!(
+                    "{} {} · {} {} / {} {}",
+                    info.connected_clients,
+                    tr(lang, "settings.clients_unit"),
+                    info.active_jobs,
+                    tr(lang, "settings.active_unit"),
+                    info.total_jobs,
+                    tr(lang, "settings.total_jobs_unit")
+                ),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.daemon_socket"),
+                &info.socket_path,
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.daemon_warm_telemetry"),
+                if info.warm_telemetry_ready {
+                    tr(lang, "settings.warm_ready")
+                } else {
+                    tr(lang, "settings.warm_warming")
+                },
+                false,
+            ));
+    } else if let BackendMode::Daemon {
+        pid,
+        uptime_secs,
+        active_jobs,
+        socket_path,
+        ..
+    } = &state.runtime_info.mode
+    {
+        daemon_ctrl_col = daemon_ctrl_col
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.daemon_pid_uptime_active"),
+                format!(
+                    "PID {pid} · {uptime_secs}s · {active_jobs} {}",
+                    tr(lang, "settings.active_unit")
+                ),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.daemon_socket"),
+                socket_path,
+                true,
+            ));
+    }
+
+    let daemon_control_card = bento_card(
+        theme,
+        "settings-daemon-control",
+        tr(lang, "settings.sec_daemon_control"),
+        None,
+        Some(if is_daemon {
+            k.c.success.fg
+        } else {
+            k.c.text_muted
+        }),
+        None,
+        vec![
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshDaemonJobs);
+                })
+                .build(k),
+            Button::new(tr(lang, "nav.open_jobs_drawer"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleJobsDrawer);
+                })
+                .build(k),
+            Button::new(tr(lang, "jobs.stop_daemon"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(!is_daemon)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestStopDaemon);
+                })
+                .build(k),
+        ],
+        daemon_ctrl_col,
+    );
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0)
+        .child(autostart_group)
+        .child(daemon_tray_group)
+        .child(daemon_control_card)
+}
+
+fn render_updates_about_tab<S: GuiHost>(
+    host: &S,
+    state: &GuiState,
+    theme: &BroomieTheme,
+    cx: &mut Cx<S>,
+    layer: &mut Vec<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let lang = state.active_lang();
+
+    let update_el = update::render(host, state, theme, cx, layer, dispatch);
+
+    // Environment & Safety Summary (moved cleanly from Home!)
+    let env_card = bento_card(
+        theme,
+        "settings-env-card",
+        tr(lang, "gui.dash.env_summary"),
+        None,
+        None,
+        None,
+        vec![],
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .child(kv_row(theme, "OS", format_os(&state.profile.os), false))
+            .child(kv_row(theme, "Architecture", &state.profile.arch, true))
+            .child(kv_row(
+                theme,
+                "Privilege",
+                format_privilege_level(state.profile.privilege),
+                false,
+            ))
+            .child(kv_row(
+                theme,
+                "Runtime",
+                format_runtime_mode_badge(&state.runtime_info.mode),
+                false,
+            ))
+            .child(kv_row(
+                theme,
+                "Default Deletion",
+                format_deletion_mode(state.deletion_mode),
+                false,
+            ))
+            .child(kv_row(
+                theme,
+                "Default Profile",
+                format_scan_profile(state.config.default_profile),
+                false,
+            )),
+    );
+
+    let about_card = bento_card(
+        theme,
+        "settings-about",
+        tr(lang, "settings.sec_about"),
+        None,
+        None,
+        Some(&glyphs::SPARKLE),
+        vec![],
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .child(kv_row(
+                theme,
+                tr(lang, "update.current_version"),
+                env!("CARGO_PKG_VERSION"),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "update.build_fingerprint"),
+                &state.runtime_info.build_id,
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.about_license"),
+                "GPL-3.0-only (Broomie Contributors)",
+                false,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "settings.about_packaging"),
+                match state.update_packaging {
+                    InstallPackaging::StandaloneBinary => tr(lang, "settings.packaging_standalone"),
+                    InstallPackaging::PackagedBundle => tr(lang, "settings.packaging_bundle"),
+                },
+                false,
+            )),
+    );
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(16.0)
+        .child(update_el)
+        .child(env_card)
         .child(about_card)
 }

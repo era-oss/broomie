@@ -201,6 +201,7 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
             repo: broomie_core::DEFAULT_UPDATE_REPO.to_string(),
             target_package: broomie_core::UpdatePackage::Cli,
             force: false,
+            current_version: None,
         },
         CoreCommand::GenerateCleanupPlan {
             profile: ScanProfile::Deep,

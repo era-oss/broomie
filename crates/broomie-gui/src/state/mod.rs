@@ -146,6 +146,153 @@ impl GuiNavGroup {
     }
 }
 
+/// CleanMyMac-style 6-hub top-level sidebar destinations mapping cleanly onto [`GuiSection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum GuiHub {
+    Home,
+    Cleanup,
+    StorageRecovery,
+    MonitorAgents,
+    AppsSecurity,
+    Settings,
+}
+
+impl GuiHub {
+    pub const ALL: [GuiHub; 6] = [
+        Self::Home,
+        Self::Cleanup,
+        Self::StorageRecovery,
+        Self::MonitorAgents,
+        Self::AppsSecurity,
+        Self::Settings,
+    ];
+
+    /// Maps a [`GuiSection`] to its owning top-level hub (`None` for the pinned footer `Logs`).
+    pub const fn from_section(section: GuiSection) -> Option<Self> {
+        match section {
+            GuiSection::Dashboard => Some(Self::Home),
+            GuiSection::Cleaner | GuiSection::DevCaches => Some(Self::Cleanup),
+            GuiSection::Disk | GuiSection::Recovery => Some(Self::StorageRecovery),
+            GuiSection::Monitor | GuiSection::Agents | GuiSection::JunkRadar => {
+                Some(Self::MonitorAgents)
+            }
+            GuiSection::AppsStartup | GuiSection::Optimize => Some(Self::AppsSecurity),
+            GuiSection::Settings | GuiSection::Update => Some(Self::Settings),
+            GuiSection::Logs => None,
+        }
+    }
+
+    /// Primary [`GuiSection`] activated when clicking this hub in the sidebar.
+    pub const fn default_section(self) -> GuiSection {
+        match self {
+            Self::Home => GuiSection::Dashboard,
+            Self::Cleanup => GuiSection::Cleaner,
+            Self::StorageRecovery => GuiSection::Disk,
+            Self::MonitorAgents => GuiSection::Monitor,
+            Self::AppsSecurity => GuiSection::AppsStartup,
+            Self::Settings => GuiSection::Settings,
+        }
+    }
+
+    /// Stable Rune element key for this sidebar hub item.
+    pub const fn nav_key(self) -> &'static str {
+        match self {
+            Self::Home => "nav-dashboard",
+            Self::Cleanup => "nav-cleaner",
+            Self::StorageRecovery => "nav-disk",
+            Self::MonitorAgents => "nav-monitor",
+            Self::AppsSecurity => "nav-apps",
+            Self::Settings => "nav-settings",
+        }
+    }
+
+    /// Concise localized hub label for EN/VI.
+    pub const fn localized_label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Home, Language::En) => "Home",
+            (Self::Home, Language::Vi) => "Trang chủ",
+            (Self::Cleanup, Language::En) => "Cleanup",
+            (Self::Cleanup, Language::Vi) => "Dọn dẹp",
+            (Self::StorageRecovery, Language::En) => "Storage & Recovery",
+            (Self::StorageRecovery, Language::Vi) => "Ổ đĩa & Khôi phục",
+            (Self::MonitorAgents, Language::En) => "Monitor & Agents",
+            (Self::MonitorAgents, Language::Vi) => "Giám sát & Agents",
+            (Self::AppsSecurity, Language::En) => "Apps & Security",
+            (Self::AppsSecurity, Language::Vi) => "Ứng dụng & Bảo mật",
+            (Self::Settings, Language::En) => "Settings",
+            (Self::Settings, Language::Vi) => "Cài đặt",
+        }
+    }
+}
+
+/// Top-level tabs inside the redesigned Apple-style Settings hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    CleaningVault,
+    SmartCareRules,
+    DaemonStartup,
+    UpdatesAbout,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 5] = [
+        Self::Appearance,
+        Self::CleaningVault,
+        Self::SmartCareRules,
+        Self::DaemonStartup,
+        Self::UpdatesAbout,
+    ];
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Appearance, Language::En) => "Appearance",
+            (Self::Appearance, Language::Vi) => "Giao diện",
+            (Self::CleaningVault, Language::En) => "Cleaning & Vault",
+            (Self::CleaningVault, Language::Vi) => "Dọn dẹp & Kho CoW",
+            (Self::SmartCareRules, Language::En) => "Smart Care & Rules",
+            (Self::SmartCareRules, Language::Vi) => "Smart Care & Quy tắc",
+            (Self::DaemonStartup, Language::En) => "Daemon & Startup",
+            (Self::DaemonStartup, Language::Vi) => "Daemon & Khởi động",
+            (Self::UpdatesAbout, Language::En) => "Updates & About",
+            (Self::UpdatesAbout, Language::Vi) => "Cập nhật & Thông tin",
+        }
+    }
+}
+
+/// Sub-tabs inside the Monitor workspace (eliminating the 9-card endless scroll).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MonitorSubView {
+    #[default]
+    Overview,
+    Processes,
+    Hardware,
+    NetworkBoot,
+}
+
+impl MonitorSubView {
+    pub const ALL: [Self; 4] = [
+        Self::Overview,
+        Self::Processes,
+        Self::Hardware,
+        Self::NetworkBoot,
+    ];
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Overview, Language::En) => "Overview",
+            (Self::Overview, Language::Vi) => "Tổng quan",
+            (Self::Processes, Language::En) => "Processes & Bandwidth",
+            (Self::Processes, Language::Vi) => "Tiến trình & Băng thông",
+            (Self::Hardware, Language::En) => "Hardware & Sensors",
+            (Self::Hardware, Language::Vi) => "Phần cứng & Cảm biến",
+            (Self::NetworkBoot, Language::En) => "Sockets & Boot",
+            (Self::NetworkBoot, Language::Vi) => "Kết nối & Khởi động",
+        }
+    }
+}
+
 /// Top-level navigation sections rendered in the `broomie` desktop GUI (13 sections across 5 groups).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GuiSection {
@@ -238,6 +385,21 @@ impl GuiSection {
         }
     }
 
+    /// Returns `true` for sections that support the collapsible right-hand `SplitView::inspector`.
+    pub const fn supports_inspector(self) -> bool {
+        matches!(
+            self,
+            Self::Cleaner
+                | Self::DevCaches
+                | Self::Disk
+                | Self::Recovery
+                | Self::Agents
+                | Self::AppsStartup
+                | Self::Optimize
+                | Self::Logs
+        )
+    }
+
     /// Stable Rune element key for this section's navigation item.
     pub const fn nav_key(self) -> &'static str {
         match self {
@@ -264,6 +426,9 @@ pub struct GuiState {
     // Navigation & Shell
     pub section: GuiSection,
     pub collapsed_nav_groups: BTreeSet<GuiNavGroup>,
+    pub settings_tab: SettingsTab,
+    pub monitor_subview: MonitorSubView,
+    pub sidebar_vibrancy: bool,
     pub search_query: String,
     pub command_palette: CommandPaletteState,
     pub jobs_drawer_open: bool,
@@ -493,6 +658,9 @@ impl GuiState {
         Self {
             section: GuiSection::Dashboard,
             collapsed_nav_groups: BTreeSet::new(),
+            settings_tab: SettingsTab::Appearance,
+            monitor_subview: MonitorSubView::Overview,
+            sidebar_vibrancy: false,
             search_query: String::new(),
             command_palette: CommandPaletteState::default(),
             jobs_drawer_open: false,

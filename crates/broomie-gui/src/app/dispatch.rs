@@ -653,8 +653,14 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
     match action {
         GuiAction::Navigate(section) => {
             gui.section = *section;
+            if *section == GuiSection::Update {
+                gui.settings_tab = crate::state::SettingsTab::UpdatesAbout;
+            }
             if *section == GuiSection::Logs {
                 gui.mark_logs_read();
+            }
+            if !section.supports_inspector() {
+                gui.widgets.inspector_pane.set_open(false);
             }
             gui.status_message = format!("Loading {}...", section.label());
         }
@@ -859,6 +865,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             is_dir,
         } => {
             let outcome = gui.collector_basket.add(path, *size_bytes, *is_dir);
+            gui.widgets.inspector_pane.set_open(true);
             gui.status_message = match outcome {
                 BasketAddOutcome::Added => {
                     format!("Staged {} in Collector Basket", path.display())
@@ -940,6 +947,9 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SelectAgentPid(pid) => {
             gui.selected_agent_pid = *pid;
+            if pid.is_some() {
+                gui.widgets.inspector_pane.set_open(true);
+            }
         }
         GuiAction::SetRadarSubView(sv) => {
             gui.radar_subview = *sv;
@@ -962,6 +972,9 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SelectInstalledApp(id) => {
             gui.selected_app_id = id.clone();
+            if id.is_some() {
+                gui.widgets.inspector_pane.set_open(true);
+            }
         }
         GuiAction::SetAppsSearchQuery(q) => {
             gui.apps_search_query = q.clone();
@@ -1019,6 +1032,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SelectOptimization(id) => {
             gui.select_optimization(id);
+            gui.widgets.inspector_pane.set_open(true);
         }
         GuiAction::RequestApplyOptimization(id) => match gui.request_apply_optimization(id) {
             GuiOptimizeAction::NotFound => {
@@ -1292,6 +1306,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SelectLog(id) => {
             gui.select_log(*id);
+            gui.widgets.inspector_pane.set_open(true);
         }
         GuiAction::ClearLogs => {
             gui.clear_diagnostics();
@@ -1365,6 +1380,20 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         GuiAction::ToggleRecoveryCategory(cat) => {
             if !gui.recovery.selected_categories.remove(cat) {
                 gui.recovery.selected_categories.insert(*cat);
+            }
+        }
+        GuiAction::SetSettingsTab(tab) => {
+            gui.settings_tab = *tab;
+        }
+        GuiAction::SetMonitorSubView(sub) => {
+            gui.monitor_subview = *sub;
+        }
+        GuiAction::ToggleSidebarVibrancy => {
+            gui.sidebar_vibrancy = !gui.sidebar_vibrancy;
+        }
+        GuiAction::ToggleInspector => {
+            if gui.section.supports_inspector() {
+                gui.widgets.inspector_pane.toggle();
             }
         }
         GuiAction::ClearRecoveryCategories => {
@@ -2101,19 +2130,55 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
             s.gui.active_slot_count = s.tasks.active_count();
         }
+        GuiAction::SetSettingsTab(tab) => {
+            if tab == crate::state::SettingsTab::UpdatesAbout
+                && s.gui.update_check.is_none()
+                && !s.gui.update_checking
+            {
+                s.spawn_command(
+                    TaskSlot::Update,
+                    CoreCommand::CheckUpdate {
+                        repo: DEFAULT_UPDATE_REPO.to_string(),
+                        target_package: UpdatePackage::Gui,
+                        force: false,
+                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    },
+                );
+                s.gui.update_checking = true;
+                s.gui.active_slot_count = s.tasks.active_count();
+            }
+        }
         GuiAction::RefreshActiveSection => {
             let section = s.gui.section;
-            let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
-            s.gui.busy = true;
-            s.gui.status_message = format!("Refreshing {}...", section.label());
-            s.spawn_commands(slot, cmds);
-            if section == GuiSection::Update {
+            if section == GuiSection::Update
+                || (section == GuiSection::Settings
+                    && s.gui.settings_tab == crate::state::SettingsTab::UpdatesAbout)
+            {
+                s.spawn_command(
+                    TaskSlot::Update,
+                    CoreCommand::CheckUpdate {
+                        repo: DEFAULT_UPDATE_REPO.to_string(),
+                        target_package: UpdatePackage::Gui,
+                        force: true,
+                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    },
+                );
                 s.gui.update_checking = true;
+                s.gui.status_message = tr(s.gui.config.lang, "update.checking").to_string();
+                if section == GuiSection::Settings {
+                    s.refresh_daemon_jobs_async();
+                }
+                s.gui.active_slot_count = s.tasks.active_count();
+            } else {
+                let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
+                s.gui.busy = true;
+                s.gui.status_message = format!("Refreshing {}...", section.label());
+                s.spawn_commands(slot, cmds);
+                if section == GuiSection::Settings {
+                    s.refresh_daemon_jobs_async();
+                }
+                s.gui.active_slot_count = s.tasks.active_count();
             }
-            if section == GuiSection::Settings {
-                s.refresh_daemon_jobs_async();
-            }
-            s.gui.active_slot_count = s.tasks.active_count();
         }
         GuiAction::CancelActiveSlot => {
             for slot in s.tasks.cancel_all() {
@@ -3319,10 +3384,12 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 CoreCommand::CheckUpdate {
                     repo: DEFAULT_UPDATE_REPO.to_string(),
                     target_package: UpdatePackage::Gui,
-                    force: false,
+                    force: true,
+                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 },
             );
             s.gui.update_checking = true;
+            s.gui.status_message = tr(s.gui.config.lang, "update.checking").to_string();
         }
         GuiAction::ApplyVerifiedUpdate => {
             if s.gui.update_packaging == InstallPackaging::PackagedBundle {
@@ -3366,7 +3433,11 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                                 app.gui.apply_recovery_candidate_batch(candidates);
                             }
                             if let Some(ev) = ev {
-                                app.gui.apply_event(ev);
+                                app.gui
+                                    .apply_event(super::tasks::reconcile_live_update_event(
+                                        ev,
+                                        env!("CARGO_PKG_VERSION"),
+                                    ));
                             }
                             if has_ev {
                                 schedule_toast_prune(&app.gui, tx);
