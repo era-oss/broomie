@@ -95,10 +95,26 @@ fn set_old_dir_tree(dir: &Path, days: u64) {
     for item in all {
         if item.is_file() {
             set_age_days(&item, days);
-        } else if let Ok(f) = fs::File::open(&item)
-            && let Err(err) = f.set_modified(target)
-        {
-            eprintln!("skipping dir mtime update on {}: {err}", item.display());
+        } else {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                let f = OpenOptions::new()
+                    .access_mode(FILE_WRITE_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(&item)
+                    .expect("open dir for mtime on Windows");
+                f.set_modified(target)
+                    .expect("set dir modified time on Windows");
+            }
+            #[cfg(not(windows))]
+            if let Ok(f) = fs::File::open(&item)
+                && let Err(err) = f.set_modified(target)
+            {
+                eprintln!("skipping dir mtime update on {}: {err}", item.display());
+            }
         }
     }
 }
