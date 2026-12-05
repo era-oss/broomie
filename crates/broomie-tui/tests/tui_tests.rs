@@ -5856,7 +5856,12 @@ async fn v0_3_0_disk_snapshots_temporal_diff_and_ncdu_export() {
         for _ in 0..8 {
             state.apply_action(Action::MoveDown);
         }
+        let (_buf_mid, txt_mid) = draw_to_string(&mut state, 150, 42);
+        for _ in 0..8 {
+            state.apply_action(Action::MoveDown);
+        }
         let (_buf_bot, mut txt) = draw_to_string(&mut state, 150, 42);
+        txt.push_str(&txt_mid);
         txt.push_str(&txt_top);
         assert!(txt.contains("target/debug"));
         assert!(txt.contains("Downloads/old.iso"));

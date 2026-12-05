@@ -436,7 +436,14 @@ impl SafetyGuard {
                 && meta.file_type().is_symlink()
             {
                 let resolved = resolve_symlink_target(cursor)?;
-                if self.is_protected_path(&resolved) {
+                // Ancestor symlinks (e.g. macOS `/var` -> `/private/var`) are only unsafe when
+                // they resolve into a protected prefix/component, not an `exact_protected` root.
+                let is_protected = if cursor == lex.as_path() {
+                    self.is_protected_path(&resolved)
+                } else {
+                    self.is_protected_path(&resolved.join("__broomie_ancestor_probe__"))
+                };
+                if is_protected {
                     return Err(SafetyError::ProtectedPath {
                         path: resolved,
                         reason: "symlink resolves into a protected path".to_string(),

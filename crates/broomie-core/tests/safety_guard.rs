@@ -2150,16 +2150,24 @@ fn safety_guard_cleans_agent_storage_and_selected_git_worktrees_without_touching
     let clean_info = git_report
         .worktrees
         .iter()
-        .find(|w| w.worktree_path == wt_clean)
+        .find(|w| w.worktree_name == "clean-wt")
         .expect("clean wt scanned");
+    assert_eq!(
+        std::fs::canonicalize(&clean_info.worktree_path).ok(),
+        std::fs::canonicalize(&wt_clean).ok()
+    );
     assert!(!clean_info.is_dirty);
     assert!(!clean_info.is_primary_worktree());
 
     let dirty_info = git_report
         .worktrees
         .iter()
-        .find(|w| w.worktree_path == wt_dirty)
+        .find(|w| w.worktree_name == "dirty-wt")
         .expect("dirty wt scanned");
+    assert_eq!(
+        std::fs::canonicalize(&dirty_info.worktree_path).ok(),
+        std::fs::canonicalize(&wt_dirty).ok()
+    );
     assert!(dirty_info.is_dirty);
     assert!(!dirty_info.is_safe_for_select_all());
 

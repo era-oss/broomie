@@ -1330,13 +1330,16 @@ fn parallel_scan_large_nested_tree_verifies_exact_totals_hardlinks_rollup_and_pr
         }
     }
 
-    // Add a multi-directory hardlink pair across distinct kept subtrees:
+    // Add a multi-directory hardlink pair across distinct kept subtrees on Unix:
     // both links share the same inode, so physical & apparent size must be counted once.
     let hl_orig = root.join("bucket_00/sub_00/shared_hl.bin");
-    let hl_alias = root.join("bucket_01/sub_00/lvl3/lvl4/shared_hl_alias.bin");
     let hl_payload = vec![b'h'; 4096];
     fs::write(&hl_orig, &hl_payload).unwrap();
-    let _hl_deduped = fs::hard_link(&hl_orig, &hl_alias).is_ok();
+    #[cfg(unix)]
+    {
+        let hl_alias = root.join("bucket_01/sub_00/lvl3/lvl4/shared_hl_alias.bin");
+        fs::hard_link(&hl_orig, &hl_alias).unwrap();
+    }
     expected_files += 1;
     expected_apparent += hl_payload.len() as u64;
 

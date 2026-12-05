@@ -4883,14 +4883,6 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             let backend = std::sync::Arc::clone(&s.backend);
             let handle = s.app_handle.clone();
             s.rt_handle.spawn(async move {
-                let local_paths = paths.clone();
-                if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
-                    clear_persisted_logs(&local_paths, cleared_at)
-                })
-                .await
-                {
-                    tracing::debug!(%err, "failed to persist diagnostic clear watermark locally");
-                }
                 let (ev_tx, mut ev_rx) = mpsc::channel(8);
                 if let Err(err) = backend
                     .execute(
@@ -4905,6 +4897,18 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                     tracing::debug!(%err, "failed to clear diagnostic logs on backend");
                 }
                 while ev_rx.recv().await.is_some() {}
+                let local_paths = paths.clone();
+                if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+                    if load_logs_cleared_after(&local_paths).is_none_or(|ts| ts < cleared_at) {
+                        clear_persisted_logs(&local_paths, cleared_at)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+                {
+                    tracing::debug!(%err, "failed to persist diagnostic clear watermark locally");
+                }
                 handle.update(move |_app: &mut RuneAppState, _tx: &mut Tx| {});
             });
         }

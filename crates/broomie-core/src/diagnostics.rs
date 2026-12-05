@@ -320,7 +320,6 @@ pub fn clear_persisted_logs(
     paths: &StandardPaths,
     cleared_at: DateTime<Utc>,
 ) -> std::io::Result<()> {
-    save_logs_cleared_after(paths, cleared_at)?;
     let log_path = paths.broomie_log_file();
     if let Ok(meta) = std::fs::symlink_metadata(&log_path)
         && meta.is_file()
@@ -332,6 +331,7 @@ pub fn clear_persisted_logs(
                 .open(&log_path),
         );
     }
+    save_logs_cleared_after(paths, cleared_at)?;
     Ok(())
 }
 
