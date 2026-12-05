@@ -14,13 +14,14 @@ use broomie_platform::{
     CloudProvider, OsKind, PlatformProfile, StandardPaths, SupportStatus,
     detect_cloud_provider_for_path, is_cloud_placeholder_metadata,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
     emit_progress, expand_glob_path_with_cancel, is_excluded, is_protected_cleaner_target,
-    is_real_dir, make_item_id, measure_path, run_blocking_scan, serial_walk_dir,
+    is_real_dir, make_item_id, measure_path, run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -113,12 +114,94 @@ pub fn scan_cloud_storage_summary(
     let roots = discover_cloud_sync_roots(paths, cancel);
     let internal_caches = discover_cloud_internal_caches(paths, cancel);
 
-    let mut per_provider: HashMap<CloudProvider, CloudProviderSummary> = HashMap::new();
+    #[derive(Default)]
+    struct RootCloudAcc {
+        hydrated_bytes: u64,
+        hydrated_files: u64,
+        dataless_placeholders: u64,
+    }
 
-    for root in roots {
-        if cancel.is_cancelled() {
-            break;
+    impl RootCloudAcc {
+        fn merge(&mut self, other: Self) {
+            self.hydrated_bytes = self.hydrated_bytes.saturating_add(other.hydrated_bytes);
+            self.hydrated_files = self.hydrated_files.saturating_add(other.hydrated_files);
+            self.dataless_placeholders = self
+                .dataless_placeholders
+                .saturating_add(other.dataless_placeholders);
         }
+    }
+
+    fn walk_cloud_stats_dir(start_dir: PathBuf, cancel: &CancellationToken) -> RootCloudAcc {
+        let mut acc = RootCloudAcc::default();
+        let mut stack = vec![start_dir];
+        while let Some(dir_path) = stack.pop() {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir_path) else {
+                continue;
+            };
+            let mut subdirs = Vec::new();
+            for entry_res in rd {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let p = entry.path();
+                if should_skip_cloud_entry(&p) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    if !is_cloud_placeholder_metadata(&meta) {
+                        subdirs.push(p);
+                    }
+                    continue;
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                if is_cloud_placeholder_metadata(&meta) {
+                    acc.dataless_placeholders = acc.dataless_placeholders.saturating_add(1);
+                } else {
+                    acc.hydrated_files = acc.hydrated_files.saturating_add(1);
+                    acc.hydrated_bytes = acc.hydrated_bytes.saturating_add(meta.len());
+                }
+            }
+            if subdirs.len() >= 2 && rayon::current_num_threads() > 1 && !cancel.is_cancelled() {
+                let sub = subdirs
+                    .into_par_iter()
+                    .map(|s| walk_cloud_stats_dir(s, cancel))
+                    .reduce(RootCloudAcc::default, |mut a, b| {
+                        a.merge(b);
+                        a
+                    });
+                acc.merge(sub);
+            } else {
+                stack.extend(subdirs);
+            }
+        }
+        acc
+    }
+
+    let root_results: Vec<_> = roots
+        .into_par_iter()
+        .map(|root| {
+            let acc = if cancel.is_cancelled() {
+                RootCloudAcc::default()
+            } else {
+                walk_cloud_stats_dir(root.path.clone(), cancel)
+            };
+            (root, acc)
+        })
+        .collect();
+
+    let mut per_provider: HashMap<CloudProvider, CloudProviderSummary> = HashMap::new();
+    for (root, acc) in root_results {
         let entry = per_provider
             .entry(root.provider)
             .or_insert_with(|| CloudProviderSummary {
@@ -130,46 +213,34 @@ pub fn scan_cloud_storage_summary(
                 roots: Vec::new(),
             });
         if !entry.roots.contains(&root.path) {
-            entry.roots.push(root.path.clone());
+            entry.roots.push(root.path);
         }
-
-        for dir_entry in serial_walk_dir(&root.path).into_iter().flatten() {
-            if cancel.is_cancelled() {
-                break;
-            }
-            let p = dir_entry.path();
-            if should_skip_cloud_entry(&p) {
-                continue;
-            }
-            let Ok(meta) = std::fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
-            if is_cloud_placeholder_metadata(&meta) {
-                entry.dataless_placeholders = entry.dataless_placeholders.saturating_add(1);
-            } else {
-                entry.hydrated_files = entry.hydrated_files.saturating_add(1);
-                entry.hydrated_bytes = entry.hydrated_bytes.saturating_add(meta.len());
-            }
-        }
+        entry.hydrated_bytes = entry.hydrated_bytes.saturating_add(acc.hydrated_bytes);
+        entry.hydrated_files = entry.hydrated_files.saturating_add(acc.hydrated_files);
+        entry.dataless_placeholders = entry
+            .dataless_placeholders
+            .saturating_add(acc.dataless_placeholders);
     }
 
-    for cache in internal_caches {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let Ok((bytes, _files)) = measure_path(&cache.path, cancel) else {
-            continue;
-        };
-        if bytes == 0 {
-            continue;
-        }
+    let cache_results: Vec<_> = internal_caches
+        .into_par_iter()
+        .filter_map(|cache| {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let (bytes, _files) = measure_path(&cache.path, cancel).ok()?;
+            if bytes == 0 {
+                return None;
+            }
+            Some((cache.provider, bytes))
+        })
+        .collect();
+
+    for (provider, bytes) in cache_results {
         let entry = per_provider
-            .entry(cache.provider)
+            .entry(provider)
             .or_insert_with(|| CloudProviderSummary {
-                provider: cache.provider,
+                provider,
                 hydrated_bytes: 0,
                 hydrated_files: 0,
                 dataless_placeholders: 0,
@@ -220,69 +291,121 @@ pub fn scan_hydratable_cloud_files_in(
         return Vec::new();
     }
 
-    let now = SystemTime::now();
-    let min_age = Duration::from_secs(min_age_days.saturating_mul(86_400));
-    let mut items = Vec::new();
-
-    for entry in serial_walk_dir(root).into_iter().flatten() {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let path = entry.path();
-        if should_skip_cloud_entry(&path) || is_protected_cleaner_target(&path) {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        // CRITICAL: Never open or treat an already-dataless placeholder as hydrated.
-        if is_cloud_placeholder_metadata(&meta) {
-            continue;
-        }
-
-        let size_bytes = meta.len();
-        if size_bytes < min_bytes {
-            continue;
-        }
-
-        let Ok(mtime) = meta.modified() else {
-            continue;
-        };
-        if !now.duration_since(mtime).is_ok_and(|age| age >= min_age) {
-            continue;
-        }
-
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "cloud-file".to_string());
-        let size_mib = size_bytes as f64 / (1024.0 * 1024.0);
-
-        items.push(CleanItem {
-            id: make_item_id("system.cloud_dehydrate", &path.to_string_lossy()),
-            cleaner_id: "system.cloud_dehydrate".to_string(),
-            label: format!("{} local copy: {file_name}", provider.display_name()),
-            path,
-            allowed_root: Some(root.to_path_buf()),
-            size_bytes,
-            file_count: 1,
-            category: CleanerCategory::System,
-            risk: RiskLevel::Moderate,
-            method: CleanMethod::CloudDehydrate,
-            selected_by_default: false,
-            requires_elevation: None,
-            active_pids: Vec::new(),
-            activity: None,
-            notes: Some(format!(
-                "Evicts local SSD blocks via OS cloud provider ({}); authoritative cloud copy is preserved and re-downloads on demand ({size_mib:.1} MiB, >= {min_age_days}d untouched)",
-                provider.display_name()
-            )),
-        });
+    #[derive(Clone, Copy)]
+    struct HydrateWalkCriteria {
+        provider: CloudProvider,
+        min_bytes: u64,
+        min_age_days: u64,
+        min_age: Duration,
+        now: SystemTime,
     }
 
+    let criteria = HydrateWalkCriteria {
+        provider,
+        min_bytes,
+        min_age_days,
+        min_age: Duration::from_secs(min_age_days.saturating_mul(86_400)),
+        now: SystemTime::now(),
+    };
+
+    fn walk_hydratable_dir(
+        start_dir: PathBuf,
+        root: &Path,
+        criteria: HydrateWalkCriteria,
+        cancel: &CancellationToken,
+    ) -> Vec<CleanItem> {
+        let mut items = Vec::new();
+        let mut stack = vec![start_dir];
+        while let Some(dir_path) = stack.pop() {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir_path) else {
+                continue;
+            };
+            let mut subdirs = Vec::new();
+            for entry_res in rd {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let path = entry.path();
+                if should_skip_cloud_entry(&path) || is_protected_cleaner_target(&path) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    if !is_cloud_placeholder_metadata(&meta) {
+                        subdirs.push(path);
+                    }
+                    continue;
+                }
+                if !meta.is_file() || is_cloud_placeholder_metadata(&meta) {
+                    continue;
+                }
+                let size_bytes = meta.len();
+                if size_bytes < criteria.min_bytes {
+                    continue;
+                }
+                let Ok(mtime) = meta.modified() else {
+                    continue;
+                };
+                if !criteria
+                    .now
+                    .duration_since(mtime)
+                    .is_ok_and(|age| age >= criteria.min_age)
+                {
+                    continue;
+                }
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "cloud-file".to_string());
+                let size_mib = size_bytes as f64 / (1024.0 * 1024.0);
+
+                items.push(CleanItem {
+                    id: make_item_id("system.cloud_dehydrate", &path.to_string_lossy()),
+                    cleaner_id: "system.cloud_dehydrate".to_string(),
+                    label: format!(
+                        "{} local copy: {file_name}",
+                        criteria.provider.display_name()
+                    ),
+                    path,
+                    allowed_root: Some(root.to_path_buf()),
+                    size_bytes,
+                    file_count: 1,
+                    category: CleanerCategory::System,
+                    risk: RiskLevel::Moderate,
+                    method: CleanMethod::CloudDehydrate,
+                    selected_by_default: false,
+                    requires_elevation: None,
+                    active_pids: Vec::new(),
+                    activity: None,
+                    notes: Some(format!(
+                        "Evicts local SSD blocks via OS cloud provider ({}); authoritative cloud copy is preserved and re-downloads on demand ({size_mib:.1} MiB, >= {}d untouched)",
+                        criteria.provider.display_name(),
+                        criteria.min_age_days
+                    )),
+                });
+            }
+            if subdirs.len() >= 2 && rayon::current_num_threads() > 1 && !cancel.is_cancelled() {
+                let sub = subdirs
+                    .into_par_iter()
+                    .flat_map(|s| walk_hydratable_dir(s, root, criteria, cancel))
+                    .collect::<Vec<_>>();
+                items.extend(sub);
+            } else {
+                stack.extend(subdirs);
+            }
+        }
+        items
+    }
+
+    let mut items = walk_hydratable_dir(root.to_path_buf(), root, criteria, cancel);
     items.sort_by(|a, b| a.path.cmp(&b.path));
     items
 }

@@ -64,6 +64,26 @@ impl SafetyGuard {
         {
             exact_protected.push(ch.clone());
         }
+        // Protect shared system temp/var roots themselves from direct deletion while allowing
+        // validated children inside `/tmp/*` and `/var/tmp/*` to be cleaned with `allowed_root`.
+        for raw in [
+            "/tmp",
+            "/var",
+            "/var/tmp",
+            "/private/tmp",
+            "/private/var",
+            "/private/var/tmp",
+        ] {
+            let p = PathBuf::from(raw);
+            if !exact_protected.contains(&p) {
+                exact_protected.push(p.clone());
+            }
+            if let Ok(canon) = std::fs::canonicalize(&p)
+                && !exact_protected.contains(&canon)
+            {
+                exact_protected.push(canon);
+            }
+        }
 
         let mut prefix_protected = Vec::new();
         for raw in UNIX_PROTECTED_PREFIXES {
@@ -1070,8 +1090,9 @@ impl SafetyGuard {
                 }
             }
             CleanMethod::CliCommand { program, args } => {
-                execute_cli_command(program, args, &item.path, cancel)
-                    .map(|()| ("Deleted".to_string(), item.size_bytes))
+                validate_cli_command(self, item, program, args)?;
+                execute_cli_command_measured(program, args, &item.path, item.size_bytes, cancel)
+                    .map(|freed| ("Deleted".to_string(), freed))
             }
             CleanMethod::SqliteVacuum => execute_sqlite_vacuum(&item.path)
                 .map(|reclaimed| ("Deleted".to_string(), reclaimed))
@@ -1197,7 +1218,7 @@ impl SafetyGuard {
         if meta.file_type().is_dir() {
             self.validate_dir_descendants_safe(&clean_target)?;
         }
-        trash::delete(target).map_err(|e| {
+        trash_path_platform_safe(target).map_err(|e| {
             if let Err(io_err) = std::fs::symlink_metadata(&clean_target)
                 && is_not_found_io_err(&io_err)
             {
@@ -2160,6 +2181,205 @@ fn safety_to_broomie(err: SafetyError) -> BroomieError {
     }
 }
 
+fn validate_cli_command(
+    guard: &SafetyGuard,
+    item: &CleanItem,
+    program: &str,
+    args: &[String],
+) -> Result<(), BroomieError> {
+    let bin_name = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program);
+    let is_git = bin_name.eq_ignore_ascii_case("git") || bin_name.eq_ignore_ascii_case("git.exe");
+    if !is_git {
+        return Ok(());
+    }
+
+    let Some(wt_idx) = args.iter().position(|a| a == "worktree") else {
+        return Ok(());
+    };
+
+    let mut repo_arg: Option<&str> = None;
+    let mut idx = 0usize;
+    while idx < wt_idx {
+        if args[idx] == "-C" {
+            repo_arg = args.get(idx + 1).map(String::as_str);
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    let repo_raw = repo_arg.ok_or_else(|| {
+        BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: item.path.clone(),
+            reason: "git worktree cleanup requires explicit `-C <repo_root>` argument".to_string(),
+        })
+    })?;
+    let repo_path = Path::new(repo_raw);
+    if !repo_path.is_absolute()
+        || repo_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        || guard.is_protected_path(repo_path)
+    {
+        return Err(BroomieError::SafetyViolation(SafetyError::ProtectedPath {
+            path: repo_path.to_path_buf(),
+            reason: "invalid or protected repository root for git worktree cleanup".to_string(),
+        }));
+    }
+
+    let subcmd = args.get(wt_idx + 1).map(String::as_str);
+    match subcmd {
+        Some("prune") => Ok(()),
+        Some("remove") => {
+            let target_raw = args[wt_idx + 2..]
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .ok_or_else(|| {
+                    BroomieError::SafetyViolation(SafetyError::InvalidPath {
+                        path: item.path.clone(),
+                        reason: "git worktree remove requires a target worktree path".to_string(),
+                    })
+                })?;
+            let wt_path = Path::new(target_raw);
+            if !wt_path.is_absolute()
+                || wt_path
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+                || guard.is_protected_path(wt_path)
+            {
+                return Err(BroomieError::SafetyViolation(SafetyError::ProtectedPath {
+                    path: wt_path.to_path_buf(),
+                    reason: "target worktree path is invalid or protected".to_string(),
+                }));
+            }
+
+            let repo_canon = canonicalize_or_lexical(repo_path);
+            let wt_canon = canonicalize_or_lexical(wt_path);
+            if wt_canon == repo_canon || repo_canon.starts_with(&wt_canon) {
+                return Err(BroomieError::SafetyViolation(SafetyError::ProtectedPath {
+                    path: wt_path.to_path_buf(),
+                    reason: "refusing to remove the primary git repository worktree".to_string(),
+                }));
+            }
+            Ok(())
+        }
+        _ => Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: item.path.clone(),
+            reason: "unsupported git worktree subcommand".to_string(),
+        })),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn build_macos_trash_context() -> trash::TrashContext {
+    use trash::macos::{DeleteMethod as MacTrashMethod, TrashContextExtMacos};
+    let mut ctx = trash::TrashContext::new();
+    // Avoid `DeleteMethod::Finder` (`osascript` AppleScript), which raises
+    // `(-15260) The Finder is busy` on multi-item cleanups and triggers Finder Automation prompts.
+    ctx.set_delete_method(MacTrashMethod::NsFileManager);
+    ctx
+}
+
+/// Moves `target` to the OS Trash using the safest native backend (`NSFileManager` on macOS).
+pub fn trash_path_platform_safe(target: &Path) -> Result<(), trash::Error> {
+    #[cfg(target_os = "macos")]
+    {
+        build_macos_trash_context().delete(target)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        trash::delete(target)
+    }
+}
+
+fn is_virtual_container_path(program: &str, path: &Path) -> bool {
+    let bin = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program);
+    let is_container_cli = bin.eq_ignore_ascii_case("docker")
+        || bin.eq_ignore_ascii_case("docker.exe")
+        || bin.eq_ignore_ascii_case("podman")
+        || bin.eq_ignore_ascii_case("podman.exe");
+    is_container_cli
+        || path == Path::new("/var/lib/docker")
+        || path == Path::new("/var/lib/containers")
+}
+
+fn parse_reclaimed_bytes_from_cli_stdout(stdout: &str) -> Option<u64> {
+    for line in stdout.lines().rev() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(pos) = lower.find("total reclaimed space:") {
+            let value_part = &line[pos + "total reclaimed space:".len()..];
+            return Some(broomie_cleaners::dev::docker::parse_human_size(
+                value_part.trim(),
+            ));
+        }
+        if let Some(pos) = lower.find("reclaimed space:") {
+            let value_part = &line[pos + "reclaimed space:".len()..];
+            return Some(broomie_cleaners::dev::docker::parse_human_size(
+                value_part.trim(),
+            ));
+        }
+    }
+    None
+}
+
+fn execute_cli_command_measured(
+    program: &str,
+    args: &[String],
+    path: &Path,
+    estimated_size_bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<u64, BroomieError> {
+    let is_virtual = is_virtual_container_path(program, path);
+    let pre_local_meta = if !is_virtual && !path.as_os_str().is_empty() {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink())
+    } else {
+        None
+    };
+
+    let before_bytes = if pre_local_meta.is_some() {
+        broomie_cleaners::fs_util::measure_path(path, cancel)
+            .map(|(bytes, _)| bytes)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let stdout = run_bounded_cli_command(program, args, DEFAULT_CLI_TIMEOUT, Some(path), cancel)?;
+
+    if pre_local_meta.is_some() {
+        let after_bytes = if std::fs::symlink_metadata(path).is_ok() {
+            broomie_cleaners::fs_util::measure_path(path, cancel)
+                .map(|(bytes, _)| bytes)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        return Ok(before_bytes.saturating_sub(after_bytes));
+    }
+
+    if let Some(parsed) = parse_reclaimed_bytes_from_cli_stdout(&stdout) {
+        return Ok(parsed);
+    }
+
+    if is_virtual {
+        return Ok(estimated_size_bytes);
+    }
+
+    // For non-virtual filesystem paths that no longer exist before execution, report 0 rather
+    // than claiming phantom freed space.
+    Ok(0)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 fn execute_cli_command(
     program: &str,
     args: &[String],
@@ -2200,6 +2420,14 @@ pub(crate) fn run_bounded_cli_command_with_stdin(
     }
 
     let io_err = |source: std::io::Error| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            return BroomieError::CommandFailed {
+                program: program.to_string(),
+                reason: format!(
+                    "executable '{program}' was not found in PATH or standard toolchain directories"
+                ),
+            };
+        }
         if let Some(path) = error_path {
             BroomieError::Other(
                 SafetyError::Io {
@@ -2216,7 +2444,12 @@ pub(crate) fn run_bounded_cli_command_with_stdin(
         }
     };
 
-    let mut cmd = Command::new(program);
+    let resolved_program = broomie_platform::find_executable_in_enriched_path(program);
+    let mut cmd = match resolved_program.as_deref() {
+        Some(exe) => Command::new(exe),
+        None => Command::new(program),
+    };
+    broomie_platform::apply_enriched_path(&mut cmd);
     cmd.args(args)
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
@@ -3380,5 +3613,187 @@ mod tests {
                 .expect("canon")
                 .join("missing_leaf")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_trash_context_prefers_nsfilemanager_over_finder_applescript() {
+        use trash::macos::{DeleteMethod as MacTrashMethod, TrashContextExtMacos};
+        let ctx = build_macos_trash_context();
+        assert!(matches!(ctx.delete_method(), MacTrashMethod::NsFileManager));
+    }
+
+    #[test]
+    fn parse_docker_cli_reclaimed_bytes_handles_units_and_zero() {
+        assert_eq!(
+            parse_reclaimed_bytes_from_cli_stdout("Deleted Images:\nTotal reclaimed space: 1.5MiB"),
+            Some(1_572_864)
+        );
+        assert_eq!(
+            parse_reclaimed_bytes_from_cli_stdout("Total reclaimed space: 0B\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_reclaimed_bytes_from_cli_stdout("no reclaimed line"),
+            None
+        );
+    }
+
+    #[test]
+    fn cli_command_missing_executable_reports_command_not_found_clearly() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let paths = StandardPaths::for_home(home);
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+        let inspector = MockProcessBackend::default();
+
+        let item = CleanItem {
+            id: "dev.missing_cli".to_string(),
+            cleaner_id: "dev.docker".to_string(),
+            label: "Docker Prune".to_string(),
+            path: PathBuf::from("/var/lib/docker"),
+            allowed_root: None,
+            size_bytes: 4096,
+            file_count: 1,
+            category: CleanerCategory::DevGlobal,
+            risk: RiskLevel::Moderate,
+            method: CleanMethod::CliCommand {
+                program: "broomie-definitely-nonexistent-cli-tool".to_string(),
+                args: vec!["prune".to_string()],
+            },
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        };
+
+        let summary = guard
+            .execute_clean(
+                &[item],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect("batch captures failed cli outcome");
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.outcomes[0].outcome, "Failed");
+        let err = summary.outcomes[0].error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("was not found in PATH"),
+            "expected explicit missing executable message, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_command_measures_before_after_bytes_on_local_target() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let cache_dir = home.join(".cache/uv");
+        std::fs::create_dir_all(&cache_dir).expect("mkdir");
+        let dead_blob = cache_dir.join("stale.bin");
+        let keep_blob = cache_dir.join("live.bin");
+        std::fs::write(&dead_blob, vec![1u8; 300]).expect("write dead");
+        std::fs::write(&keep_blob, vec![2u8; 100]).expect("write keep");
+
+        let paths = StandardPaths::for_home(home);
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+        let inspector = MockProcessBackend::default();
+
+        let item = CleanItem {
+            id: "dev.uv_prune".to_string(),
+            cleaner_id: "dev.python".to_string(),
+            label: "uv Cache Prune".to_string(),
+            path: cache_dir.clone(),
+            allowed_root: None,
+            size_bytes: 400,
+            file_count: 2,
+            category: CleanerCategory::DevGlobal,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::CliCommand {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), format!("rm -f '{}'", dead_blob.display())],
+            },
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        };
+
+        let summary = guard
+            .execute_clean(
+                &[item],
+                DeletionMode::Trash,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect("cli prune batch succeeds");
+        assert_eq!(summary.succeeded_count, 1);
+        assert_eq!(summary.freed_bytes, 300);
+        assert_eq!(summary.outcomes[0].size_bytes, 300);
+        assert!(!dead_blob.exists());
+        assert!(keep_blob.exists());
+    }
+
+    #[test]
+    fn safety_guard_rejects_git_worktree_remove_targeting_primary_repo() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let repo = home.join("Projects/my-repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+
+        let paths = StandardPaths::for_home(home);
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+        let inspector = MockProcessBackend::default();
+
+        let crafted = CleanItem {
+            id: "dev.git_hygiene:primary".to_string(),
+            cleaner_id: "dev.git_hygiene".to_string(),
+            label: "Crafted primary removal".to_string(),
+            path: repo.clone(),
+            allowed_root: None,
+            size_bytes: 1024,
+            file_count: 1,
+            category: CleanerCategory::DevProject,
+            risk: RiskLevel::Caution,
+            method: CleanMethod::CliCommand {
+                program: "git".to_string(),
+                args: vec![
+                    "-C".to_string(),
+                    repo.to_string_lossy().into_owned(),
+                    "worktree".to_string(),
+                    "remove".to_string(),
+                    "--force".to_string(),
+                    repo.to_string_lossy().into_owned(),
+                ],
+            },
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        };
+
+        let res = guard.execute_clean(
+            &[crafted],
+            DeletionMode::Trash,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        );
+        assert!(matches!(
+            res,
+            Err(BroomieError::SafetyViolation(
+                SafetyError::ProtectedPath { .. }
+            ))
+        ));
+        assert!(repo.exists());
     }
 }

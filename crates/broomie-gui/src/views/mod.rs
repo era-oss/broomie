@@ -6,6 +6,7 @@
 pub mod agents;
 pub mod apps_startup;
 pub mod cleaner;
+pub(crate) mod cleaner_storage;
 pub mod dashboard;
 pub mod dev_caches;
 pub mod disk;
@@ -80,6 +81,7 @@ pub(crate) fn pagination_bar_with_page_size<S: GuiHost>(
         return (start, end, None);
     }
     let k = &theme.kit;
+    let lang = state.active_lang();
     let bar = row()
         .key(format!("{key_prefix}-pagination"))
         .w_full()
@@ -90,51 +92,67 @@ pub(crate) fn pagination_bar_with_page_size<S: GuiHost>(
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
         .child(
-            text(format!("Showing {}–{} of {total_items}", start + 1, end))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
+            text(match lang {
+                broomie_core::Language::En => {
+                    format!("Showing {}–{} of {total_items}", start + 1, end)
+                }
+                broomie_core::Language::Vi => {
+                    format!("Hiển thị {}–{} / {total_items}", start + 1, end)
+                }
+            })
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted),
         )
         .child(spacer())
         .child(
-            text(format!("Page {} / {total_pages}", page + 1))
-                .font(k.ty.small)
-                .color(k.c.text_faint),
+            text(match lang {
+                broomie_core::Language::En => format!("Page {} / {total_pages}", page + 1),
+                broomie_core::Language::Vi => format!("Trang {} / {total_pages}", page + 1),
+            })
+            .font(k.ty.small)
+            .color(k.c.text_faint),
         )
         .child(
-            Button::new("Previous")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .disabled(page == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetListPage {
-                            kind,
-                            page: page.saturating_sub(1),
-                        },
-                    );
-                })
-                .build(k)
-                .key(format!("{key_prefix}-prev-page")),
+            Button::new(match lang {
+                broomie_core::Language::En => "Previous",
+                broomie_core::Language::Vi => "Trước",
+            })
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Mini)
+            .disabled(page == 0)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SetListPage {
+                        kind,
+                        page: page.saturating_sub(1),
+                    },
+                );
+            })
+            .build(k)
+            .key(format!("{key_prefix}-prev-page")),
         )
         .child(
-            Button::new("Next")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .disabled(page + 1 >= total_pages)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetListPage {
-                            kind,
-                            page: (page + 1).min(total_pages.saturating_sub(1)),
-                        },
-                    );
-                })
-                .build(k)
-                .key(format!("{key_prefix}-next-page")),
+            Button::new(match lang {
+                broomie_core::Language::En => "Next",
+                broomie_core::Language::Vi => "Sau",
+            })
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Mini)
+            .disabled(page + 1 >= total_pages)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SetListPage {
+                        kind,
+                        page: (page + 1).min(total_pages.saturating_sub(1)),
+                    },
+                );
+            })
+            .build(k)
+            .key(format!("{key_prefix}-next-page")),
         );
     (start, end, Some(bar))
 }

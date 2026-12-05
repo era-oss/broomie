@@ -71,7 +71,43 @@ fn assert_agents_layout_clean(
         rt.find("agents-supported-summary-pill").is_some(),
         "[{label}] missing summary pill"
     );
+    assert!(
+        rt.find("agents-supported-collapsible").is_some(),
+        "[{label}] missing supported catalog collapsible"
+    );
     rt
+}
+
+fn expand_agents_catalog(rt: &mut Runtime<GuiState>, label: &str, viewport: (f32, f32)) {
+    if !rt.state.agents_catalog_expanded {
+        let (cx, cy) = rt
+            .find("agents-supported-collapsible")
+            .unwrap_or_else(|| panic!("[{label}] missing agents-supported-collapsible"));
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        rt.frame(0.05);
+        assert!(
+            rt.state.agents_catalog_expanded,
+            "[{label}] clicking agents-supported-collapsible should expand catalog"
+        );
+    }
+    let report = audit_runtime_layout(rt, viewport);
+    assert_eq!(
+        report.toolbar_count, 1,
+        "[{label}-expanded] expected 1 toolbar, got {}",
+        report.toolbar_count
+    );
+    assert!(
+        report.overflow_elements.is_empty(),
+        "[{label}-expanded] horizontal overflow detected: {:#?}",
+        report.overflow_elements
+    );
+    assert!(
+        report.debug_leak_texts.is_empty(),
+        "[{label}-expanded] debug text leak detected: {:#?}",
+        report.debug_leak_texts
+    );
 }
 
 #[test]
@@ -96,14 +132,22 @@ fn supported_coding_agents_renders_in_empty_state_across_viewports_and_languages
         state.config.lang = lang;
         state.agents = Some(AgentTreeSnapshot::default());
 
-        let rt = assert_agents_layout_clean(label, state, viewport, dark);
+        // 1. Default collapsed state: grid is collapsed behind `agents-supported-collapsible`
+        let mut rt = assert_agents_layout_clean(label, state, viewport, dark);
         assert!(
             rt.find("agents-empty").is_some(),
             "[{label}] empty process state missing"
         );
         assert!(
+            rt.find("agents-supported-grid").is_none(),
+            "[{label}] catalog grid should start collapsed by default"
+        );
+
+        // 2. Click `agents-supported-collapsible` to expand full 41-agent grid with zero overflow
+        expand_agents_catalog(&mut rt, label, viewport);
+        assert!(
             rt.find("agents-supported-grid").is_some(),
-            "[{label}] grid missing"
+            "[{label}] grid missing after expand"
         );
         assert!(
             rt.find("supported-agent-card-claude").is_some(),
@@ -195,9 +239,11 @@ fn supported_coding_agents_renders_running_and_detected_statuses_and_search_filt
         ("active-desktop", (1280.0, 820.0)),
         ("active-wide", (1728.0, 1117.0)),
     ] {
-        let rt = assert_agents_layout_clean(label, state.clone(), viewport, true);
+        let mut rt = assert_agents_layout_clean(label, state.clone(), viewport, true);
         assert!(rt.find("agents-supported-running-pill").is_some());
         assert!(rt.find("agents-supported-detected-pill").is_some());
+        assert!(rt.find("supported-agent-status-claude").is_none());
+        expand_agents_catalog(&mut rt, label, viewport);
         assert!(rt.find("supported-agent-status-claude").is_some());
         assert!(rt.find("supported-agent-status-cursor").is_some());
     }

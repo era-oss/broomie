@@ -119,6 +119,7 @@ pub struct MockCoreBackend {
     vault_entries: RwLock<Vec<VaultEntryRecord>>,
     expected_elevation_password: Option<String>,
     passwordless_elevation: bool,
+    read_only: bool,
 }
 
 impl Default for MockCoreBackend {
@@ -368,7 +369,14 @@ impl MockCoreBackend {
             vault_entries: RwLock::new(initial_vault_entries),
             expected_elevation_password: None,
             passwordless_elevation: false,
+            read_only: false,
         }
+    }
+
+    /// Marks this mock backend as read-only so mutating commands fail like `RealCoreBackend::with_read_only(true)`.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
     }
 
     /// Configures the expected password for [`CoreCommand::CleanItemsElevated`] on this mock backend.
@@ -1116,6 +1124,9 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::CleanItems { items, mode, .. } => {
+                if self.read_only && mode != DeletionMode::DryRun {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
                 let summary = self.mock_execute_clean(&items, mode, &events).await;
                 RealCoreBackend::emit(&events, CoreEvent::CleanCompleted(summary)).await;
                 Ok(())
@@ -1653,6 +1664,13 @@ impl CoreBackend for MockCoreBackend {
                 RealCoreBackend::emit(&events, CoreEvent::DiagnosticLogsReady(entries)).await;
                 Ok(())
             }
+            CoreCommand::ClearDiagnosticLogs { .. } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                self.diagnostics.clear();
+                Ok(())
+            }
             CoreCommand::ListStartup => {
                 let entries = self.startup.read().map(|g| g.clone()).unwrap_or_default();
                 RealCoreBackend::emit(&events, CoreEvent::StartupListReady(entries)).await;
@@ -1773,7 +1791,26 @@ impl CoreBackend for MockCoreBackend {
                     })
                     .map(str::to_string);
 
-                let (summary, refs) = if let Some(ref warning) = official_warning
+                let system_app_warning = matched_app.and_then(|app| {
+                    app.system_app_reason().map(|reason| {
+                        format!(
+                            "Protected system application `{}` ({reason}) cannot be uninstalled directly; use remnants-only mode to clean user leftovers safely.",
+                            app.name
+                        )
+                    })
+                });
+                let refusal = official_warning
+                    .as_ref()
+                    .map(|w| ("app.official_uninstaller", w.clone()))
+                    .or_else(|| {
+                        system_app_warning
+                            .as_ref()
+                            .map(|w| ("app.system_protected", w.clone()))
+                    });
+
+                let refused_by_guard =
+                    refusal.is_some() && !remnants_only && mode != DeletionMode::DryRun;
+                let (summary, refs) = if let Some((prefix, warning)) = refusal
                     && !remnants_only
                     && mode != DeletionMode::DryRun
                 {
@@ -1785,11 +1822,11 @@ impl CoreBackend for MockCoreBackend {
                         failed_count: 0,
                         skipped_count: 1,
                         outcomes: vec![CleanItemOutcome {
-                            item_id: format!("app.official_uninstaller:{app_identifier}"),
+                            item_id: format!("{prefix}:{app_identifier}"),
                             path: PathBuf::from(&app_identifier),
                             size_bytes: 0,
                             outcome: "Skipped".to_string(),
-                            error: Some(warning.clone()),
+                            error: Some(warning),
                         }],
                     };
                     (summary, Vec::new())
@@ -1854,7 +1891,11 @@ impl CoreBackend for MockCoreBackend {
                     CoreEvent::UninstallConfigRefsReady {
                         app_identifier,
                         refs,
-                        official_warning,
+                        official_warning: if refused_by_guard {
+                            official_warning.or(system_app_warning)
+                        } else {
+                            official_warning
+                        },
                     },
                 )
                 .await;
@@ -2102,6 +2143,9 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::ApplySmartCareSafe { items, dry_run } => {
+                if self.read_only && !dry_run {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
                 let (safe_items, skipped_non_safe_or_elevated) =
                     filter_smart_care_safe_items(&items);
                 let mode = if dry_run {
@@ -3062,6 +3106,7 @@ impl CoreBackend for MockCoreBackend {
                         is_stale_agent_worktree: true,
                         size_bytes: 18 * 1024 * 1024,
                         branch: Some("feat/mock-agent".to_string()),
+                        ..Default::default()
                     }],
                     total_orphaned_worktree_bytes: 18 * 1024 * 1024,
                     total_bloated_git_bytes: 320 * 1024 * 1024,
@@ -4393,5 +4438,36 @@ impl CoreBackend for MockCoreBackend {
 
     fn has_passwordless_elevation(&self) -> bool {
         self.passwordless_elevation
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_only_mock_refuses_clear_diagnostic_logs_without_mutating() {
+        let ro_mock = MockCoreBackend::new().with_read_only(true);
+        let initial_count = ro_mock.diagnostics.snapshot().len();
+        assert!(initial_count > 0);
+
+        let (tx, _rx) = mpsc::channel(4);
+        let err = ro_mock
+            .execute(
+                CoreCommand::ClearDiagnosticLogs {
+                    cleared_after: None,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("read-only MockCoreBackend must refuse ClearDiagnosticLogs");
+        assert!(err.to_string().contains("read-only"));
+        assert_eq!(ro_mock.diagnostics.snapshot().len(), initial_count);
     }
 }

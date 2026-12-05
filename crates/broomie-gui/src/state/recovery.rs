@@ -6,13 +6,68 @@ use std::path::PathBuf;
 use broomie_core::RecoverySessionSummary;
 use broomie_core::monitor::{SmartPredictiveReport, SmartTrendDelta};
 use broomie_core::recovery::{
-    AuditUndoSession, ConflictPolicy, DdrescueProgress, DdrescueSummary, DestinationCheck,
-    DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, DrivePermissionNotice,
-    EncryptionStatus, LostPartitionReport, MediaCategory, Mp4RepairReport, PreviewPayload,
-    Recoverability, RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress,
+    AuditUndoSession, ConflictPolicy, DdrescueOptions, DdrescueProgress, DdrescueSummary,
+    DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection,
+    DrivePermissionNotice, EncryptionStatus, LostPartitionReport, MediaCategory, Mp4RepairReport,
+    PreviewPayload, Recoverability, RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress,
     RecoveryScanSummary, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem, TrashPermissionNotice,
     VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VirtualTreeNode,
 };
+
+/// Preset block/skip size options for the 4-phase `ddrescue` imager (`None` = engine default 64 KiB).
+pub const DDRESCUE_SIZE_PRESETS: [Option<&str>; 5] = [
+    None,
+    Some("512B"),
+    Some("4KiB"),
+    Some("64KiB"),
+    Some("1MiB"),
+];
+
+/// Parses human-readable `ddrescue` size specs (`"512B"`, `"4KiB"`, `"64KiB"`, `"1MiB"`, etc.)
+/// into byte counts.
+pub fn parse_ddrescue_size_bytes(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (digits, mult) = if let Some(prefix) = lower.strip_suffix("mib") {
+        (prefix, 1024_u64 * 1024)
+    } else if let Some(prefix) = lower.strip_suffix("kib") {
+        (prefix, 1024_u64)
+    } else if let Some(prefix) = lower.strip_suffix("mb") {
+        (prefix, 1000_u64 * 1000)
+    } else if let Some(prefix) = lower.strip_suffix("kb") {
+        (prefix, 1000_u64)
+    } else if let Some(prefix) = lower.strip_suffix('m') {
+        (prefix, 1024_u64 * 1024)
+    } else if let Some(prefix) = lower.strip_suffix('k') {
+        (prefix, 1024_u64)
+    } else if let Some(prefix) = lower.strip_suffix('b') {
+        (prefix, 1_u64)
+    } else {
+        (lower.as_str(), 1_u64)
+    };
+    let n: u64 = digits.trim().parse().ok()?;
+    if n == 0 {
+        return None;
+    }
+    n.checked_mul(mult)
+}
+
+/// Formats an optional `ddrescue` size preset label for human-readable status badges.
+pub fn format_ddrescue_size_label(spec: Option<&str>) -> String {
+    match spec.and_then(parse_ddrescue_size_bytes) {
+        Some(bytes) if bytes >= 1024 * 1024 && bytes.is_multiple_of(1024 * 1024) => {
+            format!("{} MiB", bytes / (1024 * 1024))
+        }
+        Some(bytes) if bytes >= 1024 && bytes.is_multiple_of(1024) => {
+            format!("{} KiB", bytes / 1024)
+        }
+        Some(bytes) => format!("{bytes} B"),
+        None => "64 KiB".to_string(),
+    }
+}
 use broomie_core::storage::VaultEntryRecord;
 
 /// Top-level sub-tabs inside the Recovery view.
@@ -65,6 +120,15 @@ impl RecoveryViewMode {
     }
 }
 
+/// Item currently targeted in the Global Right Inspector while inside Recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryInspectorTarget {
+    TrashItem(String),
+    VaultEntry(String),
+    Snapshot(String),
+    DeepScanCandidate(u64),
+}
+
 /// Complete state for all 4 tiers of `broomie-recovery` in the GUI.
 #[derive(Debug, Clone)]
 pub struct RecoveryState {
@@ -81,6 +145,7 @@ pub struct RecoveryState {
     pub selected_trash_ids: BTreeSet<String>,
     pub trash_search: String,
     pub trash_restore_dest: Option<PathBuf>,
+    pub trash_dest_check: Option<(PathBuf, PathBuf, DestinationCheck)>,
     pub last_export_summary: Option<RecoveryExportSummary>,
 
     // Tier 2: Read-Only CoW Snapshots
@@ -125,6 +190,9 @@ pub struct RecoveryState {
     pub image_summary: Option<DiskImageSummary>,
     pub ddrescue_mode: bool,
     pub ddrescue_retries: u32,
+    pub ddrescue_block_size: Option<String>,
+    pub ddrescue_skip_size: Option<String>,
+    pub ddrescue_force: bool,
     pub ddrescue_progress: Option<DdrescueProgress>,
     pub ddrescue_summary: Option<DdrescueSummary>,
     pub lost_partitions: Option<LostPartitionReport>,
@@ -160,6 +228,7 @@ impl Default for RecoveryState {
             selected_trash_ids: BTreeSet::new(),
             trash_search: String::new(),
             trash_restore_dest: None,
+            trash_dest_check: None,
             last_export_summary: None,
             snapshots: Vec::new(),
             selected_snapshot_id: None,
@@ -198,6 +267,9 @@ impl Default for RecoveryState {
             image_summary: None,
             ddrescue_mode: false,
             ddrescue_retries: 2,
+            ddrescue_block_size: None,
+            ddrescue_skip_size: None,
+            ddrescue_force: false,
             ddrescue_progress: None,
             ddrescue_summary: None,
             lost_partitions: None,
@@ -349,6 +421,15 @@ impl RecoveryState {
             .or_else(|| self.candidates.iter().find(|c| c.id == id))
     }
 
+    /// Returns the destination check verdict matching `trash_restore_dest`, if available.
+    pub fn current_trash_dest_check(&self) -> Option<&DestinationCheck> {
+        let dst = self.trash_restore_dest.as_ref()?;
+        self.trash_dest_check
+            .as_ref()
+            .filter(|(_, checked_dst, _)| checked_dst == dst)
+            .map(|(_, _, chk)| chk)
+    }
+
     /// Returns the destination check verdict matching the current `(selected_source_path, export_dest_dir)`.
     pub fn current_export_dest_check(&self) -> Option<&DestinationCheck> {
         let src = self.selected_source_path.as_ref()?;
@@ -391,8 +472,43 @@ impl RecoveryState {
         }
         match self.current_image_dest_check() {
             Some(DestinationCheck::Separate) => true,
-            Some(DestinationCheck::Unknown { .. }) => self.image_allow_unknown_dest,
+            Some(DestinationCheck::Unknown { .. }) => {
+                self.image_allow_unknown_dest || (self.ddrescue_mode && self.ddrescue_force)
+            }
             Some(DestinationCheck::SameDrive { .. }) | None => false,
+        }
+    }
+
+    /// `true` when 4-phase `ddrescue` imaging can start under the Different-Volume Destination Guard.
+    pub fn can_start_ddrescue(&self) -> bool {
+        if self.selected_source_path.is_none() || self.imaging {
+            return false;
+        }
+        match self.current_image_dest_check() {
+            Some(DestinationCheck::Separate) => true,
+            Some(DestinationCheck::Unknown { .. }) => {
+                self.image_allow_unknown_dest || self.ddrescue_force
+            }
+            Some(DestinationCheck::SameDrive { .. }) | None => false,
+        }
+    }
+
+    /// Builds [`DdrescueOptions`] from the active `RecoveryState` settings.
+    pub fn ddrescue_options(&self) -> DdrescueOptions {
+        let def = DdrescueOptions::default();
+        DdrescueOptions {
+            block_size: self
+                .ddrescue_block_size
+                .as_deref()
+                .and_then(parse_ddrescue_size_bytes)
+                .unwrap_or(def.block_size),
+            skip_size: self
+                .ddrescue_skip_size
+                .as_deref()
+                .and_then(parse_ddrescue_size_bytes)
+                .unwrap_or(def.skip_size),
+            max_retries: self.ddrescue_retries,
+            allow_unknown_destination: self.image_allow_unknown_dest || self.ddrescue_force,
         }
     }
 
@@ -418,7 +534,10 @@ impl RecoveryState {
             .enumerate()
             .find(|(_, r)| r.device_id == src_str)
         {
-            return Some((rep, trends.get(idx)));
+            return Some((
+                rep,
+                match_smart_trend_for_report(rep, idx, reports.len(), trends),
+            ));
         }
 
         let mut best: Option<(usize, usize, &SmartPredictiveReport)> = None;
@@ -429,12 +548,17 @@ impl RecoveryState {
                 || active_drive_id.is_some_and(|id| id == dev_base || id.starts_with(dev_base));
             if matched {
                 let score = dev.len();
-                if best.is_none_or(|(_, best_len, _)| score > best_len) {
-                    best = Some((idx, score, rep));
+                if best.is_none_or(|(best_len, _, _)| score > best_len) {
+                    best = Some((score, idx, rep));
                 }
             }
         }
-        best.map(|(idx, _, rep)| (rep, trends.get(idx)))
+        best.map(|(_, idx, rep)| {
+            (
+                rep,
+                match_smart_trend_for_report(rep, idx, reports.len(), trends),
+            )
+        })
     }
 
     /// Resolves the effective output path for MP4/MOV `moov` repair, defaulting to
@@ -461,6 +585,43 @@ impl RecoveryState {
 }
 
 /// Canonical filter key for [`Recoverability`].
+/// Matches a [`SmartTrendDelta`] to a [`SmartPredictiveReport`].
+///
+/// `broomie_monitor::SmartTrendDelta` does not currently carry a `device_id` field, so this
+/// matches by `apply_smart_trend_to_report`'s reason summary first and only falls back to
+/// index alignment when `trends.len() == report_count` and counter domains do not conflict.
+pub(crate) fn match_smart_trend_for_report<'a>(
+    rep: &SmartPredictiveReport,
+    report_idx: usize,
+    report_count: usize,
+    trends: &'a [SmartTrendDelta],
+) -> Option<&'a SmartTrendDelta> {
+    if let Some(matched) = trends
+        .iter()
+        .find(|t| !t.summary.is_empty() && rep.reasons.iter().any(|r| r == &t.summary))
+    {
+        return Some(matched);
+    }
+    if trends.len() != report_count {
+        return None;
+    }
+    let cand = trends.get(report_idx)?;
+    if cand.worsening {
+        let ata_delta =
+            cand.reallocated_delta > 0 || cand.pending_delta > 0 || cand.uncorrectable_delta > 0;
+        let ata_present = rep.reallocated_sectors.is_some()
+            || rep.pending_sectors.is_some()
+            || rep.uncorrectable_sectors.is_some();
+        if ata_delta && !ata_present {
+            return None;
+        }
+        if cand.nvme_media_errors_delta > 0 && rep.nvme_media_errors.is_none() {
+            return None;
+        }
+    }
+    Some(cand)
+}
+
 pub fn recoverability_filter_key(r: Recoverability) -> &'static str {
     match r {
         Recoverability::High => "high",

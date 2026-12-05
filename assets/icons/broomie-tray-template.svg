@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <clipPath id="trayOrb">
+      <circle cx="512" cy="512" r="416"/>
+    </clipPath>
+  </defs>
+  <!-- Precision Optical Lens Ring (macOS Menu Bar / Monochrome Template Silhouette) -->
+  <circle cx="512" cy="512" r="416" fill="none" stroke="#000000" stroke-width="54"/>
+  <!-- Tri-Pillar Concentric Kinetic Sweep Bands -->
+  <g clip-path="url(#trayOrb)">
+    <circle cx="148" cy="148" r="558" fill="none" stroke="#000000" stroke-width="82"/>
+    <circle cx="148" cy="148" r="704" fill="none" stroke="#000000" stroke-width="82"/>
+    <circle cx="148" cy="148" r="856" fill="none" stroke="#000000" stroke-width="108"/>
+  </g>
+  <!-- 4-Point Diagnostic Spark -->
+  <path d="M358.0 198.0C385.3 326.7 385.3 326.7 514.0 354.0C385.3 381.3 385.3 381.3 358.0 510.0C330.7 381.3 330.7 381.3 202.0 354.0C330.7 326.7 330.7 326.7 358.0 198.0Z" fill="#000000"/>
+</svg>

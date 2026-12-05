@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use broomie_core::{
     BackendMode, BroomieError, CoreBackend, CoreCommand, DiagnosticLevel, Language,
-    RealCoreBackend, write_clean_report_ledger,
+    RealCoreBackend, ScanProfile, write_clean_report_ledger,
 };
 use broomie_i18n::tr;
 use rune::{
@@ -15,10 +15,10 @@ use tokio::sync::mpsc;
 
 use super::dispatch::dispatch_live;
 use super::tasks::{GuiTaskManager, TaskSlot, on_slot_cancelled, sync_task_state};
-use crate::components::modals::filtered_palette_entries;
 use crate::state::{
-    FilePickTarget, FolderPickTarget, GuiAction, GuiSection, GuiState, GuiToastLevel,
-    format_tray_menu_summary, format_tray_tooltip, now_epoch_ms,
+    AppsSubView, DevCachesSubView, DiskSubView, FilePickTarget, FolderPickTarget, GuiAction,
+    GuiHub, GuiSection, GuiState, GuiToastLevel, RecoverySubTab, format_tray_menu_summary,
+    format_tray_tooltip, now_epoch_ms,
 };
 use crate::widgets::GuiHost;
 
@@ -305,6 +305,54 @@ impl RuneAppState {
         }
     }
 
+    pub(super) fn refresh_dev_subview_after_clean(&mut self, subview: DevCachesSubView) {
+        match subview {
+            DevCachesSubView::DevCaches => {
+                self.spawn_command(
+                    TaskSlot::DevScan,
+                    CoreCommand::ScanCleaners {
+                        profile: ScanProfile::Dev,
+                        filter: None,
+                        idle_days_override: Some(self.gui.dev_idle_days),
+                        include_recent_projects: self.gui.dev_include_recent,
+                        sweep_days: self.gui.dev_sweep_days.days(),
+                    },
+                );
+            }
+            DevCachesSubView::AiModels => {
+                self.spawn_command(TaskSlot::DevAiModels, CoreCommand::ScanAiModels);
+            }
+            DevCachesSubView::AgentStorage => {
+                self.spawn_command(TaskSlot::DevAgentStorage, CoreCommand::ScanAgentStorage);
+            }
+            DevCachesSubView::GitHygiene => {
+                self.spawn_command(
+                    TaskSlot::DevGitHygiene,
+                    CoreCommand::ScanGitHygiene { roots: Vec::new() },
+                );
+            }
+            DevCachesSubView::DevInfra => {
+                self.spawn_command(TaskSlot::DevInfra, CoreCommand::ScanDevInfra);
+            }
+        }
+        self.sync_task_state();
+        self.gui.busy = !self.gui.running_tasks.is_empty();
+    }
+
+    pub(super) fn refresh_apps_after_cleanup(&mut self) {
+        self.spawn_commands(
+            TaskSlot::Apps,
+            vec![
+                CoreCommand::ListInstalledApps,
+                CoreCommand::FindAppRemnants { app_filter: None },
+                CoreCommand::ScanOrphanedAppData,
+                CoreCommand::ListInstallTraces { limit: 50 },
+            ],
+        );
+        self.sync_task_state();
+        self.gui.busy = !self.gui.running_tasks.is_empty();
+    }
+
     pub(super) fn refresh_disk_insights_and_usage(&mut self) {
         let root = if self.gui.disk_root.as_os_str().is_empty() {
             self.home_dir.clone()
@@ -504,85 +552,218 @@ fn surface_file_dialog_error(app: &mut RuneAppState, title: &str, detail: &str, 
     schedule_toast_prune(&app.gui, tx);
 }
 
-pub(super) fn handle_global_key_capture(s: &mut RuneAppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if Chord::parse("mod+p").is_ok_and(|c| c.matches_tx(ev, tx))
-        || Chord::parse("mod+k").is_ok_and(|c| c.matches_tx(ev, tx))
+/// Returns the contextual search widget key that `⌘F` / `Ctrl+F` focuses for the active view.
+pub(crate) fn contextual_search_focus_key(gui: &GuiState) -> Option<&'static str> {
+    match gui.section {
+        GuiSection::AppsStartup if gui.apps_subview == AppsSubView::Uninstaller => {
+            Some("apps-search-input")
+        }
+        GuiSection::AppsStartup => None,
+        GuiSection::Optimize => Some("opt-search-input"),
+        GuiSection::Recovery => match gui.recovery.sub_tab {
+            RecoverySubTab::TrashUndo => Some("recovery-trash-search"),
+            RecoverySubTab::DeepScan => Some("recovery-cand-search"),
+            _ => Some("header-search-input"),
+        },
+        GuiSection::Cleaner
+        | GuiSection::DevCaches
+        | GuiSection::Disk
+        | GuiSection::Monitor
+        | GuiSection::Agents
+        | GuiSection::Logs => Some("header-search-input"),
+        GuiSection::Dashboard
+        | GuiSection::JunkRadar
+        | GuiSection::Settings
+        | GuiSection::Update => None,
+    }
+}
+
+fn has_blocking_modal_or_drawer(g: &GuiState) -> bool {
+    g.confirm_modal.is_some()
+        || g.elevation_prompt.is_some()
+        || g.onboarding_open
+        || g.jobs_drawer_open
+        || g.log_detail_modal_open
+}
+
+fn is_bare_question_mark(ev: &KeyEvent) -> bool {
+    !ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.logo
+        && matches!(&ev.key, rune::Key::Text(s) if s == "?")
+}
+
+pub(crate) fn handle_key_capture<S: GuiHost>(
+    host: &mut S,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> bool {
+    let blocking_modal_or_drawer = has_blocking_modal_or_drawer(host.gui());
+    if !blocking_modal_or_drawer
+        && (Chord::parse("mod+p").is_ok_and(|c| c.matches_tx(ev, tx))
+            || Chord::parse("mod+k").is_ok_and(|c| c.matches_tx(ev, tx)))
     {
-        dispatch_live(s, tx, GuiAction::ToggleCommandPalette);
+        dispatch(host, tx, GuiAction::ToggleCommandPalette);
         return true;
     }
     if rune_kit::shell::is_sidebar_toggle(ev) {
-        s.gui.widgets.sidebar_pane.toggle();
+        host.gui_mut().widgets.sidebar_pane.toggle();
         return true;
     }
     if ev.is_command('i') && ev.mods.alt {
-        dispatch_live(s, tx, GuiAction::ToggleInspector);
+        dispatch(host, tx, GuiAction::ToggleInspector);
         return true;
     }
-    if Chord::parse("mod+f").is_ok_and(|c| c.matches_tx(ev, tx)) {
-        tx.focus("apps-search-input", true);
-        return true;
-    }
-    if Chord::parse("mod+shift+r").is_ok_and(|c| c.matches_tx(ev, tx)) {
-        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Recovery));
-        return true;
-    }
-    if Chord::parse("mod+r").is_ok_and(|c| c.matches_tx(ev, tx)) {
-        dispatch_live(s, tx, GuiAction::RefreshActiveSection);
-        return true;
-    }
-    if s.gui.command_palette.open {
-        let entries = filtered_palette_entries(s.gui.active_lang(), &s.gui.command_palette.query);
-        if Chord::parse("up").is_ok_and(|c| c.matches_tx(ev, tx)) {
-            if !entries.is_empty() {
-                let len = entries.len();
-                let cur = s.gui.command_palette.active_index.min(len - 1);
-                s.gui.command_palette.active_index = if cur == 0 { len - 1 } else { cur - 1 };
+    if !blocking_modal_or_drawer
+        && !host.gui().command_palette.open
+        && !host.gui().shortcuts_modal_open
+    {
+        if Chord::parse("mod+f").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            if let Some(target_key) = contextual_search_focus_key(host.gui()) {
+                tx.focus(target_key, true);
+            } else {
+                dispatch(host, tx, GuiAction::ToggleCommandPalette);
             }
+            return true;
+        }
+        if Chord::parse("mod+shift+r").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            dispatch(host, tx, GuiAction::Navigate(GuiSection::Recovery));
+            return true;
+        }
+        if Chord::parse("mod+r").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            dispatch(host, tx, GuiAction::RefreshActiveSection);
+            return true;
+        }
+    }
+
+    if host.gui().command_palette.open {
+        if Chord::parse("up").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            dispatch(host, tx, GuiAction::CommandPaletteMove(-1));
             return true;
         }
         if Chord::parse("down").is_ok_and(|c| c.matches_tx(ev, tx)) {
-            if !entries.is_empty() {
-                let len = entries.len();
-                let cur = s.gui.command_palette.active_index.min(len - 1);
-                s.gui.command_palette.active_index = (cur + 1) % len;
-            }
+            dispatch(host, tx, GuiAction::CommandPaletteMove(1));
             return true;
         }
         if Chord::parse("enter").is_ok_and(|c| c.matches_tx(ev, tx)) {
-            if !entries.is_empty() {
-                let idx = s.gui.command_palette.active_index.min(entries.len() - 1);
-                let act = entries[idx].action.clone();
-                dispatch_live(s, tx, GuiAction::ExecutePaletteAction(act));
-            }
+            dispatch(host, tx, GuiAction::CommandPaletteActivate);
             return true;
         }
     }
+
     if Chord::parse("escape").is_ok_and(|c| c.matches_tx(ev, tx)) {
-        if s.gui.confirm_modal.is_some() {
-            dispatch_live(s, tx, GuiAction::ConfirmModalCancel);
+        let g = host.gui();
+        if g.confirm_modal.is_some() {
+            dispatch(host, tx, GuiAction::ConfirmModalCancel);
             return true;
         }
-        if let Some(prompt) = &s.gui.elevation_prompt {
+        if let Some(prompt) = &g.elevation_prompt {
             if !prompt.submitting {
-                dispatch_live(s, tx, GuiAction::CancelElevation);
+                dispatch(host, tx, GuiAction::CancelElevation);
             }
             return true;
         }
-        if s.gui.command_palette.open {
-            dispatch_live(s, tx, GuiAction::CloseCommandPalette);
+        if g.shortcuts_modal_open {
+            dispatch(host, tx, GuiAction::CloseShortcutsModal);
             return true;
         }
-        if s.gui.jobs_drawer_open {
-            dispatch_live(s, tx, GuiAction::CloseJobsDrawer);
+        if g.command_palette.open {
+            dispatch(host, tx, GuiAction::CloseCommandPalette);
             return true;
         }
-        if s.gui.log_detail_modal_open {
-            dispatch_live(s, tx, GuiAction::CloseLogDetailModal);
+        if g.onboarding_open {
+            dispatch(host, tx, GuiAction::SkipOnboarding);
+            return true;
+        }
+        if g.jobs_drawer_open {
+            dispatch(host, tx, GuiAction::CloseJobsDrawer);
+            return true;
+        }
+        if g.log_detail_modal_open {
+            dispatch(host, tx, GuiAction::CloseLogDetailModal);
+            return true;
+        }
+        if g.dev_settings_popover_open {
+            dispatch(host, tx, GuiAction::CloseDevSettingsPopover);
+            return true;
+        }
+        if g.drag_drop_hover {
+            dispatch(host, tx, GuiAction::SetDragDropHover(false));
+            return true;
+        }
+        if g.section.supports_inspector() && g.widgets.inspector_pane.is_open() {
+            dispatch(host, tx, GuiAction::ToggleInspector);
             return true;
         }
     }
+
+    // `⌘1..8` (`Ctrl+1..8` on Linux/Windows) switch directly among the 8 top-level hubs.
+    if host.gui().confirm_modal.is_none()
+        && host.gui().elevation_prompt.is_none()
+        && !host.gui().onboarding_open
+    {
+        for (idx, hub) in GuiHub::ALL.iter().enumerate() {
+            let spec = format!("mod+{}", idx + 1);
+            if Chord::parse(&spec).is_ok_and(|c| c.matches_tx(ev, tx)) {
+                dispatch(host, tx, GuiAction::Navigate(hub.default_section()));
+                return true;
+            }
+        }
+    }
+
+    // Text-input safe bare shortcuts (`?`, `j`/`k`, `Space`, `Enter`, `Backspace`).
+    if tx.text_focused() {
+        return false;
+    }
+
+    let g = host.gui();
+    if is_bare_question_mark(ev) && !has_blocking_modal_or_drawer(g) && !g.command_palette.open {
+        dispatch(host, tx, GuiAction::ToggleShortcutsModal);
+        return true;
+    }
+
+    let no_overlay_blocking = g.confirm_modal.is_none()
+        && g.elevation_prompt.is_none()
+        && !g.command_palette.open
+        && !g.jobs_drawer_open
+        && !g.log_detail_modal_open
+        && !g.shortcuts_modal_open
+        && !g.onboarding_open;
+    if !no_overlay_blocking {
+        return false;
+    }
+
+    if Chord::parse("j").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        dispatch(host, tx, GuiAction::KeyboardNavMove(1));
+        return true;
+    }
+    if Chord::parse("k").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        dispatch(host, tx, GuiAction::KeyboardNavMove(-1));
+        return true;
+    }
+    if Chord::parse("space").is_ok_and(|c| c.matches_tx(ev, tx)) && tx.focused().is_none() {
+        dispatch(host, tx, GuiAction::KeyboardNavToggle);
+        return true;
+    }
+    if Chord::parse("enter").is_ok_and(|c| c.matches_tx(ev, tx)) && tx.focused().is_none() {
+        dispatch(host, tx, GuiAction::KeyboardNavActivate);
+        return true;
+    }
+    if Chord::parse("backspace").is_ok_and(|c| c.matches_tx(ev, tx))
+        && g.section == GuiSection::Disk
+        && g.disk_subview == DiskSubView::SpaceLens
+        && !g.disk_breadcrumb.is_empty()
+    {
+        dispatch(host, tx, GuiAction::KeyboardNavBack);
+        return true;
+    }
+
     false
+}
+
+pub(super) fn handle_global_key_capture(s: &mut RuneAppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    handle_key_capture(s, ev, tx, dispatch_live)
 }
 
 pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut Tx) -> bool {
@@ -827,13 +1008,20 @@ pub(super) fn handle_pick_save_disk_image(s: &mut RuneAppState, tx: &mut Tx) {
 }
 
 pub(super) fn handle_pick_export_report_path(s: &mut RuneAppState, tx: &mut Tx) {
-    let Some(summary) = s.gui.clean_summary.clone() else {
+    let clean_summary = s.gui.clean_summary.clone().or_else(|| {
+        s.gui
+            .last_smart_care_result
+            .as_ref()
+            .map(|res| res.clean_summary.clone())
+    });
+    let Some(summary) = clean_summary else {
         s.gui.push_toast(
             GuiToastLevel::Warn,
             "Report",
             tr(s.gui.active_lang(), "report.no_records"),
             None,
         );
+        schedule_toast_prune(&s.gui, tx);
         return;
     };
     let selected_items = s

@@ -2,21 +2,22 @@ use std::path::PathBuf;
 
 use broomie_core::Language;
 use broomie_core::monitor::SmartHealthGrade;
-use broomie_core::recovery::{
-    DestinationCheck, PreviewKind, Recoverability, ScanMode, ValidationLevel,
-};
+use broomie_core::recovery::{DestinationCheck, ScanMode};
 use broomie_i18n::tr;
-use rune::{El, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text};
+use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Progress, SegmentedControl, SplitPane, TextInput,
-    Tree, TreeItem,
+    Button, ButtonVariant, Checkbox, ControlSize, Progress, SegmentedControl, TextInput, Tree,
+    TreeItem,
 };
 
-use super::{drive_permission_banner, recoverability_badge, safety_banner};
+use super::{
+    drive_permission_banner, recoverability_badge, safe_destination_flow_strip, safety_banner,
+};
 use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
 use crate::state::{
-    ALL_MEDIA_CATEGORIES, FilePickTarget, FolderPickTarget, GuiAction, GuiState, RecoverySubTab,
-    RecoveryViewMode, format_bytes, media_category_label,
+    ALL_MEDIA_CATEGORIES, FilePickTarget, FolderPickTarget, GuiAction, GuiState,
+    RecoveryInspectorTarget, RecoverySubTab, RecoveryViewMode, format_bytes,
+    format_encryption_status, media_category_label,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -225,9 +226,9 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                 theme,
                 "recovery-warn-encrypted",
                 format!(
-                    "{} ({:?})",
+                    "{} ({})",
                     tr(lang, "recovery.warn.encrypted_locked"),
-                    drive.encryption
+                    format_encryption_status(drive.encryption, lang)
                 ),
                 true,
             ));
@@ -522,7 +523,13 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                         .get(id)
                         .and_then(|n| n.candidate_id)
                     {
-                        dispatch(s, tx, GuiAction::FocusRecoveryCandidate(cid));
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::InspectRecoveryItem(
+                                RecoveryInspectorTarget::DeepScanCandidate(cid),
+                            ),
+                        );
                     }
                 })
                 .scroll_bar(true)
@@ -587,7 +594,13 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                                 },
                             )
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::FocusRecoveryCandidate(cid));
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::InspectRecoveryItem(
+                                        RecoveryInspectorTarget::DeepScanCandidate(cid),
+                                    ),
+                                );
                             })
                             .child(
                                 Checkbox::new(selected)
@@ -641,26 +654,18 @@ pub(super) fn render_deep_scan<S: GuiHost>(
     };
 
     let left_pane = col().w_full().gap(8.0).child(left_header).child(left_body);
-
-    let right_pane = render_candidate_inspector(state, theme, lang, dispatch);
-
-    let split = SplitPane::horizontal(state.widgets.split_recovery_ratio, left_pane, right_pane)
-        .key("recovery-results-split")
-        .min_sizes(300.0, 280.0)
-        .on_change(|s: &mut S, r: f32| {
-            s.gui_mut().widgets.split_recovery_ratio = r;
-        })
-        .build(k);
+    let export_and_repair = render_export_and_repair(state, theme, lang, dispatch);
 
     col()
         .key("recovery-tab-deep-scan")
         .w_full()
         .gap(12.0)
         .child(source_card)
-        .child(split)
+        .child(left_pane)
+        .child(export_and_repair)
 }
 
-fn render_candidate_inspector<S: GuiHost>(
+fn render_export_and_repair<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
@@ -668,136 +673,7 @@ fn render_candidate_inspector<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let rec = &state.recovery;
-    let mut insp_col = col().key("recovery-inspector-pane").w_full().gap(10.0);
-
-    if let Some(cand) = rec.focused_candidate() {
-        let cid = cand.id;
-        let selected = rec.selected_candidate_ids.contains(&cid);
-        let title = cand
-            .original_name
-            .clone()
-            .unwrap_or_else(|| format!("carved_{}.{}", cand.id, cand.extension));
-        let mut meta = col()
-            .gap(6.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(recoverability_badge(theme, lang, cand.recoverability))
-                    .child(neutral_badge(theme, format!("{:?}", cand.validation)))
-                    .child(spacer())
-                    .child(
-                        Button::new(if selected { "Deselect" } else { "Select" })
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::ToggleRecoveryCandidate(cid));
-                            })
-                            .build(k),
-                    ),
-            )
-            .child(kv_row(theme, "Kind", &cand.kind, false))
-            .child(kv_row(theme, "Size", format_bytes(cand.size_bytes), true))
-            .child(kv_row(
-                theme,
-                "Offset / Extents",
-                format!("0x{:x} ({} extent(s))", cand.offset, cand.extents.len()),
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                "Virtual Path",
-                cand.virtual_path.as_deref().unwrap_or("—"),
-                true,
-            ));
-
-        if cand.validation == ValidationLevel::Unverified
-            || cand.recoverability == Recoverability::Unverified
-        {
-            meta = meta.child(safety_banner(
-                theme,
-                "recovery-warn-unverified",
-                tr(lang, "recovery.warn.unverified_file"),
-                false,
-            ));
-        }
-
-        // Preview rendering
-        if let Some(prev) = &rec.preview
-            && prev.candidate_id == cid
-        {
-            let mut prev_box = col()
-                .key("recovery-preview-box")
-                .w_full()
-                .padding(8.0)
-                .gap(6.0)
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_muted);
-            match prev.kind {
-                PreviewKind::ImageThumbnailPng => {
-                    if let Some((px_id, px)) = &state.widgets.recovery_preview_pixels
-                        && *px_id == cid
-                    {
-                        prev_box = prev_box.child(
-                            el().key("recovery-preview-image")
-                                .w(240.0)
-                                .h(180.0)
-                                .radius(k.radius.xs)
-                                .pixels_fit(px, SurfaceFit::Fit),
-                        );
-                    }
-                    prev_box = prev_box.child(
-                        text(format!(
-                            "PNG Thumbnail {}×{} ({} bytes)",
-                            prev.width.unwrap_or(0),
-                            prev.height.unwrap_or(0),
-                            prev.data.len()
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                    );
-                }
-                PreviewKind::TextSnippet | PreviewKind::HexDump => {
-                    let body_txt = prev.text.as_deref().unwrap_or("");
-                    prev_box = prev_box.child(
-                        text(body_txt)
-                            .key("recovery-preview-text")
-                            .font(k.ty.mono)
-                            .color(k.c.text_base)
-                            .wrap(),
-                    );
-                }
-                PreviewKind::Unsupported => {
-                    prev_box = prev_box.child(
-                        text(prev.note.as_deref().unwrap_or("Preview unavailable."))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted),
-                    );
-                }
-            }
-            meta = meta.child(prev_box);
-        }
-
-        insp_col = insp_col.child(section_card(
-            theme,
-            "recovery-candidate-detail-card",
-            title,
-            Some(tr(lang, "recovery.scan.preview_title").to_string()),
-            None,
-            None,
-            Vec::new(),
-            meta,
-        ));
-    } else {
-        insp_col = insp_col.child(empty_state(
-            theme,
-            "recovery-no-preview",
-            tr(lang, "recovery.scan.preview_title"),
-            tr(lang, "recovery.scan.no_preview"),
-        ));
-    }
+    let insp_col = col().w_full().gap(10.0);
 
     // Export destination & Different-Volume Destination Guard
     let mut gate_col = col().key("recovery-export-gate").w_full().gap(8.0).child(
@@ -811,6 +687,21 @@ fn render_candidate_inspector<S: GuiHost>(
                     .placeholder("Separate destination folder...")
                     .width(Some(240.0))
                     .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_export_dest_edit)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let raw = s
+                            .gui()
+                            .widgets
+                            .recovery_export_dest_edit
+                            .text
+                            .trim()
+                            .to_string();
+                        if raw.is_empty() {
+                            s.gui_mut().recovery.export_dest_dir = None;
+                            s.gui_mut().recovery.dest_check = None;
+                        } else {
+                            dispatch(s, tx, GuiAction::SetRecoveryExportDest(PathBuf::from(raw)));
+                        }
+                    })
                     .on_submit(move |s: &mut S, tx: &mut Tx| {
                         let raw = s
                             .gui()
@@ -841,6 +732,31 @@ fn render_candidate_inspector<S: GuiHost>(
                     .key("recovery-export-dest-btn"),
             ),
     );
+
+    let source_flow_label = rec
+        .selected_source_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| match lang {
+            Language::En => "Source Drive".to_string(),
+            Language::Vi => "Ổ nguồn".to_string(),
+        });
+    let dest_flow_label = rec
+        .export_dest_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| match lang {
+            Language::En => "Choose Separate Safe Destination...".to_string(),
+            Language::Vi => "Chọn thư mục đích trên ổ khác...".to_string(),
+        });
+    gate_col = gate_col.child(safe_destination_flow_strip(
+        theme,
+        lang,
+        "recovery-dest-flow-strip",
+        &source_flow_label,
+        &dest_flow_label,
+        rec.current_export_dest_check(),
+    ));
 
     if let Some(chk) = rec.current_export_dest_check() {
         match chk {

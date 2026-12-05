@@ -1,10 +1,13 @@
 use broomie_core::Language;
 use broomie_i18n::tr;
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, SplitPane};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize};
 
 use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card};
-use crate::state::{FolderPickTarget, GuiAction, GuiState, format_bytes};
+use crate::state::{
+    FolderPickTarget, GuiAction, GuiState, RecoveryInspectorTarget, format_bytes,
+    format_snapshot_provider,
+};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
@@ -56,12 +59,18 @@ pub(super) fn render_snapshots<S: GuiHost>(
     } else {
         for (idx, snap) in rec.snapshots.iter().enumerate() {
             let sid = snap.id.clone();
+            let sid_inspect = snap.id.clone();
             let active = rec.selected_snapshot_id.as_deref() == Some(snap.id.as_str());
             left_col = left_col.child(
                 row()
                     .key(format!("recovery-snapshot-item-{idx}"))
                     .role("button")
-                    .label(format!("{} ({:?})", snap.name, snap.provider))
+                    .label(format!(
+                        "{} ({})",
+                        snap.name,
+                        format_snapshot_provider(snap.provider)
+                    ))
+                    .focusable(true)
                     .w_full()
                     .padding(8.0)
                     .gap(8.0)
@@ -78,6 +87,13 @@ pub(super) fn render_snapshots<S: GuiHost>(
                     )
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectRecoverySnapshot(sid.clone()));
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::InspectRecoveryItem(RecoveryInspectorTarget::Snapshot(
+                                sid_inspect.clone(),
+                            )),
+                        );
                     })
                     .child(
                         col()
@@ -91,10 +107,14 @@ pub(super) fn render_snapshots<S: GuiHost>(
                                     .truncate(),
                             )
                             .child(
-                                text(format!("{:?} • {}", snap.provider, snap.volume))
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted)
-                                    .truncate(),
+                                text(format!(
+                                    "{} • {}",
+                                    format_snapshot_provider(snap.provider),
+                                    snap.volume
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .truncate(),
                             ),
                     )
                     .child(neutral_badge(theme, "Read-Only")),
@@ -208,8 +228,11 @@ pub(super) fn render_snapshots<S: GuiHost>(
             .child(kv_row(theme, "Snapshot", &snap.name, false))
             .child(kv_row(
                 theme,
-                "Provider",
-                format!("{:?}", snap.provider),
+                match lang {
+                    Language::En => "Provider",
+                    Language::Vi => "Nhà cung cấp",
+                },
+                format_snapshot_provider(snap.provider),
                 false,
             ))
             .child(kv_row(
@@ -266,28 +289,19 @@ pub(super) fn render_snapshots<S: GuiHost>(
         insp_col,
     );
 
-    let split = SplitPane::horizontal(
-        state.widgets.split_recovery_ratio,
-        col()
-            .w_full()
-            .max_h(520.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(left_col),
-        insp_card,
-    )
-    .key("recovery-snapshots-split")
-    .min_sizes(280.0, 260.0)
-    .on_change(|s: &mut S, r: f32| {
-        s.gui_mut().widgets.split_recovery_ratio = r;
-    })
-    .build(k);
-
     col()
         .key("recovery-tab-snapshots")
         .w_full()
         .gap(12.0)
         .child(readonly_banner)
-        .child(split)
+        .child(
+            col()
+                .w_full()
+                .max_h(520.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(left_col),
+        )
+        .child(insp_card)
 }

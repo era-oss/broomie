@@ -1,23 +1,27 @@
 //! Collapsible Right-Hand `SplitView::inspector` contextual detail pane (`⌥⌘I` / `Ctrl+Alt+I`).
 //!
 //! Displays rich, wrap-safe details and direct actions for the currently selected item in
-//! Apps Uninstaller, Cleaner, Coding Agents, Space Lens (Collector Basket), Optimize, and Logs.
+//! Apps Uninstaller, Cleaner, Developer Cleanup, Space Lens, Recovery, Coding Agents, and Optimize.
 
-use broomie_core::cleaners::CleanMethod;
+use broomie_core::cleaners::{CleanItem, CleanMethod, ProjectActivityStatus, RiskLevel};
 use broomie_core::monitor::{AgentRole, AgentState, ReapAction};
-use broomie_core::{Language, OptimizationAction, format_bug_report};
+use broomie_core::recovery::{DestinationCheck, PreviewKind, Recoverability, ValidationLevel};
+use broomie_core::{Language, OptimizationAction};
 use broomie_i18n::tr;
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch, glyphs};
+use rune::{El, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar, Switch, glyphs};
 
 use crate::components::inspector::{
-    copyable_command_box, deletion_mode_bar, empty_state, h_divider, kv_row, neutral_badge,
-    risk_badge, status_pill,
+    copyable_command_box_localized, deletion_mode_bar, empty_state, h_divider, kv_row,
+    neutral_badge, risk_badge, status_pill,
 };
 use crate::state::{
-    GuiAction, GuiSection, GuiState, format_agent_role, format_agent_state, format_bytes,
-    format_cleaner_category, format_deletion_mode, format_optimization_category,
-    format_optimization_risk, format_remnant_kind,
+    DevCachesSubView, FolderPickTarget, GuiAction, GuiSection, GuiState, RecoveryInspectorTarget,
+    RecoverySubTab, classify_dev_ecosystem, format_activity, format_agent_role, format_agent_state,
+    format_agent_storage_kind, format_app_source, format_bytes, format_cleaner_category,
+    format_deletion_mode, format_elevation_plan_command, format_optimization_category,
+    format_optimization_risk, format_recoverability, format_remnant_kind, format_snapshot_provider,
+    format_validation_level,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -46,6 +50,10 @@ pub fn render_inspector<S: GuiHost>(
             },
             render_cleaner_inspector(state, theme, lang, dispatch),
         ),
+        GuiSection::DevCaches => (
+            tr(lang, "dev.inspector_title"),
+            render_dev_caches_inspector(state, theme, lang, dispatch),
+        ),
         GuiSection::Agents => (
             match lang {
                 Language::En => "Agent Process",
@@ -60,19 +68,16 @@ pub fn render_inspector<S: GuiHost>(
             },
             render_disk_basket_inspector(state, theme, lang, dispatch),
         ),
+        GuiSection::Recovery => (
+            tr(lang, "recovery.inspector.title"),
+            render_recovery_inspector(state, theme, lang, dispatch),
+        ),
         GuiSection::Optimize => (
             match lang {
                 Language::En => "Recommendation",
                 Language::Vi => "Chi tiết tối ưu",
             },
             render_optimize_inspector(state, theme, lang, dispatch),
-        ),
-        GuiSection::Logs => (
-            match lang {
-                Language::En => "Diagnostic Detail",
-                Language::Vi => "Chi tiết nhật ký",
-            },
-            render_log_inspector(state, theme, lang, dispatch),
         ),
         _ => (
             match lang {
@@ -151,6 +156,122 @@ fn render_app_inspector<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let Some(app) = state.selected_installed_app() else {
+        if let Some((target_path, forced_remnants)) = &state.forced_uninstall_preview {
+            let total_forced_bytes: u64 = forced_remnants
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
+            let target_name = target_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| target_path.display().to_string());
+            let reveal_path = target_path.clone();
+            let copy_path = target_path.clone();
+            let mut fcol = col()
+                .key("app-forced-uninstall-card")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(
+                    text(&target_name)
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .wrap(),
+                )
+                .child(kv_row(
+                    theme,
+                    tr(lang, "dev.inspector.path"),
+                    target_path.display().to_string(),
+                    true,
+                ))
+                .child(kv_row(
+                    theme,
+                    match lang {
+                        Language::En => "Remnants",
+                        Language::Vi => "Tàn dư",
+                    },
+                    match lang {
+                        Language::En => format!(
+                            "{} item(s) · {}",
+                            forced_remnants.len(),
+                            format_bytes(total_forced_bytes)
+                        ),
+                        Language::Vi => format!(
+                            "{} mục · {}",
+                            forced_remnants.len(),
+                            format_bytes(total_forced_bytes)
+                        ),
+                    },
+                    true,
+                ))
+                .child(
+                    text(match lang {
+                        Language::En => format!(
+                            "{} ({} remnant(s))",
+                            tr(lang, "apps.forced_uninstall"),
+                            forced_remnants.len()
+                        ),
+                        Language::Vi => format!(
+                            "{} ({} tàn dư)",
+                            tr(lang, "apps.forced_uninstall"),
+                            forced_remnants.len()
+                        ),
+                    })
+                    .font(k.ty.small_medium)
+                    .color(k.c.danger.fg),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .child(
+                            Button::new(tr(lang, "apps.sentinel_clean_leftovers"))
+                                .variant(ButtonVariant::Danger)
+                                .control_size(ControlSize::Small)
+                                .disabled(forced_remnants.is_empty())
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::RequestCleanForcedUninstallRemnants);
+                                })
+                                .build(k)
+                                .key("apps-forced-uninstall-clean-btn"),
+                        )
+                        .child(
+                            Button::new(tr(lang, "dev.inspector.reveal"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::RevealPath(reveal_path.clone()));
+                                })
+                                .build(k)
+                                .key("app-forced-reveal-btn"),
+                        )
+                        .child(
+                            Button::new(tr(lang, "dev.inspector.copy_path"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::CopyPathToClipboard(copy_path.clone()),
+                                    );
+                                })
+                                .build(k)
+                                .key("app-forced-copy-btn"),
+                        ),
+                );
+            for (ri, rem) in forced_remnants.iter().take(8).enumerate() {
+                fcol = fcol.child(
+                    text(rem.path.display().to_string())
+                        .key(format!("forced-uninstall-remnant-{ri}"))
+                        .font(k.ty.mono)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                );
+            }
+            return fcol;
+        }
         return empty_state(
             theme,
             "inspector-app-empty",
@@ -250,7 +371,14 @@ fn render_app_inspector<S: GuiHost>(
                         .radius(k.radius.md)
                         .fill(k.c.layer_01)
                         .border(1.0, k.c.border_weak)
-                        .child(text("App").font(k.ty.small).color(k.c.text_muted))
+                        .child(
+                            text(match lang {
+                                Language::En => "App",
+                                Language::Vi => "Ứng dụng",
+                            })
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                        )
                         .child(
                             text(format_bytes(app_size))
                                 .font(theme.ty_mono_num)
@@ -265,7 +393,14 @@ fn render_app_inspector<S: GuiHost>(
                         .radius(k.radius.md)
                         .fill(k.c.layer_01)
                         .border(1.0, k.c.border_weak)
-                        .child(text("Total").font(k.ty.small).color(k.c.text_muted))
+                        .child(
+                            text(match lang {
+                                Language::En => "Total",
+                                Language::Vi => "Tổng cộng",
+                            })
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                        )
                         .child(
                             text(format_bytes(total_footprint))
                                 .font(theme.ty_mono_num)
@@ -274,22 +409,47 @@ fn render_app_inspector<S: GuiHost>(
                 ),
         )
         .child(h_divider(theme))
-        .child(kv_row(theme, "Source", format!("{:?}", app.source), false))
         .child(kv_row(
             theme,
-            "Version",
+            match lang {
+                Language::En => "Source",
+                Language::Vi => "Nguồn",
+            },
+            format_app_source(app.source),
+            false,
+        ))
+        .child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Version",
+                Language::Vi => "Phiên bản",
+            },
             app.version.as_deref().unwrap_or("—"),
             true,
         ))
-        .child(kv_row(theme, "Installed", installed_str, true))
         .child(kv_row(
             theme,
-            "Remnants",
-            format!(
-                "{} item(s) · {}",
-                remnants.len(),
-                format_bytes(remnants_size)
-            ),
+            match lang {
+                Language::En => "Installed",
+                Language::Vi => "Ngày cài",
+            },
+            installed_str,
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Remnants",
+                Language::Vi => "Tàn dư",
+            },
+            match lang {
+                Language::En => format!(
+                    "{} item(s) · {}",
+                    remnants.len(),
+                    format_bytes(remnants_size)
+                ),
+                Language::Vi => format!("{} mục · {}", remnants.len(), format_bytes(remnants_size)),
+            },
             true,
         ))
         .child(kv_row(
@@ -444,11 +604,18 @@ fn render_app_inspector<S: GuiHost>(
             .w_full()
             .gap(6.0)
             .child(
-                text(format!(
-                    "{} ({} remnant(s))",
-                    tr(lang, "apps.forced_uninstall"),
-                    forced_remnants.len()
-                ))
+                text(match lang {
+                    Language::En => format!(
+                        "{} ({} remnant(s))",
+                        tr(lang, "apps.forced_uninstall"),
+                        forced_remnants.len()
+                    ),
+                    Language::Vi => format!(
+                        "{} ({} tàn dư)",
+                        tr(lang, "apps.forced_uninstall"),
+                        forced_remnants.len()
+                    ),
+                })
                 .font(k.ty.small_medium)
                 .color(k.c.danger.fg),
             )
@@ -477,16 +644,26 @@ fn render_app_inspector<S: GuiHost>(
     }
 
     let mut rem_col = col().key("app-remnants-card").w_full().gap(4.0).child(
-        text(format!("Correlated Remnants ({})", remnants.len()))
-            .font(k.ty.small_medium)
-            .color(k.c.text_muted),
+        text(match lang {
+            Language::En => format!("Correlated Remnants ({})", remnants.len()),
+            Language::Vi => format!("Tàn dư liên quan ({})", remnants.len()),
+        })
+        .font(k.ty.small_medium)
+        .color(k.c.text_muted),
     );
     if remnants.is_empty() {
         rem_col = rem_col.child(
-            text("No correlated leftover caches, config, or LaunchAgent remnants detected.")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .wrap(),
+            text(match lang {
+                Language::En => {
+                    "No correlated leftover caches, config, or LaunchAgent remnants detected."
+                }
+                Language::Vi => {
+                    "Không phát hiện cache, cấu hình hoặc LaunchAgent tàn dư liên quan."
+                }
+            })
+            .font(k.ty.small)
+            .color(k.c.text_faint)
+            .wrap(),
         );
     } else {
         for (ri, rem) in remnants.iter().take(8).enumerate() {
@@ -570,11 +747,27 @@ fn render_cleaner_inspector<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
+    if let Some(entry) = state.selected_browser_domain_entry() {
+        return render_domain_inspector(state, theme, lang, entry, dispatch);
+    }
+
     let items = state.filtered_cleaner_items();
-    let focused = items
-        .iter()
-        .find(|i| state.selected_clean_ids.contains(&i.id))
-        .or_else(|| items.first());
+    let focused = state
+        .selected_cleaner_item_id
+        .as_deref()
+        .and_then(|sel| {
+            state
+                .scan_summary
+                .as_ref()
+                .and_then(|s| s.items.iter().find(|i| i.id == sel))
+        })
+        .or_else(|| {
+            items
+                .iter()
+                .copied()
+                .find(|i| state.selected_clean_ids.contains(&i.id))
+        })
+        .or_else(|| items.first().copied());
 
     let Some(item) = focused else {
         return empty_state(
@@ -586,13 +779,21 @@ fn render_cleaner_inspector<S: GuiHost>(
             },
             match lang {
                 Language::En => {
-                    "Select any scan item to inspect its path, risk level, and clean method."
+                    "Select any scan item or domain row to inspect its details and safe actions."
                 }
                 Language::Vi => {
-                    "Chọn một mục quét để xem đường dẫn, mức rủi ro và phương thức dọn."
+                    "Chọn một mục quét hoặc tên miền để xem chi tiết và thao tác an toàn."
                 }
             },
         );
+    };
+
+    let method_label = match &item.method {
+        CleanMethod::FileDelete => "File / Directory Delete",
+        CleanMethod::CliCommand { .. } => "Managed Cleaner Command",
+        CleanMethod::SqliteVacuum => "SQLite VACUUM",
+        CleanMethod::SqliteDomainPrune { .. } => "Domain-Allowlisted SQLite Prune",
+        CleanMethod::CloudDehydrate => "Cloud Dehydrate (Evict Local SSD Blocks)",
     };
 
     let mut content = col()
@@ -602,8 +803,10 @@ fn render_cleaner_inspector<S: GuiHost>(
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .child(
                     text(&item.label)
                         .font(theme.ty_section)
@@ -613,20 +816,60 @@ fn render_cleaner_inspector<S: GuiHost>(
                 )
                 .child(risk_badge(theme, item.risk)),
         )
-        .child(kv_row(theme, "Cleaner", &item.cleaner_id, true))
-        .child(kv_row(theme, "Path", item.path.display().to_string(), true))
-        .child(kv_row(theme, "Size", format_bytes(item.size_bytes), true))
-        .child(kv_row(theme, "Files", item.file_count.to_string(), true))
         .child(kv_row(
             theme,
-            "Category",
+            match lang {
+                Language::En => "Cleaner",
+                Language::Vi => "Trình dọn",
+            },
+            &item.cleaner_id,
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "dev.inspector.path"),
+            item.path.display().to_string(),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Size",
+                Language::Vi => "Kích thước",
+            },
+            format_bytes(item.size_bytes),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Files",
+                Language::Vi => "Số tệp",
+            },
+            item.file_count.to_string(),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Category",
+                Language::Vi => "Danh mục",
+            },
             format_cleaner_category(item.category),
             false,
         ))
-        .child(kv_row(theme, "Method", format!("{:?}", item.method), false))
         .child(kv_row(
             theme,
-            "Mode",
+            tr(lang, "dev.inspector.method"),
+            method_label,
+            false,
+        ))
+        .child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Mode",
+                Language::Vi => "Chế độ",
+            },
             format_deletion_mode(state.deletion_mode),
             false,
         ));
@@ -640,7 +883,10 @@ fn render_cleaner_inspector<S: GuiHost>(
             .join(", ");
         content = content.child(status_pill(
             theme,
-            format!("Locked by active PID(s): {pids}"),
+            match lang {
+                Language::En => format!("Locked by active PID(s): {pids}"),
+                Language::Vi => format!("Đang bị khóa bởi PID: {pids}"),
+            },
             k.c.warning.fg,
             k.c.warning.bg,
             k.c.warning.border,
@@ -649,30 +895,185 @@ fn render_cleaner_inspector<S: GuiHost>(
 
     if let Some(plan) = &item.requires_elevation {
         content = content
-            .child(kv_row(theme, "Elevation Reason", &plan.description, false))
-            .child(copyable_command_box(
+            .child(kv_row(
                 theme,
+                match lang {
+                    Language::En => "Elevation Reason",
+                    Language::Vi => "Lý do nâng quyền",
+                },
+                &plan.description,
+                false,
+            ))
+            .child(copyable_command_box_localized(
+                theme,
+                lang,
                 "cleaner-inspector-elevate-cmd",
-                &plan.command,
-                "Elevated command copied",
+                &format_elevation_plan_command(plan),
+                match lang {
+                    Language::En => "Elevated command copied",
+                    Language::Vi => "Đã sao chép lệnh nâng quyền",
+                },
                 dispatch,
             ));
     }
 
     if matches!(item.method, CleanMethod::CloudDehydrate) {
-        content = content.child(status_pill(
-            theme,
-            tr(lang, "cloud.dehydrate"),
-            k.c.info.fg,
-            k.c.info.bg,
-            k.c.info.border,
-        ));
+        content = content
+            .child(status_pill(
+                theme,
+                tr(lang, "cloud.status_dehydrate_safe"),
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+            ))
+            .child(
+                text(tr(lang, "cloud.safety_note"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            );
     }
 
     if let Some(notes) = &item.notes {
         content = content.child(kv_row(theme, "Notes", notes, false));
     }
     content.key("cleaner-inspector")
+}
+
+fn render_domain_inspector<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    entry: &broomie_core::cleaners::DomainStorageEntry,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let allowlisted = entry.is_allowlisted || state.is_domain_allowlisted(&entry.domain);
+    let dom = entry.domain.clone();
+
+    let mut badges = row().w_full().min_w(0.0).gap(6.0).flex_wrap().center_y();
+    for browser in &entry.browsers {
+        badges = badges.child(neutral_badge(theme, browser));
+    }
+    if allowlisted {
+        badges = badges.child(status_pill(
+            theme,
+            tr(lang, "privacy_domains.protected"),
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+        ));
+    } else if entry.is_suggested_login {
+        badges = badges.child(status_pill(
+            theme,
+            tr(lang, "privacy_domains.suggested"),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        ));
+    } else {
+        badges = badges.child(neutral_badge(
+            theme,
+            tr(lang, "privacy_domains.unprotected"),
+        ));
+    }
+
+    col()
+        .key("domain-storage-inspector")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(&entry.domain)
+                        .font(theme.ty_page_title)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(
+                    Button::new("")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .icon(&glyphs::CLOSE)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SelectBrowserDomain(None));
+                        })
+                        .build(k)
+                        .label("Clear domain selection")
+                        .key("domain-inspector-clear-btn"),
+                ),
+        )
+        .child(badges)
+        .child(h_divider(theme))
+        .child(kv_row(
+            theme,
+            tr(lang, "privacy_domains.total_footprint"),
+            format_bytes(entry.total_bytes),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "privacy_domains.cookies"),
+            entry.cookie_count.to_string(),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "privacy_domains.history"),
+            entry.history_count.to_string(),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "privacy_domains.local_storage"),
+            format_bytes(entry.local_storage_bytes),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "privacy_domains.indexed_db"),
+            format_bytes(entry.indexed_db_bytes),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "privacy_domains.service_worker"),
+            format_bytes(entry.service_worker_bytes),
+            true,
+        ))
+        .child(h_divider(theme))
+        .child(
+            Button::new(if allowlisted {
+                tr(lang, "privacy_domains.unprotect_btn")
+            } else {
+                tr(lang, "privacy_domains.protect_btn")
+            })
+            .variant(if allowlisted {
+                ButtonVariant::Outline
+            } else {
+                ButtonVariant::Submit
+            })
+            .control_size(ControlSize::Regular)
+            .icon(if allowlisted {
+                &glyphs::CLOSE
+            } else {
+                &glyphs::LOCK
+            })
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleDomainAllowlist(dom.clone()));
+            })
+            .build(k)
+            .w_full()
+            .key("domain-inspector-allowlist-btn"),
+        )
 }
 
 fn render_agent_inspector<S: GuiHost>(
@@ -902,22 +1303,33 @@ fn render_disk_basket_inspector<S: GuiHost>(
     let basket = &state.collector_basket;
     let items = basket.items();
     if items.is_empty() {
-        return empty_state(
-            theme,
-            "inspector-basket-empty",
-            match lang {
-                Language::En => "Collector Basket Empty",
-                Language::Vi => "Giỏ dọn dẹp đang trống",
-            },
-            match lang {
-                Language::En => {
-                    "Stage heavy folders or files from Space Lens into this basket to clean them together safely."
-                }
-                Language::Vi => {
-                    "Đưa thư mục hoặc tệp nặng từ Space Lens vào giỏ để dọn hàng loạt an toàn."
-                }
-            },
-        );
+        return col()
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .child(empty_state(
+                theme,
+                "inspector-basket-empty",
+                match lang {
+                    Language::En => "Collector Basket Empty",
+                    Language::Vi => "Giỏ dọn dẹp đang trống",
+                },
+                tr(lang, "space_lens.basket_empty_hint"),
+            ))
+            .child(
+                Button::new(tr(lang, "space_lens.basket_browse_lens"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::SetDiskSubView(crate::state::DiskSubView::SpaceLens),
+                        );
+                    })
+                    .build(k)
+                    .key("inspector-basket-goto-lens-btn"),
+            );
     }
 
     let mut list = col().w_full().min_w(0.0).gap(8.0).child(
@@ -935,9 +1347,14 @@ fn render_disk_basket_inspector<S: GuiHost>(
 
     for item in items.iter().take(12) {
         let rm_path = item.path.clone();
-        list = list.child(
+        let err_note = state
+            .basket_item_outcomes
+            .get(&item.path)
+            .and_then(|o| o.error.as_deref());
+        let mut item_col = col().w_full().min_w(0.0).gap(2.0).child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .center_y()
                 .child(
@@ -945,7 +1362,9 @@ fn render_disk_basket_inspector<S: GuiHost>(
                         .font(k.ty.mono)
                         .color(k.c.text_base)
                         .truncate()
-                        .grow(1.0),
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
                 )
                 .child(
                     text(format_bytes(item.size_bytes))
@@ -963,6 +1382,26 @@ fn render_disk_basket_inspector<S: GuiHost>(
                         .build(k),
                 ),
         );
+        if let Some(err) = err_note {
+            item_col = item_col.child(
+                text(err)
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        list = list.child(item_col);
+    }
+    if items.len() > 12 {
+        list = list.child(
+            text(match lang {
+                Language::En => format!("+{} more in Collector Basket", items.len() - 12),
+                Language::Vi => format!("+{} mục khác trong Giỏ thu gom", items.len() - 12),
+            })
+            .font(k.ty.small)
+            .color(k.c.text_muted),
+        );
     }
 
     list.child(h_divider(theme))
@@ -977,7 +1416,7 @@ fn render_disk_basket_inspector<S: GuiHost>(
                 .w_full()
                 .gap(6.0)
                 .child(
-                    Button::new("Clear")
+                    Button::new(tr(lang, "space_lens.basket_clear"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -986,7 +1425,7 @@ fn render_disk_basket_inspector<S: GuiHost>(
                         .build(k),
                 )
                 .child(
-                    Button::new("Clean Basket")
+                    Button::new(tr(lang, "space_lens.basket_review_clean"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1048,39 +1487,60 @@ fn render_optimize_inspector<S: GuiHost>(
                 .child(neutral_badge(
                     theme,
                     if opt.reversible {
-                        "Reversible"
+                        match lang {
+                            Language::En => "Reversible",
+                            Language::Vi => "Có thể hoàn tác",
+                        }
                     } else {
-                        "Not automatic"
+                        match lang {
+                            Language::En => "Not automatic",
+                            Language::Vi => "Không tự động",
+                        }
                     },
                 )),
         )
         .child(col().key("opt-detail-root-cause").child(kv_row(
             theme,
-            "Root Cause",
+            match lang {
+                Language::En => "Root Cause",
+                Language::Vi => "Nguyên nhân gốc",
+            },
             &opt.summary.root_cause,
             false,
         )))
         .child(col().key("opt-detail-evidence").child(kv_row(
             theme,
-            "Evidence",
+            match lang {
+                Language::En => "Evidence",
+                Language::Vi => "Bằng chứng",
+            },
             opt.summary.evidence.join("\n"),
             true,
         )))
         .child(col().key("opt-detail-why").child(kv_row(
             theme,
-            "Why",
+            match lang {
+                Language::En => "Why",
+                Language::Vi => "Lý do quan trọng",
+            },
             &opt.summary.why_it_matters,
             false,
         )))
         .child(col().key("opt-detail-outcome").child(kv_row(
             theme,
-            "Outcome",
+            match lang {
+                Language::En => "Outcome",
+                Language::Vi => "Kết quả dự kiến",
+            },
             &opt.summary.expected_outcome,
             false,
         )))
         .child(col().key("opt-detail-rollback").child(kv_row(
             theme,
-            "Rollback",
+            match lang {
+                Language::En => "Rollback",
+                Language::Vi => "Hoàn tác",
+            },
             opt.summary.rollback_note.as_deref().unwrap_or("—"),
             false,
         )))
@@ -1097,14 +1557,26 @@ fn render_optimize_inspector<S: GuiHost>(
                 .min_w(0.0)
                 .gap(6.0);
             if let Some(hint) = docs_hint {
-                adv_col = adv_col.child(kv_row(theme, "Docs Hint", hint, false));
+                adv_col = adv_col.child(kv_row(
+                    theme,
+                    match lang {
+                        Language::En => "Docs Hint",
+                        Language::Vi => "Gợi ý tài liệu",
+                    },
+                    hint,
+                    false,
+                ));
             }
             let steps = manual_steps.join("\n");
-            adv_col = adv_col.child(copyable_command_box(
+            adv_col = adv_col.child(copyable_command_box_localized(
                 theme,
+                lang,
                 "opt-advisory-steps",
                 &steps,
-                "Advisory steps copied",
+                match lang {
+                    Language::En => "Advisory steps copied",
+                    Language::Vi => "Đã sao chép các bước hướng dẫn",
+                },
                 dispatch,
             ));
             content = content.child(adv_col);
@@ -1115,17 +1587,21 @@ fn render_optimize_inspector<S: GuiHost>(
             requires_elevation,
         } => {
             let cmd_str = if let Some(plan) = requires_elevation {
-                plan.command.clone()
+                format_elevation_plan_command(plan)
             } else {
                 format!("{program} {}", args.join(" "))
             };
             let id_dry = opt.id.clone();
             let id_apply = opt.id.clone();
-            content = content.child(copyable_command_box(
+            content = content.child(copyable_command_box_localized(
                 theme,
+                lang,
                 "opt-command-box",
                 &cmd_str,
-                "Optimization command copied",
+                match lang {
+                    Language::En => "Optimization command copied",
+                    Language::Vi => "Đã sao chép lệnh tối ưu",
+                },
                 dispatch,
             ));
 
@@ -1215,71 +1691,1584 @@ fn render_optimize_inspector<S: GuiHost>(
     content
 }
 
-fn render_log_inspector<S: GuiHost>(
+fn dev_clean_method_desc(item: &CleanItem, lang: Language) -> String {
+    match &item.method {
+        CleanMethod::CliCommand { program, args } => {
+            if args.is_empty() {
+                format!("$ {program}")
+            } else {
+                format!("$ {program} {}", args.join(" "))
+            }
+        }
+        CleanMethod::SqliteVacuum => "SQLite VACUUM".to_string(),
+        CleanMethod::SqliteDomainPrune { .. } => "SQLite Domain Prune".to_string(),
+        CleanMethod::CloudDehydrate => "Cloud Dehydrate".to_string(),
+        CleanMethod::FileDelete => match lang {
+            Language::En => "Move to Trash / Delete".to_string(),
+            Language::Vi => "Chuyển vào Thùng rác / Xóa".to_string(),
+        },
+    }
+}
+
+fn render_dev_subview_empty<S: GuiHost>(
+    theme: &BroomieTheme,
+    lang: Language,
+    rescan_action: GuiAction,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    col()
+        .key("dev-inspector-empty")
+        .w_full()
+        .gap(10.0)
+        .child(empty_state(
+            theme,
+            "dev-inspector-empty-state",
+            tr(lang, "dev.inspector.empty_title"),
+            tr(lang, "dev.inspector.empty_desc"),
+        ))
+        .child(
+            Button::new(tr(lang, "dev.scan"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, rescan_action.clone());
+                })
+                .build(k)
+                .w_full()
+                .key("dev-inspector-scan-btn"),
+        )
+}
+
+fn render_dev_caches_inspector<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let Some(entry) = state.selected_diagnostic() else {
-        return empty_state(
-            theme,
-            "inspector-log-empty",
-            match lang {
-                Language::En => "No Log Selected",
-                Language::Vi => "Chưa chọn dòng nhật ký",
-            },
-            match lang {
-                Language::En => {
-                    "Select a diagnostic event to inspect source module, timestamp, and copy a bug report."
-                }
-                Language::Vi => {
-                    "Chọn một sự kiện nhật ký để xem module nguồn và sao chép báo cáo lỗi."
-                }
-            },
-        );
-    };
 
-    let report_md = format_bug_report(entry, &state.profile);
-    let mut content = col()
-        .key("log-detail-panel")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .child(kv_row(theme, "Level", format!("{:?}", entry.level), false))
-        .child(kv_row(theme, "Source", &entry.source, true))
-        .child(kv_row(
-            theme,
-            "Timestamp",
-            entry.timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-            true,
-        ))
-        .child(kv_row(theme, "Message", &entry.message, false));
-
-    if let Some(detail) = &entry.detail {
-        content = content.child(kv_row(theme, "Detail", detail, true));
+    // 1. Subview-specific rich inspection when the user is on AI Models, Agent Storage,
+    //    Git Hygiene, or Dev Infra tabs (or selected one of those IDs).
+    match state.dev_caches_subview {
+        DevCachesSubView::AiModels => {
+            if let Some(inv) = &state.ai_models {
+                let target_id = state.selected_dev_item_id.as_deref();
+                let model_opt = target_id
+                    .and_then(|id| {
+                        inv.models.iter().chain(inv.orphan_blobs.iter()).find(|m| {
+                            m.id == id || m.path.to_string_lossy() == id || m.model_name == id
+                        })
+                    })
+                    .or_else(|| inv.orphan_blobs.first())
+                    .or_else(|| inv.models.first());
+                if let Some(m) = model_opt {
+                    let eco_color = theme.ecosystem_color_by_key("ai");
+                    let path = m.path.clone();
+                    let copy_path = path.clone();
+                    let reveal_path = path.clone();
+                    return col()
+                        .key("dev-inspector-ai-model")
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(10.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    el().size(4.0, 28.0)
+                                        .radius(2.0)
+                                        .fill(eco_color)
+                                        .a11y_hidden(),
+                                )
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            text(&m.model_name)
+                                                .font(theme.ty_section)
+                                                .color(k.c.text_base)
+                                                .wrap(),
+                                        )
+                                        .child(status_pill(
+                                            theme,
+                                            m.runtime.display_name(),
+                                            eco_color,
+                                            k.c.layer_02,
+                                            eco_color,
+                                        )),
+                                ),
+                        )
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "dev.inspector.path"),
+                            path.display().to_string(),
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "dev.inspector.reclaimable"),
+                            format_bytes(m.size_bytes),
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "dev.inspector.safety_rationale"),
+                            tr(lang, "dev.inspector.moderate_hint"),
+                            false,
+                        ))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .flex_wrap()
+                                .child(
+                                    Button::new(tr(lang, "dev.inspector.reveal"))
+                                        .variant(ButtonVariant::Outline)
+                                        .control_size(ControlSize::Small)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::RevealPath(reveal_path.clone()),
+                                            );
+                                        })
+                                        .build(k)
+                                        .key("dev-insp-reveal-btn"),
+                                )
+                                .child(
+                                    Button::new(tr(lang, "dev.inspector.copy_path"))
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Small)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::CopyPathToClipboard(copy_path.clone()),
+                                            );
+                                        })
+                                        .build(k)
+                                        .key("dev-insp-copy-btn"),
+                                ),
+                        );
+                }
+            }
+            return render_dev_subview_empty(theme, lang, GuiAction::ScanAiModels, dispatch);
+        }
+        DevCachesSubView::AgentStorage => {
+            if let Some(rep) = &state.agent_storage {
+                let target_id = state.selected_dev_item_id.as_deref();
+                let entry_opt = target_id
+                    .and_then(|id| rep.entries.iter().find(|e| e.id == id))
+                    .or_else(|| {
+                        rep.entries
+                            .iter()
+                            .find(|e| state.selected_agent_storage_ids.contains(&e.id))
+                    })
+                    .or_else(|| rep.entries.first());
+                if let Some(entry) = entry_opt {
+                    let eco_color = theme.ecosystem_color_by_key(&entry.agent_name);
+                    let path = entry.path.clone();
+                    let reveal_path = path.clone();
+                    let copy_path = path.clone();
+                    let entry_id_clean = entry.id.clone();
+                    let entry_id = entry.id.clone();
+                    let selected = state.selected_agent_storage_ids.contains(&entry.id);
+                    return col()
+                        .key("dev-inspector-agent-storage")
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(10.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    el().size(4.0, 28.0)
+                                        .radius(2.0)
+                                        .fill(eco_color)
+                                        .a11y_hidden(),
+                                )
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            text(&entry.agent_name)
+                                                .font(theme.ty_section)
+                                                .color(k.c.text_base),
+                                        )
+                                        .child(status_pill(
+                                            theme,
+                                            format_agent_storage_kind(entry.kind, lang),
+                                            eco_color,
+                                            k.c.layer_02,
+                                            eco_color,
+                                        )),
+                                ),
+                        )
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "dev.inspector.path"),
+                            path.display().to_string(),
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "dev.inspector.reclaimable"),
+                            format_bytes(entry.size_bytes),
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "dev.inspector.staleness"),
+                            format!(
+                                "{} {}",
+                                entry.age_days,
+                                tr(lang, "dev.inspector.stale_days_suffix")
+                            ),
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "dev.inspector.safety_rationale"),
+                            &entry.safe_action_hint,
+                            false,
+                        ))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .flex_wrap()
+                                .child(
+                                    Button::new(tr(lang, "dev.inspector.clean_now"))
+                                        .variant(ButtonVariant::Submit)
+                                        .control_size(ControlSize::Small)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            if !s
+                                                .gui()
+                                                .selected_agent_storage_ids
+                                                .contains(&entry_id_clean)
+                                            {
+                                                dispatch(
+                                                    s,
+                                                    tx,
+                                                    GuiAction::ToggleAgentStorageEntry(
+                                                        entry_id_clean.clone(),
+                                                    ),
+                                                );
+                                            }
+                                            dispatch(s, tx, GuiAction::RequestCleanAgentStorage);
+                                        })
+                                        .build(k)
+                                        .key("dev-insp-agent-clean-btn"),
+                                )
+                                .child(
+                                    Button::new(if selected {
+                                        tr(lang, "gui.cleaner.clear_sel")
+                                    } else {
+                                        match lang {
+                                            Language::En => "Select",
+                                            Language::Vi => "Chọn",
+                                        }
+                                    })
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::ToggleAgentStorageEntry(entry_id.clone()),
+                                        );
+                                    })
+                                    .build(k)
+                                    .key("dev-insp-agent-toggle-btn"),
+                                )
+                                .child(
+                                    Button::new(tr(lang, "dev.inspector.reveal"))
+                                        .variant(ButtonVariant::Outline)
+                                        .control_size(ControlSize::Small)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::RevealPath(reveal_path.clone()),
+                                            );
+                                        })
+                                        .build(k)
+                                        .key("dev-insp-reveal-btn"),
+                                )
+                                .child(
+                                    Button::new(tr(lang, "dev.inspector.copy_path"))
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Small)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::CopyPathToClipboard(copy_path.clone()),
+                                            );
+                                        })
+                                        .build(k)
+                                        .key("dev-insp-copy-btn"),
+                                ),
+                        );
+                }
+            }
+            return render_dev_subview_empty(theme, lang, GuiAction::ScanAgentStorage, dispatch);
+        }
+        DevCachesSubView::GitHygiene => {
+            if let Some(rep) = &state.git_hygiene {
+                let target_id = state.selected_dev_item_id.as_deref();
+                let wt_opt = target_id
+                    .and_then(|id| rep.worktrees.iter().find(|w| w.clean_item_id() == id))
+                    .or_else(|| {
+                        rep.worktrees
+                            .iter()
+                            .find(|w| state.selected_worktree_ids.contains(&w.clean_item_id()))
+                    })
+                    .or_else(|| rep.worktrees.first());
+                if let Some(wt) = wt_opt {
+                    let eco_color = theme.ecosystem_color_by_key("git");
+                    let path = wt.worktree_path.clone();
+                    let reveal_path = path.clone();
+                    let copy_path = path.clone();
+                    return col()
+                        .key("dev-inspector-git-worktree")
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(10.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    el().size(4.0, 28.0)
+                                        .radius(2.0)
+                                        .fill(eco_color)
+                                        .a11y_hidden(),
+                                )
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            text(&wt.worktree_name)
+                                                .font(theme.ty_section)
+                                                .color(k.c.text_base)
+                                                .wrap(),
+                                        )
+                                        .child(status_pill(
+                                            theme,
+                                            wt.branch.as_deref().unwrap_or(match lang {
+                                                Language::En => "detached HEAD",
+                                                Language::Vi => "HEAD tách rời",
+                                            }),
+                                            eco_color,
+                                            k.c.layer_02,
+                                            eco_color,
+                                        )),
+                                ),
+                        )
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "dev.inspector.path"),
+                            path.display().to_string(),
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "dev.inspector.reclaimable"),
+                            format_bytes(wt.size_bytes),
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "dev.inspector.safety_rationale"),
+                            if wt.is_orphaned || wt.is_prunable || wt.is_stale_agent_worktree {
+                                tr(lang, "dev.inspector.safe_hint")
+                            } else {
+                                tr(lang, "dev.inspector.caution_hint")
+                            },
+                            false,
+                        ))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .flex_wrap()
+                                .child(
+                                    Button::new(tr(lang, "dev.inspector.reveal"))
+                                        .variant(ButtonVariant::Outline)
+                                        .control_size(ControlSize::Small)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::RevealPath(reveal_path.clone()),
+                                            );
+                                        })
+                                        .build(k)
+                                        .key("dev-insp-reveal-btn"),
+                                )
+                                .child(
+                                    Button::new(tr(lang, "dev.inspector.copy_path"))
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Small)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::CopyPathToClipboard(copy_path.clone()),
+                                            );
+                                        })
+                                        .build(k)
+                                        .key("dev-insp-copy-btn"),
+                                ),
+                        );
+                }
+            }
+            return render_dev_subview_empty(theme, lang, GuiAction::ScanGitHygiene, dispatch);
+        }
+        DevCachesSubView::DevInfra => {
+            if let Some(infra) = &state.dev_infra {
+                let eco_color = theme.ecosystem_color_by_key("docker");
+                return col()
+                    .key("dev-inspector-dev-infra")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                el().size(4.0, 24.0)
+                                    .radius(2.0)
+                                    .fill(eco_color)
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                text(tr(lang, "dev_infra.mobile_sdk"))
+                                    .font(theme.ty_section)
+                                    .color(k.c.text_base),
+                            ),
+                    )
+                    .child(kv_row(
+                        theme,
+                        "Xcode",
+                        format_bytes(infra.xcode.reclaimable_bytes),
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        "Android / Gradle",
+                        format_bytes(infra.android_gradle.total_bytes),
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        "Toolchains",
+                        format_bytes(infra.toolchains.total_dedup_bytes),
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        tr(lang, "dev.inspector.safety_rationale"),
+                        tr(lang, "dev.inspector.moderate_hint"),
+                        false,
+                    ));
+            }
+            return render_dev_subview_empty(theme, lang, GuiAction::ScanDevInfra, dispatch);
+        }
+        DevCachesSubView::DevCaches => {}
     }
 
-    content
-        .child(h_divider(theme))
-        .child(copyable_command_box(
-            theme,
-            "log-bug-report-preview",
-            &report_md,
-            tr(lang, "gui.logs.copied_toast"),
-            dispatch,
-        ))
+    // 2. Primary Dev Cache CleanItem inspector (Toolchain caches & $HOME Project artifacts)
+    let Some(item) = state.selected_dev_cache_item() else {
+        return col()
+            .key("dev-inspector-empty")
+            .w_full()
+            .gap(10.0)
+            .child(empty_state(
+                theme,
+                "dev-inspector-empty-state",
+                tr(lang, "dev.inspector.empty_title"),
+                tr(lang, "dev.inspector.empty_desc"),
+            ))
+            .child(
+                Button::new(tr(lang, "dev.scan"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ScanDevCaches);
+                    })
+                    .build(k)
+                    .w_full()
+                    .key("dev-inspector-scan-btn"),
+            );
+    };
+
+    let eco = classify_dev_ecosystem(item);
+    let eco_label = tr(lang, eco.i18n_key());
+    let eco_color = theme.ecosystem_color_by_key(&item.cleaner_id);
+    let selected = state.is_item_selected(&item.id);
+    let item_id = item.id.clone();
+    let item_id_clean = item.id.clone();
+    let item_path = item.path.clone();
+    let reveal_path = item.path.clone();
+    let copy_path = item.path.clone();
+    let exclude_pattern = item.path.display().to_string();
+    let staleness = match item.activity.as_ref() {
+        Some(ProjectActivityStatus::Stale { idle_days }) => format!(
+            "{} • {idle_days}{}",
+            format_activity(item.activity.as_ref()),
+            tr(lang, "dev.inspector.stale_days_suffix")
+        ),
+        Some(ProjectActivityStatus::Recent { idle_days }) => {
+            format!("{} • {idle_days}d", format_activity(item.activity.as_ref()))
+        }
+        Some(ProjectActivityStatus::Active { pids }) => {
+            format!("Active ({} PID)", pids.len())
+        }
+        None => format_activity(None).to_string(),
+    };
+    let safety_hint = match item.risk {
+        RiskLevel::Safe => tr(lang, "dev.inspector.safe_hint"),
+        RiskLevel::Moderate => tr(lang, "dev.inspector.moderate_hint"),
+        RiskLevel::Caution => tr(lang, "dev.inspector.caution_hint"),
+    };
+
+    let mut out = col()
+        .key("dev-inspector-card")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
         .child(
-            Button::new(tr(lang, "gui.logs.copy_bug_report"))
-                .variant(ButtonVariant::Submit)
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().key("dev-inspector-eco-accent")
+                        .size(4.0, 32.0)
+                        .radius(2.0)
+                        .fill(eco_color)
+                        .a11y_hidden(),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text(&item.label)
+                                .font(theme.ty_section)
+                                .color(k.c.text_base)
+                                .wrap(),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .flex_wrap()
+                                .center_y()
+                                .child(status_pill(
+                                    theme,
+                                    eco_label,
+                                    eco_color,
+                                    k.c.layer_02,
+                                    eco_color,
+                                ))
+                                .child(risk_badge(theme, item.risk)),
+                        ),
+                ),
+        )
+        .child(kv_row(
+            theme,
+            tr(lang, "dev.inspector.path"),
+            item_path.display().to_string(),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "dev.inspector.reclaimable"),
+            format_bytes(item.size_bytes),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Files",
+                Language::Vi => "Số tệp",
+            },
+            item.file_count.to_string(),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "dev.inspector.staleness"),
+            staleness,
+            false,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "dev.inspector.method"),
+            dev_clean_method_desc(item, lang),
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Category",
+                Language::Vi => "Danh mục",
+            },
+            format_cleaner_category(item.category),
+            false,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "dev.inspector.safety_rationale"),
+            item.notes.as_deref().unwrap_or(safety_hint),
+            false,
+        ));
+
+    if !item.active_pids.is_empty() {
+        let pids = item
+            .active_pids
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        out = out.child(status_pill(
+            theme,
+            match lang {
+                Language::En => format!("Locked by active PID(s): {pids}"),
+                Language::Vi => format!("Đang bị khóa bởi PID: {pids}"),
+            },
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+        ));
+    }
+
+    if let CleanMethod::CliCommand { program, args } = &item.method {
+        let cmd = if args.is_empty() {
+            program.clone()
+        } else {
+            format!("{program} {}", args.join(" "))
+        };
+        out = out.child(copyable_command_box_localized(
+            theme,
+            lang,
+            "dev-inspector-cli-cmd",
+            &cmd,
+            match lang {
+                Language::En => "Command copied",
+                Language::Vi => "Đã sao chép lệnh",
+            },
+            dispatch,
+        ));
+    }
+
+    if let Some(plan) = &item.requires_elevation {
+        out = out
+            .child(kv_row(
+                theme,
+                match lang {
+                    Language::En => "Elevation",
+                    Language::Vi => "Nâng quyền",
+                },
+                &plan.description,
+                false,
+            ))
+            .child(copyable_command_box_localized(
+                theme,
+                lang,
+                "dev-inspector-elev-cmd",
+                &format_elevation_plan_command(plan),
+                match lang {
+                    Language::En => "Elevated command copied",
+                    Language::Vi => "Đã sao chép lệnh nâng quyền",
+                },
+                dispatch,
+            ));
+    }
+
+    out.child(h_divider(theme)).child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .flex_wrap()
+            .child(
+                Button::new(tr(lang, "dev.inspector.clean_now"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        if !s.gui().is_item_selected(&item_id_clean) {
+                            dispatch(s, tx, GuiAction::ToggleCleanItem(item_id_clean.clone()));
+                        }
+                        dispatch(s, tx, GuiAction::RequestCleanDevCaches);
+                    })
+                    .build(k)
+                    .key("dev-inspector-clean-btn"),
+            )
+            .child(
+                Button::new(if selected {
+                    tr(lang, "gui.cleaner.clear_sel")
+                } else {
+                    match lang {
+                        Language::En => "Select",
+                        Language::Vi => "Chọn",
+                    }
+                })
+                .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .icon(&glyphs::COPY)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::CopyBugReport);
+                    dispatch(s, tx, GuiAction::ToggleCleanItem(item_id.clone()));
                 })
                 .build(k)
-                .w_full()
-                .key("log-copy-bug-report-btn"),
-        )
+                .key("dev-inspector-select-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "dev.inspector.reveal"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RevealPath(reveal_path.clone()));
+                    })
+                    .build(k)
+                    .key("dev-inspector-reveal-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "dev.inspector.copy_path"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CopyPathToClipboard(copy_path.clone()));
+                    })
+                    .build(k)
+                    .key("dev-inspector-copy-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "dev.inspector.exclude"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::AddExcludePattern(exclude_pattern.clone()));
+                    })
+                    .build(k)
+                    .key("dev-inspector-exclude-btn"),
+            ),
+    )
+}
+
+fn recoverability_score_pct(rec: Recoverability) -> u8 {
+    match rec {
+        Recoverability::High => 96,
+        Recoverability::Partial { intact_pct } => intact_pct.clamp(1, 95),
+        Recoverability::TrimSuspected => 15,
+        Recoverability::Overwritten => 5,
+        Recoverability::Unverified => 35,
+    }
+}
+
+fn resolve_recovery_target(state: &GuiState) -> Option<RecoveryInspectorTarget> {
+    if let Some(t) = state.selected_recovery_inspector_target.clone() {
+        return Some(t);
+    }
+    let rec = &state.recovery;
+    match rec.sub_tab {
+        RecoverySubTab::TrashUndo => rec
+            .selected_trash_ids
+            .iter()
+            .next()
+            .cloned()
+            .or_else(|| rec.trash_items.first().map(|t| t.id.clone()))
+            .map(RecoveryInspectorTarget::TrashItem)
+            .or_else(|| {
+                rec.vault_entries
+                    .first()
+                    .map(|v| RecoveryInspectorTarget::VaultEntry(v.id.clone()))
+            }),
+        RecoverySubTab::Vault => rec
+            .vault_entries
+            .first()
+            .map(|v| RecoveryInspectorTarget::VaultEntry(v.id.clone())),
+        RecoverySubTab::Snapshots => rec
+            .selected_snapshot_id
+            .clone()
+            .or_else(|| rec.snapshots.first().map(|s| s.id.clone()))
+            .map(RecoveryInspectorTarget::Snapshot),
+        RecoverySubTab::DeepScan | RecoverySubTab::Imaging => rec
+            .focused_candidate_id
+            .or_else(|| rec.candidates.first().map(|c| c.id))
+            .map(RecoveryInspectorTarget::DeepScanCandidate),
+    }
+}
+
+fn render_recovery_dest_notice(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dest_path: Option<&std::path::Path>,
+) -> El {
+    let k = &theme.kit;
+    let rec = &state.recovery;
+    if let Some(dest) = dest_path {
+        let matched_check = rec
+            .dest_check
+            .as_ref()
+            .filter(|(_, checked_dest, _)| checked_dest == dest)
+            .or_else(|| {
+                rec.trash_dest_check
+                    .as_ref()
+                    .filter(|(_, checked_dest, _)| checked_dest == dest)
+            });
+        if let Some((_src, _checked_dest, check)) = matched_check {
+            return match check {
+                DestinationCheck::Separate => status_pill(
+                    theme,
+                    format!(
+                        "{}: {}",
+                        tr(lang, "recovery.inspector.safe_dest_ok"),
+                        dest.display()
+                    ),
+                    k.c.success.fg,
+                    k.c.success.bg,
+                    k.c.success.border,
+                ),
+                DestinationCheck::SameDrive { reason } | DestinationCheck::Unknown { reason } => {
+                    status_pill(
+                        theme,
+                        format!(
+                            "{} ({reason})",
+                            tr(lang, "recovery.inspector.safe_dest_warn")
+                        ),
+                        k.c.warning.fg,
+                        k.c.warning.bg,
+                        k.c.warning.border,
+                    )
+                }
+            };
+        }
+        return kv_row(
+            theme,
+            tr(lang, "recovery.inspector.safe_dest"),
+            dest.display().to_string(),
+            true,
+        );
+    }
+
+    status_pill(
+        theme,
+        tr(lang, "recovery.inspector.safe_dest_missing"),
+        k.c.warning.fg,
+        k.c.warning.bg,
+        k.c.warning.border,
+    )
+}
+
+fn render_recovery_inspector<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let rec = &state.recovery;
+    let Some(target) = resolve_recovery_target(state) else {
+        return col()
+            .key("recovery-inspector-empty")
+            .w_full()
+            .gap(10.0)
+            .child(empty_state(
+                theme,
+                "recovery-inspector-empty-state",
+                tr(lang, "recovery.inspector.empty_title"),
+                tr(lang, "recovery.inspector.empty_desc"),
+            ))
+            .child(
+                Button::new(tr(lang, "jobs.refresh"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RefreshActiveSection);
+                    })
+                    .build(k)
+                    .w_full()
+                    .key("recovery-inspector-refresh-btn"),
+            );
+    };
+
+    match target {
+        RecoveryInspectorTarget::DeepScanCandidate(cid) => {
+            if let Some(cand) = rec
+                .candidate_index
+                .get(&cid)
+                .and_then(|&i| rec.candidates.get(i))
+                .or_else(|| rec.candidates.iter().find(|c| c.id == cid))
+            {
+                let score_pct = recoverability_score_pct(cand.recoverability);
+                let (badge_fg, badge_bg, badge_border) = if score_pct >= 80 {
+                    (k.c.success.fg, k.c.success.bg, k.c.success.border)
+                } else if score_pct >= 40 {
+                    (k.c.warning.fg, k.c.warning.bg, k.c.warning.border)
+                } else {
+                    (k.c.danger.fg, k.c.danger.bg, k.c.danger.border)
+                };
+                let title = cand
+                    .original_name
+                    .clone()
+                    .unwrap_or_else(|| format!("carved_{}.{}", cand.id, cand.extension));
+
+                let mut out = col()
+                    .key("recovery-inspector-candidate")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(10.0)
+                    .child(
+                        text(title)
+                            .font(theme.ty_section)
+                            .color(k.c.text_base)
+                            .wrap(),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .flex_wrap()
+                            .center_y()
+                            .child(status_pill(
+                                theme,
+                                format!(
+                                    "{}: {score_pct}% ({})",
+                                    tr(lang, "recovery.inspector.score"),
+                                    format_recoverability(cand.recoverability, lang)
+                                ),
+                                badge_fg,
+                                badge_bg,
+                                badge_border,
+                            ))
+                            .child(neutral_badge(
+                                theme,
+                                format_validation_level(cand.validation, lang),
+                            )),
+                    )
+                    .child(
+                        Progress::new(Some(f32::from(score_pct) / 100.0))
+                            .label(tr(lang, "recovery.inspector.score"))
+                            .show_value()
+                            .build(k)
+                            .key("recovery-inspector-score-bar"),
+                    )
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Kind",
+                            Language::Vi => "Loại",
+                        },
+                        &cand.kind,
+                        false,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Size",
+                            Language::Vi => "Kích thước",
+                        },
+                        format_bytes(cand.size_bytes),
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Offset / Extents",
+                            Language::Vi => "Vị trí / Phân đoạn",
+                        },
+                        match lang {
+                            Language::En => {
+                                format!("0x{:x} ({} extent(s))", cand.offset, cand.extents.len())
+                            }
+                            Language::Vi => {
+                                format!("0x{:x} ({} phân đoạn)", cand.offset, cand.extents.len())
+                            }
+                        },
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Virtual Path",
+                            Language::Vi => "Đường dẫn ảo",
+                        },
+                        cand.virtual_path.as_deref().unwrap_or("—"),
+                        true,
+                    ));
+
+                if cand.validation == ValidationLevel::Unverified
+                    || cand.recoverability == Recoverability::Unverified
+                {
+                    out = out.child(
+                        status_pill(
+                            theme,
+                            tr(lang, "recovery.warn.unverified_file"),
+                            k.c.warning.fg,
+                            k.c.warning.bg,
+                            k.c.warning.border,
+                        )
+                        .key("recovery-warn-unverified"),
+                    );
+                }
+
+                // Real Thumbnail / Text Snippet / Hex Dump Preview
+                if let Some(prev) = &rec.preview
+                    && prev.candidate_id == cid
+                {
+                    let mut prev_box = col()
+                        .key("recovery-inspector-preview-box")
+                        .w_full()
+                        .padding(8.0)
+                        .gap(6.0)
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_02)
+                        .border(1.0, k.c.border_muted)
+                        .child(
+                            text(tr(lang, "recovery.inspector.preview"))
+                                .font(theme.ty_overline)
+                                .color(k.c.text_muted),
+                        );
+                    match prev.kind {
+                        PreviewKind::ImageThumbnailPng => {
+                            if let Some((px_id, px)) = &state.widgets.recovery_preview_pixels
+                                && *px_id == cid
+                            {
+                                prev_box = prev_box.child(
+                                    el().key("recovery-inspector-preview-image")
+                                        .w(240.0)
+                                        .h(160.0)
+                                        .radius(k.radius.xs)
+                                        .pixels_fit(px, SurfaceFit::Fit),
+                                );
+                            }
+                            prev_box = prev_box.child(
+                                text(format!(
+                                    "PNG Thumbnail {}×{} ({} bytes)",
+                                    prev.width.unwrap_or(0),
+                                    prev.height.unwrap_or(0),
+                                    prev.data.len()
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                            );
+                        }
+                        PreviewKind::TextSnippet | PreviewKind::HexDump => {
+                            prev_box = prev_box.child(
+                                text(prev.text.as_deref().unwrap_or(""))
+                                    .key("recovery-inspector-preview-text")
+                                    .font(k.ty.mono)
+                                    .color(k.c.text_base)
+                                    .wrap(),
+                            );
+                        }
+                        PreviewKind::Unsupported => {
+                            prev_box = prev_box.child(
+                                text(prev.note.as_deref().unwrap_or(match lang {
+                                    Language::En => "Preview unavailable.",
+                                    Language::Vi => "Không có bản xem trước.",
+                                }))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                            );
+                        }
+                    }
+                    out = out.child(prev_box);
+                }
+
+                let has_valid_dest = match rec.current_export_dest_check() {
+                    Some(DestinationCheck::Separate) => true,
+                    Some(DestinationCheck::Unknown { .. }) => rec.allow_unknown_destination,
+                    _ => false,
+                };
+                out = out
+                    .child(render_recovery_dest_notice(
+                        state,
+                        theme,
+                        lang,
+                        rec.export_dest_dir.as_deref(),
+                    ))
+                    .child(h_divider(theme))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .flex_wrap()
+                            .child(
+                                Button::new(tr(lang, "recovery.inspector.restore_selected"))
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Small)
+                                    .disabled(
+                                        rec.exporting
+                                            || rec.active_session_id.is_none()
+                                            || !has_valid_dest,
+                                    )
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        if !s.gui().recovery.selected_candidate_ids.contains(&cid) {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::ToggleRecoveryCandidate(cid),
+                                            );
+                                        }
+                                        dispatch(s, tx, GuiAction::RequestExportRecoveryCandidates);
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-export-btn"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "recovery.inspector.preview_btn"))
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(s, tx, GuiAction::FocusRecoveryCandidate(cid));
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-load-preview-btn"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "recovery.inspector.choose_dest"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::PickFolder(
+                                                FolderPickTarget::RecoveryExportDest,
+                                            ),
+                                        );
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-choose-dest-btn"),
+                            ),
+                    );
+                return out;
+            }
+        }
+        RecoveryInspectorTarget::TrashItem(id) => {
+            if let Some(item) = rec.trash_items.iter().find(|t| t.id == id) {
+                let trash_path = item.trash_path.clone();
+                let copy_path = item
+                    .original_path
+                    .clone()
+                    .unwrap_or_else(|| item.trash_path.clone());
+                let item_id = item.id.clone();
+                let selected = rec.selected_trash_ids.contains(&item.id);
+                let deleted_str = item
+                    .deleted_at
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+                    .unwrap_or_else(|| "—".to_string());
+                return col()
+                    .key("recovery-inspector-trash")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(10.0)
+                    .child(
+                        text(&item.name)
+                            .font(theme.ty_section)
+                            .color(k.c.text_base)
+                            .wrap(),
+                    )
+                    .child(status_pill(
+                        theme,
+                        format!("{}: 100% (OS Trash)", tr(lang, "recovery.inspector.score")),
+                        k.c.success.fg,
+                        k.c.success.bg,
+                        k.c.success.border,
+                    ))
+                    .child(
+                        Progress::new(Some(1.0))
+                            .label(tr(lang, "recovery.inspector.score"))
+                            .show_value()
+                            .build(k)
+                            .key("recovery-inspector-score-bar"),
+                    )
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Original Path",
+                            Language::Vi => "Đường dẫn gốc",
+                        },
+                        item.original_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "—".to_string()),
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Trash Path",
+                            Language::Vi => "Đường dẫn thùng rác",
+                        },
+                        trash_path.display().to_string(),
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Size",
+                            Language::Vi => "Kích thước",
+                        },
+                        format_bytes(item.size_bytes),
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Deleted",
+                            Language::Vi => "Đã xóa",
+                        },
+                        deleted_str,
+                        true,
+                    ))
+                    .child(render_recovery_dest_notice(
+                        state,
+                        theme,
+                        lang,
+                        rec.trash_restore_dest.as_deref(),
+                    ))
+                    .child(h_divider(theme))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .flex_wrap()
+                            .child(
+                                Button::new(tr(lang, "recovery.inspector.restore_selected"))
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        if !selected {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::ToggleTrashItem(item_id.clone()),
+                                            );
+                                        }
+                                        dispatch(s, tx, GuiAction::RequestRestoreSelectedTrash);
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-restore-trash-btn"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "recovery.inspector.choose_dest"))
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::PickFolder(
+                                                FolderPickTarget::RecoveryTrashDest,
+                                            ),
+                                        );
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-choose-trash-dest-btn"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "dev.inspector.reveal"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(s, tx, GuiAction::RevealPath(trash_path.clone()));
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-reveal-btn"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "dev.inspector.copy_path"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::CopyPathToClipboard(copy_path.clone()),
+                                        );
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-copy-btn"),
+                            ),
+                    );
+            }
+        }
+        RecoveryInspectorTarget::VaultEntry(id) => {
+            if let Some(entry) = rec.vault_entries.iter().find(|v| v.id == id) {
+                let vault_path = std::path::PathBuf::from(&entry.vault_path);
+                let orig_path = std::path::PathBuf::from(&entry.original_path);
+                let entry_id = entry.id.clone();
+                let short_hash: String = entry.blake3_hex.chars().take(16).collect();
+                return col()
+                    .key("recovery-inspector-vault")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(10.0)
+                    .child(
+                        text(
+                            orig_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&entry.original_path),
+                        )
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .wrap(),
+                    )
+                    .child(status_pill(
+                        theme,
+                        format!(
+                            "{}: 100% • {}",
+                            tr(lang, "recovery.inspector.score"),
+                            tr(lang, "vault.title")
+                        ),
+                        k.c.success.fg,
+                        k.c.success.bg,
+                        k.c.success.border,
+                    ))
+                    .child(
+                        Progress::new(Some(1.0))
+                            .label(tr(lang, "recovery.inspector.score"))
+                            .show_value()
+                            .build(k)
+                            .key("recovery-inspector-score-bar"),
+                    )
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Original Path",
+                            Language::Vi => "Đường dẫn gốc",
+                        },
+                        &entry.original_path,
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Vault Path",
+                            Language::Vi => "Đường dẫn kho an toàn",
+                        },
+                        &entry.vault_path,
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Size",
+                            Language::Vi => "Kích thước",
+                        },
+                        format_bytes(entry.size_bytes),
+                        true,
+                    ))
+                    .child(kv_row(theme, "BLAKE3", short_hash, true))
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Protected",
+                            Language::Vi => "Đã bảo vệ",
+                        },
+                        entry.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                        true,
+                    ))
+                    .child(h_divider(theme))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .flex_wrap()
+                            .child(
+                                Button::new(tr(lang, "vault.restore"))
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::RequestRestoreVaultEntry {
+                                                entry_id: entry_id.clone(),
+                                                dest_override: s
+                                                    .gui()
+                                                    .recovery
+                                                    .trash_restore_dest
+                                                    .clone(),
+                                            },
+                                        );
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-vault-restore-btn"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "dev.inspector.reveal"))
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(s, tx, GuiAction::RevealPath(vault_path.clone()));
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-reveal-btn"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "dev.inspector.copy_path"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::CopyPathToClipboard(orig_path.clone()),
+                                        );
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-copy-btn"),
+                            ),
+                    );
+            }
+        }
+        RecoveryInspectorTarget::Snapshot(id) => {
+            if let Some(snap) = rec.snapshots.iter().find(|s| s.id == id) {
+                let root_path = snap.root_path.clone();
+                let created_str = snap
+                    .created_at
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+                    .unwrap_or_else(|| "—".to_string());
+                return col()
+                    .key("recovery-inspector-snapshot")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(10.0)
+                    .child(
+                        text(&snap.name)
+                            .font(theme.ty_section)
+                            .color(k.c.text_base)
+                            .wrap(),
+                    )
+                    .child(status_pill(
+                        theme,
+                        match lang {
+                            Language::En => format!(
+                                "{} • Read-Only Snapshot",
+                                format_snapshot_provider(snap.provider)
+                            ),
+                            Language::Vi => format!(
+                                "{} • Snapshot chỉ đọc",
+                                format_snapshot_provider(snap.provider)
+                            ),
+                        },
+                        k.c.info.fg,
+                        k.c.info.bg,
+                        k.c.info.border,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Volume",
+                            Language::Vi => "Ổ đĩa",
+                        },
+                        &snap.volume,
+                        false,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Root",
+                            Language::Vi => "Gốc",
+                        },
+                        root_path.display().to_string(),
+                        true,
+                    ))
+                    .child(kv_row(
+                        theme,
+                        match lang {
+                            Language::En => "Created",
+                            Language::Vi => "Ngày tạo",
+                        },
+                        created_str,
+                        true,
+                    ))
+                    .child(render_recovery_dest_notice(
+                        state,
+                        theme,
+                        lang,
+                        rec.snapshot_restore_dest.as_deref(),
+                    ))
+                    .child(h_divider(theme))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .flex_wrap()
+                            .child(
+                                Button::new(tr(lang, "recovery.inspector.choose_dest"))
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::PickFolder(
+                                                FolderPickTarget::RecoverySnapshotDest,
+                                            ),
+                                        );
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-choose-snap-dest-btn"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "recovery.snapshots.restore_selected"))
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Small)
+                                    .disabled(
+                                        rec.selected_snapshot_paths.is_empty()
+                                            || rec.snapshot_restore_dest.is_none(),
+                                    )
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(s, tx, GuiAction::RequestRestoreSelectedSnapshot);
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-restore-snap-btn"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "dev.inspector.copy_path"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::CopyPathToClipboard(root_path.clone()),
+                                        );
+                                    })
+                                    .build(k)
+                                    .key("recovery-inspector-copy-btn"),
+                            ),
+                    );
+            }
+        }
+    }
+
+    empty_state(
+        theme,
+        "recovery-inspector-empty-state",
+        tr(lang, "recovery.inspector.empty_title"),
+        tr(lang, "recovery.inspector.empty_desc"),
+    )
 }

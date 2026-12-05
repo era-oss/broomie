@@ -29,11 +29,12 @@ pub use disk_snapshot::{
 #[cfg(target_os = "macos")]
 pub use disk_tree::query_apfs_clone_info;
 pub use disk_tree::{
-    ApfsCloneInfo, ApfsCloneTracker, DiskTreeCloudStats, DiskTreeNode, HiddenSpaceInsight,
-    LargeFileEntry, LargeOldFilter, MftRecordEntry, NtfsBootSector, NtfsDataRun,
-    build_disk_tree_from_mft_records, collect_hidden_space_insights, find_large_old_files,
-    parse_mft_data_runs, parse_mft_records_from_slice, parse_ntfs_boot_sector, scan_disk_tree,
-    scan_disk_tree_with_cloud_stats,
+    ApfsCloneInfo, ApfsCloneTracker, DiskScanProgress, DiskTreeCloudStats, DiskTreeNode,
+    HiddenSpaceInsight, LargeFileEntry, LargeOldFilter, MftRecordEntry, NtfsBootSector,
+    NtfsDataRun, build_disk_tree_from_mft_records, collect_hidden_space_insights,
+    find_large_old_files, parse_mft_data_runs, parse_mft_records_from_slice,
+    parse_ntfs_boot_sector, scan_disk_tree, scan_disk_tree_with_cloud_stats,
+    scan_disk_tree_with_progress,
 };
 pub use duplicates::{
     DuplicateGroup, DuplicateReport, HygieneScanReport, find_duplicates, find_empty_and_broken,
@@ -63,12 +64,12 @@ pub use outdated::{
     parse_uv_outdated_json, parse_uv_tool_outdated, parse_winget_upgrade, parse_yarn_outdated,
 };
 pub use persistence::{
-    PersistenceAuditReport, PersistenceCategory, PersistenceEntry, PersistenceScope,
-    audit_persistence, build_persistence_report, evaluate_persistence_risk_notes,
-    extract_executable_path, parse_agent_hooks_json, parse_cron_entries,
-    parse_launch_plist_persistence, parse_macos_system_extensions_plist, parse_sfltool_dumpbtm,
-    parse_systemd_unit_persistence, parse_windows_schtasks_csv, parse_windows_services_text,
-    parse_windows_shell_context_menu_text,
+    PersistenceAuditOptions, PersistenceAuditReport, PersistenceCategory, PersistenceEntry,
+    PersistenceScope, audit_persistence, audit_persistence_with_options, build_persistence_report,
+    evaluate_persistence_risk_notes, extract_executable_path, parse_agent_hooks_json,
+    parse_cron_entries, parse_launch_plist_persistence, parse_macos_system_extensions_plist,
+    parse_sfltool_dumpbtm, parse_systemd_unit_persistence, parse_windows_schtasks_csv,
+    parse_windows_services_text, parse_windows_shell_context_menu_text,
 };
 pub use pkg_lens::{
     PackageDiskBucket, PackageOwnershipReport, UnpackagedPathEntry,

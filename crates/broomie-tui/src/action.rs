@@ -65,6 +65,12 @@ pub enum Action {
     RecoveryScanSelectedPartition,
     SelectMonitorSubView(MonitorSubView),
     CycleLogFilter,
+    CycleLogSessionFilter,
+    CycleCleanerCategoryFilter,
+    CycleDevEcosystemFilter,
+    CycleDomainFilterMode,
+    ToggleDomainAllowlist,
+    CleanSafeItems,
     CopyBugReport,
     CopyOptimizationCmd,
     CopyReleaseUrl,
@@ -117,6 +123,63 @@ pub enum Action {
     RefreshSpaceAnalytics,
     EvaluateSmartCareContext,
     InspectPackageDiskOwnership,
+    CycleDeletionMode,
+    DryRunCleanupPlan,
+    ExportCleanReportMarkdown,
+    PromptExportCleanupPlan,
+    PromptVerifyCleanupPlan,
+    PromptExternalVolumeScan,
+    CycleIdleDaysPreset,
+    ToggleIncludeRecentProjects,
+    CycleCargoSweepOption,
+    PromptDiskRoot,
+    CycleLargeAgeFilter,
+    CycleMediaHammingDistance,
+    ToggleMediaIncludeVideo,
+    CleanSelectedBrokenOrBadExt,
+    PromptSaveDiskSnapshotLabel,
+    PromptDiffDiskSnapshots,
+    DeleteSelectedDiskSnapshot,
+    JumpToRecoveryImageFirst,
+    ReapAllOrphansDryRun,
+    ToggleAgentsCatalog,
+    CycleAuditModeFilter,
+    CycleAuditOutcomeFilter,
+    OpenUninstallReview,
+    ToggleUninstallRemnantsOnly,
+    ToggleUninstallKeepData,
+    CleanSelectedInstallTraceItems,
+    PromptInstallBaselineLabel,
+    PromptInstallDiffAppName,
+    CycleOrphanConfidenceFilter,
+    CycleExtensionFilter,
+    ToggleUpgradeDryRun,
+    CycleUpgradeManagerFilter,
+    TogglePinSelectedPackage,
+    PromptDiffMachineBundles,
+    RunHygieneProfile { dry_run: bool },
+    CycleHygieneProfile,
+    ToggleHygieneTimer,
+    ToggleTouchId { dry_run: bool },
+    ScanUniversalApps,
+    SlimUniversalApps,
+    PromptSlimUniversalAppsRoot,
+    PromptScrubMetadata { dry_run: bool },
+    CancelSelectedDaemonJob,
+    RequestDaemonShutdown,
+    GrantSelectedPermission,
+    PromptVaultProtectFile,
+    PromptVaultRestoreDest,
+    RecoveryPromptCustomSourceOrDest,
+    RecoveryToggleConflictPolicy,
+    RecoveryToggleDryRun,
+    RecoveryCycleRecoverabilityFilter,
+    RecoveryCycleMediaCategoryFilter,
+    RecoveryHexStep(isize),
+    RecoveryPromptHexOffset,
+    RecoveryCycleDdrescueRetries,
+    RecoveryPromptDdrescueMapfile,
+    RecoveryPromptMp4Repair,
     MouseClick(u16, u16),
     MouseScroll(i16),
     InputEvent(KeyEvent),
@@ -198,8 +261,32 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         };
     }
 
+    // Text prompt modal active
+    if state.prompt_modal.is_some() {
+        return match key.code {
+            KeyCode::Esc => Action::Cancel,
+            KeyCode::Enter => Action::Confirm,
+            _ => Action::InputEvent(key),
+        };
+    }
+
     // Confirm modal active
     if state.confirm_modal.is_some() {
+        if state.uninstall_review.is_some() {
+            return match key.code {
+                KeyCode::Up | KeyCode::Char('k') => Action::MoveUp,
+                KeyCode::Down | KeyCode::Char('j') => Action::MoveDown,
+                KeyCode::Char(' ') => Action::ToggleSelect,
+                KeyCode::Char('a') => Action::SelectSafe,
+                KeyCode::Char('r') => Action::ToggleUninstallRemnantsOnly,
+                KeyCode::Char('d') => Action::ToggleUninstallKeepData,
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => Action::Confirm,
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                    Action::Cancel
+                }
+                _ => Action::Noop,
+            };
+        }
         return match key.code {
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => Action::Confirm,
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
@@ -296,7 +383,29 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
                 Action::CopyElevationCmd
             }
         }
+        KeyCode::Char('f')
+            if state.active_tab == TabId::Cleaner
+                && state.cleaner_subview == CleanerSubView::Items =>
+        {
+            Action::CycleCleanerCategoryFilter
+        }
+        KeyCode::Char('f')
+            if state.active_tab == TabId::Cleaner
+                && state.cleaner_subview == CleanerSubView::DomainPrivacy =>
+        {
+            Action::CycleDomainFilterMode
+        }
+        KeyCode::Char('u')
+            if state.active_tab == TabId::Cleaner
+                && state.cleaner_subview == CleanerSubView::DomainPrivacy =>
+        {
+            Action::ToggleDomainAllowlist
+        }
+        KeyCode::Char('F') if matches!(state.active_tab, TabId::Dashboard | TabId::Cleaner) => {
+            Action::CleanSafeItems
+        }
         KeyCode::Char('f') if state.active_tab == TabId::Logs => Action::CycleLogFilter,
+        KeyCode::Char('o') if state.active_tab == TabId::Logs => Action::CycleLogSessionFilter,
         KeyCode::Char('x') if state.active_tab == TabId::Logs => Action::ClearDiagnosticLogs,
         KeyCode::Char('d') => Action::DismissToasts,
         KeyCode::Char('b')
@@ -336,14 +445,25 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             Action::InspectPackageDiskOwnership
         }
         KeyCode::Char('t') => Action::CycleTheme,
+        KeyCode::Char('T') => Action::CycleDeletionMode,
+        KeyCode::Char('M')
+            if state.active_tab != TabId::Recovery
+                && !(state.active_tab == TabId::Disk
+                    && state.disk_subview == DiskSubView::LargeOld) =>
+        {
+            Action::CycleDeletionMode
+        }
         KeyCode::Char('L') => Action::CycleLanguage,
         KeyCode::Char('I') => Action::CycleIconSet,
         KeyCode::Char('w') => Action::ToggleFocusPane,
         KeyCode::Char('W')
-            if state.active_tab == TabId::Tools || state.active_tab == TabId::JunkRadar =>
+            if state.active_tab == TabId::Tools
+                && state.tools_subview != ToolsSubView::Upgrades
+                || state.active_tab == TabId::JunkRadar =>
         {
             Action::ToggleSentinelService
         }
+        KeyCode::Char('W') if state.active_tab == TabId::DevCaches => Action::CycleCargoSweepOption,
         KeyCode::Char('f')
             if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
         {
@@ -354,10 +474,203 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::ForcedUninstall
         }
+        KeyCode::Char('u')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
+        {
+            Action::OpenUninstallReview
+        }
+        KeyCode::Char('B')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
+        {
+            Action::PromptInstallBaselineLabel
+        }
+        KeyCode::Char('G')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
+        {
+            Action::PromptInstallDiffAppName
+        }
+        KeyCode::Char('K')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
+        {
+            Action::CleanSelectedInstallTraceItems
+        }
+        KeyCode::Char('f')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Orphans =>
+        {
+            Action::CycleOrphanConfidenceFilter
+        }
+        KeyCode::Char('f')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Extensions =>
+        {
+            Action::CycleExtensionFilter
+        }
+        KeyCode::Char('D')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Upgrades =>
+        {
+            Action::ToggleUpgradeDryRun
+        }
+        KeyCode::Char('f')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Upgrades =>
+        {
+            Action::CycleUpgradeManagerFilter
+        }
+        KeyCode::Char('p')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Upgrades =>
+        {
+            Action::TogglePinSelectedPackage
+        }
+        KeyCode::Char('b')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Upgrades =>
+        {
+            Action::PromptDiffMachineBundles
+        }
+        KeyCode::Char('p')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Optimize =>
+        {
+            Action::RunHygieneProfile { dry_run: false }
+        }
+        KeyCode::Char('P')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Optimize =>
+        {
+            Action::RunHygieneProfile { dry_run: true }
+        }
+        KeyCode::Char('g')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Optimize =>
+        {
+            Action::CycleHygieneProfile
+        }
+        KeyCode::Char('n')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Optimize =>
+        {
+            Action::ToggleHygieneTimer
+        }
+        KeyCode::Char('u')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Optimize =>
+        {
+            Action::ToggleTouchId { dry_run: false }
+        }
+        KeyCode::Char('U')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Optimize =>
+        {
+            Action::ToggleTouchId { dry_run: true }
+        }
+        KeyCode::Char('z')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Optimize =>
+        {
+            Action::ScanUniversalApps
+        }
+        KeyCode::Char('Z')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Optimize =>
+        {
+            Action::SlimUniversalApps
+        }
+        KeyCode::Char('o')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Optimize =>
+        {
+            Action::PromptSlimUniversalAppsRoot
+        }
+        KeyCode::Char('x')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Settings =>
+        {
+            Action::CancelSelectedDaemonJob
+        }
+        KeyCode::Char('X')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Settings =>
+        {
+            Action::RequestDaemonShutdown
+        }
+        KeyCode::Char('g')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Permissions =>
+        {
+            Action::GrantSelectedPermission
+        }
         KeyCode::Char('p') | KeyCode::Char('P') if state.active_tab == TabId::Cleaner => {
             Action::GenerateCleanupPlan
         }
+        KeyCode::Char('D') if state.active_tab == TabId::Cleaner => Action::DryRunCleanupPlan,
+        KeyCode::Char('g') if state.active_tab == TabId::Cleaner => Action::PromptExportCleanupPlan,
+        KeyCode::Char('V') if state.active_tab == TabId::Cleaner => Action::PromptVerifyCleanupPlan,
+        KeyCode::Char('X')
+            if state.active_tab == TabId::Cleaner || state.active_tab == TabId::DevCaches =>
+        {
+            Action::ExportCleanReportMarkdown
+        }
+        KeyCode::Char('o')
+            if state.active_tab == TabId::Cleaner
+                && state.cleaner_subview == CleanerSubView::External =>
+        {
+            Action::PromptExternalVolumeScan
+        }
+        KeyCode::Char('i')
+            if state.active_tab == TabId::Cleaner || state.active_tab == TabId::DevCaches =>
+        {
+            Action::CycleIdleDaysPreset
+        }
+        KeyCode::Char('C')
+            if state.active_tab == TabId::Cleaner || state.active_tab == TabId::DevCaches =>
+        {
+            Action::ToggleIncludeRecentProjects
+        }
         KeyCode::Char('m') if state.active_tab == TabId::Cleaner => Action::ToggleShredMode,
+        KeyCode::Char('o') if state.active_tab == TabId::Disk => Action::PromptDiskRoot,
+        KeyCode::Char('A')
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::LargeOld =>
+        {
+            Action::CycleLargeAgeFilter
+        }
+        KeyCode::Char('g')
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Duplicates =>
+        {
+            Action::CycleMediaHammingDistance
+        }
+        KeyCode::Char('V')
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Duplicates =>
+        {
+            Action::ToggleMediaIncludeVideo
+        }
+        KeyCode::Char('x')
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Duplicates =>
+        {
+            Action::CleanSelectedBrokenOrBadExt
+        }
+        KeyCode::Char('N') if state.active_tab == TabId::Disk => {
+            Action::PromptSaveDiskSnapshotLabel
+        }
+        KeyCode::Char('g')
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Insights =>
+        {
+            Action::PromptDiffDiskSnapshots
+        }
+        KeyCode::Char('x')
+            if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Insights =>
+        {
+            Action::DeleteSelectedDiskSnapshot
+        }
+        KeyCode::Char('G') if state.active_tab == TabId::Monitor => {
+            Action::JumpToRecoveryImageFirst
+        }
+        KeyCode::Char('f')
+            if state.active_tab == TabId::DevCaches && state.dev_subview == DevSubView::Caches =>
+        {
+            Action::CycleDevEcosystemFilter
+        }
         KeyCode::Char('f')
             if state.active_tab == TabId::DevCaches
                 && state.dev_subview == DevSubView::AiModels =>
@@ -390,6 +703,11 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Privacy =>
         {
             Action::ScrubFileMetadata
+        }
+        KeyCode::Char('X')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Privacy =>
+        {
+            Action::PromptScrubMetadata { dry_run: true }
         }
         KeyCode::Char('x')
             if state.active_tab == TabId::Cleaner
@@ -425,13 +743,27 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             Action::DeleteSelectedInstallTrace
         }
 
-        // Agents-specific keys (`x` graceful reap, `X` force tree kill, `z` zombie parent, `R` reap all orphans)
+        // Agents-specific keys (`x` graceful reap, `X` force tree kill, `z` zombie parent, `R` reap all orphans, `D` dry-run reap, `g` 41-agent catalog)
         KeyCode::Char('x') if state.active_tab == TabId::Agents => Action::ReapSelected,
         KeyCode::Char('X') if state.active_tab == TabId::Agents => Action::ForceTreeKill,
         KeyCode::Char('z') if state.active_tab == TabId::Agents => Action::ReapParent,
         KeyCode::Char('R') if state.active_tab == TabId::Agents => Action::ReapAllOrphans,
+        KeyCode::Char('D') if state.active_tab == TabId::Agents => Action::ReapAllOrphansDryRun,
+        KeyCode::Char('g') if state.active_tab == TabId::Agents => Action::ToggleAgentsCatalog,
 
-        // Junk Radar snapshot, timer & sentinel controls (`n` snapshot, `i` install timer, `u` uninstall, `x` clean sentinel leftovers)
+        // Junk Radar snapshot, timer, audit filter & sentinel controls
+        KeyCode::Char('f')
+            if state.active_tab == TabId::JunkRadar
+                && state.radar_subview == RadarSubView::Audit =>
+        {
+            Action::CycleAuditModeFilter
+        }
+        KeyCode::Char('o')
+            if state.active_tab == TabId::JunkRadar
+                && state.radar_subview == RadarSubView::Audit =>
+        {
+            Action::CycleAuditOutcomeFilter
+        }
         KeyCode::Char('n') if state.active_tab == TabId::JunkRadar => Action::TakeSnapshot,
         KeyCode::Char('i') if state.active_tab == TabId::JunkRadar => Action::InstallRadarTimer,
         KeyCode::Char('u') if state.active_tab == TabId::JunkRadar => Action::UninstallRadarTimer,
@@ -508,6 +840,64 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             Action::RecoveryVaultPrune
         }
         KeyCode::Char('M') if state.active_tab == TabId::Recovery => Action::RecoveryRepairMp4,
+        KeyCode::Char('G') if state.active_tab == TabId::Recovery => {
+            Action::RecoveryPromptMp4Repair
+        }
+        KeyCode::Char('p')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::Vault =>
+        {
+            Action::PromptVaultProtectFile
+        }
+        KeyCode::Char('o')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::Vault =>
+        {
+            Action::PromptVaultRestoreDest
+        }
+        KeyCode::Char('o') if state.active_tab == TabId::Recovery => {
+            Action::RecoveryPromptCustomSourceOrDest
+        }
+        KeyCode::Char('C') if state.active_tab == TabId::Recovery => {
+            Action::RecoveryToggleConflictPolicy
+        }
+        KeyCode::Char('N') if state.active_tab == TabId::Recovery => Action::RecoveryToggleDryRun,
+        KeyCode::Char('f')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::DeepScan =>
+        {
+            Action::RecoveryCycleRecoverabilityFilter
+        }
+        KeyCode::Char('g')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::DeepScan =>
+        {
+            Action::RecoveryCycleMediaCategoryFilter
+        }
+        KeyCode::Char('<') | KeyCode::Char(',')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::SessionsImaging =>
+        {
+            Action::RecoveryHexStep(-1)
+        }
+        KeyCode::Char('>') | KeyCode::Char('.')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::SessionsImaging =>
+        {
+            Action::RecoveryHexStep(1)
+        }
+        KeyCode::Char('H')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::SessionsImaging =>
+        {
+            Action::RecoveryPromptHexOffset
+        }
+        KeyCode::Char('K') if state.active_tab == TabId::Recovery => {
+            Action::RecoveryCycleDdrescueRetries
+        }
+        KeyCode::Char('O') if state.active_tab == TabId::Recovery => {
+            Action::RecoveryPromptDdrescueMapfile
+        }
 
         _ => Action::Noop,
     }

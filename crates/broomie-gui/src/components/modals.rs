@@ -1,23 +1,25 @@
 //! Global overlay modals: ConfirmModal, ElevationModal, CommandPalette, BackgroundJobsDrawer,
 //! and Linux in-window PopupMenu / FieldMenu fallbacks.
 
-use broomie_core::{BackgroundJobState, DeletionMode, Language};
+use broomie_core::platform::OsKind;
+use broomie_core::{BackgroundJobState, DeletionMode, Language, ThemeKind};
 use broomie_i18n::tr;
 use rune::{
     El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, el, row, spacer, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Menu, MenuItem, Progress, ScrollBar,
-    TextInput, glyphs,
+    Button, ButtonVariant, Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Keybind,
+    Menu, MenuItem, Progress, RollingText, ScrollBar, TextInput, glyphs,
 };
 
 use crate::components::inspector::{
-    callout_banner, copyable_command_box, kv_row, neutral_badge, status_pill,
+    callout_banner, copyable_command_box_localized, kv_row, neutral_badge, status_pill,
 };
 use crate::components::markdown::render_markdown_compact;
 use crate::state::{
-    CommandPaletteAction, CommandPaletteEntry, GuiAction, GuiConfirmAction, GuiSection, GuiState,
-    format_bytes, format_deletion_mode, format_elapsed_secs, format_remnant_kind,
+    CommandPaletteAction, CommandPaletteEntry, GuiAction, GuiConfirmAction, GuiHub, GuiSection,
+    GuiState, PermissionId, PermissionStatus, format_app_source, format_bytes,
+    format_deletion_mode, format_elapsed_secs, format_elevation_plan_command, format_remnant_kind,
     format_runtime_mode_badge, now_epoch_ms,
 };
 use crate::theme::BroomieTheme;
@@ -36,13 +38,16 @@ pub fn mount_global_overlays<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
+    reduced_motion: bool,
     menus: OverlayMenuState<'_, S>,
     layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) {
-    mount_confirm_modal(state, theme, lang, layer, dispatch);
+    mount_confirm_modal(state, theme, lang, reduced_motion, layer, dispatch);
     mount_elevation_modal(state, theme, lang, layer, dispatch);
     mount_command_palette(state, theme, lang, layer, dispatch);
+    mount_shortcuts_modal(state, theme, lang, layer, dispatch);
+    mount_onboarding_modal(state, theme, lang, layer, dispatch);
     mount_jobs_drawer(state, theme, lang, layer, dispatch);
 
     if let Some(req) = menus.popup_menu {
@@ -95,6 +100,7 @@ fn mount_confirm_modal<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
+    reduced_motion: bool,
     layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) {
@@ -231,7 +237,7 @@ fn mount_confirm_modal<S: GuiHost>(
                             .truncate()
                             .shrink(),
                     )
-                    .child(neutral_badge(theme, format!("{:?}", review.app.source))),
+                    .child(neutral_badge(theme, format_app_source(review.app.source))),
             )
             .child(
                 text(&review.app.identifier)
@@ -529,8 +535,9 @@ fn mount_confirm_modal<S: GuiHost>(
                     impact_summary,
                     false,
                 ))
-                .child(copyable_command_box(
+                .child(copyable_command_box_localized(
                     theme,
+                    lang,
                     "confirm-insight-command-box",
                     command_display,
                     tr(lang, "disk.hidden_insight_cmd_copied"),
@@ -555,6 +562,245 @@ fn mount_confirm_modal<S: GuiHost>(
         );
     }
 
+    if let GuiConfirmAction::CleanCollectorBasket { items, .. } = &modal.action {
+        let mut basket_list = col()
+            .key("confirm-basket-items-list")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .max_h(210.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_bar(k);
+        for (idx, item) in items.iter().enumerate() {
+            let kind_label = match (lang, item.is_dir) {
+                (Language::En, true) => "Folder",
+                (Language::En, false) => "File",
+                (Language::Vi, true) => "Thư mục",
+                (Language::Vi, false) => "Tệp",
+            };
+            basket_list = basket_list.child(
+                row()
+                    .key(format!("confirm-basket-item-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak)
+                    .child(neutral_badge(theme, kind_label))
+                    .child(
+                        text(item.path.display().to_string())
+                            .font(k.ty.mono)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(
+                        text(format_bytes(item.size_bytes))
+                            .font(k.ty.mono)
+                            .color(k.c.text_accent),
+                    ),
+            );
+        }
+        body = body.child(
+            col()
+                .key("confirm-basket-items-box")
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(basket_list),
+        );
+    }
+
+    if let GuiConfirmAction::CleanGitWorktrees {
+        items,
+        dirty_names,
+        unmerged_names,
+        ..
+    } = &modal.action
+    {
+        if !dirty_names.is_empty() {
+            body = body.child(callout_banner(
+                theme,
+                "confirm-dirty-worktree-warning",
+                tr(lang, "git_hygiene.badge_dirty"),
+                format!(
+                    "{} {}",
+                    tr(lang, "git_hygiene.confirm_dirty_warn"),
+                    dirty_names.join(", ")
+                ),
+                k.c.danger.fg,
+                k.c.danger.bg,
+                k.c.danger.border,
+                Vec::new(),
+            ));
+        }
+        if !unmerged_names.is_empty() {
+            body = body.child(callout_banner(
+                theme,
+                "confirm-unmerged-worktree-warning",
+                tr(lang, "git_hygiene.badge_unmerged"),
+                format!(
+                    "{} {}",
+                    tr(lang, "git_hygiene.confirm_unmerged_warn"),
+                    unmerged_names.join(", ")
+                ),
+                k.c.warning.fg,
+                k.c.warning.bg,
+                k.c.warning.border,
+                Vec::new(),
+            ));
+        }
+        if !items.is_empty() {
+            let mut list = col().w_full().min_w(0.0).gap(6.0);
+            for (idx, item) in items.iter().take(40).enumerate() {
+                let cmd_or_path = match &item.method {
+                    broomie_core::cleaners::CleanMethod::CliCommand { program, args } => {
+                        format!("$ {program} {}", args.join(" "))
+                    }
+                    _ => item.path.display().to_string(),
+                };
+                list = list.child(
+                    col()
+                        .key(format!("confirm-worktree-item-{idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(6.0)
+                        .gap(2.0)
+                        .radius(k.radius.xs)
+                        .fill(k.c.layer_01)
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text(&item.label)
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base)
+                                        .wrap()
+                                        .grow(1.0),
+                                )
+                                .child(
+                                    text(format_bytes(item.size_bytes))
+                                        .font(k.ty.mono)
+                                        .color(k.c.text_accent),
+                                ),
+                        )
+                        .child(
+                            text(cmd_or_path)
+                                .font(k.ty.mono)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full(),
+                        ),
+                );
+            }
+            body = body.child(
+                col()
+                    .key("confirm-worktree-list")
+                    .w_full()
+                    .min_w(0.0)
+                    .max_h(190.0)
+                    .padding(8.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .scroll_bar(k)
+                    .child(list),
+            );
+        }
+    } else if let GuiConfirmAction::CleanItems {
+        section: GuiSection::DevCaches,
+        items,
+        ..
+    } = &modal.action
+        && !items.is_empty()
+    {
+        let mut list = col().w_full().min_w(0.0).gap(6.0);
+        for (idx, item) in items.iter().take(40).enumerate() {
+            let detail = match &item.method {
+                broomie_core::cleaners::CleanMethod::CliCommand { program, args } => {
+                    format!("$ {program} {}", args.join(" "))
+                }
+                _ => item.path.display().to_string(),
+            };
+            list = list.child(
+                col()
+                    .key(format!("confirm-dev-item-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(6.0)
+                    .gap(2.0)
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_01)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text(&item.label)
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .wrap()
+                                    .grow(1.0),
+                            )
+                            .child(
+                                text(format_bytes(item.size_bytes))
+                                    .font(k.ty.mono)
+                                    .color(k.c.text_accent),
+                            ),
+                    )
+                    .child(
+                        text(detail)
+                            .font(k.ty.mono)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                    ),
+            );
+        }
+        if items.len() > 40 {
+            list = list.child(
+                text(format!("+ {} more item(s)", items.len() - 40))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+        }
+        body = body.child(
+            col()
+                .key("confirm-clean-items-list")
+                .w_full()
+                .min_w(0.0)
+                .max_h(190.0)
+                .padding(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_bar(k)
+                .child(list),
+        );
+    }
+
     if modal.item_count > 0 || modal.total_bytes > 0 || modal.mode.is_some() {
         let mut summary_box = col()
             .w_full()
@@ -572,12 +818,38 @@ fn mount_confirm_modal<S: GuiHost>(
             ));
         }
         if modal.total_bytes > 0 {
-            summary_box = summary_box.child(kv_row(
-                theme,
-                tr(lang, "gui.modal.confirm_summary_size"),
-                format_bytes(modal.total_bytes),
-                true,
-            ));
+            if matches!(modal.action, GuiConfirmAction::UninstallApp { .. }) {
+                summary_box = summary_box.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(tr(lang, "gui.modal.confirm_summary_size"))
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_muted),
+                        )
+                        .child(spacer())
+                        .child(
+                            RollingText::new(
+                                "uninstall-confirm-total-rolling",
+                                format_bytes(modal.total_bytes),
+                            )
+                            .font(theme.ty_mono_num)
+                            .color(k.c.bg_accent)
+                            .duration(0.42)
+                            .reduced_motion(reduced_motion)
+                            .build(k),
+                        ),
+                );
+            } else {
+                summary_box = summary_box.child(kv_row(
+                    theme,
+                    tr(lang, "gui.modal.confirm_summary_size"),
+                    format_bytes(modal.total_bytes),
+                    true,
+                ));
+            }
         }
         if let Some(mode) = modal.mode {
             summary_box = summary_box.child(kv_row(
@@ -657,9 +929,10 @@ fn mount_confirm_modal<S: GuiHost>(
             .child(exec_btn),
     );
 
+    let is_basket_confirm = matches!(modal.action, GuiConfirmAction::CleanCollectorBasket { .. });
     let dialog_width = if is_uninstall_review {
         580.0
-    } else if update_changelog_notes.is_some() {
+    } else if update_changelog_notes.is_some() || is_basket_confirm {
         560.0
     } else {
         500.0
@@ -706,7 +979,7 @@ fn mount_elevation_modal<S: GuiHost>(
                 ..
             } => {
                 if let Some(plan) = requires_elevation {
-                    plan.command.clone()
+                    format_elevation_plan_command(plan)
                 } else {
                     format!("{program} {}", args.join(" "))
                 }
@@ -715,7 +988,12 @@ fn mount_elevation_modal<S: GuiHost>(
         };
         (rec.title.clone(), cmd)
     } else if !prompt.elevated_items.is_empty() {
-        let first_cmd = prompt.elevated_items[0].1.command.clone();
+        let preview_cmds = prompt
+            .elevated_items
+            .iter()
+            .map(|(_, plan)| format_elevation_plan_command(plan))
+            .collect::<Vec<_>>()
+            .join("\n");
         let summary = if prompt.elevated_items.len() == 1 {
             prompt.elevated_items[0].0.label.clone()
         } else {
@@ -725,7 +1003,7 @@ fn mount_elevation_modal<S: GuiHost>(
                 tr(lang, "gui.elevate.items_suffix")
             )
         };
-        (summary, first_cmd)
+        (summary, preview_cmds)
     } else {
         match &prompt.target {
             crate::state::ElevationTarget::TouchId { enabled, dry_run } => (
@@ -774,8 +1052,9 @@ fn mount_elevation_modal<S: GuiHost>(
     ));
 
     if !cmd_preview.is_empty() {
-        body = body.child(copyable_command_box(
+        body = body.child(copyable_command_box_localized(
             theme,
+            lang,
             "elevation-copy-cmd",
             &cmd_preview,
             tr(lang, "gui.elevate.copied"),
@@ -898,22 +1177,42 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
     let nav_cat = tr(lang, "gui.palette.cat_navigation").to_string();
     let act_cat = tr(lang, "gui.palette.cat_actions").to_string();
     let app_cat = tr(lang, "gui.palette.cat_appearance").to_string();
+    let theme_cat = tr(lang, "gui.palette.cat_themes").to_string();
+    let help_cat = tr(lang, "gui.palette.cat_help").to_string();
+    let mod_prefix = if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    };
 
     let mut entries: Vec<CommandPaletteEntry> = GuiSection::ALL
         .iter()
-        .map(|&section| CommandPaletteEntry {
-            id: format!("nav:{}", section.nav_key()),
-            label: tr(lang, section.i18n_key()).to_string(),
-            category: nav_cat.clone(),
-            shortcut: (section == GuiSection::Recovery).then(|| {
-                if cfg!(target_os = "macos") {
-                    "Cmd+Shift+R"
-                } else {
-                    "Ctrl+Shift+R"
-                }
-                .to_string()
-            }),
-            action: CommandPaletteAction::Navigate(section),
+        .map(|&section| {
+            let label = if section == GuiSection::Disk {
+                format!(
+                    "{} — {}",
+                    GuiHub::Storage.localized_label(lang),
+                    tr(lang, section.i18n_key())
+                )
+            } else {
+                tr(lang, section.i18n_key()).to_string()
+            };
+            let hub_shortcut = GuiHub::ALL
+                .iter()
+                .position(|h| h.default_section() == section)
+                .map(|idx| format!("{mod_prefix}+{}", idx + 1));
+            let shortcut = if section == GuiSection::Recovery {
+                Some(format!("{mod_prefix}+Shift+R"))
+            } else {
+                hub_shortcut
+            };
+            CommandPaletteEntry {
+                id: format!("nav:{}", section.nav_key()),
+                label,
+                category: nav_cat.clone(),
+                shortcut,
+                action: CommandPaletteAction::Navigate(section),
+            }
         })
         .collect();
 
@@ -922,14 +1221,7 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
             id: "act:refresh".to_string(),
             label: tr(lang, "jobs.refresh").to_string(),
             category: act_cat.clone(),
-            shortcut: Some(
-                if cfg!(target_os = "macos") {
-                    "Cmd+R"
-                } else {
-                    "Ctrl+R"
-                }
-                .to_string(),
-            ),
+            shortcut: Some(format!("{mod_prefix}+R")),
             action: CommandPaletteAction::RefreshCurrentSection,
         },
         CommandPaletteEntry {
@@ -938,6 +1230,20 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
             category: act_cat.clone(),
             shortcut: None,
             action: CommandPaletteAction::SmartCareScan,
+        },
+        CommandPaletteEntry {
+            id: "act:clean-safe".to_string(),
+            label: tr(lang, "gui.palette.clean_safe").to_string(),
+            category: act_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::CleanSafeItems,
+        },
+        CommandPaletteEntry {
+            id: "act:toggle-dry-run".to_string(),
+            label: tr(lang, "gui.palette.toggle_dry_run").to_string(),
+            category: act_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::ToggleDryRunMode,
         },
         CommandPaletteEntry {
             id: "act:snapshot".to_string(),
@@ -1002,21 +1308,146 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
             shortcut: None,
             action: CommandPaletteAction::ToggleLanguage,
         },
+        CommandPaletteEntry {
+            id: "theme:studio-light".to_string(),
+            label: tr(lang, "gui.palette.theme_studio_light").to_string(),
+            category: theme_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::SwitchTheme(ThemeKind::StudioLight),
+        },
+        CommandPaletteEntry {
+            id: "theme:obsidian".to_string(),
+            label: tr(lang, "gui.palette.theme_obsidian").to_string(),
+            category: theme_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::SwitchTheme(ThemeKind::Catppuccin),
+        },
+        CommandPaletteEntry {
+            id: "theme:adaptive".to_string(),
+            label: tr(lang, "gui.palette.theme_adaptive").to_string(),
+            category: theme_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::SwitchTheme(ThemeKind::Adaptive),
+        },
+        CommandPaletteEntry {
+            id: "theme:tokyo".to_string(),
+            label: tr(lang, "gui.palette.theme_tokyo").to_string(),
+            category: theme_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::SwitchTheme(ThemeKind::TokyoNight),
+        },
+        CommandPaletteEntry {
+            id: "theme:gruvbox".to_string(),
+            label: match lang {
+                Language::En => "Theme: Gruvbox".to_string(),
+                Language::Vi => "Giao diện: Gruvbox".to_string(),
+            },
+            category: theme_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::SwitchTheme(ThemeKind::Gruvbox),
+        },
+        CommandPaletteEntry {
+            id: "theme:dracula".to_string(),
+            label: tr(lang, "gui.palette.theme_dracula").to_string(),
+            category: theme_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::SwitchTheme(ThemeKind::Dracula),
+        },
+        CommandPaletteEntry {
+            id: "theme:nord".to_string(),
+            label: tr(lang, "gui.palette.theme_nord").to_string(),
+            category: theme_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::SwitchTheme(ThemeKind::Nord),
+        },
+        CommandPaletteEntry {
+            id: "theme:hc".to_string(),
+            label: tr(lang, "gui.palette.theme_hc").to_string(),
+            category: theme_cat,
+            shortcut: None,
+            action: CommandPaletteAction::SwitchTheme(ThemeKind::HighContrast),
+        },
+        CommandPaletteEntry {
+            id: "help:shortcuts".to_string(),
+            label: tr(lang, "gui.palette.open_shortcuts").to_string(),
+            category: help_cat.clone(),
+            shortcut: Some("?".to_string()),
+            action: CommandPaletteAction::OpenShortcuts,
+        },
+        CommandPaletteEntry {
+            id: "help:onboarding".to_string(),
+            label: tr(lang, "gui.palette.open_onboarding").to_string(),
+            category: help_cat,
+            shortcut: None,
+            action: CommandPaletteAction::OpenOnboarding,
+        },
     ]);
     entries
+}
+
+fn fuzzy_match_score(query: &str, text: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let hay = text.to_lowercase();
+    if let Some(pos) = hay.find(query) {
+        let boundary_bonus = if pos == 0 { 120 } else { 40 };
+        return Some(1000 + boundary_bonus - (pos as i32));
+    }
+    let mut q_chars = query.chars().peekable();
+    let mut score = 0i32;
+    let mut consecutive = 0i32;
+    let mut prev_sep = true;
+    for ch in hay.chars() {
+        if let Some(&qch) = q_chars.peek() {
+            if ch == qch {
+                q_chars.next();
+                consecutive += 1;
+                score += 10 + consecutive * 6 + if prev_sep { 12 } else { 0 };
+            } else {
+                consecutive = 0;
+            }
+        }
+        prev_sep = !ch.is_alphanumeric();
+    }
+    q_chars.peek().is_none().then_some(score)
 }
 
 pub(crate) fn filtered_palette_entries(
     lang: Language,
     raw_query: &str,
 ) -> Vec<CommandPaletteEntry> {
-    let query = raw_query.trim().to_ascii_lowercase();
-    build_palette_entries(lang)
+    let query = raw_query.trim().to_lowercase();
+    let all = build_palette_entries(lang);
+    if query.is_empty() {
+        return all;
+    }
+    let mut scored: Vec<(i32, usize, CommandPaletteEntry)> = all
         .into_iter()
-        .filter(|e| {
-            query.is_empty()
-                || e.label.to_ascii_lowercase().contains(&query)
-                || e.category.to_ascii_lowercase().contains(&query)
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            let label_score = fuzzy_match_score(&query, &e.label).map(|s| s + 200);
+            let cat_score = fuzzy_match_score(&query, &e.category);
+            let id_score = fuzzy_match_score(&query, &e.id);
+            let best = [label_score, cat_score, id_score]
+                .into_iter()
+                .flatten()
+                .max()?;
+            Some((best, idx, e))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, e)| e).collect()
+}
+
+fn shortcut_keycaps(shortcut: &str) -> Vec<String> {
+    shortcut
+        .split('+')
+        .map(|part| match part.trim() {
+            "Cmd" => "⌘".to_string(),
+            "Shift" => "⇧".to_string(),
+            "Alt" | "Option" => "⌥".to_string(),
+            other => other.to_string(),
         })
         .collect()
 }
@@ -1065,10 +1496,11 @@ fn mount_command_palette<S: GuiHost>(
         .key("command-palette-list")
         .w_full()
         .gap(4.0)
-        .max_h(320.0)
+        .max_h(340.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        });
+        })
+        .scroll_bar(k);
     if entries.is_empty() {
         rows_col = rows_col.child(
             text(tr(lang, "gui.palette.no_results"))
@@ -1076,7 +1508,19 @@ fn mount_command_palette<S: GuiHost>(
                 .color(k.c.text_muted),
         );
     } else {
+        let mut last_category = String::new();
         for (idx, entry) in entries.into_iter().enumerate() {
+            if entry.category != last_category {
+                last_category = entry.category.clone();
+                rows_col = rows_col.child(
+                    text(entry.category.to_uppercase())
+                        .font(theme.ty_overline)
+                        .color(k.c.text_faint)
+                        .px(4.0)
+                        .pt(if idx == 0 { 0.0 } else { 4.0 })
+                        .a11y_hidden(),
+                );
+            }
             let is_active = idx == active_idx;
             let act = entry.action.clone();
             let mut item_row = row()
@@ -1108,35 +1552,645 @@ fn mount_command_palette<S: GuiHost>(
                 .child(
                     text(&entry.label)
                         .font(if is_active { k.ty.ui_medium } else { k.ty.body })
-                        .color(k.c.text_base),
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink(),
                 )
-                .child(text(&entry.category).font(k.ty.small).color(k.c.text_muted))
                 .child(spacer());
             if let Some(sc) = &entry.shortcut {
-                item_row = item_row.child(neutral_badge(theme, sc));
+                let caps = shortcut_keycaps(sc);
+                item_row = item_row.child(Keybind::new(&caps).build(k));
             }
             rows_col = rows_col.child(item_row);
         }
     }
 
-    let body = col()
+    let surface_fill = if theme.allows_glass() {
+        theme.surface_glass
+    } else {
+        k.c.layer_01
+    };
+    let panel = col()
         .key("command-palette-modal")
+        .role("dialog")
+        .label(tr(lang, "nav.palette_btn"))
+        .w_full()
+        .max_w(580.0)
+        .shrink()
+        .min_h(0.0)
+        .padding(16.0)
+        .gap(10.0)
+        .radius(k.radius.xl)
+        .fill(surface_fill)
+        .border(1.0, k.c.border_strong)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text(tr(lang, "nav.palette_btn"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(Keybind::new(&["Esc"]).build(k)),
+        )
+        .child(search_box)
+        .child(rows_col)
+        .modal(true, |s: &mut S| {
+            s.gui_mut().command_palette.open = false;
+            s.gui_mut().command_palette.query.clear();
+            s.gui_mut().widgets.palette_edit.clear();
+        })
+        .modal_click_outside(true);
+
+    let panel = if theme.allows_glass() {
+        k.elevate(panel.backdrop_blur(18.0), &k.elevation.overlay)
+    } else {
+        panel
+    };
+
+    layer.push(
+        el().key("palette-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(k.c.scrim)
+            .a11y_hidden(),
+    );
+    layer.push(
+        col()
+            .key("palette-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(16.0)
+            .center()
+            .child(panel),
+    );
+}
+
+fn shortcut_section_card(theme: &BroomieTheme, title: &str, items: Vec<(&str, Vec<&str>)>) -> El {
+    let k = &theme.kit;
+    let mut card = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_muted)
+        .child(
+            text(title.to_ascii_uppercase())
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        );
+    for (desc, keys) in items {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(desc)
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0),
+                )
+                .child(Keybind::new(&keys).build(k)),
+        );
+    }
+    card
+}
+
+fn mount_shortcuts_modal<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    layer: &mut Vec<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) {
+    if !state.shortcuts_modal_open {
+        return;
+    }
+    let k = &theme.kit;
+    let mod_cap = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl"
+    };
+    let alt_cap = if cfg!(target_os = "macos") {
+        "⌥"
+    } else {
+        "Alt"
+    };
+
+    let left_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .child(shortcut_section_card(
+            theme,
+            tr(lang, "gui.shortcuts.cat_nav"),
+            vec![
+                (tr(lang, "gui.shortcuts.hub_switch"), vec![mod_cap, "1..8"]),
+                (tr(lang, "gui.shortcuts.palette"), vec![mod_cap, "K"]),
+                (
+                    tr(lang, "gui.shortcuts.inspector_toggle"),
+                    vec![alt_cap, mod_cap, "I"],
+                ),
+            ],
+        ))
+        .child(shortcut_section_card(
+            theme,
+            tr(lang, "gui.shortcuts.cat_actions"),
+            vec![
+                (tr(lang, "gui.shortcuts.search_focus"), vec![mod_cap, "F"]),
+                (tr(lang, "jobs.refresh"), vec![mod_cap, "R"]),
+                (tr(lang, "nav.section.recovery"), vec![mod_cap, "⇧", "R"]),
+            ],
+        ));
+
+    let right_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .child(shortcut_section_card(
+            theme,
+            tr(lang, "gui.shortcuts.cat_list"),
+            vec![
+                (tr(lang, "gui.shortcuts.list_move"), vec!["J", "K"]),
+                (tr(lang, "gui.shortcuts.list_toggle"), vec!["Space"]),
+                (tr(lang, "gui.shortcuts.list_activate"), vec!["Enter"]),
+                (tr(lang, "gui.shortcuts.disk_back"), vec!["Backspace"]),
+            ],
+        ))
+        .child(shortcut_section_card(
+            theme,
+            tr(lang, "gui.shortcuts.cat_overlays"),
+            vec![
+                (tr(lang, "gui.shortcuts.help_toggle"), vec!["?"]),
+                (tr(lang, "gui.shortcuts.dismiss"), vec!["Esc"]),
+            ],
+        ));
+
+    let body = col()
+        .key("shortcuts-cheatsheet-modal")
         .w_full()
         .px(16.0)
         .pb(16.0)
-        .gap(10.0)
-        .child(search_box)
-        .child(rows_col);
+        .gap(12.0)
+        .child(row().w_full().gap(10.0).child(left_col).child(right_col))
+        .child(
+            row().w_full().justify_end().child(
+                Button::new(tr(lang, "impact.btn_dismiss"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseShortcutsModal);
+                    })
+                    .build(k)
+                    .key("shortcuts-close-btn"),
+            ),
+        );
 
-    Dialog::new("palette", tr(lang, "nav.palette_btn"))
+    Dialog::new("shortcuts", tr(lang, "gui.shortcuts.title"))
         .open(true)
-        .width(560.0)
+        .description(tr(lang, "gui.shortcuts.subtitle"))
+        .width(660.0)
         .fit()
         .on_close(|s: &mut S| {
-            s.gui_mut().command_palette.open = false;
+            s.gui_mut().shortcuts_modal_open = false;
         })
         .child(body)
         .build(k, layer);
+}
+
+fn mount_onboarding_modal<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    layer: &mut Vec<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) {
+    if !state.onboarding_open {
+        return;
+    }
+    let k = &theme.kit;
+    let step = state.onboarding_step.min(2);
+
+    let mut step_pills = row().w_full().gap(6.0).center_y();
+    for s_idx in 0u8..=2 {
+        let active = step == s_idx;
+        let done = s_idx < step;
+        let pill = row()
+            .key(format!("onboarding-step-pill-{s_idx}"))
+            .role("button")
+            .label(format!(
+                "{} {}/3",
+                tr(lang, "gui.onboarding.step_prefix"),
+                s_idx + 1
+            ))
+            .px(10.0)
+            .py(5.0)
+            .radius(999.0)
+            .fill(if active {
+                k.c.bg_accent.alpha(0.16)
+            } else if done {
+                k.c.success.bg
+            } else {
+                k.c.layer_02
+            })
+            .border(
+                1.0,
+                if active {
+                    k.c.bg_accent
+                } else if done {
+                    k.c.success.border
+                } else {
+                    k.c.border_muted
+                },
+            )
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetOnboardingStep(s_idx));
+            })
+            .child(
+                text(format!(
+                    "{} {}/3",
+                    tr(lang, "gui.onboarding.step_prefix"),
+                    s_idx + 1
+                ))
+                .font(if active {
+                    k.ty.small_medium
+                } else {
+                    k.ty.small
+                })
+                .color(if active {
+                    k.c.bg_accent
+                } else if done {
+                    k.c.success.fg
+                } else {
+                    k.c.text_muted
+                }),
+            );
+        step_pills = step_pills.child(pill);
+    }
+
+    let step_body = match step {
+        0 => {
+            let is_trash = state.deletion_mode != DeletionMode::DryRun;
+            let is_dry = state.deletion_mode == DeletionMode::DryRun;
+            col()
+                .key("onboarding-step-0")
+                .w_full()
+                .gap(10.0)
+                .child(
+                    text(tr(lang, "gui.onboarding.step1_title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(tr(lang, "gui.onboarding.step1_desc"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(
+                            col()
+                                .key("onboarding-mode-trash")
+                                .role("button")
+                                .label(tr(lang, "gui.onboarding.mode_trash_title"))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .padding(12.0)
+                                .gap(6.0)
+                                .radius(k.radius.md)
+                                .fill(if is_trash { k.c.layer_02 } else { k.c.layer_01 })
+                                .border(
+                                    if is_trash { 1.5 } else { 1.0 },
+                                    if is_trash {
+                                        k.c.bg_accent
+                                    } else {
+                                        k.c.border_muted
+                                    },
+                                )
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::SetOnboardingDeletionMode(DeletionMode::Trash),
+                                    );
+                                })
+                                .child(
+                                    text(tr(lang, "gui.onboarding.mode_trash_title"))
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base),
+                                )
+                                .child(
+                                    text(tr(lang, "gui.onboarding.mode_trash_desc"))
+                                        .font(k.ty.small)
+                                        .color(k.c.text_muted)
+                                        .wrap(),
+                                ),
+                        )
+                        .child(
+                            col()
+                                .key("onboarding-mode-dryrun")
+                                .role("button")
+                                .label(tr(lang, "gui.onboarding.mode_dry_title"))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .padding(12.0)
+                                .gap(6.0)
+                                .radius(k.radius.md)
+                                .fill(if is_dry { k.c.layer_02 } else { k.c.layer_01 })
+                                .border(
+                                    if is_dry { 1.5 } else { 1.0 },
+                                    if is_dry {
+                                        k.c.bg_accent
+                                    } else {
+                                        k.c.border_muted
+                                    },
+                                )
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::SetOnboardingDeletionMode(DeletionMode::DryRun),
+                                    );
+                                })
+                                .child(
+                                    text(tr(lang, "gui.onboarding.mode_dry_title"))
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base),
+                                )
+                                .child(
+                                    text(tr(lang, "gui.onboarding.mode_dry_desc"))
+                                        .font(k.ty.small)
+                                        .color(k.c.text_muted)
+                                        .wrap(),
+                                ),
+                        ),
+                )
+        }
+        1 => {
+            let mut perm_box = col()
+                .key("onboarding-step-1")
+                .w_full()
+                .gap(8.0)
+                .child(
+                    text(tr(lang, "gui.onboarding.step2_title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(tr(lang, "gui.onboarding.step2_desc"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                );
+            if matches!(state.profile.os, OsKind::MacOs { .. }) {
+                for entry in state.permissions_snapshot.entries.iter().filter(|e| {
+                    matches!(
+                        e.id,
+                        PermissionId::FullDiskAccess
+                            | PermissionId::AppManagement
+                            | PermissionId::UserFolders
+                    )
+                }) {
+                    let pid = entry.id;
+                    let granted = matches!(entry.status, PermissionStatus::Granted);
+                    perm_box = perm_box.child(
+                        row()
+                            .w_full()
+                            .padding(10.0)
+                            .gap(8.0)
+                            .center_y()
+                            .radius(k.radius.sm)
+                            .fill(k.c.layer_02)
+                            .border(1.0, k.c.border_muted)
+                            .child(
+                                text(pid.title(lang))
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .grow(1.0),
+                            )
+                            .child(if granted {
+                                status_pill(
+                                    theme,
+                                    match lang {
+                                        Language::En => "Granted",
+                                        Language::Vi => "Đã cấp",
+                                    },
+                                    k.c.success.fg,
+                                    k.c.success.bg,
+                                    k.c.success.border,
+                                )
+                            } else {
+                                Button::new(match lang {
+                                    Language::En => "Grant",
+                                    Language::Vi => "Cấp quyền",
+                                })
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Mini)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::GrantPermission(pid));
+                                })
+                                .build(k)
+                                .key(format!("onboarding-grant-{}", pid.key_slug()))
+                            }),
+                    );
+                }
+            } else {
+                perm_box = perm_box.child(status_pill(
+                    theme,
+                    tr(lang, "gui.onboarding.step2_native_ok"),
+                    k.c.success.fg,
+                    k.c.success.bg,
+                    k.c.success.border,
+                ));
+            }
+            perm_box
+        }
+        _ => col()
+            .key("onboarding-step-2")
+            .w_full()
+            .gap(10.0)
+            .child(
+                text(tr(lang, "gui.onboarding.step3_title"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(
+                text(tr(lang, "gui.onboarding.step3_desc"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        Button::new(tr(lang, "gui.onboarding.btn_run_scan"))
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Regular)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CompleteOnboarding);
+                                dispatch(s, tx, GuiAction::Navigate(GuiSection::Dashboard));
+                                dispatch(s, tx, GuiAction::SmartCareScan);
+                            })
+                            .build(k)
+                            .key("onboarding-run-scan-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "gui.onboarding.btn_finish"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Regular)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CompleteOnboarding);
+                            })
+                            .build(k)
+                            .key("onboarding-finish-btn"),
+                    ),
+            ),
+    };
+
+    let mut footer = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(tr(lang, "gui.onboarding.btn_skip"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SkipOnboarding);
+                })
+                .build(k)
+                .key("onboarding-skip-btn"),
+        )
+        .child(spacer());
+
+    if step > 0 {
+        footer = footer.child(
+            Button::new(tr(lang, "gui.onboarding.btn_back"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetOnboardingStep(step - 1));
+                })
+                .build(k)
+                .key("onboarding-back-btn"),
+        );
+    }
+    if step < 2 {
+        footer = footer.child(
+            Button::new(tr(lang, "gui.onboarding.btn_next"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetOnboardingStep(step + 1));
+                })
+                .build(k)
+                .key("onboarding-next-btn"),
+        );
+    }
+
+    let body = col()
+        .key("onboarding-modal")
+        .w_full()
+        .px(16.0)
+        .pb(16.0)
+        .gap(14.0)
+        .child(step_pills)
+        .child(step_body)
+        .child(footer);
+
+    let (dm_radius, dm_padding, dm_title) = k
+        .metrics
+        .dialog
+        .map(|m| (m.radius.max(0.0), m.padding.max(0.0), m.title))
+        .unwrap_or((k.radius.md, 16.0, None));
+    let title_text = tr(lang, "gui.onboarding.title");
+    let title_font = dm_title.unwrap_or_else(|| k.ty.ui_medium.lh(16.0));
+    let close_label = match lang {
+        Language::En => "Close",
+        Language::Vi => "Đóng",
+    };
+    let dismiss = IconButton::new(k.glyph.close)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .label(close_label)
+        .build(k)
+        .key("close")
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SkipOnboarding);
+        })
+        .size(20.0, 20.0)
+        .mt(-2.0)
+        .mr(-2.0);
+    let header = row()
+        .key("header")
+        .w_full()
+        .padding(dm_padding)
+        .items_start()
+        .child(
+            col().grow(1.0).shrink().gap(4.0).child(
+                text(title_text)
+                    .font(title_font)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full(),
+            ),
+        )
+        .child(dismiss);
+    let dialog_body = col().key("body").w_full().shrink().min_h(0.0).child(body);
+    let mut panel = col()
+        .key("onboarding-dialog")
+        .role("dialog")
+        .label(title_text)
+        .w_full()
+        .max_w(600.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(dm_radius)
+        .fill(k.c.layer_01)
+        .child(header)
+        .child(dialog_body)
+        .token_motion(k.motion.overlay);
+    if theme.allows_glass() {
+        panel = k.elevate(panel, &k.elevation.overlay);
+    } else {
+        panel = panel.border(1.0, k.c.border_strong);
+    }
+    let panel = panel.modal_tx(true, move |s: &mut S, tx: &mut Tx| {
+        dispatch(s, tx, GuiAction::SkipOnboarding);
+    });
+    layer.push(
+        el().key("onboarding-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(k.c.scrim)
+            .token_motion(k.motion.overlay)
+            .a11y_hidden(),
+    );
+    layer.push(
+        col()
+            .key("onboarding-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(16.0)
+            .center()
+            .child(panel),
+    );
 }
 
 fn mount_jobs_drawer<S: GuiHost>(
@@ -1523,7 +2577,7 @@ mod tests {
             RunningTaskInfo {
                 slot: TaskSlot::CleanerScan,
                 label: "Cleaner & Privacy Scan".to_string(),
-                detail: "Cleaner / Dev Caches -> ScanCleaners".to_string(),
+                detail: "Cleaner / Developer Cleanup -> ScanCleaners".to_string(),
                 total_steps: 7,
                 completed_steps: 1,
                 started_at_ms: now_epoch_ms().saturating_sub(4_000),

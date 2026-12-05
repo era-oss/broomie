@@ -120,6 +120,7 @@ impl CleanerModule for GoDevCleaner {
                 env_overrides: &[("GOCACHE", "")],
                 templates: &[
                     "$XDG_CACHE_HOME/go-build",
+                    "~/.cache/go-build",
                     "~/Library/Caches/go-build",
                     "%LOCALAPPDATA%/go-build",
                 ],
@@ -131,6 +132,7 @@ impl CleanerModule for GoDevCleaner {
                 env_overrides: &[("GOLANGCI_LINT_CACHE", "")],
                 templates: &[
                     "$XDG_CACHE_HOME/golangci-lint",
+                    "~/.cache/golangci-lint",
                     "~/Library/Caches/golangci-lint",
                     "%LOCALAPPDATA%/golangci-lint",
                 ],

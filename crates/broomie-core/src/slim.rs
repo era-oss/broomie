@@ -628,7 +628,7 @@ where
 
     remove_temp_arm64_files(&tmp_paths);
     let backup_trashed = if plan.backup_path.exists() {
-        trash::delete(&plan.backup_path).is_ok()
+        crate::safety::trash_path_platform_safe(&plan.backup_path).is_ok()
     } else {
         false
     };

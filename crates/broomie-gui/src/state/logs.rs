@@ -1,4 +1,6 @@
-use broomie_core::{DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, global_diagnostics};
+use broomie_core::{
+    DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin, global_diagnostics,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +18,15 @@ pub enum GuiLogFilter {
     All,
     Errors,
     Warnings,
+}
+
+/// Session origin filter applied to the Error Logs view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GuiLogSessionFilter {
+    #[default]
+    All,
+    CurrentSession,
+    History,
 }
 
 impl GuiState {
@@ -139,11 +150,21 @@ impl GuiState {
         if self.diagnostic_logs[existing_idx].detail.is_none() && entry.detail.is_some() {
             self.diagnostic_logs[existing_idx].detail = entry.detail.take();
         }
+        if self.diagnostic_logs[existing_idx].origin == DiagnosticOrigin::PersistedFile
+            && entry.origin == DiagnosticOrigin::Live
+        {
+            self.diagnostic_logs[existing_idx].origin = DiagnosticOrigin::Live;
+        }
     }
 
     /// Sets the active severity filter for the Error Logs view.
     pub fn set_log_filter(&mut self, filter: GuiLogFilter) {
         self.log_filter = filter;
+    }
+
+    /// Sets the active session origin filter for the Error Logs view.
+    pub fn set_log_session_filter(&mut self, filter: GuiLogSessionFilter) {
+        self.log_session_filter = filter;
     }
 
     /// Selects a diagnostic log entry by `id` for detail inspection.
@@ -179,6 +200,7 @@ impl GuiState {
         self.diagnostic_logs.clear();
         self.selected_log_id = None;
         self.log_detail_modal_open = false;
+        self.log_raw_detail_expanded.clear();
         self.unread_error_count = 0;
         self.logs_cleared_after = Some(Utc::now());
         global_diagnostics().clear();
@@ -189,7 +211,8 @@ impl GuiState {
         self.unread_error_count = 0;
     }
 
-    /// Returns diagnostic entries matching [`Self::log_filter`] and [`Self::search_query`].
+    /// Returns diagnostic entries matching [`Self::log_filter`], [`Self::log_session_filter`],
+    /// and [`Self::search_query`].
     pub fn filtered_diagnostics(&self) -> Vec<&DiagnosticEntry> {
         let query = self.search_query.trim().to_ascii_lowercase();
         self.diagnostic_logs
@@ -201,6 +224,14 @@ impl GuiState {
                     GuiLogFilter::Warnings => entry.level == DiagnosticLevel::Warn,
                 };
                 if !level_ok {
+                    return false;
+                }
+                let session_ok = match self.log_session_filter {
+                    GuiLogSessionFilter::All => true,
+                    GuiLogSessionFilter::CurrentSession => !entry.is_persisted_history(),
+                    GuiLogSessionFilter::History => entry.is_persisted_history(),
+                };
+                if !session_ok {
                     return false;
                 }
                 if !query.is_empty() {
@@ -218,6 +249,20 @@ impl GuiState {
                 true
             })
             .collect()
+    }
+
+    /// Returns `(current_session_count, persisted_history_count)` across [`Self::diagnostic_logs`].
+    pub fn diagnostic_session_counts(&self) -> (usize, usize) {
+        let mut live = 0usize;
+        let mut history = 0usize;
+        for entry in &self.diagnostic_logs {
+            if entry.is_persisted_history() {
+                history += 1;
+            } else {
+                live += 1;
+            }
+        }
+        (live, history)
     }
 
     /// Computes severity counts across [`Self::diagnostic_logs`].
@@ -299,6 +344,7 @@ impl GuiState {
             source: source.into(),
             message: message.into(),
             detail,
+            origin: DiagnosticOrigin::Live,
         }
     }
 }
@@ -346,6 +392,7 @@ mod tests {
                 source: "broomie_core::safety".to_string(),
                 message: "first persisted error".to_string(),
                 detail: None,
+                origin: DiagnosticOrigin::PersistedFile,
             },
             DiagnosticEntry {
                 id: 0,
@@ -354,6 +401,7 @@ mod tests {
                 source: "broomie_core::safety".to_string(),
                 message: "second persisted error".to_string(),
                 detail: None,
+                origin: DiagnosticOrigin::PersistedFile,
             },
             DiagnosticEntry {
                 id: 0,
@@ -362,6 +410,7 @@ mod tests {
                 source: "broomie_gui".to_string(),
                 message: "third persisted warn".to_string(),
                 detail: None,
+                origin: DiagnosticOrigin::PersistedFile,
             },
         ];
 
@@ -394,6 +443,7 @@ mod tests {
             source: "broomie_daemon".to_string(),
             message: "newest persisted error".to_string(),
             detail: None,
+            origin: DiagnosticOrigin::PersistedFile,
         });
         state.merge_diagnostic_logs(reloaded);
         assert_eq!(state.diagnostic_logs.len(), 4);
@@ -420,6 +470,7 @@ mod tests {
                 source: "broomie_core::safety".to_string(),
                 message: "repeated failure".to_string(),
                 detail: Some("occurrence=1".to_string()),
+                origin: DiagnosticOrigin::Live,
             },
             false,
         );
@@ -431,6 +482,7 @@ mod tests {
                 source: "broomie_core::safety".to_string(),
                 message: "repeated failure".to_string(),
                 detail: Some("occurrence=2".to_string()),
+                origin: DiagnosticOrigin::Live,
             },
             false,
         );
@@ -457,6 +509,7 @@ mod tests {
                 source: "broomie_gui".to_string(),
                 message: "local gui warning".to_string(),
                 detail: None,
+                origin: DiagnosticOrigin::Live,
             },
             false,
         );
@@ -467,6 +520,7 @@ mod tests {
             source: "broomie_daemon".to_string(),
             message: "daemon error with same id".to_string(),
             detail: None,
+            origin: DiagnosticOrigin::Live,
         }]);
         assert_eq!(state.diagnostic_logs.len(), 4);
         let ids: HashSet<u64> = state.diagnostic_logs.iter().map(|e| e.id).collect();
@@ -501,6 +555,7 @@ mod tests {
                 source: "broomie_gui".to_string(),
                 message: "failed to connect to daemon; falling back".to_string(),
                 detail: Some("warn-detail-1".to_string()),
+                origin: DiagnosticOrigin::PersistedFile,
             },
             DiagnosticEntry {
                 id: 0,
@@ -509,6 +564,7 @@ mod tests {
                 source: "broomie_core::updater".to_string(),
                 message: "github rate limit approaching".to_string(),
                 detail: Some("warn-detail-2".to_string()),
+                origin: DiagnosticOrigin::PersistedFile,
             },
             DiagnosticEntry {
                 id: 0,
@@ -517,6 +573,7 @@ mod tests {
                 source: "broomie_gui".to_string(),
                 message: "stale socket cleanup warning".to_string(),
                 detail: Some("warn-detail-3".to_string()),
+                origin: DiagnosticOrigin::PersistedFile,
             },
         ]);
         state.set_log_filter(GuiLogFilter::Warnings);
@@ -541,5 +598,60 @@ mod tests {
         state.close_log_detail_modal();
         assert!(!state.log_detail_modal_open);
         assert_eq!(state.selected_log_id, Some(second_id));
+    }
+
+    #[test]
+    fn session_filter_and_origin_counts_distinguish_live_and_persisted_history() {
+        let mut state = test_state();
+        let ts = Utc::now();
+        state.merge_diagnostic_logs(vec![DiagnosticEntry {
+            id: 0,
+            timestamp: ts - ChronoDuration::hours(2),
+            level: DiagnosticLevel::Error,
+            source: "broomie_core::legacy".to_string(),
+            message: "yesterday error".to_string(),
+            detail: None,
+            origin: DiagnosticOrigin::PersistedFile,
+        }]);
+        state.push_diagnostic(
+            DiagnosticEntry {
+                id: 5,
+                timestamp: ts,
+                level: DiagnosticLevel::Warn,
+                source: "broomie_gui::live".to_string(),
+                message: "current session warning".to_string(),
+                detail: None,
+                origin: DiagnosticOrigin::Live,
+            },
+            false,
+        );
+
+        assert_eq!(state.diagnostic_session_counts(), (1, 1));
+        assert_eq!(state.filtered_diagnostics().len(), 2);
+
+        state.set_log_session_filter(GuiLogSessionFilter::CurrentSession);
+        let live_only = state.filtered_diagnostics();
+        assert_eq!(live_only.len(), 1);
+        assert_eq!(live_only[0].message, "current session warning");
+        assert!(!live_only[0].is_persisted_history());
+
+        state.set_log_session_filter(GuiLogSessionFilter::History);
+        let history_only = state.filtered_diagnostics();
+        assert_eq!(history_only.len(), 1);
+        assert_eq!(history_only[0].message, "yesterday error");
+        assert!(history_only[0].is_persisted_history());
+
+        // Merging a matching live event upgrades a previously persisted entry's origin to Live.
+        state.set_log_session_filter(GuiLogSessionFilter::All);
+        state.merge_diagnostic_logs(vec![DiagnosticEntry {
+            id: 42,
+            timestamp: ts - ChronoDuration::hours(2),
+            level: DiagnosticLevel::Error,
+            source: "broomie_core::legacy".to_string(),
+            message: "yesterday error".to_string(),
+            detail: None,
+            origin: DiagnosticOrigin::Live,
+        }]);
+        assert_eq!(state.diagnostic_session_counts(), (2, 0));
     }
 }

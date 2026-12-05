@@ -461,42 +461,9 @@ fn is_windows_elevated() -> bool {
 }
 
 fn has_in_path(candidates: &[&str]) -> bool {
-    let Some(path_var) = env::var_os("PATH") else {
-        return false;
-    };
-    for dir in env::split_paths(&path_var) {
-        for bin in candidates {
-            let full = dir.join(bin);
-            if is_executable_file(&full) {
-                return true;
-            }
-            #[cfg(windows)]
-            {
-                for ext in [".exe", ".cmd", ".bat"] {
-                    let with_ext = dir.join(format!("{bin}{ext}"));
-                    if with_ext.is_file() {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
-    }
+    candidates
+        .iter()
+        .any(|bin| crate::cmd::find_executable_in_enriched_path(bin).is_some())
 }
 
 fn detect_package_managers() -> Vec<PackageManager> {

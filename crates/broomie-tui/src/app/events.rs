@@ -1,12 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use broomie_core::cleaners::{CleanItem, CleanerCategory};
 use broomie_core::recovery::DdrescuePhase;
 use broomie_core::storage::{InstallTraceRecord, VaultEntryRecord};
 use broomie_core::{
-    CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, Language, OptimizationOutcome,
-    ScanProfile, clean_item_from_remnant, verify_cleanup_plan,
+    CoreEvent, DeletionMode, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin, Language,
+    OptimizationOutcome, ScanProfile, clean_item_from_remnant, verify_cleanup_plan,
 };
 use chrono::Utc;
 use zeroize::Zeroize;
@@ -18,7 +18,8 @@ use crate::i18n::tr;
 
 use super::state::{
     AppState, BusyOp, ConfirmAction, ConfirmModal, RecoverySubView, SshPermFixSummary, StatusLevel,
-    TabId, clamp_index, compute_dedup_scan_totals, push_bounded, sync_agent_tree_open_state,
+    TabId, ToolsSubView, UninstallLeftoverChoice, clamp_index, compute_dedup_scan_totals,
+    is_personal_remnant_path, push_bounded, sync_agent_tree_open_state,
 };
 
 impl AppState {
@@ -108,6 +109,7 @@ impl AppState {
                 summary.items = merged_items;
                 summary.total_bytes = total_bytes;
                 summary.selected_bytes = selected_bytes;
+                let is_dev_profile = summary.profile == ScanProfile::Dev;
                 self.scan_summary = Some(summary);
                 self.mark_dirty_and_clamp_selections();
 
@@ -120,6 +122,9 @@ impl AppState {
                     }
                 };
                 self.set_banner(StatusLevel::Success, msg);
+                if !is_dev_profile && std::mem::take(&mut self.pending_clean_safe_after_scan) {
+                    self.open_clean_safe_confirm_modal_or_feedback();
+                }
             }
             CoreEvent::CleanProgress {
                 completed, total, ..
@@ -168,9 +173,40 @@ impl AppState {
                                     source: outcome.item_id.clone(),
                                     message: err_msg,
                                     detail: Some(outcome.path.display().to_string()),
+                                    origin: DiagnosticOrigin::Live,
                                 },
                                 false,
                             );
+                        }
+                    }
+                    if summary.succeeded_count > 0 {
+                        self.disk_rescan_needed = true;
+                        self.large_files_scanned_root = None;
+                        if std::mem::take(&mut self.pending_basket_clean_refresh)
+                            || summary
+                                .outcomes
+                                .iter()
+                                .any(|o| o.item_id.starts_with("basket:"))
+                        {
+                            self.preserve_disk_breadcrumb_on_next_scan = true;
+                            self.basket_refresh_needed = true;
+                        }
+                        let only_official_guidance = !summary.outcomes.is_empty()
+                            && summary
+                                .outcomes
+                                .iter()
+                                .all(|o| o.item_id.starts_with("app.official_uninstaller:"));
+                        let is_apps_batch = !only_official_guidance
+                            && ((self.active_tab == TabId::Tools
+                                && self.tools_subview == ToolsSubView::Apps)
+                                || summary.outcomes.iter().any(|o| {
+                                    (o.item_id.starts_with("app.")
+                                        && !o.item_id.starts_with("app.official_uninstaller:"))
+                                        || o.item_id.starts_with("remnant:")
+                                        || o.item_id.starts_with("orphan:")
+                                }));
+                        if is_apps_batch {
+                            self.apps_reload_needed = true;
                         }
                     }
                     self.prune_cleaned_item_ids(&cleaned_ids);
@@ -208,8 +244,17 @@ impl AppState {
                                 .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes));
                         }
                         if let Some(git) = &mut self.git_hygiene {
-                            git.worktrees
-                                .retain(|w| !cleaned_paths.contains(&w.gitdir_admin_path));
+                            let cleaned_id_set: HashSet<&str> =
+                                cleaned_ids.iter().map(String::as_str).collect();
+                            git.worktrees.retain(|w| {
+                                !cleaned_paths.contains(&w.gitdir_admin_path)
+                                    && !cleaned_paths.contains(&w.worktree_path)
+                                    && !cleaned_id_set.contains(w.clean_item_id().as_str())
+                            });
+                            let remaining_ids: BTreeSet<String> =
+                                git.worktrees.iter().map(|w| w.clean_item_id()).collect();
+                            self.selected_worktree_ids
+                                .retain(|id| remaining_ids.contains(id));
                             git.total_orphaned_worktree_bytes = git
                                 .worktrees
                                 .iter()
@@ -286,15 +331,47 @@ impl AppState {
                         self.mark_dirty_and_clamp_selections();
                     }
                 }
+                let freed_str = format_bytes(summary.freed_bytes);
+                let first_error = summary
+                    .outcomes
+                    .iter()
+                    .find(|o| o.outcome == "Failed")
+                    .and_then(|o| o.error.as_deref());
                 let msg = match self.language {
-                    Language::En => format!(
-                        "Cleaned {} items ({} skipped, {} failed)",
-                        summary.succeeded_count, summary.skipped_count, summary.failed_count
-                    ),
-                    Language::Vi => format!(
-                        "Đã dọn {} mục (bỏ qua {}, lỗi {})",
-                        summary.succeeded_count, summary.skipped_count, summary.failed_count
-                    ),
+                    Language::En => {
+                        if let Some(err) = first_error {
+                            format!(
+                                "Cleaned {} item(s) — {freed_str} freed ({} skipped, {} failed: {err})",
+                                summary.succeeded_count,
+                                summary.skipped_count,
+                                summary.failed_count
+                            )
+                        } else {
+                            format!(
+                                "Cleaned {} item(s) — {freed_str} freed ({} skipped, {} failed)",
+                                summary.succeeded_count,
+                                summary.skipped_count,
+                                summary.failed_count
+                            )
+                        }
+                    }
+                    Language::Vi => {
+                        if let Some(err) = first_error {
+                            format!(
+                                "Đã dọn {} mục — đã giải phóng {freed_str} (bỏ qua {}, lỗi {}: {err})",
+                                summary.succeeded_count,
+                                summary.skipped_count,
+                                summary.failed_count
+                            )
+                        } else {
+                            format!(
+                                "Đã dọn {} mục — đã giải phóng {freed_str} (bỏ qua {}, lỗi {})",
+                                summary.succeeded_count,
+                                summary.skipped_count,
+                                summary.failed_count
+                            )
+                        }
+                    }
                 };
                 if summary.failed_count > 0 {
                     self.set_banner_only(StatusLevel::Error, msg.clone());
@@ -323,6 +400,7 @@ impl AppState {
                         source: "elevation".to_string(),
                         message: msg.clone(),
                         detail: None,
+                        origin: DiagnosticOrigin::Live,
                     },
                     true,
                 );
@@ -378,6 +456,7 @@ impl AppState {
                             source: format!("agent:{pid}"),
                             message: err.clone(),
                             detail: None,
+                            origin: DiagnosticOrigin::Live,
                         },
                         false,
                     );
@@ -413,29 +492,42 @@ impl AppState {
             }
             CoreEvent::DiskTreeReady(tree) => {
                 self.finish_busy(BusyOp::DiskTree);
-                self.disk_breadcrumb.clear();
-                self.disk_selected = 0;
+                self.disk_scanned_root = Some(tree.path.clone());
+                self.disk_rescan_needed = false;
+                if std::mem::take(&mut self.preserve_disk_breadcrumb_on_next_scan) {
+                    self.trim_disk_breadcrumb_to_tree(&tree);
+                } else {
+                    self.disk_breadcrumb.clear();
+                    self.disk_selected = 0;
+                }
                 self.disk_tree = Some(tree);
                 self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::HiddenSpaceInsightsReady(insights) => {
                 self.hidden_space_insights = insights;
+                self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::HiddenSpaceInsightCleaned(res) => {
                 if res.succeeded {
-                    self.set_banner_only(
-                        StatusLevel::Success,
-                        format!("Hidden space cleanup succeeded: {}", res.command_display),
-                    );
+                    self.disk_rescan_needed = true;
+                    self.large_files_scanned_root = None;
+                    let msg = format!("Hidden space cleanup succeeded: {}", res.command_display);
+                    self.set_banner_only(StatusLevel::Success, msg.clone());
+                    self.push_toast(StatusLevel::Success, "disk", msg);
                 } else {
                     let err = res
                         .error
                         .unwrap_or_else(|| "Hidden space cleanup failed".to_string());
-                    self.set_banner_only(StatusLevel::Error, err);
+                    self.set_banner_only(StatusLevel::Error, err.clone());
+                    self.push_toast(StatusLevel::Error, "disk", err);
                 }
             }
             CoreEvent::LargeOldReady(entries) => {
                 self.finish_busy(BusyOp::DiskLargeOld);
+                self.large_files_scanned_root = self
+                    .pending_large_files_root
+                    .take()
+                    .or_else(|| Some(self.paths.home.clone()));
                 let valid_paths: HashSet<&PathBuf> = entries.iter().map(|e| &e.path).collect();
                 self.selected_large_paths
                     .retain(|p| valid_paths.contains(p));
@@ -543,6 +635,7 @@ impl AppState {
                             source: app_identifier,
                             message: warn.clone(),
                             detail: None,
+                            origin: DiagnosticOrigin::Live,
                         },
                         false,
                     );
@@ -609,6 +702,7 @@ impl AppState {
                                 source: res.id.clone(),
                                 message: res.detail.clone(),
                                 detail: Some(res.title.clone()),
+                                origin: DiagnosticOrigin::Live,
                             },
                             false,
                         );
@@ -633,6 +727,9 @@ impl AppState {
                 self.set_banner_only(StatusLevel::Info, msg.clone());
                 self.push_toast(StatusLevel::Info, "smart_care", msg);
                 self.smart_care_report = Some(*report);
+                if std::mem::take(&mut self.pending_smart_care_after_scan) {
+                    self.open_smart_care_confirm_modal_or_feedback();
+                }
             }
             CoreEvent::SmartCareApplied(res) => {
                 self.finish_busy(BusyOp::SmartCareApply);
@@ -672,6 +769,7 @@ impl AppState {
                                     source: outcome.item_id.clone(),
                                     message: err_msg,
                                     detail: Some(outcome.path.display().to_string()),
+                                    origin: DiagnosticOrigin::Live,
                                 },
                                 false,
                             );
@@ -679,6 +777,8 @@ impl AppState {
                     }
 
                     if !cleaned_ids.is_empty() {
+                        self.disk_rescan_needed = true;
+                        self.large_files_scanned_root = None;
                         let id_vec: Vec<String> = cleaned_ids.into_iter().collect();
                         self.prune_cleaned_item_ids(&id_vec);
                     } else if res.clean_summary.outcomes.is_empty()
@@ -752,9 +852,40 @@ impl AppState {
                                     source: outcome.item_id.clone(),
                                     message: err_msg,
                                     detail: Some(outcome.path.display().to_string()),
+                                    origin: DiagnosticOrigin::Live,
                                 },
                                 false,
                             );
+                        }
+                    }
+                    if summary.succeeded_count > 0 {
+                        self.disk_rescan_needed = true;
+                        self.large_files_scanned_root = None;
+                        if std::mem::take(&mut self.pending_basket_clean_refresh)
+                            || summary
+                                .outcomes
+                                .iter()
+                                .any(|o| o.item_id.starts_with("basket:"))
+                        {
+                            self.preserve_disk_breadcrumb_on_next_scan = true;
+                            self.basket_refresh_needed = true;
+                        }
+                        let only_official_guidance = !summary.outcomes.is_empty()
+                            && summary
+                                .outcomes
+                                .iter()
+                                .all(|o| o.item_id.starts_with("app.official_uninstaller:"));
+                        let is_apps_batch = !only_official_guidance
+                            && ((self.active_tab == TabId::Tools
+                                && self.tools_subview == ToolsSubView::Apps)
+                                || summary.outcomes.iter().any(|o| {
+                                    (o.item_id.starts_with("app.")
+                                        && !o.item_id.starts_with("app.official_uninstaller:"))
+                                        || o.item_id.starts_with("remnant:")
+                                        || o.item_id.starts_with("orphan:")
+                                }));
+                        if is_apps_batch {
+                            self.apps_reload_needed = true;
                         }
                     }
                     self.prune_cleaned_item_ids(&cleaned_ids);
@@ -763,6 +894,7 @@ impl AppState {
                 let cleaned = summary.succeeded_count;
                 let freed_str = format_bytes(summary.freed_bytes);
                 let failed = summary.failed_count;
+                self.last_hygiene_summary = Some((profile_name.clone(), summary));
                 let msg = match self.language {
                     Language::En => {
                         if failed > 0 {
@@ -944,18 +1076,141 @@ impl AppState {
                 );
                 self.set_banner_only(StatusLevel::Info, msg);
             }
-            CoreEvent::AppLeftoversReady { .. } => {}
+            CoreEvent::AppLeftoversReady {
+                app_identifier,
+                remnants,
+            } => {
+                self.finish_busy(BusyOp::ToolsApps);
+                if let Some(review) = &mut self.uninstall_review
+                    && review.app.identifier == app_identifier
+                {
+                    review.scanning = false;
+                    let keep_data = self.uninstall_keep_data;
+                    review.leftovers = remnants
+                        .into_iter()
+                        .map(|remnant| {
+                            let is_personal_data = is_personal_remnant_path(&remnant.path);
+                            let selected = !keep_data || !is_personal_data;
+                            UninstallLeftoverChoice {
+                                remnant,
+                                selected,
+                                is_personal_data,
+                            }
+                        })
+                        .collect();
+                    review.selected_idx = 0;
+                }
+            }
             CoreEvent::SentinelEventAcknowledged { id } => {
                 if let Some(ev) = self.sentinel_events.iter_mut().find(|e| e.id == Some(id)) {
                     ev.acknowledged = true;
                 }
             }
-            CoreEvent::HygieneTimerUpdated { .. }
-            | CoreEvent::ExternalVolumeScanned { .. }
-            | CoreEvent::TouchIdStatusReady(_)
-            | CoreEvent::TouchIdUpdated { .. }
-            | CoreEvent::SlimCandidatesReady(_)
-            | CoreEvent::SlimApplied(_) => {}
+            CoreEvent::HygieneTimerUpdated {
+                profile_name,
+                status,
+            } => {
+                self.finish_busy(BusyOp::HygieneTimer);
+                let detail = status.detail.clone();
+                self.hygiene_timer_statuses.insert(profile_name, status);
+                self.set_banner(StatusLevel::Info, detail);
+            }
+            CoreEvent::ExternalVolumeScanned {
+                root,
+                items,
+                total_bytes,
+                duration_ms,
+            } => {
+                self.finish_busy(BusyOp::ExternalVolumeScan);
+                self.external_volume_root = Some(root.clone());
+                self.external_volume_selected_ids.clear();
+                for item in &items {
+                    if item.selected_by_default {
+                        self.external_volume_selected_ids.insert(item.id.clone());
+                    }
+                }
+                self.external_volume_items = items;
+                self.external_volume_total_bytes = total_bytes;
+                self.external_volume_selected = 0;
+                let msg = match self.language {
+                    Language::En => format!(
+                        "External volume {}: {} item(s), {} ({duration_ms}ms)",
+                        root.display(),
+                        self.external_volume_items.len(),
+                        format_bytes(total_bytes)
+                    ),
+                    Language::Vi => format!(
+                        "Ổ ngoài {}: {} mục, {} ({duration_ms}ms)",
+                        root.display(),
+                        self.external_volume_items.len(),
+                        format_bytes(total_bytes)
+                    ),
+                };
+                self.mark_dirty_and_clamp_selections();
+                self.set_banner_only(StatusLevel::Info, msg.clone());
+                self.push_toast(StatusLevel::Info, "external", msg);
+            }
+            CoreEvent::TouchIdStatusReady(status) => {
+                self.finish_busy(BusyOp::TouchId);
+                self.touchid_status = Some(status);
+            }
+            CoreEvent::TouchIdUpdated {
+                status,
+                dry_run,
+                detail,
+            } => {
+                self.finish_busy(BusyOp::TouchId);
+                if let Some(mut modal) = self.elevation_modal.take() {
+                    modal.password.zeroize();
+                }
+                self.touchid_status = Some(status);
+                self.last_touchid_detail = Some(detail.clone());
+                let level = if dry_run {
+                    StatusLevel::Info
+                } else {
+                    StatusLevel::Success
+                };
+                self.set_banner_only(level, detail.clone());
+                self.push_toast(level, "touchid", detail);
+            }
+            CoreEvent::SlimCandidatesReady(candidates) => {
+                self.finish_busy(BusyOp::UniversalApps);
+                self.slim_selected_paths.clear();
+                for c in &candidates {
+                    if c.skipped_reason.is_none() && c.reclaimable_bytes > 0 {
+                        self.slim_selected_paths.insert(c.bundle_path.clone());
+                    }
+                }
+                let total_bytes: u64 = candidates
+                    .iter()
+                    .filter(|c| c.skipped_reason.is_none())
+                    .fold(0u64, |acc, c| acc.saturating_add(c.reclaimable_bytes));
+                let msg = format!(
+                    "Universal App Slimmer: {} app(s), {}",
+                    candidates.len(),
+                    format_bytes(total_bytes)
+                );
+                self.slim_candidates = candidates;
+                self.slim_selected = 0;
+                self.set_banner_only(StatusLevel::Info, msg);
+            }
+            CoreEvent::SlimApplied(outcomes) => {
+                self.finish_busy(BusyOp::UniversalApps);
+                if let Some(mut modal) = self.elevation_modal.take() {
+                    modal.password.zeroize();
+                }
+                let ok_cnt = outcomes.iter().filter(|o| o.error.is_none()).count();
+                let fail_cnt = outcomes.iter().filter(|o| o.error.is_some()).count();
+                self.last_slim_outcomes = outcomes;
+                let msg = format!("Slimmed {ok_cnt} bundle(s) ({fail_cnt} failed)");
+                let level = if fail_cnt > 0 {
+                    StatusLevel::Warning
+                } else {
+                    StatusLevel::Success
+                };
+                self.set_banner_only(level, msg.clone());
+                self.push_toast(level, "slim", msg);
+            }
             CoreEvent::TrashUndoReady {
                 sessions,
                 items,
@@ -1001,6 +1256,7 @@ impl AppState {
                 offset,
                 bytes,
             } => {
+                self.recovery_hex_offset = offset;
                 self.recovery_source_hex = Some((source_path, offset, bytes));
             }
             CoreEvent::RecoveryDestinationChecked {
@@ -1169,6 +1425,8 @@ impl AppState {
                         .map(|r| r.target.clone())
                         .collect();
                     if !succeeded_targets.is_empty() {
+                        self.disk_rescan_needed = true;
+                        self.large_files_scanned_root = None;
                         self.selected_dupe_paths
                             .retain(|p| !succeeded_targets.contains(p));
                         if let Some(dupes) = &mut self.duplicates {
@@ -1273,6 +1531,15 @@ impl AppState {
                 if deleted {
                     self.disk_snapshots.retain(|s| s.id != id);
                     self.mark_dirty_and_clamp_selections();
+                    let msg = match self.language {
+                        Language::En => format!("Deleted disk snapshot: {id}"),
+                        Language::Vi => format!("Đã xóa ảnh chụp ổ đĩa: {id}"),
+                    };
+                    self.set_banner_only(StatusLevel::Success, msg.clone());
+                    self.push_toast(StatusLevel::Success, "disk_snapshot", msg);
+                } else {
+                    let msg = format!("Snapshot {id} not found");
+                    self.set_banner_only(StatusLevel::Warning, msg);
                 }
             }
             CoreEvent::DiskSnapshotExported {
@@ -1504,6 +1771,18 @@ impl AppState {
             }
             CoreEvent::GitHygieneReady(report) => {
                 self.finish_busy(BusyOp::GitHygiene);
+                let present: BTreeSet<String> = report
+                    .worktrees
+                    .iter()
+                    .filter(|w| w.is_removable())
+                    .map(|w| w.clean_item_id())
+                    .collect();
+                self.selected_worktree_ids.retain(|id| present.contains(id));
+                for wt in &report.worktrees {
+                    if wt.is_default_selected() {
+                        self.selected_worktree_ids.insert(wt.clean_item_id());
+                    }
+                }
                 let orphaned = report.worktrees.iter().filter(|w| w.is_orphaned).count();
                 let msg = format!(
                     "{}: {} repos · {} orphaned worktrees",

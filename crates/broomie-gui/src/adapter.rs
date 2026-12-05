@@ -125,7 +125,7 @@ impl GuiAdapter {
                     CoreCommand::ScanGitHygiene { roots: Vec::new() },
                     CoreCommand::ScanDevInfra,
                 ];
-                self.dispatch_section_commands(state, "Dev Caches", cmds, cancel)
+                self.dispatch_section_commands(state, "Developer Cleanup", cmds, cancel)
                     .await?;
             }
             GuiSection::Disk => {

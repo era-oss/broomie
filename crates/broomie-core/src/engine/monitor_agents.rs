@@ -15,12 +15,13 @@ use broomie_monitor::{
     scan_agent_tree, sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
 };
 use broomie_storage::{AuditRecord, SentinelEventRecord, SmartSampleRecord, StorageDb};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::diagnostics::{
-    DiagnosticEntry, DiagnosticLevel, global_diagnostics, read_recent_log_file,
+    DiagnosticEntry, DiagnosticLevel, clear_persisted_logs, global_diagnostics,
+    load_logs_cleared_after, read_recent_log_file_after,
 };
 use crate::error::BroomieError;
 use crate::events::CoreEvent;
@@ -515,27 +516,51 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
         let effective_limit = limit.clamp(1, 500);
-        let entries = global_diagnostics().snapshot();
+        let live_entries = global_diagnostics().snapshot();
+        let paths = self.paths.clone();
         let log_path = self.paths.broomie_log_file();
-        let persisted = tokio::task::spawn_blocking(move || {
-            if !log_path.exists() {
-                return Vec::new();
-            }
-            read_recent_log_file(&log_path, 500)
+        let (live_filtered, persisted) = tokio::task::spawn_blocking(move || {
+            let cleared_after = load_logs_cleared_after(&paths);
+            let live_filtered: Vec<DiagnosticEntry> = live_entries
                 .into_iter()
-                .filter(|e| e.level >= DiagnosticLevel::Warn)
-                .map(|mut e| {
-                    e.id = 0;
-                    e
-                })
-                .collect::<Vec<DiagnosticEntry>>()
+                .filter(|e| cleared_after.is_none_or(|cutoff| e.timestamp > cutoff))
+                .collect();
+            let file_entries = if !log_path.exists() {
+                Vec::new()
+            } else {
+                read_recent_log_file_after(&log_path, 500, cleared_after)
+                    .into_iter()
+                    .filter(|e| e.level >= DiagnosticLevel::Warn)
+                    .map(|mut e| {
+                        e.id = 0;
+                        e
+                    })
+                    .collect::<Vec<DiagnosticEntry>>()
+            };
+            (live_filtered, file_entries)
         })
         .await
         .map_err(|e| BroomieError::Other(format!("diagnostic list join error: {e}")))?;
 
-        let merged = merge_diagnostic_entries(entries, persisted, effective_limit);
+        let merged = merge_diagnostic_entries(live_filtered, persisted, effective_limit);
 
         Self::emit(&events, CoreEvent::DiagnosticLogsReady(merged)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_clear_diagnostic_logs(
+        &self,
+        cleared_after: Option<DateTime<Utc>>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        let cutoff = cleared_after.unwrap_or_else(Utc::now);
+        global_diagnostics().clear();
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || clear_persisted_logs(&paths, cutoff))
+            .await
+            .map_err(|e| BroomieError::Other(format!("diagnostic clear join error: {e}")))??;
         Ok(())
     }
 

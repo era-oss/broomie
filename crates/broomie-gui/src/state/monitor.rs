@@ -40,6 +40,17 @@ impl GuiState {
         }
         self.cpu_history.push_back(snapshot.cpu_total_percent);
 
+        let mem_pct = if snapshot.mem_total_bytes == 0 {
+            0.0
+        } else {
+            ((snapshot.mem_used_bytes as f64 / snapshot.mem_total_bytes as f64) * 100.0)
+                .clamp(0.0, 100.0) as f32
+        };
+        if self.mem_history.len() >= MONITOR_HISTORY_CAP {
+            self.mem_history.pop_front();
+        }
+        self.mem_history.push_back(mem_pct);
+
         let rx_kib = (snapshot.net_rx_bytes_per_sec / 1024.0) as f32;
         if self.net_rx_history.len() >= MONITOR_HISTORY_CAP {
             self.net_rx_history.pop_front();

@@ -1,4 +1,5 @@
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use broomie_analyzer::{
@@ -54,6 +55,210 @@ use crate::update_install::{
 use crate::upgrade::execute_universal_upgrade_plan;
 
 use super::RealCoreBackend;
+
+pub(super) fn resolve_uninstall_refusal(
+    matched_app: Option<&InstalledApp>,
+    app_identifier: &str,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<(&'static str, String)>,
+) {
+    let official_warning = matched_app
+        .and_then(|app| official_uninstaller_warning(&app.name, Some(&app.identifier)))
+        .or_else(|| official_uninstaller_warning(app_identifier, Some(app_identifier)))
+        .map(str::to_string);
+    let system_app_warning = matched_app.and_then(|app| {
+        app.system_app_reason().map(|reason| {
+            format!(
+                "Protected system application `{}` ({reason}) cannot be uninstalled directly; use remnants-only mode to clean user leftovers safely.",
+                app.name
+            )
+        })
+    });
+    let refusal = official_warning
+        .as_ref()
+        .map(|w| ("app.official_uninstaller", w.clone()))
+        .or_else(|| {
+            system_app_warning
+                .as_ref()
+                .map(|w| ("app.system_protected", w.clone()))
+        });
+    (official_warning, system_app_warning, refusal)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_uninstall_against_apps(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    guard: &SafetyGuard,
+    elevation_runner: &Arc<dyn ElevationRunner>,
+    inspector: &Arc<dyn ProcessInspector>,
+    storage: Option<&Arc<StorageDb>>,
+    events_bg: &mpsc::Sender<CoreEvent>,
+    cancel_bg: &CancellationToken,
+    apps: &[InstalledApp],
+    app_id_for_task: &str,
+    remnants_only: bool,
+    mode: DeletionMode,
+    keep_data: bool,
+    selected_remnant_paths: Option<&[PathBuf]>,
+) -> Result<(CleanSummary, Vec<ConfigReference>, Option<String>), BroomieError> {
+    let matched_app = apps.iter().find(|a| {
+        a.identifier.eq_ignore_ascii_case(app_id_for_task)
+            || a.name.eq_ignore_ascii_case(app_id_for_task)
+    });
+    let (official_warning, system_app_warning, refusal) =
+        resolve_uninstall_refusal(matched_app, app_id_for_task);
+
+    let mut tokens = vec![app_id_for_task.to_string()];
+    if let Some(app) = matched_app {
+        if !tokens.iter().any(|t| t.eq_ignore_ascii_case(&app.name)) {
+            tokens.push(app.name.clone());
+        }
+        if !tokens
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&app.identifier))
+        {
+            tokens.push(app.identifier.clone());
+        }
+        if let Some(stem) = app
+            .install_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            && !tokens.iter().any(|t| t.eq_ignore_ascii_case(stem))
+        {
+            tokens.push(stem.to_string());
+        }
+    }
+
+    if let Some((prefix, warning)) = refusal
+        && !remnants_only
+        && mode != DeletionMode::DryRun
+    {
+        let target_path = matched_app
+            .and_then(|a| a.install_path.clone())
+            .unwrap_or_else(|| PathBuf::from(app_id_for_task));
+        let session_id = format!("uninstall-refused-{}", Utc::now().timestamp_millis());
+        if let Some(db) = storage.map(Arc::as_ref) {
+            let record = AuditRecord {
+                id: None,
+                session_id: session_id.clone(),
+                timestamp: Utc::now(),
+                cleaner_id: "uninstaller.app".to_string(),
+                path: target_path.to_string_lossy().into_owned(),
+                size_bytes: 0,
+                deletion_mode: format!("{mode:?}"),
+                risk_level: "Caution".to_string(),
+                outcome: "Skipped".to_string(),
+                error_msg: Some(warning.clone()),
+            };
+            db.record_audit(&record)?;
+        }
+        let summary = CleanSummary {
+            session_id,
+            mode,
+            freed_bytes: 0,
+            succeeded_count: 0,
+            failed_count: 0,
+            skipped_count: 1,
+            outcomes: vec![CleanItemOutcome {
+                item_id: format!("{prefix}:{app_id_for_task}"),
+                path: target_path,
+                size_bytes: 0,
+                outcome: "Skipped".to_string(),
+                error: Some(warning),
+            }],
+        };
+        let refs = scan_config_references(&paths.home, &tokens);
+        return Ok((summary, refs, official_warning.or(system_app_warning)));
+    }
+
+    let remnants = if let Some(app) = matched_app
+        && selected_remnant_paths.is_some()
+    {
+        find_app_leftovers(paths, apps, app)?
+    } else {
+        find_app_remnants(paths, apps, Some(app_id_for_task))?
+    };
+    let filtered_remnants: Vec<AppRemnant> = if let Some(selected_paths) = selected_remnant_paths {
+        let selected_set: std::collections::HashSet<&Path> =
+            selected_paths.iter().map(PathBuf::as_path).collect();
+        remnants
+            .into_iter()
+            .filter(|r| selected_set.contains(r.path.as_path()))
+            .collect()
+    } else if keep_data {
+        remnants
+            .into_iter()
+            .filter(|r| !is_personal_user_data_remnant(&r.path, r.kind))
+            .collect()
+    } else {
+        remnants
+    };
+
+    let mut items: Vec<CleanItem> = filtered_remnants
+        .iter()
+        .map(clean_item_from_remnant)
+        .collect();
+
+    if !remnants_only
+        && let Some(app) = matched_app
+        && !app.is_system_app()
+        && let Some(app_item) = build_app_uninstall_item(app, profile, paths)
+    {
+        if mode != DeletionMode::DryRun
+            && app.source == AppSource::WindowsUninstall
+            && let Some(plan) = infer_windows_silent_uninstall_plan(app)
+            && let Some(ref reg_key) = plan.reg_backup_key
+        {
+            backup_windows_uninstall_reg_key(paths, app, reg_key, cancel_bg);
+        }
+        items.push(app_item);
+    }
+
+    let use_windows_elevated = matched_app.is_some_and(|a| a.source == AppSource::WindowsUninstall)
+        && items.iter().any(|i| i.requires_elevation.is_some())
+        && (mode == DeletionMode::DryRun
+            || profile.preferred_elevation() == Some(ElevationTool::WindowsUac));
+
+    let progress_cb = |completed: usize, total: usize, freed_bytes: u64| {
+        if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+            completed,
+            total,
+            freed_bytes,
+        }) {
+            tracing::trace!(%err, "clean progress event dropped");
+        }
+    };
+
+    let summary = if use_windows_elevated {
+        guard.execute_clean_elevated_with_progress(
+            &items,
+            mode,
+            false,
+            &ElevationCredential::NativePrompt,
+            elevation_runner.as_ref(),
+            inspector.as_ref(),
+            storage.map(Arc::as_ref),
+            cancel_bg,
+            Some(&progress_cb),
+        )?
+    } else {
+        guard.execute_clean_with_progress(
+            &items,
+            mode,
+            false,
+            inspector.as_ref(),
+            storage.map(Arc::as_ref),
+            cancel_bg,
+            Some(&progress_cb),
+        )?
+    };
+    let refs = scan_config_references(&paths.home, &tokens);
+    Ok((summary, refs, official_warning))
+}
 
 impl RealCoreBackend {
     pub(super) async fn cmd_list_startup(
@@ -265,165 +470,22 @@ impl RealCoreBackend {
         let (summary, refs, official_warning) = tokio::task::spawn_blocking(
             move || -> Result<(CleanSummary, Vec<ConfigReference>, Option<String>), BroomieError> {
                 let apps = list_installed_apps(&profile, &paths)?;
-                let matched_app = apps.iter().find(|a| {
-                    a.identifier.eq_ignore_ascii_case(&app_id_for_task)
-                        || a.name.eq_ignore_ascii_case(&app_id_for_task)
-                });
-                let official_warning = matched_app
-                    .and_then(|app| official_uninstaller_warning(&app.name, Some(&app.identifier)))
-                    .or_else(|| {
-                        official_uninstaller_warning(&app_id_for_task, Some(&app_id_for_task))
-                    })
-                    .map(str::to_string);
-
-                let mut tokens = vec![app_id_for_task.clone()];
-                if let Some(app) = matched_app {
-                    if !tokens.iter().any(|t| t.eq_ignore_ascii_case(&app.name)) {
-                        tokens.push(app.name.clone());
-                    }
-                    if !tokens
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(&app.identifier))
-                    {
-                        tokens.push(app.identifier.clone());
-                    }
-                    if let Some(stem) = app
-                        .install_path
-                        .as_ref()
-                        .and_then(|p| p.file_stem())
-                        .and_then(|s| s.to_str())
-                        && !tokens.iter().any(|t| t.eq_ignore_ascii_case(stem))
-                    {
-                        tokens.push(stem.to_string());
-                    }
-                }
-
-                if let Some(ref warning) = official_warning
-                    && !remnants_only
-                    && mode != DeletionMode::DryRun
-                {
-                    let target_path = matched_app
-                        .and_then(|a| a.install_path.clone())
-                        .unwrap_or_else(|| PathBuf::from(&app_id_for_task));
-                    let session_id = format!("uninstall-refused-{}", Utc::now().timestamp_millis());
-                    if let Some(db) = storage.as_deref() {
-                        let record = AuditRecord {
-                            id: None,
-                            session_id: session_id.clone(),
-                            timestamp: Utc::now(),
-                            cleaner_id: "uninstaller.app".to_string(),
-                            path: target_path.to_string_lossy().into_owned(),
-                            size_bytes: 0,
-                            deletion_mode: format!("{mode:?}"),
-                            risk_level: "Caution".to_string(),
-                            outcome: "Skipped".to_string(),
-                            error_msg: Some(warning.clone()),
-                        };
-                        db.record_audit(&record)?;
-                    }
-                    let summary = CleanSummary {
-                        session_id,
-                        mode,
-                        freed_bytes: 0,
-                        succeeded_count: 0,
-                        failed_count: 0,
-                        skipped_count: 1,
-                        outcomes: vec![CleanItemOutcome {
-                            item_id: format!("app.official_uninstaller:{app_id_for_task}"),
-                            path: target_path,
-                            size_bytes: 0,
-                            outcome: "Skipped".to_string(),
-                            error: Some(warning.clone()),
-                        }],
-                    };
-                    let refs = scan_config_references(&paths.home, &tokens);
-                    return Ok((summary, refs, official_warning));
-                }
-
-                let remnants = if let Some(app) = matched_app
-                    && selected_remnant_paths.is_some()
-                {
-                    find_app_leftovers(&paths, &apps, app)?
-                } else {
-                    find_app_remnants(&paths, &apps, Some(app_id_for_task.as_str()))?
-                };
-                let filtered_remnants: Vec<AppRemnant> =
-                    if let Some(ref selected_paths) = selected_remnant_paths {
-                        let selected_set: std::collections::HashSet<&Path> =
-                            selected_paths.iter().map(PathBuf::as_path).collect();
-                        remnants
-                            .into_iter()
-                            .filter(|r| selected_set.contains(r.path.as_path()))
-                            .collect()
-                    } else if keep_data {
-                        remnants
-                            .into_iter()
-                            .filter(|r| !is_personal_user_data_remnant(&r.path, r.kind))
-                            .collect()
-                    } else {
-                        remnants
-                    };
-
-                let mut items: Vec<CleanItem> = filtered_remnants
-                    .iter()
-                    .map(clean_item_from_remnant)
-                    .collect();
-
-                if !remnants_only
-                    && let Some(app) = matched_app
-                    && let Some(app_item) = build_app_uninstall_item(app, &profile, &paths)
-                {
-                    if mode != DeletionMode::DryRun
-                        && app.source == AppSource::WindowsUninstall
-                        && let Some(plan) = infer_windows_silent_uninstall_plan(app)
-                        && let Some(ref reg_key) = plan.reg_backup_key
-                    {
-                        backup_windows_uninstall_reg_key(&paths, app, reg_key, &cancel_bg);
-                    }
-                    items.push(app_item);
-                }
-
-                let use_windows_elevated = matched_app
-                    .is_some_and(|a| a.source == AppSource::WindowsUninstall)
-                    && items.iter().any(|i| i.requires_elevation.is_some())
-                    && (mode == DeletionMode::DryRun
-                        || profile.preferred_elevation() == Some(ElevationTool::WindowsUac));
-
-                let progress_cb = |completed: usize, total: usize, freed_bytes: u64| {
-                    if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
-                        completed,
-                        total,
-                        freed_bytes,
-                    }) {
-                        tracing::trace!(%err, "clean progress event dropped");
-                    }
-                };
-
-                let summary = if use_windows_elevated {
-                    guard.execute_clean_elevated_with_progress(
-                        &items,
-                        mode,
-                        false,
-                        &ElevationCredential::NativePrompt,
-                        elevation_runner.as_ref(),
-                        inspector.as_ref(),
-                        storage.as_deref(),
-                        &cancel_bg,
-                        Some(&progress_cb),
-                    )?
-                } else {
-                    guard.execute_clean_with_progress(
-                        &items,
-                        mode,
-                        false,
-                        inspector.as_ref(),
-                        storage.as_deref(),
-                        &cancel_bg,
-                        Some(&progress_cb),
-                    )?
-                };
-                let refs = scan_config_references(&paths.home, &tokens);
-                Ok((summary, refs, official_warning))
+                execute_uninstall_against_apps(
+                    &profile,
+                    &paths,
+                    &guard,
+                    &elevation_runner,
+                    &inspector,
+                    storage.as_ref(),
+                    &events_bg,
+                    &cancel_bg,
+                    &apps,
+                    &app_id_for_task,
+                    remnants_only,
+                    mode,
+                    keep_data,
+                    selected_remnant_paths.as_deref(),
+                )
             },
         )
         .await
@@ -2515,5 +2577,124 @@ mod tests {
             CleanMethod::CliCommand { ref program, ref args }
                 if program == "control.exe" && args == &["appwiz.cpl"]
         ));
+    }
+
+    #[test]
+    fn system_app_refuses_full_uninstall_but_allows_remnants_only() {
+        use broomie_platform::{SysProcessBackend, SystemElevationRunner};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let cache_remnant = home.join(".config/Safari");
+        std::fs::create_dir_all(&cache_remnant).expect("mkdir remnant");
+        std::fs::write(cache_remnant.join("data.bin"), b"abc").expect("write remnant");
+
+        let paths = StandardPaths::for_home(home);
+        let profile = PlatformProfile {
+            os: OsKind::MacOs {
+                version: "15.0".to_string(),
+            },
+            arch: "aarch64".to_string(),
+            hostname: "sysapp-test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let guard = SafetyGuard::new(&paths, profile.privilege);
+        let sys: Arc<dyn ProcessInspector> = Arc::new(SysProcessBackend::new());
+        let elevation_runner: Arc<dyn ElevationRunner> = Arc::new(SystemElevationRunner);
+        let (tx, _rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+
+        let safari = InstalledApp {
+            name: "Safari".to_string(),
+            identifier: "com.apple.Safari".to_string(),
+            version: Some("18.0".to_string()),
+            install_path: Some(PathBuf::from("/System/Applications/Safari.app")),
+            estimated_size_bytes: Some(1024),
+            installed_at: None,
+            source: AppSource::MacAppBundle,
+        };
+        assert!(safari.is_system_app());
+
+        // Live full uninstall must be refused cleanly without touching remnants.
+        let (refused, _refs, warning) = execute_uninstall_against_apps(
+            &profile,
+            &paths,
+            &guard,
+            &elevation_runner,
+            &sys,
+            None,
+            &tx,
+            &cancel,
+            std::slice::from_ref(&safari),
+            "com.apple.Safari",
+            false,
+            DeletionMode::Permanent,
+            false,
+            Some(std::slice::from_ref(&cache_remnant)),
+        )
+        .expect("system app full uninstall returns clean refusal");
+        assert_eq!(refused.skipped_count, 1);
+        assert_eq!(refused.succeeded_count, 0);
+        assert!(
+            refused.outcomes[0]
+                .item_id
+                .starts_with("app.system_protected:")
+        );
+        assert!(warning.is_some_and(|w| w.contains("Protected system application")));
+        assert!(cache_remnant.exists());
+
+        // Dry-run with !remnants_only must NOT include the system app bundle in CleanSummary.
+        let (dry, _refs, dry_warn) = execute_uninstall_against_apps(
+            &profile,
+            &paths,
+            &guard,
+            &elevation_runner,
+            &sys,
+            None,
+            &tx,
+            &cancel,
+            std::slice::from_ref(&safari),
+            "com.apple.Safari",
+            false,
+            DeletionMode::DryRun,
+            false,
+            Some(std::slice::from_ref(&cache_remnant)),
+        )
+        .expect("dry run");
+        assert!(dry_warn.is_none());
+        assert!(
+            !dry.outcomes
+                .iter()
+                .any(|o| o.path == Path::new("/System/Applications/Safari.app"))
+        );
+
+        // Remnants-only mode safely cleans selected user leftovers.
+        let (rem_clean, _refs, rem_warn) = execute_uninstall_against_apps(
+            &profile,
+            &paths,
+            &guard,
+            &elevation_runner,
+            &sys,
+            None,
+            &tx,
+            &cancel,
+            &[safari],
+            "com.apple.Safari",
+            true,
+            DeletionMode::Permanent,
+            false,
+            Some(std::slice::from_ref(&cache_remnant)),
+        )
+        .expect("remnants only clean");
+        assert!(rem_warn.is_none());
+        assert_eq!(rem_clean.succeeded_count, 1);
+        assert!(!cache_remnant.exists());
     }
 }

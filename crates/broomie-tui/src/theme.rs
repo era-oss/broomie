@@ -67,6 +67,33 @@ impl ThemePalette {
                 on_danger: Color::White,
                 on_success: Color::Black,
             },
+            ThemeKind::StudioLight => Self {
+                kind,
+                bg: Color::Rgb(244, 246, 249),      // #F4F6F9 Canvas
+                surface: Color::Rgb(255, 255, 255), // #FFFFFF Card
+                surface_elevated: Color::Rgb(241, 244, 248), // #F1F4F8 Control
+                scrim: Color::Rgb(236, 239, 244),   // #ECEFF4 Recessed
+                border: Color::Rgb(184, 194, 210),  // Crisp Slate Border
+                border_subtle: Color::Rgb(218, 224, 234), // Hairline Border
+                border_focused: Color::Rgb(14, 116, 144), // Deep Teal Accent
+                border_warning: Color::Rgb(161, 98, 7), // Deep Amber
+                border_danger: Color::Rgb(185, 28, 28), // Deep Crimson
+                fg: Color::Rgb(20, 24, 31),         // Crisp Ink (>14:1)
+                fg_muted: Color::Rgb(75, 85, 99),   // Slate Muted (>6.5:1)
+                accent: Color::Rgb(14, 116, 144),   // Cyan-700 (>5.1:1 on white)
+                accent_secondary: Color::Rgb(3, 105, 161), // Sky-700 (>5.8:1)
+                success: Color::Rgb(21, 128, 61),   // Green-700 (>5.0:1)
+                warning: Color::Rgb(161, 98, 7),    // Amber-700 (>5.3:1)
+                danger: Color::Rgb(185, 28, 28),    // Red-700 (>6.4:1)
+                info: Color::Rgb(3, 105, 161),      // Sky-700 (>5.8:1)
+                highlight_bg: Color::Rgb(14, 116, 144), // Deep Teal Selection
+                highlight_fg: Color::Rgb(255, 255, 255), // Pure White Ink
+                on_accent: Color::Rgb(255, 255, 255), // White on Teal
+                on_accent_secondary: Color::Rgb(255, 255, 255),
+                on_warning: Color::Rgb(255, 255, 255),
+                on_danger: Color::Rgb(255, 255, 255),
+                on_success: Color::Rgb(255, 255, 255),
+            },
             ThemeKind::Catppuccin => Self {
                 kind,
                 bg: Color::Rgb(30, 30, 46),                  // Mocha Base
@@ -329,7 +356,8 @@ pub fn next_theme(current: ThemeKind) -> ThemeKind {
         ThemeKind::Gruvbox => ThemeKind::Dracula,
         ThemeKind::Dracula => ThemeKind::Nord,
         ThemeKind::Nord => ThemeKind::HighContrast,
-        ThemeKind::HighContrast => ThemeKind::Adaptive,
+        ThemeKind::HighContrast => ThemeKind::StudioLight,
+        ThemeKind::StudioLight => ThemeKind::Adaptive,
     }
 }
 
@@ -337,6 +365,7 @@ pub fn next_theme(current: ThemeKind) -> ThemeKind {
 pub fn theme_name(kind: ThemeKind) -> &'static str {
     match kind {
         ThemeKind::Adaptive => "Adaptive",
+        ThemeKind::StudioLight => "StudioLight",
         ThemeKind::Catppuccin => "Catppuccin",
         ThemeKind::TokyoNight => "TokyoNight",
         ThemeKind::Gruvbox => "Gruvbox",

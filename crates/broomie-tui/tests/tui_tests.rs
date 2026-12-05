@@ -1523,7 +1523,7 @@ async fn elevation_options_mode_tab_copy_native_and_windows_uac() {
 
 #[tokio::test]
 async fn logs_tab_navigation_badge_filtering_search_copy_and_clear() {
-    use broomie_core::{DiagnosticEntry, DiagnosticLevel, global_diagnostics};
+    use broomie_core::{DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin, global_diagnostics};
 
     let (backend, mut state) = populated_mock_state().await;
     state.active_tab = TabId::Dashboard;
@@ -1556,6 +1556,7 @@ async fn logs_tab_navigation_badge_filtering_search_copy_and_clear() {
             source: "broomie_tui::init".to_string(),
             message: "startup info".to_string(),
             detail: None,
+            origin: broomie_core::DiagnosticOrigin::Live,
         },
         true,
     );
@@ -1567,6 +1568,7 @@ async fn logs_tab_navigation_badge_filtering_search_copy_and_clear() {
             source: "broomie_cleaners::brew".to_string(),
             message: "brew not found".to_string(),
             detail: None,
+            origin: broomie_core::DiagnosticOrigin::Live,
         },
         true,
     );
@@ -1578,6 +1580,7 @@ async fn logs_tab_navigation_badge_filtering_search_copy_and_clear() {
             source: "broomie_core::safety".to_string(),
             message: "permission denied on /var/log/test".to_string(),
             detail: Some("errno=EACCES".to_string()),
+            origin: DiagnosticOrigin::Live,
         },
         true,
     );
@@ -2088,6 +2091,7 @@ async fn phase_a_hybrid_rail_keycap_bar_icon_set_focus_and_keybinding_fixes() {
             source: "test".to_string(),
             message: "err".to_string(),
             detail: None,
+            origin: broomie_core::DiagnosticOrigin::Live,
         },
         false,
     );
@@ -2312,18 +2316,18 @@ async fn phase_b_dev_caches_grouping_and_wide_inspector() {
     let (_buf142, txt142) = draw_to_string(&mut state, 142, 38);
     assert!(txt142.contains("Global Toolchain Caches —"));
     assert!(txt142.contains("$HOME Project Artifacts —"));
-    assert!(txt142.contains("Dev Cache Inspector"));
+    assert!(txt142.contains("Developer Cleanup Inspector"));
     assert!(txt142.contains("Selected:"));
     assert!(!txt142.contains("DevGlobal"));
     assert!(!txt142.contains("DevProject"));
 
     // At 80x24 (< 136 cols): Inspector hidden until `w` toggles it
     let (_buf80, txt80) = draw_to_string(&mut state, 80, 24);
-    assert!(!txt80.contains("Dev Cache Inspector"));
+    assert!(!txt80.contains("Developer Cleanup Inspector"));
     state.apply_action(Action::ToggleFocusPane);
     assert_eq!(state.focus_pane, FocusPane::Inspector);
     let (_buf80_insp, txt80_insp) = draw_to_string(&mut state, 80, 24);
-    assert!(txt80_insp.contains("Dev Cache Inspector"));
+    assert!(txt80_insp.contains("Developer Cleanup Inspector"));
 }
 
 #[tokio::test]
@@ -2762,6 +2766,7 @@ async fn phase_c_logs_detail_scroll_and_zero_debug_leaks() {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
+            origin: broomie_core::DiagnosticOrigin::Live,
         },
         false,
     );
@@ -4279,6 +4284,7 @@ async fn wave3_clean_completed_prunes_smart_care_and_sentinel_toggle_and_scroll_
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
+        origin: broomie_core::DiagnosticOrigin::Live,
     }];
     state.apply_action(Action::ToggleFocusPane);
     draw_to_string(&mut state, 120, 24);
@@ -7490,6 +7496,7 @@ async fn v0_6_0_coding_agent_expansion_and_command_palette() {
             is_stale_agent_worktree: true,
             size_bytes: 16 * 1024 * 1024,
             branch: Some("agent/fix".to_string()),
+            ..Default::default()
         }],
         total_orphaned_worktree_bytes: 0,
         total_bloated_git_bytes: 0,
@@ -7545,4 +7552,628 @@ async fn v0_6_0_coding_agent_expansion_and_command_palette() {
             "Command palette missing v0.6.0 entry `{needle}`"
         );
     }
+}
+
+#[tokio::test]
+async fn batch3_cleaner_user_cache_domain_privacy_cloud_and_safe_fixes() {
+    use broomie_core::cleaners::{
+        CleanItem, CleanMethod, CleanerCategory, DomainStorageEntry, RiskLevel,
+    };
+    use broomie_core::{CleanSummary, ScanSummary};
+    use broomie_tui::{CleanerCategoryFilter, DomainFilterMode, is_user_cache_clean_item};
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::Cleaner;
+    state.cleaner_subview = CleanerSubView::Items;
+
+    // 1. UserCache classifier recognizes unowned `~/.cache/*` / `~/Library/Caches/*` user cache items
+    let user_cache_item = CleanItem {
+        id: "user.cache.spotify".to_string(),
+        cleaner_id: "user.cache.generic".to_string(),
+        label: "Spotify Cache".to_string(),
+        path: state.paths.home.join(".cache/spotify"),
+        allowed_root: None,
+        size_bytes: 64 * 1024 * 1024,
+        file_count: 42,
+        category: CleanerCategory::App,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+    assert!(is_user_cache_clean_item(&user_cache_item));
+    if let Some(summary) = &mut state.scan_summary {
+        summary.items.push(user_cache_item);
+    }
+
+    // Cycle category filter until UserCache and confirm Spotify Cache renders cleanly
+    for _ in 0..8 {
+        if state.cleaner_category_filter == CleanerCategoryFilter::UserCache {
+            break;
+        }
+        state.apply_action(Action::CycleCleanerCategoryFilter);
+    }
+    assert_eq!(
+        state.cleaner_category_filter,
+        CleanerCategoryFilter::UserCache
+    );
+    let (_b_uc, txt_uc) = draw_to_string(&mut state, 140, 36);
+    assert!(txt_uc.contains("Spotify Cache"));
+    assert!(txt_uc.contains("User Cache"));
+
+    // Reset filter to All
+    while state.cleaner_category_filter != CleanerCategoryFilter::All {
+        state.apply_action(Action::CycleCleanerCategoryFilter);
+    }
+
+    // 2. CleanSafeItems never-silent behavior: read-only guard, unscanned auto-scan, empty & reclaimed bytes
+    state.backend_read_only = true;
+    state.dismiss_toasts();
+    let eff_ro = state.apply_action(Action::CleanSafeItems);
+    assert!(eff_ro.is_empty());
+    assert!(state.status_banner.is_some());
+    assert!(!state.toasts.is_empty());
+
+    state.backend_read_only = false;
+    state.scan_summary = None;
+    let eff_autoscan = state.apply_action(Action::CleanSafeItems);
+    assert!(
+        eff_autoscan
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanCleaners { .. })))
+    );
+
+    // Arrival of empty scan result emits clear non-silent warning/info feedback
+    state.dismiss_toasts();
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Quick,
+        items: Vec::new(),
+        total_bytes: 0,
+        selected_bytes: 0,
+        duration_ms: 5,
+    }));
+    assert!(state.confirm_modal.is_none());
+    assert!(!state.toasts.is_empty());
+
+    // Live safe item arrival opens ConfirmExplicitItems and reports freed_bytes
+    state.scan_summary = None;
+    let eff_autoscan2 = state.apply_action(Action::CleanSafeItems);
+    assert!(
+        eff_autoscan2
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanCleaners { .. })))
+    );
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![CleanItem {
+            id: "sys.safe.cache".to_string(),
+            cleaner_id: "user.cache.generic".to_string(),
+            label: "Safe App Cache".to_string(),
+            path: state.paths.home.join(".cache/safe-app"),
+            allowed_root: None,
+            size_bytes: 12 * 1024 * 1024,
+            file_count: 3,
+            category: CleanerCategory::App,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }],
+        total_bytes: 12 * 1024 * 1024,
+        selected_bytes: 12 * 1024 * 1024,
+        duration_ms: 5,
+    }));
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::CleanExplicitItems { .. })
+    ));
+    state.confirm_modal = None;
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "safe-run".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 12 * 1024 * 1024,
+        succeeded_count: 1,
+        skipped_count: 0,
+        failed_count: 0,
+        outcomes: Vec::new(),
+    }));
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.message.contains("12.0 MiB") || t.message.contains("12 MiB"))
+    );
+
+    // 3. Domain Privacy & Cloud Storage peer subviews inside Cleaner
+    state.cleaner_subview = CleanerSubView::DomainPrivacy;
+    state.apply_event(CoreEvent::BrowserDomainStorageReady(vec![
+        DomainStorageEntry {
+            domain: "tracker.example.com".to_string(),
+            browsers: vec!["Chrome".to_string()],
+            cookie_count: 18,
+            history_count: 2,
+            local_storage_bytes: 2 * 1024 * 1024,
+            indexed_db_bytes: 1024 * 1024,
+            service_worker_bytes: 0,
+            total_bytes: 3 * 1024 * 1024,
+            is_allowlisted: false,
+            is_suggested_login: false,
+        },
+        DomainStorageEntry {
+            domain: "github.com".to_string(),
+            browsers: vec!["Firefox".to_string()],
+            cookie_count: 4,
+            history_count: 10,
+            local_storage_bytes: 512 * 1024,
+            indexed_db_bytes: 0,
+            service_worker_bytes: 0,
+            total_bytes: 512 * 1024,
+            is_allowlisted: true,
+            is_suggested_login: true,
+        },
+    ]));
+    assert_eq!(state.domain_filter_mode, DomainFilterMode::All);
+    let (_b_dom, txt_dom) = draw_to_string(&mut state, 140, 36);
+    assert!(txt_dom.contains("tracker.example.com"));
+    assert!(txt_dom.contains("github.com"));
+
+    // Toggle allowlist adds/removes domain and dispatches SaveConfig + InspectBrowserDomainStorage
+    state.domain_selected = 0;
+    let eff_allow = state.apply_action(Action::ToggleDomainAllowlist);
+    assert!(
+        eff_allow
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::SaveConfig(_))))
+    );
+    assert!(eff_allow.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::InspectBrowserDomainStorage)
+    )));
+    state.apply_action(Action::CycleDomainFilterMode);
+    assert_eq!(state.domain_filter_mode, DomainFilterMode::Protected);
+
+    // CloudStorage peer subview
+    dispatch_into_state(&backend, &mut state, CoreCommand::ScanCloudStorage).await;
+    state.cleaner_subview = CleanerSubView::CloudStorage;
+    let (_b_cld, txt_cld) = draw_to_string(&mut state, 140, 36);
+    assert!(txt_cld.contains("iCloud") || txt_cld.contains("Dropbox"));
+}
+
+#[tokio::test]
+async fn batch3_dev_cleanup_naming_ecosystems_and_git_hygiene_worktree_delete() {
+    use broomie_core::cleaners::{
+        CleanItem, CleanMethod, CleanerCategory, GitHygieneReport, GitWorktreeInfo, RiskLevel,
+    };
+    use broomie_tui::{DevEcosystem, classify_dev_ecosystem};
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.active_tab = TabId::DevCaches;
+    state.dev_subview = DevSubView::Caches;
+
+    // 1. Naming parity EN ("Developer Cleanup") & VI ("Dọn dẹp Developer")
+    state.language = Language::En;
+    let (_b_en, txt_en) = draw_to_string(&mut state, 140, 36);
+    assert!(txt_en.contains("Developer Cleanup"));
+    state.language = Language::Vi;
+    let (_b_vi, txt_vi) = draw_to_string(&mut state, 140, 36);
+    assert!(txt_vi.contains("Dọn dẹp Developer"));
+    assert!(!txt_vi.contains("Cache Dev"));
+    state.language = Language::En;
+
+    // 2. Ecosystem classification + filter cycling
+    if let Some(summary) = &mut state.scan_summary {
+        summary.items.push(CleanItem {
+            id: "dev.uv.cache".to_string(),
+            cleaner_id: "dev.uv".to_string(),
+            label: "uv package cache".to_string(),
+            path: state.paths.home.join(".cache/uv"),
+            allowed_root: None,
+            size_bytes: 96 * 1024 * 1024,
+            file_count: 10,
+            category: CleanerCategory::DevGlobal,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        });
+    }
+    assert_eq!(
+        classify_dev_ecosystem(&CleanItem {
+            id: "dev.uv.cache".to_string(),
+            cleaner_id: "dev.uv".to_string(),
+            label: "uv".to_string(),
+            path: PathBuf::from("/tmp/uv"),
+            allowed_root: None,
+            size_bytes: 1,
+            file_count: 1,
+            category: CleanerCategory::DevGlobal,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }),
+        DevEcosystem::Python
+    );
+    for _ in 0..16 {
+        if state.dev_ecosystem_filter == Some(DevEcosystem::Python) {
+            break;
+        }
+        state.apply_action(Action::CycleDevEcosystemFilter);
+    }
+    if state.dev_ecosystem_filter == Some(DevEcosystem::Python) {
+        let (_b_py, txt_py) = draw_to_string(&mut state, 140, 36);
+        assert!(txt_py.contains("uv package cache"));
+        assert!(txt_py.contains("[Py]"));
+        assert!(txt_py.contains("Python"));
+    }
+
+    // 3. Git Hygiene worktree selection, primary protection, dirty confirmation
+    state.dev_subview = DevSubView::GitHygiene;
+    let primary_wt = GitWorktreeInfo {
+        repo_root: PathBuf::from("/tmp/repo"),
+        worktree_name: "main".to_string(),
+        worktree_path: PathBuf::from("/tmp/repo"),
+        gitdir_admin_path: PathBuf::from("/tmp/repo/.git"),
+        is_orphaned: false,
+        is_prunable: false,
+        is_stale_agent_worktree: false,
+        size_bytes: 1024,
+        branch: Some("main".to_string()),
+        is_primary: true,
+        is_locked: false,
+        is_dirty: false,
+        ..Default::default()
+    };
+    let dirty_wt = GitWorktreeInfo {
+        repo_root: PathBuf::from("/tmp/repo"),
+        worktree_name: "dirty-wt".to_string(),
+        worktree_path: PathBuf::from("/tmp/repo/.wt/dirty"),
+        gitdir_admin_path: PathBuf::from("/tmp/repo/.git/worktrees/dirty"),
+        is_orphaned: false,
+        is_prunable: false,
+        is_stale_agent_worktree: true,
+        size_bytes: 8 * 1024 * 1024,
+        branch: Some("feat/wip".to_string()),
+        is_primary: false,
+        is_locked: false,
+        is_dirty: true,
+        ..Default::default()
+    };
+    let primary_id = primary_wt.clean_item_id();
+    let dirty_id = dirty_wt.clean_item_id();
+    state.apply_event(CoreEvent::GitHygieneReady(Box::new(GitHygieneReport {
+        repos: Vec::new(),
+        worktrees: vec![primary_wt, dirty_wt],
+        total_orphaned_worktree_bytes: 0,
+        total_bloated_git_bytes: 0,
+    })));
+
+    // Primary worktree cannot be selected with Space
+    state.git_hygiene_selected = 0;
+    state.apply_action(Action::ToggleSelect);
+    assert!(!state.selected_worktree_ids.contains(&primary_id));
+
+    // Dirty worktree CAN be selected manually and triggers dirty confirmation modal before clean
+    state.git_hygiene_selected = 1;
+    state.apply_action(Action::ToggleSelect);
+    assert!(state.selected_worktree_ids.contains(&dirty_id));
+    state.apply_action(Action::TriggerClean);
+    let modal = state
+        .confirm_modal
+        .as_ref()
+        .expect("dirty worktree must require confirmation");
+    assert!(matches!(
+        modal.action,
+        ConfirmAction::CleanGitWorktrees { .. }
+    ));
+    assert!(modal.message.contains("uncommitted") || modal.message.contains("dirty"));
+    let fx_clean = state.apply_action(Action::Confirm);
+    assert!(fx_clean.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CleanItems { items, .. })
+            if items.iter().any(|i| i.id == dirty_id)
+    )));
+}
+
+#[tokio::test]
+async fn batch3_disk_badges_basket_insights_logs_upgrades_recovery_agents() {
+    use broomie_core::analyzer::{DiskTreeNode, LargeFileEntry, OutdatedPackage, OutdatedReport};
+    use broomie_core::recovery::{
+        DriveEntry, DriveInspection, DrivePermissionNotice, EncryptionStatus, PartitionScheme,
+    };
+    use broomie_core::{DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin};
+
+    let (backend, mut state) = populated_mock_state().await;
+
+    // 1. Disk LargeOld visual category badges + Basket + Insights subview
+    state.active_tab = TabId::Disk;
+    state.disk_subview = DiskSubView::LargeOld;
+    state.apply_event(CoreEvent::LargeOldReady(vec![
+        LargeFileEntry {
+            path: PathBuf::from("/tmp/demo.mp4"),
+            size_bytes: 600 * 1024 * 1024,
+            age_days: 90,
+            modified_at: Utc::now(),
+        },
+        LargeFileEntry {
+            path: PathBuf::from("/tmp/weights.safetensors"),
+            size_bytes: 1_500 * 1024 * 1024,
+            age_days: 120,
+            modified_at: Utc::now(),
+        },
+    ]));
+    let (_b_lo, txt_lo) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_lo.contains("[Video]"));
+    assert!(txt_lo.contains("[Model/Data]"));
+
+    // Space Lens staged indicator + Collector Basket subview
+    state.apply_event(CoreEvent::DiskTreeReady(DiskTreeNode {
+        name: "home".to_string(),
+        path: state.paths.home.clone(),
+        size_bytes: 2048,
+        apparent_bytes: 2048,
+        file_count: 1,
+        dir_count: 1,
+        is_dir: true,
+        modified_at: None,
+        children: vec![DiskTreeNode {
+            name: "staged-dir".to_string(),
+            path: state.paths.home.join("staged-dir"),
+            size_bytes: 2048,
+            apparent_bytes: 2048,
+            file_count: 1,
+            dir_count: 0,
+            is_dir: true,
+            modified_at: None,
+            children: Vec::new(),
+        }],
+    }));
+    state
+        .collector_basket
+        .add(state.paths.home.join("staged-dir"), 2048, true);
+    state.disk_subview = DiskSubView::Tree;
+    let (_b_tree, txt_tree) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_tree.contains("[✓]"));
+
+    state.disk_subview = DiskSubView::Basket;
+    let (_b_bas, txt_bas) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_bas.contains("staged-dir"));
+
+    state.disk_subview = DiskSubView::Insights;
+    dispatch_into_state(&backend, &mut state, CoreCommand::ListHiddenSpaceInsights).await;
+    let (_b_ins, txt_ins) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_ins.contains("Old Downloads"));
+
+    // 2. Error Logs origin badges (`Current` / `History`)
+    state.active_tab = TabId::Logs;
+    state.apply_event(CoreEvent::DiagnosticLogsReady(vec![
+        DiagnosticEntry {
+            id: 1,
+            timestamp: Utc::now(),
+            level: DiagnosticLevel::Error,
+            source: "core.live".to_string(),
+            message: "Live boom".to_string(),
+            detail: None,
+            origin: DiagnosticOrigin::Live,
+        },
+        DiagnosticEntry {
+            id: 2,
+            timestamp: Utc::now(),
+            level: DiagnosticLevel::Warn,
+            source: "core.hist".to_string(),
+            message: "Old boom".to_string(),
+            detail: None,
+            origin: DiagnosticOrigin::PersistedFile,
+        },
+    ]));
+    let (_b_log, txt_log) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_log.contains("Current"));
+    assert!(txt_log.contains("History"));
+
+    // 3. Tools Outdated & Upgrades SemVer diff badges (`[Patch]`, `[Minor]`, `[Major]`)
+    state.active_tab = TabId::Tools;
+    state.tools_subview = ToolsSubView::Upgrades;
+    dispatch_into_state(
+        &backend,
+        &mut state,
+        CoreCommand::PlanUniversalUpgrade {
+            policy_override: None,
+        },
+    )
+    .await;
+    if let Some(plan) = &mut state.universal_upgrade_plan {
+        if let Some(first) = plan.items.first_mut() {
+            first.candidate.current_version = "1.2.3".to_string();
+            first.candidate.latest_version = "1.2.4".to_string();
+        }
+        if plan.items.len() >= 2 {
+            plan.items[1].candidate.current_version = "1.2.3".to_string();
+            plan.items[1].candidate.latest_version = "2.0.0".to_string();
+        }
+    }
+    state.apply_event(CoreEvent::OutdatedPackagesReady(OutdatedReport {
+        packages: vec![OutdatedPackage {
+            manager: "brew".to_string(),
+            name: "ripgrep".to_string(),
+            current_version: "14.0.0".to_string(),
+            latest_version: "14.1.0".to_string(),
+            update_command: "brew upgrade ripgrep".to_string(),
+        }],
+        checked_managers: vec!["brew".to_string()],
+        duration_ms: 5,
+    }));
+    let (_b_upg, txt_upg) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_upg.contains("[Patch]"));
+    assert!(txt_upg.contains("[Major]"));
+
+    state.tools_subview = ToolsSubView::Apps;
+    let (_b_app, txt_app) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_app.contains("[Minor]"));
+
+    // 4. Recovery 4-Tier Safety Ladder + DrivePermissionNotice
+    state.active_tab = TabId::Recovery;
+    state.recovery_subview = RecoverySubView::DeepScan;
+    state.apply_event(CoreEvent::DriveInspectionReady(Box::new(DriveInspection {
+        drive: DriveEntry {
+            id: "disk0".to_string(),
+            name: "disk0".to_string(),
+            device_path: PathBuf::from("/dev/disk0"),
+            mount_points: vec![PathBuf::from("/")],
+            total_bytes: 512 * 1024 * 1024 * 1024,
+            sector_size: 4096,
+            filesystem: Some("APFS".to_string()),
+            removable: false,
+            is_ssd: Some(true),
+            is_system_volume: true,
+            encryption: EncryptionStatus::FileVault,
+            scheme: PartitionScheme::Gpt,
+        },
+        partitions: Vec::new(),
+        header_hex: None,
+        warnings: Vec::new(),
+        free_bytes_estimate: None,
+        permission_notice: Some(DrivePermissionNotice {
+            path: PathBuf::from("/dev/disk0"),
+            hint: "Use sudo or scan a .img".to_string(),
+            requires_elevation: true,
+            access_denied_reason: Some("permission denied".to_string()),
+        }),
+    })));
+    let (_b_rec_en, txt_rec_en) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_rec_en.contains("1 Trash -> 2 Vault -> 3 Snapshots -> 4 Deep Scan"));
+    assert!(txt_rec_en.contains("/dev/disk0"));
+
+    // 5. Agents Supported Coding Agents (41) summary & Monitor LIVE badge + VI spot check
+    state.active_tab = TabId::Agents;
+    let (_b_ag, txt_ag) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_ag.contains("41 supported"));
+
+    state.active_tab = TabId::Monitor;
+    let (_b_mon, txt_mon) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_mon.contains("LIVE"));
+
+    // VI check on 80x24 ensures Ladder, Dev Cleanup, Agents, Monitor localize cleanly
+    state.language = Language::Vi;
+    state.active_tab = TabId::Recovery;
+    let (_b_rec_vi, txt_rec_vi) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_rec_vi.contains("1 Thùng rác -> 2 Kho bảo vệ -> 3 Ảnh chụp -> 4 Quét sâu"));
+    state.active_tab = TabId::Agents;
+    let (_b_ag_vi, txt_ag_vi) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_ag_vi.contains("41 hỗ trợ"));
+    state.active_tab = TabId::Monitor;
+    let (_b_mon_vi, txt_mon_vi) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_mon_vi.contains("TRỰC TIẾP"));
+}
+
+#[test]
+fn pass1_vietnamese_renders_without_english_leaks() {
+    use broomie_core::analyzer::{AppRemnant, AppSource, InstalledApp, RemnantKind};
+    use broomie_core::cleaners::{GitHygieneReport, GitWorktreeInfo};
+    use broomie_tui::FocusPane;
+
+    let backend = MockCoreBackend::new();
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::DevCaches),
+    );
+    state.language = Language::Vi;
+
+    // 1. GitHygiene VI labels
+    state.dev_subview = DevSubView::GitHygiene;
+    state.git_hygiene = Some(GitHygieneReport {
+        repos: Vec::new(),
+        worktrees: vec![GitWorktreeInfo {
+            repo_root: PathBuf::from("/tmp/repo"),
+            worktree_name: "wt-vi".to_string(),
+            worktree_path: PathBuf::from("/tmp/repo/.claude/worktrees/wt-vi"),
+            gitdir_admin_path: PathBuf::from("/tmp/repo/.git/worktrees/wt-vi"),
+            is_stale_agent_worktree: true,
+            is_dirty: true,
+            dirty_count: 2,
+            untracked_count: 1,
+            size_bytes: 1024,
+            branch: Some("agent/vi".to_string()),
+            ..Default::default()
+        }],
+        total_orphaned_worktree_bytes: 0,
+        total_bloated_git_bytes: 0,
+    });
+    let (_b_git, txt_git) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_git.contains("[Worktree Agent cũ]"));
+    assert!(txt_git.contains("2 đã sửa, 1 chưa theo dõi"));
+
+    // 2. Agents Catalog inspector VI
+    state.active_tab = TabId::Agents;
+    state.agents_catalog_open = true;
+    let (_b_ag, txt_ag) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_ag.contains("Đang chạy:"));
+    assert!(txt_ag.contains("Mục lưu trữ:"));
+    assert!(txt_ag.contains("Khả năng:"));
+
+    // 3. Cleaner -> External Volume inspector VI
+    state.active_tab = TabId::Cleaner;
+    state.cleaner_subview = CleanerSubView::External;
+    state.focus_pane = FocusPane::Inspector;
+    let (_b_ext, txt_ext) = draw_to_string(&mut state, 145, 36);
+    assert!(txt_ext.contains("Ổ đĩa ngoài"));
+    assert!(txt_ext.contains("Thư mục gốc:"));
+    assert!(txt_ext.contains("Tổng đã quét:"));
+    assert!(txt_ext.contains("Chọn đường dẫn"));
+
+    // 4. Uninstall Review modal VI (system app locked + localized toggle labels)
+    state.focus_pane = FocusPane::Master;
+    let safari = InstalledApp {
+        name: "Safari".to_string(),
+        identifier: "com.apple.Safari".to_string(),
+        version: Some("18.0".to_string()),
+        install_path: Some(PathBuf::from("/System/Applications/Safari.app")),
+        estimated_size_bytes: Some(1024),
+        installed_at: None,
+        source: AppSource::MacAppBundle,
+    };
+    let personal_remnant = AppRemnant {
+        app_name: "Safari".to_string(),
+        path: state.paths.home.join("Documents/SafariBookmarks"),
+        size_bytes: 512,
+        kind: RemnantKind::Data,
+    };
+    state.open_uninstall_review(safari, &[personal_remnant]);
+    let (_b_mod, txt_mod) = draw_to_string(&mut state, 145, 36);
+    assert!(
+        txt_mod.contains("Giữ dữ liệu cá nhân: TẮT"),
+        "expected TẮT in:\n{txt_mod}"
+    );
+    assert!(
+        txt_mod.contains("[DỮ LIỆU]"),
+        "expected [DỮ LIỆU] in:\n{txt_mod}"
+    );
+    assert!(
+        txt_mod.contains("[Space] Chọn/Bỏ"),
+        "expected Chọn/Bỏ in:\n{txt_mod}"
+    );
+    assert!(
+        txt_mod.contains("đã khóa — hệ thống"),
+        "expected locked text in:\n{txt_mod}"
+    );
+
+    state.apply_action(Action::ToggleUninstallKeepData);
+    let (_b_mod_on, txt_mod_on) = draw_to_string(&mut state, 145, 36);
+    assert!(
+        txt_mod_on.contains("Giữ dữ liệu cá nhân: BẬT"),
+        "expected BẬT in:\n{txt_mod_on}"
+    );
 }

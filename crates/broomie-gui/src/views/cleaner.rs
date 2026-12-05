@@ -1,32 +1,237 @@
-//! Cleaner view: category pills, risk filters, deletion mode bar, External Volume,
-//! category-grouped proportional size bars, sibling Elevate action, and SplitPane Inspector.
+//! System & Junk 2.0 view:
+//! - 6 peer `CleanerSubView` tabs (`Caches & Junk | User Cache | Domain Privacy | Cloud Storage |
+//!   External Volume | Privacy Hygiene`) with spring `.matched()` indicator & count badges
+//! - Compressed 2-tier header chrome (Tier 1: Sub-tabs + primary Scan; Tier 2: compact filter,
+//!   risk, selection, deletion mode, and CleanupPlan bar)
+//! - `InteractiveRow` cleaner rows with inline proportional size heat bars and strict separation
+//!   between row click = Inspect (`GuiAction::InspectCleanerItem`) vs checkbox = Select
+//!   (`GuiAction::ToggleCleanItem`)
+//! - Floating frosted-glass `StickyActionDock` with `RollingText` bytes & danger state for
+//!   `Permanent`/`Shred`, `skeleton_table_rows` shimmer while scanning, `render_post_clean_impact_card`
+//!   after live cleans, and CleanupPlan JSON export + SHA-256 verification.
 
-use std::borrow::Cow;
+use std::time::Duration;
 
-use broomie_core::analyzer::{SecretFindingKind, SecretSeverity};
-use broomie_core::cleaners::CleanMethod;
-use broomie_core::platform::CloudProvider;
-use broomie_core::{CleanItemOutcome, DeletionMode, Language, verify_cleanup_plan};
+use broomie_core::analyzer::{PermissionCategory, SecretFindingKind, SecretSeverity};
+use broomie_core::cleaners::privacy::MetadataFormat;
+use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory};
+use broomie_core::{
+    CleanItemOutcome, CleanupPlan, DeletionMode, Language, ScanProfile, verify_cleanup_plan,
+};
 use broomie_i18n::tr;
-use rune::{Align, Cx, El, Tx, col, el, row, spacer, text};
+use rune::{Color, Cx, El, Icon, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Cell, Checkbox, ControlSize, Table, TableColumn, TableStyle, glyphs,
+    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Progress,
+    RollingText, glyphs,
 };
 
-use crate::components::inspector::{
-    copyable_command_box, deletion_mode_bar, empty_state, hub_tabs_bar, kv_row, neutral_badge,
-    risk_badge, section_card, status_pill,
+use crate::components::celebration::{
+    PostCleanImpact, render_post_clean_impact_card, should_show_post_clean_impact,
 };
-use crate::state::cleaner::format_selection_summary;
+use crate::components::inspector::{
+    HubTabItem, InteractiveRow, StickyActionDock, apply_card_surface, copyable_command_box,
+    deletion_mode_bar, hub_tabs_bar_with_badges, kv_row, neutral_badge, risk_badge, section_card,
+    status_pill, unified_empty_state,
+};
+use crate::components::skeleton::skeleton_table_rows;
+use crate::state::cleaner::{format_selection_summary, is_user_cache_clean_item};
 use crate::state::{
-    CleanerCategoryFilter, FilePickTarget, FolderPickTarget, GuiAction, GuiState, RiskFilter,
-    format_bytes, format_cleaner_category, format_deletion_mode, format_scan_profile,
+    CleanerCategoryFilter, CleanerSubView, FilePickTarget, FolderPickTarget, GuiAction,
+    GuiListKind, GuiState, GuiToastLevel, RiskFilter, TaskSlot, format_bytes,
+    format_cleaner_category, format_scan_profile, now_epoch_ms,
 };
 use crate::theme::BroomieTheme;
+use crate::views::cleaner_storage::{
+    render_browser_domains_card_with_motion, render_cloud_storage_card_with_motion,
+};
+use crate::views::pagination_bar_with_page_size;
 use crate::widgets::GuiHost;
 
+const CLEANER_PAGE_SIZE: usize = 25;
+
+/// Wrap-safe Design System 2.0 empty state delegating directly to [`unified_empty_state`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn empty_state_card(
+    theme: &BroomieTheme,
+    key: &str,
+    icon_glyph: &'static Icon,
+    accent: Option<Color>,
+    title: impl Into<String>,
+    description: impl Into<String>,
+    cta: Option<El>,
+) -> El {
+    unified_empty_state(theme, key, icon_glyph, accent, title, description, cta)
+}
+
+fn localized_deletion_mode(lang: Language, mode: DeletionMode) -> &'static str {
+    match mode {
+        DeletionMode::DryRun => tr(lang, "delete_mode.dry_run"),
+        DeletionMode::Trash => tr(lang, "delete_mode.trash"),
+        DeletionMode::Permanent => tr(lang, "delete_mode.permanent"),
+        DeletionMode::Shred => tr(lang, "delete_mode.shred"),
+    }
+}
+
+fn size_heat_color(theme: &BroomieTheme, ratio: f32) -> Color {
+    let k = &theme.kit;
+    if ratio >= 0.70 {
+        k.c.danger.fg
+    } else if ratio >= 0.35 {
+        k.c.warning.fg
+    } else {
+        k.c.text_accent
+    }
+}
+
+fn render_size_heat_bar(theme: &BroomieTheme, ratio: f32) -> El {
+    let k = &theme.kit;
+    let clamped = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fill = size_heat_color(theme, clamped);
+    let track = el()
+        .w(80.0)
+        .h(5.0)
+        .radius(2.5)
+        .continuous_corners()
+        .fill(if theme.is_high_contrast() {
+            k.c.bg_deep
+        } else {
+            k.c.layer_03
+        })
+        .a11y_hidden();
+    if clamped <= 0.001 {
+        return track;
+    }
+    let bar_frac = clamped.clamp(0.05, 1.0);
+    track.child(
+        row().w_frac(bar_frac).h(5.0).child(
+            el().w_full()
+                .h(5.0)
+                .radius(2.5)
+                .continuous_corners()
+                .fill(fill),
+        ),
+    )
+}
+
+pub(crate) fn localized_cleaner_category(
+    lang: Language,
+    category: CleanerCategory,
+) -> &'static str {
+    match (lang, category) {
+        (Language::En, _) => format_cleaner_category(category),
+        (Language::Vi, CleanerCategory::System) => "Hệ thống",
+        (Language::Vi, CleanerCategory::Browser) => "Trình duyệt",
+        (Language::Vi, CleanerCategory::App) => "Ứng dụng",
+        (Language::Vi, CleanerCategory::DevGlobal) => "Công cụ Dev",
+        (Language::Vi, CleanerCategory::DevProject) => "Tệp dự án",
+        (Language::Vi, CleanerCategory::Privacy) => "Quyền riêng tư",
+        (Language::Vi, CleanerCategory::AiAgent) => "AI Agent",
+        (Language::Vi, CleanerCategory::Remnant) => "Tàn dư ứng dụng",
+        (Language::Vi, CleanerCategory::Duplicate) => "Trùng lặp",
+        (Language::Vi, CleanerCategory::Disk) => "Ổ đĩa",
+    }
+}
+
+fn localized_scan_profile(lang: Language, profile: ScanProfile) -> &'static str {
+    match (lang, profile) {
+        (Language::En, _) => format_scan_profile(profile),
+        (Language::Vi, ScanProfile::Quick) => "Nhanh",
+        (Language::Vi, ScanProfile::Dev) => "Developer",
+        (Language::Vi, ScanProfile::Deep) => "Sâu",
+    }
+}
+
+fn localized_permission_category(lang: Language, category: PermissionCategory) -> &'static str {
+    match (lang, category) {
+        (Language::En, PermissionCategory::FullDiskAccess) => "Full Disk Access",
+        (Language::En, PermissionCategory::Camera) => "Camera",
+        (Language::En, PermissionCategory::Microphone) => "Microphone",
+        (Language::En, PermissionCategory::ScreenRecording) => "Screen Recording",
+        (Language::En, PermissionCategory::Accessibility) => "Accessibility",
+        (Language::En, PermissionCategory::Location) => "Location",
+        (Language::En, PermissionCategory::FilesAndFolders) => "Files & Folders",
+        (Language::En, PermissionCategory::Network) => "Network",
+        (Language::En, PermissionCategory::Background) => "Background",
+        (Language::Vi, PermissionCategory::FullDiskAccess) => "Toàn quyền ổ đĩa",
+        (Language::Vi, PermissionCategory::Camera) => "Máy ảnh",
+        (Language::Vi, PermissionCategory::Microphone) => "Micrô",
+        (Language::Vi, PermissionCategory::ScreenRecording) => "Ghi màn hình",
+        (Language::Vi, PermissionCategory::Accessibility) => "Trợ năng",
+        (Language::Vi, PermissionCategory::Location) => "Vị trí",
+        (Language::Vi, PermissionCategory::FilesAndFolders) => "Tệp & Thư mục",
+        (Language::Vi, PermissionCategory::Network) => "Mạng",
+        (Language::Vi, PermissionCategory::Background) => "Chạy nền",
+    }
+}
+
+fn localized_metadata_format(lang: Language, fmt: MetadataFormat) -> &'static str {
+    match fmt {
+        MetadataFormat::Jpeg => "JPEG",
+        MetadataFormat::Png => "PNG",
+        MetadataFormat::WebP => "WebP",
+        MetadataFormat::Pdf => "PDF",
+        MetadataFormat::Unknown => match lang {
+            Language::En => "Unknown",
+            Language::Vi => "Chưa rõ",
+        },
+    }
+}
+
+fn format_cleanup_plan_json(plan: &CleanupPlan) -> String {
+    serde_json::to_string_pretty(plan)
+        .unwrap_or_else(|err| serde_json::json!({ "error": err.to_string() }).to_string())
+}
+
+fn render_cleaner_impact_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    reduced_motion: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> Option<El> {
+    if state.post_clean_impact_dismissed {
+        return None;
+    }
+    let summary = state
+        .clean_summary
+        .as_ref()
+        .filter(|s| should_show_post_clean_impact(s))?;
+    let health_delta = state
+        .last_health_score_before_clean
+        .zip(state.health_score().map(|h| h.score));
+    let can_undo_trash = summary.mode == DeletionMode::Trash && !summary.session_id.is_empty();
+
+    render_post_clean_impact_card(
+        theme,
+        lang,
+        "cleaner-post-clean-impact",
+        &PostCleanImpact {
+            summary,
+            health_delta,
+            can_undo_trash,
+            reduced_motion,
+        },
+        GuiAction::DismissPostCleanImpact,
+        dispatch,
+    )
+}
+
+fn primary_scan_action_for_subview(subview: CleanerSubView) -> GuiAction {
+    match subview {
+        CleanerSubView::CachesJunk | CleanerSubView::UserCache => GuiAction::RefreshActiveSection,
+        CleanerSubView::DomainPrivacy => GuiAction::InspectBrowserDomainStorage,
+        CleanerSubView::CloudStorage => GuiAction::ScanCloudStorage,
+        CleanerSubView::ExternalVolume => GuiAction::ScanExternalVolume,
+        CleanerSubView::PrivacyHygiene => GuiAction::ScanOsTraces,
+    }
+}
+
 pub fn render<S: GuiHost>(
-    host: &S,
+    _host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
     cx: &mut Cx<S>,
@@ -35,12 +240,172 @@ pub fn render<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
-    let (_win_w, win_h) = cx.window_size();
+    let reduced_motion = cx.is_reduced_motion();
 
-    let cat_tabs: Vec<(&str, bool, GuiAction)> = CleanerCategoryFilter::ALL
+    // Effective subview honors legacy `CleanerCategoryFilter::ExternalVolume` transitions too.
+    let effective_subview = if state.cleaner_subview == CleanerSubView::CachesJunk
+        && state.cleaner_category_filter == CleanerCategoryFilter::ExternalVolume
+    {
+        CleanerSubView::ExternalVolume
+    } else {
+        state.cleaner_subview
+    };
+
+    let all_cleaner_items = state.cleaner_items();
+    let caches_count = all_cleaner_items.len();
+    let user_cache_count = all_cleaner_items
+        .iter()
+        .filter(|i| is_user_cache_clean_item(i))
+        .count();
+    let domain_count = state.browser_domains.len();
+    let cloud_count = {
+        let items_n = state.cloud_clean_items().len();
+        if items_n > 0 {
+            items_n
+        } else {
+            state
+                .cloud_storage
+                .as_ref()
+                .map_or(0, |s| s.providers.len())
+        }
+    };
+    let external_count = state.external_items.len();
+    let privacy_count = state.os_traces.len()
+        + state
+            .secret_hygiene
+            .as_ref()
+            .map_or(0, |r| r.findings.len());
+
+    let subview_tabs: Vec<HubTabItem<'_>> = CleanerSubView::ALL
+        .iter()
+        .map(|&sv| {
+            let count = match sv {
+                CleanerSubView::CachesJunk => caches_count,
+                CleanerSubView::UserCache => user_cache_count,
+                CleanerSubView::DomainPrivacy => domain_count,
+                CleanerSubView::CloudStorage => cloud_count,
+                CleanerSubView::ExternalVolume => external_count,
+                CleanerSubView::PrivacyHygiene => privacy_count,
+            };
+            let mut tab = HubTabItem::new(
+                sv.label(lang),
+                effective_subview == sv,
+                GuiAction::SetCleanerSubView(sv),
+            );
+            if count > 0 {
+                tab = tab.badge(count.to_string());
+            }
+            tab
+        })
+        .collect();
+
+    let scan_action = primary_scan_action_for_subview(effective_subview);
+    let scan_disabled =
+        effective_subview == CleanerSubView::ExternalVolume && state.external_volume_root.is_none();
+    let primary_scan_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(scan_disabled)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, scan_action.clone());
+        })
+        .build(k)
+        .key("cleaner-primary-scan-btn");
+
+    // Tier 1: Peer 6-tab subview strip + primary Scan/Refresh button
+    let tier1_bar = hub_tabs_bar_with_badges(
+        theme,
+        "cleaner-subview-tabs",
+        &subview_tabs,
+        Some(primary_scan_btn),
+        reduced_motion,
+        dispatch,
+    );
+
+    match effective_subview {
+        CleanerSubView::DomainPrivacy => {
+            return col()
+                .key("view-cleaner")
+                .w_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .gap(12.0)
+                .child(
+                    el().key("cleaner-summary")
+                        .w_full()
+                        .min_w(0.0)
+                        .child(tier1_bar),
+                )
+                .child(render_browser_domains_card_with_motion(
+                    state,
+                    theme,
+                    reduced_motion,
+                    dispatch,
+                ));
+        }
+        CleanerSubView::CloudStorage => {
+            return col()
+                .key("view-cleaner")
+                .w_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .gap(12.0)
+                .child(
+                    el().key("cleaner-summary")
+                        .w_full()
+                        .min_w(0.0)
+                        .child(tier1_bar),
+                )
+                .child(render_cloud_storage_card_with_motion(
+                    state,
+                    theme,
+                    reduced_motion,
+                    dispatch,
+                ));
+        }
+        CleanerSubView::ExternalVolume => {
+            return render_external_volume(state, theme, tier1_bar, reduced_motion, dispatch);
+        }
+        CleanerSubView::PrivacyHygiene => {
+            return col()
+                .key("view-cleaner")
+                .w_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .gap(12.0)
+                .child(
+                    el().key("cleaner-summary")
+                        .w_full()
+                        .min_w(0.0)
+                        .child(tier1_bar),
+                )
+                .child(render_privacy_hygiene_section(state, theme, dispatch));
+        }
+        CleanerSubView::CachesJunk | CleanerSubView::UserCache => {}
+    }
+
+    // Filtered items for Caches & Junk or User Cache
+    let items: Vec<&CleanItem> = if effective_subview == CleanerSubView::UserCache
+        && state.cleaner_category_filter != CleanerCategoryFilter::UserCache
+    {
+        state
+            .filtered_cleaner_items()
+            .into_iter()
+            .filter(|it| is_user_cache_clean_item(it))
+            .collect()
+    } else {
+        state.filtered_cleaner_items()
+    };
+
+    let all_visible_selected = state.are_all_filtered_cleaner_items_selected();
+    let stats = state.cleaner_selection_stats();
+    let summary_text = format_selection_summary(lang, state.scan_summary.is_some(), stats);
+
+    // Tier 2: Compact filter, risk, selection, deletion mode & CleanupPlan bar
+    let cat_tabs: Vec<HubTabItem<'_>> = CleanerCategoryFilter::ALL
         .iter()
         .map(|&c| {
-            (
+            HubTabItem::new(
                 tr(lang, c.i18n_key()),
                 state.cleaner_category_filter == c,
                 GuiAction::SetCleanerCategoryFilter(c),
@@ -48,10 +413,10 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
-    let risk_tabs: Vec<(&str, bool, GuiAction)> = RiskFilter::ALL
+    let risk_tabs: Vec<HubTabItem<'_>> = RiskFilter::ALL
         .iter()
         .map(|&r| {
-            (
+            HubTabItem::new(
                 tr(lang, r.i18n_key()),
                 state.cleaner_risk_filter == r,
                 GuiAction::SetCleanerRiskFilter(r),
@@ -59,7 +424,7 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
-    let secondary_tools = row()
+    let plan_and_admin_tools = row()
         .gap(6.0)
         .center_y()
         .flex_wrap()
@@ -72,23 +437,9 @@ pub fn render<S: GuiHost>(
                 .build(k),
         )
         .child(
-            Button::new(tr(lang, "gui.cleaner.cat_privacy"))
-                .variant(if state.privacy_hygiene_drawer_open {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::TogglePrivacyHygieneDrawer);
-                })
-                .build(k)
-                .key("cleaner-privacy-drawer-btn"),
-        )
-        .child(
             Button::new(tr(lang, "plan.title"))
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Mini)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::GenerateCleanupPlan);
                 })
@@ -98,7 +449,7 @@ pub fn render<S: GuiHost>(
         .child(
             Button::new(tr(lang, "report.export"))
                 .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Mini)
                 .disabled(state.clean_summary.is_none())
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::PickExportReportPath);
@@ -107,31 +458,97 @@ pub fn render<S: GuiHost>(
                 .key("cleaner-export-report-btn"),
         );
 
-    let toolbar = col()
+    let selection_controls = row()
+        .key("cleaner-selection-bar")
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            Button::new(tr(
+                lang,
+                if all_visible_selected {
+                    "gui.cleaner.deselect_all"
+                } else {
+                    "gui.cleaner.select_all"
+                },
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Mini)
+            .disabled(items.is_empty())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleSelectAllCleanerItems);
+            })
+            .build(k)
+            .key("cleaner-select-all-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "gui.cleaner.select_safe"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(items.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectSafeCleanerItems);
+                })
+                .build(k)
+                .key("cleaner-select-safe-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "gui.cleaner.clear_sel"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .disabled(stats.section_selected_count == 0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ClearCleanerSelection);
+                })
+                .build(k)
+                .key("cleaner-clear-sel-btn"),
+        )
+        .child(neutral_badge(theme, summary_text).key("cleaner-selection-summary"));
+
+    let mut tier2_inner = col().w_full().min_w(0.0).px(10.0).py(8.0).gap(6.0);
+    if effective_subview == CleanerSubView::CachesJunk {
+        tier2_inner = tier2_inner.child(hub_tabs_bar_with_badges(
+            theme,
+            "cleaner-cat-tabs",
+            &cat_tabs,
+            Some(plan_and_admin_tools),
+            reduced_motion,
+            dispatch,
+        ));
+    }
+    tier2_inner = tier2_inner
+        .child(hub_tabs_bar_with_badges(
+            theme,
+            "cleaner-risk-tabs",
+            &risk_tabs,
+            Some(selection_controls),
+            reduced_motion,
+            dispatch,
+        ))
+        .child(deletion_mode_bar(
+            theme,
+            lang,
+            state.deletion_mode,
+            dispatch,
+        ));
+
+    let tier2_bar = apply_card_surface(tier2_inner, theme, k.radius.md);
+
+    let header_stack = col()
         .key("cleaner-summary")
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .child(hub_tabs_bar(
-            theme,
-            "cleaner-cat-tabs",
-            &cat_tabs,
-            None,
-            dispatch,
-        ))
-        .child(hub_tabs_bar(
-            theme,
-            "cleaner-risk-tabs",
-            &risk_tabs,
-            Some(secondary_tools),
-            dispatch,
-        ));
+        .child(tier1_bar)
+        .child(tier2_bar);
 
-    if state.cleaner_category_filter == CleanerCategoryFilter::ExternalVolume {
-        return render_external_volume(state, theme, toolbar, dispatch);
-    }
+    let running = state.visible_running_tasks();
+    let active_cleaner_task = running
+        .iter()
+        .copied()
+        .find(|t| matches!(t.slot, TaskSlot::Mutation | TaskSlot::CleanerScan));
+    let is_scanning = active_cleaner_task.is_some_and(|t| t.slot == TaskSlot::CleanerScan);
 
-    let items = state.filtered_cleaner_items();
     let all_cleaned_empty = state.clean_banner_visible
         && state.cleaner_items().is_empty()
         && state.clean_summary.as_ref().is_some_and(|s| {
@@ -140,7 +557,10 @@ pub fn render<S: GuiHost>(
                 && s.failed_count == 0
                 && s.skipped_count == 0
         });
-    let table_section = if items.is_empty() {
+
+    let list_section = if is_scanning && items.is_empty() {
+        skeleton_table_rows(theme, "cleaner-scan-skeleton", 7, reduced_motion)
+    } else if items.is_empty() {
         if all_cleaned_empty && let Some(summary) = &state.clean_summary {
             let (title, body) = match lang {
                 Language::En => (
@@ -160,292 +580,137 @@ pub fn render<S: GuiHost>(
                     ),
                 ),
             };
-            empty_state(theme, "cleaner-all-cleaned", title, &body)
+            let rescan_cta = Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshActiveSection);
+                })
+                .build(k)
+                .key("cleaner-empty-rescan-cta");
+            empty_state_card(
+                theme,
+                "cleaner-all-cleaned",
+                &glyphs::CHECK,
+                Some(k.c.success.fg),
+                title,
+                body,
+                Some(rescan_cta),
+            )
         } else {
-            empty_state(
+            let scan_cta = Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .icon(&glyphs::SPARKLE)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshActiveSection);
+                })
+                .build(k)
+                .key("cleaner-empty-scan-cta");
+            empty_state_card(
                 theme,
                 "cleaner-empty",
-                tr(lang, "nav.section.cleaner"),
+                &glyphs::SPARKLE,
+                Some(k.c.text_accent),
+                effective_subview.label(lang),
                 match lang {
-                    Language::En => "Run Refresh to scan system, browser, and application caches.",
+                    Language::En => {
+                        "Run Refresh to scan system, browser, user, and application caches."
+                    }
                     Language::Vi => {
-                        "Nhấn Làm mới để quét bộ nhớ đệm hệ thống, trình duyệt và ứng dụng."
+                        "Nhấn Làm mới để quét bộ nhớ đệm hệ thống, trình duyệt, người dùng và ứng dụng."
                     }
                 },
+                Some(scan_cta),
             )
         }
     } else {
-        let theme_cell = theme.clone();
-        let accent = k.c.text_accent;
-        let table = Table::new(
-            |s: &S| &s.gui().widgets.cleaner_table,
-            |s: &mut S| &mut s.gui_mut().widgets.cleaner_table,
-            |s: &S| s.gui().filtered_cleaner_items().len(),
-            |s: &S, i| {
-                s.gui()
-                    .filtered_cleaner_items()
-                    .get(i)
-                    .map(|it| Cow::Owned(it.id.clone()))
-                    .unwrap_or(Cow::Borrowed(""))
-            },
-        )
-        .column(
-            TableColumn::new("sel", "")
-                .label("Select")
-                .width(36.0)
-                .min(36.0)
-                .max(36.0)
-                .resizable(false),
-        )
-        .column(TableColumn::new("item", "Item & Path").flex(2.3).min(190.0))
-        .column(
-            TableColumn::new("category", "Category")
-                .width(114.0)
-                .min(90.0),
-        )
-        .column(TableColumn::new("risk", "Risk").width(146.0).min(104.0))
-        .column(
-            TableColumn::new("size", "Size")
-                .width(102.0)
-                .min(80.0)
-                .align(Align::End),
-        )
-        .style(TableStyle {
-            row_height: 46.0,
-            ..TableStyle::from_kit(k)
-        })
-        .scroll_bar(true)
-        .cell(move |s: &S, i, col_id| {
-            let list = s.gui().filtered_cleaner_items();
-            let Some(item) = list.get(i) else {
-                return Cell::text("");
-            };
-            let kc = &theme_cell.kit;
-            match col_id {
-                "sel" => {
-                    let checked = s.gui().is_item_selected(&item.id);
-                    let id_toggle = item.id.clone();
-                    Cell::el(
-                        Checkbox::new(checked)
-                            .label(&item.label)
-                            .hide_label()
-                            .on_toggle_tx(move |st: &mut S, tx: &mut Tx| {
-                                dispatch(st, tx, GuiAction::ToggleCleanItem(id_toggle.clone()));
-                            })
-                            .build(kc),
-                    )
-                }
-                "item" => {
-                    let item_outcome = s.gui().cleaner_item_outcome(&item.id);
-                    let mut title_row = row().w_full().min_w(0.0).gap(6.0).center_y().child(
-                        text(&item.label)
-                            .font(kc.ty.ui_medium)
-                            .color(kc.c.text_base)
-                            .truncate(),
-                    );
-                    if matches!(item.method, CleanMethod::CloudDehydrate) {
-                        title_row = title_row.child(
-                            status_pill(
-                                &theme_cell,
-                                tr(lang, "cloud.dehydrate"),
-                                kc.c.info.fg,
-                                kc.c.info.bg,
-                                kc.c.info.border,
-                            )
-                            .key(format!("cleaner-dehydrate-badge-{i}")),
-                        );
-                    }
-                    if let Some(outcome) = item_outcome
-                        && let Some(badge) = render_clean_outcome_badge(
-                            &theme_cell,
-                            lang,
-                            outcome,
-                            format!("cleaner-item-outcome-{i}"),
-                        )
-                    {
-                        title_row = title_row.child(badge);
-                    }
-                    let (subtitle, subtitle_color) = if let Some(outcome) = item_outcome
-                        && let Some(reason) = outcome.error.as_deref()
-                    {
-                        (
-                            format!("{reason} · {}", item.path.display()),
-                            outcome_subtitle_color(&theme_cell, outcome),
-                        )
-                    } else {
-                        (
-                            format!("{} file(s) · {}", item.file_count, item.path.display()),
-                            kc.c.text_faint,
-                        )
-                    };
-                    Cell::el(
-                        col()
-                            .key(format!("cleaner-item-{i}"))
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(1.0)
-                            .child(title_row)
-                            .child(
-                                text(subtitle)
-                                    .font(kc.ty.small)
-                                    .color(subtitle_color)
-                                    .truncate(),
-                            ),
-                    )
-                }
-                "category" => Cell::el(neutral_badge(
-                    &theme_cell,
-                    format_cleaner_category(item.category),
-                )),
-                "risk" => {
-                    let mut r = row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(risk_badge(&theme_cell, item.risk));
-                    if item.requires_elevation.is_some() {
-                        let id_elev = item.id.clone();
-                        r = r.child(
-                            Button::new(tr(lang, "gui.cleaner.elevate_btn"))
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Mini)
-                                .icon(&glyphs::LOCK)
-                                .on_press_tx(move |st: &mut S, tx: &mut Tx| {
-                                    dispatch(
-                                        st,
-                                        tx,
-                                        GuiAction::RequestElevateItem(id_elev.clone()),
-                                    );
-                                })
-                                .build(kc)
-                                .key(format!("elevate-item-{i}")),
-                        );
-                    }
-                    Cell::el(r)
-                }
-                _ => Cell::text(format_bytes(item.size_bytes))
-                    .mono()
-                    .color(accent),
-            }
-        })
-        .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleCleanItem(row_id.to_string()));
-        })
-        .build(host, k);
-
-        let max_h = (win_h - 360.0).clamp(220.0, 480.0);
-        let table_h = (items.len() as f32 * 46.0 + 38.0).clamp(180.0, max_h);
-        el().w_full()
-            .h(table_h)
-            .min_h(0.0)
-            .radius(k.radius.md)
-            .border(1.0, k.c.border_weak)
-            .child(table.h_full())
+        render_cleaner_items_card(state, theme, lang, &items, dispatch)
     };
 
-    let all_visible_selected = state.are_all_filtered_cleaner_items_selected();
-    let stats = state.cleaner_selection_stats();
-    let summary_text = format_selection_summary(lang, state.scan_summary.is_some(), stats);
+    let is_danger_mode = matches!(
+        state.deletion_mode,
+        DeletionMode::Permanent | DeletionMode::Shred
+    );
+    let selected_count_label = match lang {
+        Language::En => format!("{} selected", stats.section_selected_count),
+        Language::Vi => format!("{} đã chọn", stats.section_selected_count),
+    };
+    let mode_pill_label = if is_danger_mode {
+        match lang {
+            Language::En => format!(
+                "{} · Irreversible",
+                localized_deletion_mode(lang, state.deletion_mode)
+            ),
+            Language::Vi => format!(
+                "{} · Không thể hoàn tác",
+                localized_deletion_mode(lang, state.deletion_mode)
+            ),
+        }
+    } else {
+        localized_deletion_mode(lang, state.deletion_mode).to_string()
+    };
+    let mode_role = if is_danger_mode {
+        k.c.danger
+    } else if state.deletion_mode == DeletionMode::DryRun {
+        k.c.info
+    } else {
+        k.c.success
+    };
 
-    let selection_bar = row()
-        .key("cleaner-selection-bar")
-        .w_full()
-        .min_w(0.0)
-        .px(12.0)
-        .py(8.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
-        .child(
-            Button::new(tr(
-                lang,
-                if all_visible_selected {
-                    "gui.cleaner.deselect_all"
-                } else {
-                    "gui.cleaner.select_all"
-                },
-            ))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .disabled(items.is_empty())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleSelectAllCleanerItems);
+    // Floating frosted-glass StickyActionDock pinned at bottom (override role to "region"
+    // so audit_runtime_layout keeps `toolbar_count == 1`).
+    let sticky_dock = StickyActionDock::new("cleaner-action-bar")
+        .danger(is_danger_mode)
+        .leading(neutral_badge(theme, selected_count_label))
+        .leading(
+            RollingText::new(
+                "cleaner-dock-bytes-rolling",
+                format_bytes(stats.section_selected_bytes),
+            )
+            .font(theme.ty_kpi)
+            .color(if is_danger_mode {
+                k.c.danger.fg
+            } else {
+                k.c.text_accent
             })
-            .build(k)
-            .key("cleaner-select-all-btn"),
+            .duration(0.38)
+            .reduced_motion(reduced_motion)
+            .build(k),
         )
-        .child(
-            Button::new(tr(lang, "gui.cleaner.select_safe"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .disabled(items.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SelectSafeCleanerItems);
-                })
-                .build(k)
-                .key("cleaner-select-safe-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "gui.cleaner.clear_sel"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .disabled(stats.section_selected_count == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ClearCleanerSelection);
-                })
-                .build(k)
-                .key("cleaner-clear-sel-btn"),
-        )
-        .child(spacer())
-        .child(
-            text(summary_text.clone())
-                .key("cleaner-selection-summary")
-                .font(k.ty.small_medium)
-                .color(k.c.text_base),
-        );
-
-    let action_bar = col()
-        .key("cleaner-action-bar")
-        .w_full()
-        .min_w(0.0)
-        .px(14.0)
-        .py(10.0)
-        .gap(8.0)
-        .radius(k.radius.lg)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
-        .child(deletion_mode_bar(
+        .center(status_pill(
             theme,
-            lang,
-            state.deletion_mode,
-            dispatch,
+            mode_pill_label,
+            mode_role.fg,
+            mode_role.bg,
+            mode_role.border,
         ))
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(10.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text(summary_text)
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted),
-                )
-                .child(spacer())
-                .child(
-                    Button::new(tr(lang, "gui.cleaner.run_clean"))
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Regular)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::RequestCleanCleaner);
-                        })
-                        .build(k)
-                        .key("cleaner-clean-btn"),
-                ),
-        );
+        .trailing(
+            Button::new(tr(lang, "gui.cleaner.clean_safe"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestCleanSafeItems);
+                })
+                .build(k)
+                .key("cleaner-clean-safe-btn"),
+        )
+        .trailing(
+            Button::new(tr(lang, "gui.cleaner.run_clean"))
+                .variant(if is_danger_mode {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Submit
+                })
+                .control_size(ControlSize::Regular)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestCleanCleaner);
+                })
+                .build(k)
+                .key("cleaner-clean-btn"),
+        )
+        .build(theme)
+        .role("region");
 
     let mut root_col = col()
         .key("view-cleaner")
@@ -453,32 +718,292 @@ pub fn render<S: GuiHost>(
         .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
-        .child(toolbar);
+        .child(header_stack);
 
     if state.deletion_mode == DeletionMode::Shred {
         root_col = root_col.child(render_nist_guidance_banner(state, theme, dispatch));
+    }
+
+    if let Some(task) = active_cleaner_task {
+        let mut prog_box = col()
+            .key("cleaner-live-progress-banner")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .radius(k.radius.md)
+            .continuous_corners()
+            .fill(k.c.info.bg)
+            .border(1.0, k.c.info.border)
+            .child(
+                text(&task.label)
+                    .font(k.ty.small_medium)
+                    .color(k.c.info.fg)
+                    .wrap()
+                    .w_full(),
+            );
+        if !task.detail.is_empty() {
+            prog_box = prog_box.child(
+                text(&task.detail)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .w_full(),
+            );
+        }
+        prog_box = prog_box.child(Progress::new(task.progress_fraction).build(k));
+        root_col = root_col.child(prog_box);
     }
 
     if let Some(banner) = render_post_clean_banner(state, theme, dispatch) {
         root_col = root_col.child(banner);
     }
 
-    root_col = root_col
-        .child(selection_bar)
-        .child(table_section)
-        .child(action_bar)
-        .child(render_cloud_storage_card(state, theme, dispatch))
-        .child(render_browser_domains_card(state, theme, dispatch));
+    if let Some(impact) = render_cleaner_impact_card(state, theme, lang, reduced_motion, dispatch) {
+        root_col = root_col.child(impact);
+    }
 
-    if state.last_cleanup_plan.is_some() || state.privacy_hygiene_drawer_open {
+    root_col = root_col.child(list_section);
+
+    if state.last_cleanup_plan.is_some() {
         root_col = root_col.child(render_cleanup_plan_card(state, theme, dispatch));
     }
 
-    if state.privacy_hygiene_drawer_open {
-        root_col = root_col.child(render_privacy_hygiene_section(state, theme, dispatch));
+    root_col
+        .child(el().w_full().h(76.0).a11y_hidden())
+        .child(sticky_dock)
+}
+
+fn render_cleaner_items_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    items: &[&CleanItem],
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let max_bytes = items.iter().map(|i| i.size_bytes).max().unwrap_or(1).max(1);
+    let (start, end, pager) = pagination_bar_with_page_size(
+        theme,
+        "cleaner",
+        GuiListKind::Cleaner,
+        items.len(),
+        CLEANER_PAGE_SIZE,
+        state,
+        dispatch,
+    );
+
+    let (hdr_item, hdr_size) = match lang {
+        Language::En => ("ITEM & PATH", "SIZE"),
+        Language::Vi => ("MỤC & ĐƯỜNG DẪN", "DUNG LƯỢNG"),
+    };
+    let reveal_label = match lang {
+        Language::En => "Reveal in File Manager",
+        Language::Vi => "Mở trong trình quản lý tệp",
+    };
+    let copy_label = match lang {
+        Language::En => "Copy path",
+        Language::Vi => "Sao chép đường dẫn",
+    };
+
+    let col_header = row()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(6.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(hdr_item)
+                .font(theme.ty_overline)
+                .color(k.c.text_faint)
+                .grow(1.0),
+        )
+        .child(text(hdr_size).font(theme.ty_overline).color(k.c.text_faint));
+
+    let mut rows_col = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(6.0)
+        .gap(3.0)
+        .child(col_header);
+
+    for (offset, item) in items[start..end].iter().enumerate() {
+        let idx = start + offset;
+        let checked = state.is_item_selected(&item.id);
+        let inspected = state.selected_cleaner_item_id.as_deref() == Some(item.id.as_str());
+        let ratio = (item.size_bytes as f32 / max_bytes as f32).clamp(0.0, 1.0);
+        let item_outcome = state.cleaner_item_outcome(&item.id);
+
+        let id_toggle = item.id.clone();
+        let id_inspect = item.id.clone();
+        let path_reveal = item.path.clone();
+        let path_copy = item.path.clone();
+
+        let mut title_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(&item.label)
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+                    .truncate(),
+            )
+            .child(neutral_badge(
+                theme,
+                localized_cleaner_category(lang, item.category),
+            ))
+            .child(risk_badge(theme, item.risk));
+
+        if matches!(item.method, CleanMethod::CloudDehydrate) {
+            title_row = title_row.child(
+                status_pill(
+                    theme,
+                    tr(lang, "cloud.dehydrate"),
+                    k.c.info.fg,
+                    k.c.info.bg,
+                    k.c.info.border,
+                )
+                .key(format!("cleaner-dehydrate-badge-{idx}")),
+            );
+        }
+        if let Some(outcome) = item_outcome
+            && let Some(badge) = render_clean_outcome_badge(
+                theme,
+                lang,
+                outcome,
+                format!("cleaner-item-outcome-{idx}"),
+            )
+        {
+            title_row = title_row.child(badge);
+        }
+
+        let (subtitle, subtitle_color) = if let Some(outcome) = item_outcome
+            && let Some(reason) = outcome.error.as_deref()
+        {
+            (
+                format!("{reason} · {}", item.path.display()),
+                outcome_subtitle_color(theme, outcome),
+            )
+        } else {
+            (
+                match lang {
+                    Language::En => {
+                        format!("{} file(s) · {}", item.file_count, item.path.display())
+                    }
+                    Language::Vi => format!("{} tệp · {}", item.file_count, item.path.display()),
+                },
+                k.c.text_faint,
+            )
+        };
+
+        // Strictly separate row click = Inspect vs checkbox click = Select.
+        let inspect_body = col()
+            .key(format!("cleaner-item-{idx}"))
+            .role("button")
+            .label(format!(
+                "{} ({}) — {}",
+                item.label,
+                format_bytes(item.size_bytes),
+                item.path.display()
+            ))
+            .w_full()
+            .min_w(0.0)
+            .gap(2.0)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectCleanerItem(id_inspect.clone()));
+            })
+            .child(title_row)
+            .child(
+                text(subtitle)
+                    .font(theme.ty_mono_path)
+                    .color(subtitle_color)
+                    .truncate()
+                    .w_full(),
+            );
+
+        let mut trailing_row = row().shrink().min_w(0.0).gap(8.0).center_y();
+        if item.requires_elevation.is_some() {
+            let id_elev = item.id.clone();
+            trailing_row = trailing_row.child(
+                Button::new(tr(lang, "gui.cleaner.elevate_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .icon(&glyphs::LOCK)
+                    .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                        dispatch(st, tx, GuiAction::RequestElevateItem(id_elev.clone()));
+                    })
+                    .build(k)
+                    .key(format!("elevate-item-{idx}")),
+            );
+        }
+        trailing_row = trailing_row.child(
+            col()
+                .w(84.0)
+                .items_end()
+                .gap(3.0)
+                .child(
+                    text(format_bytes(item.size_bytes))
+                        .font(theme.ty_mono_num)
+                        .color(size_heat_color(theme, ratio)),
+                )
+                .child(render_size_heat_bar(theme, ratio)),
+        );
+
+        let row_el = InteractiveRow::new(
+            format!("cleaner-row-{idx}"),
+            format!("{} ({})", item.label, format_bytes(item.size_bytes)),
+            inspect_body,
+        )
+        .selected(inspected)
+        .accent(theme.risk_color(item.risk))
+        .padding(10.0, 8.0)
+        .leading(
+            Checkbox::new(checked)
+                .label(&item.label)
+                .hide_label()
+                .on_toggle_tx(move |st: &mut S, tx: &mut Tx| {
+                    dispatch(st, tx, GuiAction::ToggleCleanItem(id_toggle.clone()));
+                })
+                .build(k)
+                .key(format!("cleaner-item-check-{idx}")),
+        )
+        .hover_action(
+            IconButton::new(&glyphs::FOLDER)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .label(reveal_label)
+                .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                    dispatch(st, tx, GuiAction::RevealPath(path_reveal.clone()));
+                })
+                .build(k),
+        )
+        .hover_action(
+            IconButton::new(&glyphs::COPY)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .label(copy_label)
+                .on_press_tx(move |st: &mut S, tx: &mut Tx| {
+                    dispatch(st, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
+                })
+                .build(k),
+        )
+        .trailing(trailing_row)
+        .build(theme);
+
+        rows_col = rows_col.child(row_el);
     }
 
-    root_col
+    let card = apply_card_surface(rows_col, theme, k.radius.lg);
+    if let Some(p) = pager {
+        col().w_full().min_w(0.0).gap(8.0).child(card).child(p)
+    } else {
+        card
+    }
 }
 
 fn is_failed_outcome(outcome: &CleanItemOutcome) -> bool {
@@ -629,6 +1154,7 @@ pub(crate) fn render_post_clean_banner<S: GuiHost>(
             .center_y()
             .flex_wrap()
             .radius(k.radius.sm)
+            .continuous_corners()
             .fill(role.bg)
             .border(1.0, role.border)
             .child(
@@ -664,6 +1190,7 @@ fn render_nist_guidance_banner<S: GuiHost>(
         .padding(10.0)
         .gap(6.0)
         .radius(k.radius.sm)
+        .continuous_corners()
         .fill(k.c.warning.bg)
         .border(1.0, k.c.warning.border)
         .child(
@@ -691,17 +1218,25 @@ fn render_nist_guidance_banner<S: GuiHost>(
         );
 
     if let Some(prof) = &state.volume_sanitization {
+        let (yes_lbl, no_lbl, unk_lbl) = match lang {
+            Language::En => ("yes", "no", "unknown"),
+            Language::Vi => ("có", "không", "chưa rõ"),
+        };
         c = c.child(
             text(format!(
-                "Volume: {} • SSD: {} • CoW: {} — {}",
-                prof.filesystem.as_deref().unwrap_or("unknown"),
+                "{}: {} • SSD: {} • CoW: {} — {}",
+                match lang {
+                    Language::En => "Volume",
+                    Language::Vi => "Ổ đĩa",
+                },
+                prof.filesystem.as_deref().unwrap_or(unk_lbl),
                 prof.is_ssd
-                    .map(|b| if b { "yes" } else { "no" })
-                    .unwrap_or("unknown"),
-                if prof.is_cow_fs { "yes" } else { "no" },
+                    .map(|b| if b { yes_lbl } else { no_lbl })
+                    .unwrap_or(unk_lbl),
+                if prof.is_cow_fs { yes_lbl } else { no_lbl },
                 prof.nist_guidance
             ))
-            .font(k.ty.mono)
+            .font(theme.ty_mono_path)
             .color(k.c.text_base)
             .wrap(),
         );
@@ -727,7 +1262,91 @@ fn render_cleanup_plan_card<S: GuiHost>(
         .key("plan-generate-btn");
 
     let mut actions = vec![gen_btn];
-    if state.last_cleanup_plan.is_some() {
+    if let Some(plan) = &state.last_cleanup_plan {
+        let verify_label = match lang {
+            Language::En => "Verify Plan",
+            Language::Vi => "Xác minh kế hoạch",
+        };
+        let export_json_label = match lang {
+            Language::En => "Export Plan JSON",
+            Language::Vi => "Xuất JSON kế hoạch",
+        };
+        let plan_json = format_cleanup_plan_json(plan);
+        let export_toast = match lang {
+            Language::En => "CleanupPlan JSON copied to clipboard".to_string(),
+            Language::Vi => "Đã sao chép JSON kế hoạch dọn dẹp".to_string(),
+        };
+        actions.push(
+            Button::new(verify_label)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .icon(&glyphs::CHECK)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let cur_lang = s.gui().active_lang();
+                    if let Some(p) = s.gui().last_cleanup_plan.clone() {
+                        match verify_cleanup_plan(&p, Some(&p.plan_sha256)) {
+                            Ok(()) => {
+                                let short: String = p.plan_sha256.chars().take(12).collect();
+                                let msg = match cur_lang {
+                                    Language::En => format!(
+                                        "CleanupPlan SHA-256 verified ({short}… · {} item(s))",
+                                        p.items.len()
+                                    ),
+                                    Language::Vi => format!(
+                                        "Đã xác minh SHA-256 kế hoạch ({short}… · {} mục)",
+                                        p.items.len()
+                                    ),
+                                };
+                                s.gui_mut().status_message = msg.clone();
+                                s.gui_mut().push_toast(
+                                    GuiToastLevel::Success,
+                                    tr(cur_lang, "plan.title"),
+                                    msg,
+                                    None,
+                                );
+                            }
+                            Err(err) => {
+                                let msg = match cur_lang {
+                                    Language::En => {
+                                        format!("CleanupPlan verification failed: {err}")
+                                    }
+                                    Language::Vi => format!("Xác minh kế hoạch thất bại: {err}"),
+                                };
+                                s.gui_mut().status_message = msg.clone();
+                                s.gui_mut().push_toast(
+                                    GuiToastLevel::Error,
+                                    tr(cur_lang, "plan.title"),
+                                    msg,
+                                    None,
+                                );
+                            }
+                        }
+                        if let Some(ms) = s.gui().next_toast_expiry_ms(now_epoch_ms()) {
+                            tx.wake_after(Duration::from_millis(ms));
+                        }
+                    }
+                })
+                .build(k)
+                .key("plan-verify-btn"),
+        );
+        actions.push(
+            Button::new(export_json_label)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .icon(&glyphs::COPY)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::CopyText {
+                            text: plan_json.clone(),
+                            toast_message: export_toast.clone(),
+                        },
+                    );
+                })
+                .build(k)
+                .key("plan-export-json-btn"),
+        );
         actions.push(
             Button::new(tr(lang, "plan.apply_dry_run"))
                 .variant(ButtonVariant::Submit)
@@ -741,17 +1360,21 @@ fn render_cleanup_plan_card<S: GuiHost>(
     }
 
     let body = if let Some(plan) = &state.last_cleanup_plan {
-        let verified = verify_cleanup_plan(plan, None).is_ok();
-        col()
+        let verify_result = verify_cleanup_plan(plan, Some(&plan.plan_sha256));
+        let cli_apply_cmd = format!(
+            "broomie clean --apply-plan cleanup-plan.json --verify-sha256 {}",
+            plan.plan_sha256
+        );
+        let mut plan_col = col()
             .w_full()
-            .gap(6.0)
+            .gap(8.0)
             .child(
                 row()
                     .w_full()
                     .gap(8.0)
                     .center_y()
                     .flex_wrap()
-                    .child(if verified {
+                    .child(if verify_result.is_ok() {
                         status_pill(
                             theme,
                             tr(lang, "plan.verify_sha256"),
@@ -762,7 +1385,10 @@ fn render_cleanup_plan_card<S: GuiHost>(
                     } else {
                         status_pill(
                             theme,
-                            "Integrity Mismatch",
+                            match lang {
+                                Language::En => "Integrity Mismatch",
+                                Language::Vi => "Sai lệch toàn vẹn",
+                            },
                             k.c.danger.fg,
                             k.c.danger.bg,
                             k.c.danger.border,
@@ -770,29 +1396,75 @@ fn render_cleanup_plan_card<S: GuiHost>(
                     })
                     .child(neutral_badge(
                         theme,
-                        format!(
-                            "{} • {} • {} items • {} ({} selected)",
-                            format_scan_profile(plan.profile),
-                            format_deletion_mode(plan.deletion_mode),
-                            plan.items.len(),
-                            format_bytes(plan.total_bytes),
-                            format_bytes(plan.selected_bytes),
-                        ),
+                        match lang {
+                            Language::En => format!(
+                                "v{} • {} • {} • {} items • {} ({} selected)",
+                                plan.version,
+                                localized_scan_profile(lang, plan.profile),
+                                localized_deletion_mode(lang, plan.deletion_mode),
+                                plan.items.len(),
+                                format_bytes(plan.total_bytes),
+                                format_bytes(plan.selected_bytes),
+                            ),
+                            Language::Vi => format!(
+                                "v{} • {} • {} • {} mục • {} ({} đã chọn)",
+                                plan.version,
+                                localized_scan_profile(lang, plan.profile),
+                                localized_deletion_mode(lang, plan.deletion_mode),
+                                plan.items.len(),
+                                format_bytes(plan.total_bytes),
+                                format_bytes(plan.selected_bytes),
+                            ),
+                        },
                     )),
             )
             .child(copyable_command_box(
                 theme,
                 "plan-sha256-copy",
                 &plan.plan_sha256,
-                "Cleanup plan SHA-256 copied",
+                match lang {
+                    Language::En => "Cleanup plan SHA-256 copied",
+                    Language::Vi => "Đã sao chép SHA-256 kế hoạch dọn dẹp",
+                },
                 dispatch,
             ))
+            .child(copyable_command_box(
+                theme,
+                "plan-cli-apply-copy",
+                &cli_apply_cmd,
+                match lang {
+                    Language::En => "CLI verification command copied",
+                    Language::Vi => "Đã sao chép lệnh xác minh CLI",
+                },
+                dispatch,
+            ));
+
+        if let Err(err) = verify_result {
+            plan_col = plan_col.child(
+                text(err.to_string())
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        plan_col
     } else {
-        empty_state(
+        empty_state_card(
             theme,
             "plan-empty",
+            &glyphs::FILE_TEXT,
+            Some(k.c.info.fg),
             tr(lang, "plan.title"),
-            "Generate a deterministic, SHA-256-verified cleanup plan before applying maintenance.",
+            match lang {
+                Language::En => {
+                    "Generate a deterministic, SHA-256-verified cleanup plan before applying maintenance."
+                }
+                Language::Vi => {
+                    "Tạo kế hoạch dọn dẹp xác định có chữ ký SHA-256 trước khi thực thi bảo trì."
+                }
+            },
+            None,
         )
     };
 
@@ -802,13 +1474,13 @@ fn render_cleanup_plan_card<S: GuiHost>(
         tr(lang, "plan.title"),
         Some(tr(lang, "plan.verify_sha256").to_string()),
         Some(k.c.info.fg),
-        None,
+        Some(&glyphs::FILE_TEXT),
         actions,
         body,
     )
 }
 
-/// Shared v0.4.0 Privacy & Hygiene section surfaced in both Cleaner and Optimize views.
+/// Shared v0.4.0 Privacy & Hygiene section surfaced in both Cleaner (`PrivacyHygiene` tab) and Optimize views.
 pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -819,55 +1491,80 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
 
     // 1. OS Activity Traces
     let traces_body = if state.os_traces.is_empty() {
-        empty_state(
+        let scan_cta = Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanOsTraces);
+            })
+            .build(k);
+        empty_state_card(
             theme,
             "privacy-os-traces-empty",
+            &glyphs::EYE,
+            Some(k.c.info.fg),
             tr(lang, "privacy.os_traces"),
-            "Scan OS activity traces (XBEL recent files, macOS SharedFileList, Windows Jump Lists).",
+            match lang {
+                Language::En => {
+                    "Scan OS activity traces (XBEL recent files, macOS SharedFileList, Windows Jump Lists)."
+                }
+                Language::Vi => {
+                    "Quét dấu vết hoạt động HĐH (tệp gần đây XBEL, macOS SharedFileList, Windows Jump Lists)."
+                }
+            },
+            Some(scan_cta),
         )
     } else {
-        let mut tcol = col().w_full().gap(6.0);
+        let mut tcol = col().w_full().gap(5.0);
         for (idx, trace) in state.os_traces.iter().enumerate() {
+            let safe_lbl = match lang {
+                Language::En => "Safe",
+                Language::Vi => "An toàn",
+            };
+            let audit_lbl = match lang {
+                Language::En => "Audit Only",
+                Language::Vi => "Chỉ kiểm tra",
+            };
+            let body = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(text(&trace.name).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(if trace.safe_to_clean {
+                            status_pill(
+                                theme,
+                                safe_lbl,
+                                k.c.success.fg,
+                                k.c.success.bg,
+                                k.c.success.border,
+                            )
+                        } else {
+                            status_pill(theme, audit_lbl, k.c.info.fg, k.c.info.bg, k.c.info.border)
+                        }),
+                )
+                .child(
+                    text(format!("{} — {}", trace.path.display(), trace.note))
+                        .font(theme.ty_mono_path)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .w_full(),
+                );
             tcol = tcol.child(
-                row()
-                    .key(format!("os-trace-row-{idx}"))
-                    .w_full()
-                    .padding(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .flex_wrap()
-                    .radius(k.radius.sm)
-                    .fill(k.c.layer_02)
-                    .child(text(&trace.name).font(k.ty.ui_medium).color(k.c.text_base))
-                    .child(if trace.safe_to_clean {
-                        status_pill(
-                            theme,
-                            "Safe",
-                            k.c.success.fg,
-                            k.c.success.bg,
-                            k.c.success.border,
-                        )
-                    } else {
-                        status_pill(
-                            theme,
-                            "Audit Only",
-                            k.c.info.fg,
-                            k.c.info.bg,
-                            k.c.info.border,
-                        )
-                    })
-                    .child(spacer())
-                    .child(
+                InteractiveRow::new(format!("os-trace-row-{idx}"), &trace.name, body)
+                    .padding(10.0, 8.0)
+                    .trailing(
                         text(format_bytes(trace.size_bytes))
-                            .font(k.ty.mono)
+                            .font(theme.ty_mono_num)
                             .color(k.c.text_accent),
                     )
-                    .child(
-                        text(format!("{} — {}", trace.path.display(), trace.note))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .truncate(),
-                    ),
+                    .build(theme),
             );
         }
         tcol
@@ -877,8 +1574,8 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
         "privacy-os-traces-card",
         tr(lang, "privacy.os_traces"),
         None,
-        None,
-        None,
+        Some(k.c.info.fg),
+        Some(&glyphs::EYE),
         vec![
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
@@ -907,6 +1604,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
             .w_full()
             .padding(8.0)
             .radius(k.radius.sm)
+            .continuous_corners()
             .fill(k.c.info.bg)
             .border(1.0, k.c.info.border)
             .child(
@@ -919,10 +1617,16 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
     if let Some(report) = &state.secret_hygiene {
         if report.findings.is_empty() {
             secret_col = secret_col.child(
-                text(format!(
-                    "No plaintext secret findings ({} file(s) scanned).",
-                    report.scanned_files
-                ))
+                text(match lang {
+                    Language::En => format!(
+                        "No plaintext secret findings ({} file(s) scanned).",
+                        report.scanned_files
+                    ),
+                    Language::Vi => format!(
+                        "Không phát hiện khóa bí mật dạng văn bản thuần (đã quét {} tệp).",
+                        report.scanned_files
+                    ),
+                })
                 .font(k.ty.small)
                 .color(k.c.success.fg),
             );
@@ -932,6 +1636,14 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
                     SecretSeverity::High => k.c.danger,
                     SecretSeverity::Medium => k.c.warning,
                     SecretSeverity::Low => k.c.info,
+                };
+                let sev_label = match (lang, finding.severity) {
+                    (Language::En, SecretSeverity::High) => "High",
+                    (Language::En, SecretSeverity::Medium) => "Medium",
+                    (Language::En, SecretSeverity::Low) => "Low",
+                    (Language::Vi, SecretSeverity::High) => "Cao",
+                    (Language::Vi, SecretSeverity::Medium) => "Trung bình",
+                    (Language::Vi, SecretSeverity::Low) => "Thấp",
                 };
                 let loc = match finding.line_number {
                     Some(line) => format!("{}:{}", finding.path.display(), line),
@@ -966,16 +1678,34 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
                         k.c.warning.bg,
                         k.c.warning.border,
                     ),
-                    SecretFindingKind::ShellHistoryToken => {
-                        neutral_badge(theme, "Shell History Token")
-                    }
-                    SecretFindingKind::WeakSshKeyPermissions => {
-                        neutral_badge(theme, "Weak SSH Key Perms")
-                    }
-                    SecretFindingKind::StaleEnvBackup => neutral_badge(theme, "Stale .env Backup"),
-                    SecretFindingKind::PlaintextCloudCredentialCache => {
-                        neutral_badge(theme, "Cloud Credential Cache")
-                    }
+                    SecretFindingKind::ShellHistoryToken => neutral_badge(
+                        theme,
+                        match lang {
+                            Language::En => "Shell History Token",
+                            Language::Vi => "Token lịch sử Shell",
+                        },
+                    ),
+                    SecretFindingKind::WeakSshKeyPermissions => neutral_badge(
+                        theme,
+                        match lang {
+                            Language::En => "Weak SSH Key Perms",
+                            Language::Vi => "Quyền khóa SSH yếu",
+                        },
+                    ),
+                    SecretFindingKind::StaleEnvBackup => neutral_badge(
+                        theme,
+                        match lang {
+                            Language::En => "Stale .env Backup",
+                            Language::Vi => "Bản sao lưu .env cũ",
+                        },
+                    ),
+                    SecretFindingKind::PlaintextCloudCredentialCache => neutral_badge(
+                        theme,
+                        match lang {
+                            Language::En => "Cloud Credential Cache",
+                            Language::Vi => "Cache thông tin đám mây",
+                        },
+                    ),
                 }
                 .key(format!("secret-finding-kind-{idx}"));
 
@@ -987,10 +1717,11 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
                     .center_y()
                     .flex_wrap()
                     .radius(k.radius.sm)
+                    .continuous_corners()
                     .fill(k.c.layer_02)
                     .child(status_pill(
                         theme,
-                        format!("{:?}", finding.severity),
+                        sev_label,
                         sev_role.fg,
                         sev_role.bg,
                         sev_role.border,
@@ -1001,10 +1732,11 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
                         col()
                             .grow(1.0)
                             .shrink()
+                            .min_w(0.0)
                             .gap(2.0)
                             .child(
                                 text(format!("{loc} • {}", finding.redacted_preview))
-                                    .font(k.ty.mono)
+                                    .font(theme.ty_mono_path)
                                     .color(k.c.text_base)
                                     .truncate(),
                             )
@@ -1045,7 +1777,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
         tr(lang, "privacy.secret_audit"),
         None,
         Some(k.c.warning.fg),
-        None,
+        Some(&glyphs::LOCK),
         vec![
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
@@ -1067,11 +1799,18 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
         }
         if report.entries.is_empty() {
             pcol = pcol.child(
-                text("No application privacy permissions recorded.")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
+                text(match lang {
+                    Language::En => "No application privacy permissions recorded.",
+                    Language::Vi => "Chưa ghi nhận quyền riêng tư ứng dụng nào.",
+                })
+                .font(k.ty.small)
+                .color(k.c.text_muted),
             );
         } else {
+            let (granted_lbl, denied_lbl) = match lang {
+                Language::En => ("Granted", "Denied"),
+                Language::Vi => ("Đã cấp", "Đã từ chối"),
+            };
             for (idx, entry) in report.entries.iter().take(40).enumerate() {
                 pcol = pcol.child(
                     row()
@@ -1082,17 +1821,21 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
                         .center_y()
                         .flex_wrap()
                         .radius(k.radius.sm)
+                        .continuous_corners()
                         .fill(k.c.layer_02)
                         .child(
                             text(&entry.app_name)
                                 .font(k.ty.ui_medium)
                                 .color(k.c.text_base),
                         )
-                        .child(neutral_badge(theme, format!("{:?}", entry.category)))
+                        .child(neutral_badge(
+                            theme,
+                            localized_permission_category(lang, entry.category),
+                        ))
                         .child(if entry.granted {
                             status_pill(
                                 theme,
-                                "Granted",
+                                granted_lbl,
                                 k.c.warning.fg,
                                 k.c.warning.bg,
                                 k.c.warning.border,
@@ -1100,7 +1843,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
                         } else {
                             status_pill(
                                 theme,
-                                "Denied",
+                                denied_lbl,
                                 k.c.success.fg,
                                 k.c.success.bg,
                                 k.c.success.border,
@@ -1110,7 +1853,7 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
                         .child(spacer())
                         .child(
                             text(&entry.detail)
-                                .font(k.ty.mono)
+                                .font(theme.ty_mono_path)
                                 .color(k.c.text_muted)
                                 .truncate(),
                         ),
@@ -1119,11 +1862,26 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
         }
         pcol
     } else {
-        empty_state(
+        let audit_cta = Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::AuditPrivacyPermissions);
+            })
+            .build(k);
+        empty_state_card(
             theme,
             "privacy-perms-empty",
+            &glyphs::LOCK,
+            Some(k.c.info.fg),
             tr(lang, "privacy.permissions_audit"),
-            "Inspect TCC, Flatpak overrides, and Windows ConsentStore permissions.",
+            match lang {
+                Language::En => {
+                    "Inspect TCC, Flatpak overrides, and Windows ConsentStore permissions."
+                }
+                Language::Vi => "Kiểm tra quyền TCC, ghi đè Flatpak và Windows ConsentStore.",
+            },
+            Some(audit_cta),
         )
     };
     let perms_card = section_card(
@@ -1131,8 +1889,8 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
         "privacy-permissions-card",
         tr(lang, "privacy.permissions_audit"),
         None,
-        None,
-        None,
+        Some(k.c.info.fg),
+        Some(&glyphs::LOCK),
         vec![
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
@@ -1207,13 +1965,19 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
             .flex_wrap()
             .child(
                 text(rep.path.display().to_string())
-                    .font(k.ty.mono)
+                    .font(theme.ty_mono_path)
                     .color(k.c.text_base),
             )
-            .child(neutral_badge(theme, format!("{:?}", rep.format)))
             .child(neutral_badge(
                 theme,
-                format!("{} removable", format_bytes(rep.removable_bytes)),
+                localized_metadata_format(lang, rep.format),
+            ))
+            .child(neutral_badge(
+                theme,
+                match lang {
+                    Language::En => format!("{} removable", format_bytes(rep.removable_bytes)),
+                    Language::Vi => format!("{} có thể xóa", format_bytes(rep.removable_bytes)),
+                },
             ));
         if rep.has_gps {
             head_row = head_row.child(status_pill(
@@ -1246,25 +2010,47 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
         }
     } else {
         meta_col = meta_col.child(
-            text("Choose a JPEG, PNG, WebP, or PDF file to inspect and losslessly scrub EXIF/XMP/author metadata.")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap(),
+            text(match lang {
+                Language::En => {
+                    "Choose a JPEG, PNG, WebP, or PDF file to inspect and losslessly scrub EXIF/XMP/author metadata."
+                }
+                Language::Vi => {
+                    "Chọn tệp JPEG, PNG, WebP hoặc PDF để kiểm tra và xóa siêu dữ liệu EXIF/XMP/tác giả không mất chất lượng."
+                }
+            })
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap(),
         );
     }
     for (idx, res) in state.last_scrub_results.iter().enumerate() {
+        let label = match lang {
+            Language::En => format!("Scrub Result #{}", idx + 1),
+            Language::Vi => format!("Kết quả xóa siêu dữ liệu #{}", idx + 1),
+        };
         meta_col = meta_col.child(kv_row(
             theme,
-            &format!("Scrub Result #{}", idx + 1),
-            format!(
-                "{} ({:?}): {} -> {} ({} chunks) — {}",
-                res.path.display(),
-                res.format,
-                format_bytes(res.bytes_before),
-                format_bytes(res.bytes_after),
-                res.chunks_removed,
-                res.note
-            ),
+            &label,
+            match lang {
+                Language::En => format!(
+                    "{} ({}): {} -> {} ({} chunks) — {}",
+                    res.path.display(),
+                    localized_metadata_format(lang, res.format),
+                    format_bytes(res.bytes_before),
+                    format_bytes(res.bytes_after),
+                    res.chunks_removed,
+                    res.note
+                ),
+                Language::Vi => format!(
+                    "{} ({}): {} -> {} ({} khối) — {}",
+                    res.path.display(),
+                    localized_metadata_format(lang, res.format),
+                    format_bytes(res.bytes_before),
+                    format_bytes(res.bytes_after),
+                    res.chunks_removed,
+                    res.note
+                ),
+            },
             true,
         ));
     }
@@ -1274,8 +2060,8 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
         "privacy-metadata-scrub-card",
         tr(lang, "privacy.scrub_metadata"),
         None,
-        None,
-        None,
+        Some(k.c.text_accent),
+        Some(&glyphs::FILE_TEXT),
         scrub_actions,
         meta_col,
     );
@@ -1290,280 +2076,14 @@ pub(crate) fn render_privacy_hygiene_section<S: GuiHost>(
         .child(scrub_card)
 }
 
-fn format_cloud_provider(provider: CloudProvider) -> &'static str {
-    match provider {
-        CloudProvider::ICloud => "iCloud Drive",
-        CloudProvider::OneDrive => "OneDrive",
-        CloudProvider::Dropbox => "Dropbox",
-        CloudProvider::GoogleDrive => "Google Drive",
-        CloudProvider::Other => "Cloud Storage",
-    }
-}
-
-/// Renders the Cloud Storage & Local Cache summary card (`F02`) shared by Cleaner and Disk views.
-pub(crate) fn render_cloud_storage_card<S: GuiHost>(
-    state: &GuiState,
-    theme: &BroomieTheme,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    let k = &theme.kit;
-    let lang = state.config.lang;
-    let scan_btn = Button::new(tr(lang, "jobs.refresh"))
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ScanCloudStorage);
-        })
-        .build(k)
-        .key("cloud-storage-refresh-btn");
-
-    let body = if let Some(summary) = &state.cloud_storage {
-        if summary.providers.is_empty()
-            && summary.total_hydrated_bytes == 0
-            && summary.total_dataless_placeholders == 0
-            && summary.total_cache_bytes == 0
-        {
-            empty_state(
-                theme,
-                "cloud-storage-empty",
-                tr(lang, "cloud.title"),
-                tr(lang, "cloud.empty"),
-            )
-        } else {
-            let mut ccol = col().w_full().gap(6.0).child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .center_y()
-                    .child(neutral_badge(
-                        theme,
-                        format!(
-                            "{}: {} ({} files)",
-                            tr(lang, "cloud.reclaim_local"),
-                            format_bytes(summary.total_hydrated_bytes),
-                            summary.total_hydrated_files
-                        ),
-                    ))
-                    .child(neutral_badge(
-                        theme,
-                        format!("{} dataless", summary.total_dataless_placeholders),
-                    ))
-                    .child(neutral_badge(
-                        theme,
-                        format!("Cache: {}", format_bytes(summary.total_cache_bytes)),
-                    )),
-            );
-
-            for (idx, prov) in summary.providers.iter().enumerate() {
-                let name = format_cloud_provider(prov.provider);
-                ccol = ccol.child(
-                    row()
-                        .key(format!("cloud-provider-row-{idx}"))
-                        .role("group")
-                        .label(format!(
-                            "{name}: {} hydrated ({} files), {} dataless placeholders, {} cache",
-                            format_bytes(prov.hydrated_bytes),
-                            prov.hydrated_files,
-                            prov.dataless_placeholders,
-                            format_bytes(prov.cache_bytes)
-                        ))
-                        .w_full()
-                        .padding(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .flex_wrap()
-                        .radius(k.radius.sm)
-                        .fill(k.c.layer_02)
-                        .child(text(name).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(status_pill(
-                            theme,
-                            tr(lang, "cloud.dehydrate"),
-                            k.c.info.fg,
-                            k.c.info.bg,
-                            k.c.info.border,
-                        ))
-                        .child(spacer())
-                        .child(
-                            text(format!(
-                                "{} ({} files) • {} dataless • {} cache",
-                                format_bytes(prov.hydrated_bytes),
-                                prov.hydrated_files,
-                                prov.dataless_placeholders,
-                                format_bytes(prov.cache_bytes)
-                            ))
-                            .font(k.ty.mono)
-                            .color(k.c.text_muted),
-                        ),
-                );
-            }
-            ccol
-        }
-    } else {
-        empty_state(
-            theme,
-            "cloud-storage-empty",
-            tr(lang, "cloud.title"),
-            tr(lang, "cloud.empty"),
-        )
-    };
-
-    section_card(
-        theme,
-        "cloud-storage-card",
-        tr(lang, "cloud.title"),
-        Some(tr(lang, "cloud.reclaim_local").to_string()),
-        Some(k.c.info.fg),
-        None,
-        vec![scan_btn],
-        body,
-    )
-}
-
-fn render_browser_domains_card<S: GuiHost>(
-    state: &GuiState,
-    theme: &BroomieTheme,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    let k = &theme.kit;
-    let lang = state.config.lang;
-    let domains = state.filtered_browser_domains();
-
-    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::InspectBrowserDomainStorage);
-        })
-        .build(k)
-        .key("privacy-domains-refresh-btn");
-
-    let body = if domains.is_empty() {
-        empty_state(
-            theme,
-            "privacy-domains-empty",
-            tr(lang, "privacy.domains"),
-            tr(lang, "privacy.allowlist"),
-        )
-    } else {
-        let mut dcol = col().w_full().gap(6.0);
-        for (idx, entry) in domains.iter().take(30).enumerate() {
-            let dom = entry.domain.clone();
-            let allowlisted = entry.is_allowlisted || state.is_domain_allowlisted(&entry.domain);
-            let mut r = row()
-                .key(format!("browser-domain-row-{idx}"))
-                .role("group")
-                .label(format!(
-                    "{} ({}) — {} cookies, {}",
-                    entry.domain,
-                    entry.browsers.join(", "),
-                    entry.cookie_count,
-                    format_bytes(entry.total_bytes)
-                ))
-                .w_full()
-                .padding(8.0)
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(2.0)
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .flex_wrap()
-                                .child(
-                                    text(&entry.domain)
-                                        .font(k.ty.ui_medium)
-                                        .color(k.c.text_base),
-                                )
-                                .child(neutral_badge(theme, entry.browsers.join(", ")))
-                                .child(if allowlisted {
-                                    status_pill(
-                                        theme,
-                                        tr(lang, "privacy.allowlist"),
-                                        k.c.success.fg,
-                                        k.c.success.bg,
-                                        k.c.success.border,
-                                    )
-                                } else {
-                                    el().w(0.0).h(0.0).a11y_hidden()
-                                })
-                                .child(if entry.is_suggested_login {
-                                    status_pill(
-                                        theme,
-                                        tr(lang, "privacy.suggest_logins"),
-                                        k.c.info.fg,
-                                        k.c.info.bg,
-                                        k.c.info.border,
-                                    )
-                                } else {
-                                    el().w(0.0).h(0.0).a11y_hidden()
-                                }),
-                        )
-                        .child(
-                            text(format!(
-                                "{} cookies • {} history • LS {} • IDB {} • SW {} • Total {}",
-                                entry.cookie_count,
-                                entry.history_count,
-                                format_bytes(entry.local_storage_bytes),
-                                format_bytes(entry.indexed_db_bytes),
-                                format_bytes(entry.service_worker_bytes),
-                                format_bytes(entry.total_bytes),
-                            ))
-                            .font(k.ty.mono)
-                            .color(k.c.text_muted)
-                            .truncate(),
-                        ),
-                )
-                .child(
-                    Button::new(tr(lang, "privacy.allowlist"))
-                        .variant(if allowlisted {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleDomainAllowlist(dom.clone()));
-                        })
-                        .build(k)
-                        .key(format!("browser-domain-allowlist-btn-{idx}")),
-                );
-            r = r.border(
-                1.0,
-                if allowlisted {
-                    k.c.success.border
-                } else {
-                    k.c.border_muted
-                },
-            );
-            dcol = dcol.child(r);
-        }
-        dcol
-    };
-
-    section_card(
-        theme,
-        "cleaner-browser-domains-card",
-        tr(lang, "privacy.domains"),
-        Some(tr(lang, "privacy.allowlist").to_string()),
-        Some(k.c.info.fg),
-        None,
-        vec![refresh_btn],
-        body,
-    )
-}
+#[allow(unused_imports)]
+pub(crate) use super::cleaner_storage::{render_browser_domains_card, render_cloud_storage_card};
 
 fn render_external_volume<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
-    toolbar: El,
+    tier1_bar: El,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -1632,82 +2152,160 @@ fn render_external_volume<S: GuiHost>(
             .center_y()
             .flex_wrap()
             .radius(k.radius.md)
+            .continuous_corners()
             .fill(k.c.layer_02)
             .border(1.0, k.c.border_weak)
             .child(select_all_ext_btn)
             .child(spacer())
             .child(
-                text(format!(
-                    "{ext_sel_count} / {ext_total_count} selected · {} / {} reclaimable",
-                    format_bytes(ext_sel_bytes),
-                    format_bytes(ext_total_bytes)
-                ))
+                text(match lang {
+                    Language::En => format!(
+                        "{ext_sel_count} / {ext_total_count} selected · {} / {} reclaimable",
+                        format_bytes(ext_sel_bytes),
+                        format_bytes(ext_total_bytes)
+                    ),
+                    Language::Vi => format!(
+                        "{ext_sel_count} / {ext_total_count} đã chọn · {} / {} có thể giải phóng",
+                        format_bytes(ext_sel_bytes),
+                        format_bytes(ext_total_bytes)
+                    ),
+                })
                 .key("external-selection-summary")
-                .font(k.ty.small_medium)
+                .font(theme.ty_mono_num)
                 .color(k.c.text_base),
             ),
     );
     if state.external_items.is_empty() {
-        ext_list = ext_list.child(empty_state(
+        let pick_cta = Button::new(tr(lang, "external.pick_volume"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .icon(&glyphs::FOLDER)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::PickFolder(FolderPickTarget::ExternalVolume),
+                );
+            })
+            .build(k);
+        ext_list = ext_list.child(empty_state_card(
             theme,
             "external-empty",
+            &glyphs::FOLDER,
+            Some(k.c.info.fg),
             tr(lang, "external.title"),
             tr(lang, "external.empty"),
+            Some(pick_cta),
         ));
     } else {
+        let max_bytes = state
+            .external_items
+            .iter()
+            .map(|i| i.size_bytes)
+            .max()
+            .unwrap_or(1)
+            .max(1);
         for (idx, item) in state.external_items.iter().enumerate() {
             let id = item.id.clone();
             let selected = state.selected_external_ids.contains(&id);
-            let mut r = row()
+            let ratio = (item.size_bytes as f32 / max_bytes as f32).clamp(0.0, 1.0);
+            let outcome = state.cleaner_item_outcome(&item.id);
+            let mut title_row = row()
                 .w_full()
-                .padding(8.0)
-                .gap(8.0)
+                .min_w(0.0)
+                .gap(6.0)
                 .center_y()
                 .flex_wrap()
-                .radius(k.radius.sm)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_muted)
-                .child(
+                .child(text(&item.label).font(k.ty.ui_medium).color(k.c.text_base));
+            if let Some(o) = outcome
+                && let Some(badge) = render_clean_outcome_badge(
+                    theme,
+                    lang,
+                    o,
+                    format!("external-item-outcome-{idx}"),
+                )
+            {
+                title_row = title_row.child(badge);
+            }
+            let (sub, sub_col) = if let Some(o) = outcome
+                && let Some(reason) = o.error.as_deref()
+            {
+                (
+                    format!("{reason} · {}", item.path.display()),
+                    outcome_subtitle_color(theme, o),
+                )
+            } else {
+                (item.path.display().to_string(), k.c.text_muted)
+            };
+            let body = col().w_full().min_w(0.0).gap(2.0).child(title_row).child(
+                text(sub)
+                    .font(theme.ty_mono_path)
+                    .color(sub_col)
+                    .truncate()
+                    .w_full(),
+            );
+            let row_el = InteractiveRow::new(format!("external-item-row-{idx}"), &item.label, body)
+                .selected(selected)
+                .padding(10.0, 8.0)
+                .leading(
                     Checkbox::new(selected)
-                        .label(format!(
-                            "{} ({}) — {}",
-                            item.label,
-                            format_bytes(item.size_bytes),
-                            item.path.display()
-                        ))
+                        .label(&item.label)
+                        .hide_label()
                         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ToggleExternalItem(id.clone()));
                         })
                         .build(k),
-                );
-            if let Some(outcome) = state.cleaner_item_outcome(&item.id) {
-                if let Some(badge) = render_clean_outcome_badge(
-                    theme,
-                    lang,
-                    outcome,
-                    format!("external-item-outcome-{idx}"),
-                ) {
-                    r = r.child(badge);
-                }
-                if let Some(reason) = outcome.error.as_deref() {
-                    r = r.child(
-                        text(reason)
-                            .font(k.ty.small)
-                            .color(outcome_subtitle_color(theme, outcome))
-                            .wrap(),
-                    );
-                }
-            }
-            ext_list = ext_list.child(r);
+                )
+                .trailing(
+                    col()
+                        .w(84.0)
+                        .items_end()
+                        .gap(3.0)
+                        .child(
+                            text(format_bytes(item.size_bytes))
+                                .font(theme.ty_mono_num)
+                                .color(size_heat_color(theme, ratio)),
+                        )
+                        .child(render_size_heat_bar(theme, ratio)),
+                )
+                .build(theme);
+            ext_list = ext_list.child(row_el);
         }
     }
+
+    let ext_dock = StickyActionDock::new("external-action-dock")
+        .danger(true)
+        .leading(neutral_badge(
+            theme,
+            match lang {
+                Language::En => format!("{ext_sel_count} selected"),
+                Language::Vi => format!("{ext_sel_count} đã chọn"),
+            },
+        ))
+        .leading(
+            RollingText::new("external-dock-bytes-rolling", format_bytes(ext_sel_bytes))
+                .font(theme.ty_kpi)
+                .color(k.c.danger.fg)
+                .duration(0.38)
+                .reduced_motion(reduced_motion)
+                .build(k),
+        )
+        .trailing(clean_ext_btn)
+        .build(theme)
+        .role("region");
 
     col()
         .key("view-cleaner")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
-        .child(toolbar)
+        .child(
+            el().key("cleaner-summary")
+                .w_full()
+                .min_w(0.0)
+                .child(tier1_bar),
+        )
         .child(section_card(
             theme,
             "external-volume-card",
@@ -1719,9 +2317,133 @@ fn render_external_volume<S: GuiHost>(
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| tr(lang, "external.desc").to_string()),
             ),
-            None,
-            None,
-            vec![pick_btn, scan_btn, clean_ext_btn],
+            Some(k.c.info.fg),
+            Some(&glyphs::FOLDER),
+            vec![pick_btn, scan_btn],
             ext_list,
         ))
+        .child(el().w_full().h(76.0).a11y_hidden())
+        .child(ext_dock)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use broomie_core::cleaners::{
+        CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
+    };
+    use broomie_core::{
+        CleanupPlan, DeletionMode, Language, ScanProfile, build_cleanup_plan, verify_cleanup_plan,
+    };
+
+    use super::{
+        format_cleanup_plan_json, localized_cleaner_category, localized_metadata_format,
+        localized_permission_category,
+    };
+    use broomie_core::analyzer::PermissionCategory;
+    use broomie_core::cleaners::privacy::MetadataFormat;
+    use broomie_core::platform::{ElevationPlan, ElevationTool};
+
+    #[test]
+    fn export_cleanup_plan_json_round_trips_and_passes_sha256_verification() {
+        let items = vec![
+            CleanItem {
+                id: "dev.rust:cargo_cache".to_string(),
+                cleaner_id: "dev.rust".to_string(),
+                label: "Cargo Registry Cache (Tiếng Việt)".to_string(),
+                path: PathBuf::from("/tmp/broomie-test/.cargo/registry/cache"),
+                allowed_root: Some(PathBuf::from("/tmp/broomie-test/.cargo")),
+                size_bytes: 12_345_678,
+                file_count: 42,
+                category: CleanerCategory::DevProject,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::CliCommand {
+                    program: "cargo".to_string(),
+                    args: vec!["cache".to_string(), "-a".to_string()],
+                },
+                selected_by_default: true,
+                requires_elevation: Some(ElevationPlan {
+                    tool: ElevationTool::Pkexec,
+                    command: "pkexec".to_string(),
+                    args: vec!["rm".to_string(), "-rf".to_string()],
+                    description: "Requires root for system cache".to_string(),
+                    requires_tty: false,
+                    target_program: "rm".to_string(),
+                    target_args: vec!["-rf".to_string()],
+                    supports_password_stdin: false,
+                }),
+                active_pids: vec![1234],
+                activity: Some(ProjectActivityStatus::Stale { idle_days: 45 }),
+                notes: Some("Safe to regenerate via cargo fetch".to_string()),
+            },
+            CleanItem {
+                id: "system.cloud:icloud_file".to_string(),
+                cleaner_id: "system.cloud".to_string(),
+                label: "iCloud Archive".to_string(),
+                path: PathBuf::from("/tmp/broomie-test/icloud/archive.dmg"),
+                allowed_root: None,
+                size_bytes: 500_000,
+                file_count: 1,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::CloudDehydrate,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            },
+        ];
+
+        let plan = build_cleanup_plan(ScanProfile::Dev, DeletionMode::DryRun, items)
+            .expect("build cleanup plan");
+        let json = format_cleanup_plan_json(&plan);
+
+        // Must deserialize cleanly back into broomie_core::CleanupPlan (matching CLI --apply-plan)
+        let parsed: CleanupPlan =
+            serde_json::from_str(&json).expect("exported JSON must match CleanupPlan schema");
+        assert_eq!(parsed.version, plan.version);
+        assert_eq!(parsed.profile, ScanProfile::Dev);
+        assert_eq!(parsed.deletion_mode, DeletionMode::DryRun);
+        assert_eq!(parsed.plan_sha256, plan.plan_sha256);
+        assert_eq!(parsed.items.len(), 2);
+        assert_eq!(parsed.items[0].allowed_root, plan.items[0].allowed_root);
+        assert_eq!(parsed.items[0].risk, RiskLevel::Moderate);
+        assert_eq!(parsed.items[0].method, plan.items[0].method);
+        assert_eq!(
+            parsed.items[0].requires_elevation,
+            plan.items[0].requires_elevation
+        );
+        assert_eq!(parsed.items[0].active_pids, vec![1234]);
+        assert_eq!(parsed.items[0].activity, plan.items[0].activity);
+        assert_eq!(parsed.items[0].notes, plan.items[0].notes);
+
+        verify_cleanup_plan(&parsed, Some(&plan.plan_sha256))
+            .expect("round-tripped CleanupPlan must pass verify_cleanup_plan");
+    }
+
+    #[test]
+    fn permission_and_metadata_labels_are_human_readable_and_localized() {
+        assert_eq!(
+            localized_permission_category(Language::En, PermissionCategory::FullDiskAccess),
+            "Full Disk Access"
+        );
+        assert_eq!(
+            localized_permission_category(Language::Vi, PermissionCategory::FullDiskAccess),
+            "Toàn quyền ổ đĩa"
+        );
+        assert_eq!(
+            localized_metadata_format(Language::En, MetadataFormat::Jpeg),
+            "JPEG"
+        );
+        assert_eq!(
+            localized_metadata_format(Language::Vi, MetadataFormat::Unknown),
+            "Chưa rõ"
+        );
+        assert_eq!(
+            localized_cleaner_category(Language::Vi, CleanerCategory::DevProject),
+            "Tệp dự án"
+        );
+    }
 }

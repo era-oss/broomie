@@ -4,11 +4,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::dev::{DevTargetSpec, scan_dev_targets};
 use crate::error::CleanerError;
+use crate::fs_util::is_program_in_path;
 use crate::traits::{
     CleanItem, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
 
-/// Global Node.js ecosystem cache cleaner (npm, pnpm, yarn, bun, playwright, cypress).
+/// Global Node.js & JS/TS ecosystem cache cleaner (npm, pnpm, yarn, bun, deno, turbo, playwright, cypress).
 pub struct NodeDevCleaner;
 
 #[async_trait]
@@ -16,8 +17,9 @@ impl CleanerModule for NodeDevCleaner {
     fn meta(&self) -> CleanerMeta {
         CleanerMeta {
             id: "dev.nodejs".to_string(),
-            name: "Node.js Package & Browser Caches".to_string(),
-            description: "npm, pnpm, yarn, bun, Playwright, and Cypress global caches".to_string(),
+            name: "Node.js, Bun & Deno Caches".to_string(),
+            description: "npm, pnpm, yarn, bun, Deno, Turborepo, Playwright, and Cypress caches"
+                .to_string(),
             category: CleanerCategory::DevGlobal,
             risk: RiskLevel::Safe,
         }
@@ -32,13 +34,15 @@ impl CleanerModule for NodeDevCleaner {
             DevToolchain::Bun,
         ]
         .into_iter()
-        .any(|tc| profile.has_toolchain(tc));
+        .any(|tc| profile.has_toolchain(tc))
+            || is_program_in_path("deno")
+            || is_program_in_path("turbo");
 
         if has_any {
             SupportStatus::Supported
         } else {
             SupportStatus::Unavailable {
-                reason: "No Node.js/npm/pnpm/yarn/bun toolchain detected in PATH".to_string(),
+                reason: "No Node.js/npm/pnpm/yarn/bun/deno toolchain detected in PATH".to_string(),
             }
         }
     }
@@ -66,6 +70,7 @@ impl CleanerModule for NodeDevCleaner {
                 templates: &[
                     "$XDG_DATA_HOME/pnpm/store",
                     "$XDG_CACHE_HOME/pnpm",
+                    "~/.cache/pnpm",
                     "~/Library/pnpm/store",
                     "%LOCALAPPDATA%/pnpm/store",
                 ],
@@ -77,6 +82,7 @@ impl CleanerModule for NodeDevCleaner {
                 env_overrides: &[("YARN_CACHE_FOLDER", "")],
                 templates: &[
                     "$XDG_CACHE_HOME/yarn",
+                    "~/.cache/yarn",
                     "~/Library/Caches/Yarn",
                     "%LOCALAPPDATA%/Yarn/Cache",
                 ],
@@ -110,15 +116,44 @@ impl CleanerModule for NodeDevCleaner {
             DevTargetSpec {
                 label: "Bun Install Cache",
                 env_overrides: &[("BUN_INSTALL_CACHE_DIR", "")],
-                templates: &["~/.bun/install/cache"],
+                templates: &[
+                    "~/.bun/install/cache",
+                    "$XDG_CACHE_HOME/bun",
+                    "~/.cache/bun",
+                ],
                 risk: RiskLevel::Safe,
                 notes: None,
+            },
+            DevTargetSpec {
+                label: "Turborepo Cache",
+                env_overrides: &[("TURBO_CACHE_DIR", "")],
+                templates: &[
+                    "$XDG_CACHE_HOME/turbo",
+                    "~/.cache/turbo",
+                    "~/Library/Caches/turbo",
+                    "%LOCALAPPDATA%/turbo",
+                ],
+                risk: RiskLevel::Safe,
+                notes: Some("Local Turborepo remote/task artifact cache"),
+            },
+            DevTargetSpec {
+                label: "Deno Cache",
+                env_overrides: &[("DENO_DIR", "")],
+                templates: &[
+                    "$XDG_CACHE_HOME/deno",
+                    "~/.cache/deno",
+                    "~/Library/Caches/deno",
+                    "%LOCALAPPDATA%/deno",
+                ],
+                risk: RiskLevel::Safe,
+                notes: Some("Deno compiled module & dependency cache"),
             },
             DevTargetSpec {
                 label: "Playwright Browser Binaries",
                 env_overrides: &[("PLAYWRIGHT_BROWSERS_PATH", "")],
                 templates: &[
                     "$XDG_CACHE_HOME/ms-playwright",
+                    "~/.cache/ms-playwright",
                     "~/Library/Caches/ms-playwright",
                     "%LOCALAPPDATA%/ms-playwright",
                 ],
@@ -130,6 +165,7 @@ impl CleanerModule for NodeDevCleaner {
                 env_overrides: &[("CYPRESS_CACHE_FOLDER", "")],
                 templates: &[
                     "$XDG_CACHE_HOME/Cypress",
+                    "~/.cache/Cypress",
                     "~/Library/Caches/Cypress",
                     "%LOCALAPPDATA%/Cypress/Cache",
                 ],
@@ -141,7 +177,9 @@ impl CleanerModule for NodeDevCleaner {
         scan_dev_targets(
             "dev.nodejs",
             CleanerCategory::DevGlobal,
-            &["npm", "pnpm", "yarn", "bun", "corepack", "nx"],
+            &[
+                "npm", "pnpm", "yarn", "bun", "corepack", "nx", "turbo", "deno",
+            ],
             &specs,
             ctx,
             cancel,

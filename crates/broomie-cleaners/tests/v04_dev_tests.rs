@@ -5,6 +5,11 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+use broomie_cleaners::dev::{
+    GoDevCleaner, NodeDevCleaner, OtherLangsDevCleaner, PythonDevCleaner, RustDevCleaner,
+};
+use broomie_cleaners::system::macos::should_skip_macos_library_cache;
+use broomie_cleaners::system::{CommonSystemCleaner, should_skip_xdg_user_cache};
 use broomie_cleaners::{
     AgentStorageKind, AiModelRoots, AiModelRuntime, AndroidGradleKind, CleanMethod, CleanerModule,
     ContainerRuntimeKind, HomeProjectScanner, RiskLevel, ScanContext, VmDiskRuntime,
@@ -16,8 +21,8 @@ use broomie_cleaners::{
     scan_vm_disk_inventory, scan_xcode_inventory, xcode_inventory_to_clean_items,
 };
 use broomie_platform::{
-    ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile, PrivilegeLevel,
-    ProcessInfo, ProcessStatus, StandardPaths, sha256_hex,
+    DevToolchain, ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile,
+    PrivilegeLevel, ProcessInfo, ProcessStatus, StandardPaths, sha256_hex,
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -960,4 +965,160 @@ fn v04_dev_scanners_respect_cancellation_and_reject_symlinks() {
             .is_empty()
     );
     assert!(measure_path_dedup_inodes(root, &cancelled).is_err());
+}
+
+#[tokio::test]
+async fn expanded_dev_caches_discover_all_requested_ecosystems_without_common_cache_duplicates() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+
+    // Rust
+    write_bytes(&root.join(".cargo/registry/cache/crate-a.crate"), b"rust1");
+    write_bytes(&root.join(".cargo/registry/src/crate-a/lib.rs"), b"rust2");
+    write_bytes(&root.join(".cargo/git/db/repo-a/pack"), b"rust3");
+    write_bytes(&root.join(".cargo/git/checkouts/repo-a/lib.rs"), b"rust4");
+    write_bytes(&root.join(".cache/sccache/obj"), b"rust5");
+
+    // Go (build + mod cache)
+    write_bytes(&root.join(".cache/go-build/00/obj"), b"go-build");
+    write_bytes(
+        &root.join("go/pkg/mod/cache/download/example.com/v1.0.0.zip"),
+        b"go-mod",
+    );
+
+    // Node / JS (Bun, Turborepo, Deno)
+    write_bytes(&root.join(".bun/install/cache/pkg.tgz"), b"bun-cache");
+    write_bytes(&root.join(".cache/turbo/hash.tar.zst"), b"turbo-cache");
+    write_bytes(&root.join(".cache/deno/deps/mod.js"), b"deno-cache");
+
+    // Python (uv, pip, ruff, mypy, pre-commit)
+    write_bytes(&root.join(".cache/uv/archive/wheel.whl"), b"uv-cache");
+    write_bytes(&root.join(".cache/pip/http/entry.bin"), b"pip-cache");
+    write_bytes(&root.join(".cache/ruff/0.9.0/index"), b"ruff-cache");
+    write_bytes(&root.join(".cache/mypy/3.12/mod.meta.json"), b"mypy-cache");
+    write_bytes(
+        &root.join(".cache/pre-commit/repo123/hook.py"),
+        b"precommit-cache",
+    );
+
+    // RubyGems, Dart Pub, Zig, Terraform + custom generic app cache for CommonSystemCleaner control
+    write_bytes(&root.join(".gem/cache/rails-8.0.gem"), b"gem-cache");
+    write_bytes(&root.join(".pub-cache/hosted/pub.dev/pkg.tar.gz"), b"dart");
+    write_bytes(&root.join(".cache/zig/p/pkg.tar.gz"), b"zig-cache");
+    write_bytes(
+        &root.join(".terraform.d/plugin-cache/registry.terraform.io/p"),
+        b"tf-cache",
+    );
+    write_bytes(&root.join(".cache/my-custom-app/blob.dat"), b"custom-app");
+
+    let mut profile = fake_profile(OsKind::Linux(LinuxDistro::Ubuntu));
+    profile.toolchains = vec![DevToolchain::Uv, DevToolchain::Rust, DevToolchain::Go];
+    let inspector = MockProcessBackend::default();
+    let ctx = ScanContext {
+        profile: &profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let cancel = CancellationToken::new();
+
+    let mut dev_items = Vec::new();
+    dev_items.extend(RustDevCleaner.scan(&ctx, &cancel).await.expect("rust scan"));
+    dev_items.extend(GoDevCleaner.scan(&ctx, &cancel).await.expect("go scan"));
+    dev_items.extend(NodeDevCleaner.scan(&ctx, &cancel).await.expect("node scan"));
+    dev_items.extend(
+        PythonDevCleaner
+            .scan(&ctx, &cancel)
+            .await
+            .expect("python scan"),
+    );
+    dev_items.extend(
+        OtherLangsDevCleaner
+            .scan(&ctx, &cancel)
+            .await
+            .expect("other_langs scan"),
+    );
+
+    let dev_labels: Vec<&str> = dev_items.iter().map(|i| i.label.as_str()).collect();
+    for expected_label in [
+        "Cargo Registry Cache (.crate archives)",
+        "Cargo Registry Unpacked Sources",
+        "Cargo Git DB",
+        "Cargo Git Checkouts",
+        "sccache Compiler Cache",
+        "Go Build Cache (GOCACHE)",
+        "Go Module Cache (GOMODCACHE)",
+        "Bun Install Cache",
+        "Turborepo Cache",
+        "Deno Cache",
+        "uv Package Cache",
+        "pip Wheel & HTTP Cache",
+        "Ruff Linter Cache",
+        "mypy Type Cache",
+        "pre-commit Hook Cache",
+        "RubyGems Cache",
+        "Dart / Flutter Pub Cache",
+        "Zig Global Cache",
+        "Terraform Plugin Cache",
+    ] {
+        assert!(
+            dev_labels.contains(&expected_label),
+            "missing expected dev cache label `{expected_label}` in {dev_labels:?}"
+        );
+    }
+
+    // Verify CommonSystemCleaner skips all XDG dev caches and produces zero duplicate paths
+    for skipped in [
+        "uv",
+        "pip",
+        "go-build",
+        "bun",
+        "cargo",
+        "ruff",
+        "mypy",
+        "pre-commit",
+        "turbo",
+        "deno",
+        "zig",
+        "gem",
+        "dart",
+        "terraform",
+    ] {
+        assert!(
+            should_skip_xdg_user_cache(skipped),
+            "expected XDG user cache skip for `{skipped}`"
+        );
+    }
+    for mac_skipped in ["ruff", "mypy", "pre-commit", "turbo", "deno", "zig"] {
+        assert!(
+            should_skip_macos_library_cache(mac_skipped),
+            "expected macOS Library/Caches skip for `{mac_skipped}`"
+        );
+    }
+
+    let common_items = CommonSystemCleaner
+        .scan(&ctx, &cancel)
+        .await
+        .expect("common scan");
+    let dev_paths: std::collections::HashSet<&Path> =
+        dev_items.iter().map(|i| i.path.as_path()).collect();
+    for item in &common_items {
+        assert!(
+            !dev_paths.contains(item.path.as_path()),
+            "duplicate path between CommonSystemCleaner and dev cleaners: {}",
+            item.path.display()
+        );
+    }
+    assert!(
+        common_items
+            .iter()
+            .any(|i| i.path == root.join(".cache/my-custom-app")),
+        "expected unskipped custom cache in CommonSystemCleaner"
+    );
 }

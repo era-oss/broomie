@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
-use broomie_core::Language;
 use broomie_core::analyzer::{
     DiskColorMode, FileAgeBucket, FileVisualCategory, MediaKind, classify_file_age_bucket,
     classify_file_visual_category,
+};
+use broomie_core::{
+    DeletionMode, HiddenSpaceInsightGuidance, Language, classify_hidden_space_insight,
 };
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
@@ -14,10 +16,12 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Cell, List, ListItem, Paragraph, Row, Table, Wrap,
 };
 
-use crate::app::{AppState, DiskSubView, DupeListRow, FocusPane, MediaDupeListRow};
+use crate::app::{
+    AppState, BasketPathStatus, DiskSubView, DupeListRow, FocusPane, MediaDupeListRow,
+};
 use crate::components::widgets::{
-    checkbox_span_with, format_bytes, fractional_bar, glyphs, render_inline_search_bar,
-    render_scrollable_paragraph, render_subview_strip,
+    checkbox_span_with, display_width, format_bytes, fractional_bar, glyphs,
+    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip, truncate_display,
 };
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -37,42 +41,106 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .constraints([Constraint::Length(1), Constraint::Min(3)])
         .split(area);
 
-    let sub_labels = [
-        tr(state.language, "disk.sub_tree"),
-        tr(state.language, "disk.sub_large"),
-        tr(state.language, "disk.sub_dupes"),
-    ];
+    let basket_lbl = if !state.collector_basket.is_empty() {
+        format!(
+            "{} ({})",
+            if area.width >= 115 {
+                tr(state.language, "gui.disk.tab_basket")
+            } else {
+                match state.language {
+                    Language::En => "Basket",
+                    Language::Vi => "Giỏ thu",
+                }
+            },
+            state.collector_basket.len()
+        )
+    } else if area.width >= 115 {
+        tr(state.language, "gui.disk.tab_basket").to_string()
+    } else {
+        match state.language {
+            Language::En => "Basket".to_string(),
+            Language::Vi => "Giỏ thu".to_string(),
+        }
+    };
+    let insights_lbl = match state.language {
+        Language::En => "Insights",
+        Language::Vi => "Phân tích",
+    };
+    let sub_labels = if area.width >= 115 {
+        [
+            tr(state.language, "disk.sub_tree"),
+            tr(state.language, "disk.sub_large"),
+            tr(state.language, "disk.sub_dupes"),
+            basket_lbl.as_str(),
+            insights_lbl,
+        ]
+    } else {
+        let (lbl_tree, lbl_large, lbl_dupes) = match state.language {
+            Language::En => ("Tree", "Large", "Dupes"),
+            Language::Vi => ("Cây đĩa", "Lớn/Cũ", "Trùng"),
+        };
+        [
+            lbl_tree,
+            lbl_large,
+            lbl_dupes,
+            basket_lbl.as_str(),
+            insights_lbl,
+        ]
+    };
     let active_idx = match state.disk_subview {
         DiskSubView::Tree => 0,
         DiskSubView::LargeOld => 1,
         DiskSubView::Duplicates => 2,
+        DiskSubView::Basket => 3,
+        DiskSubView::Insights => 4,
     };
 
     let right_badge = match state.disk_subview {
         DiskSubView::LargeOld => {
             let threshold_str = format_threshold_label(state.large_threshold_mb());
+            let age_lbl = state.large_age_filter.label(state.language);
+            let mode_suffix = if state.cleaner_deletion_mode == DeletionMode::Trash {
+                String::new()
+            } else {
+                format!(
+                    " │ [T] {}",
+                    state.deletion_mode_label(state.cleaner_deletion_mode)
+                )
+            };
             Some(Span::styled(
-                format!(" >= {threshold_str} [m] "),
+                format!(" >= {threshold_str} [m] │ {age_lbl} [A]{mode_suffix} "),
                 palette.pill_accent_style(),
             ))
         }
         DiskSubView::Duplicates => {
-            let wasted = if state.media_dupe_mode {
-                state
+            if state.media_dupe_mode {
+                let vid_lbl = if state.media_include_video {
+                    "ON"
+                } else {
+                    "OFF"
+                };
+                let wasted = state
                     .media_duplicates
                     .as_ref()
-                    .map(|r| r.total_wasted_bytes)
+                    .map_or(0, |r| r.total_wasted_bytes);
+                Some(Span::styled(
+                    format!(
+                        " {} │ [g] dHash<={} │ [V] Vid:{vid_lbl} ",
+                        format_bytes(wasted),
+                        state.media_hamming_distance,
+                    ),
+                    palette.pill_accent_style(),
+                ))
             } else {
-                state.duplicates.as_ref().map(|r| r.total_wasted_bytes)
-            };
-            wasted.map(|bytes| {
-                Span::styled(
-                    format!(" {} ", format_bytes(bytes)),
-                    Style::default()
-                        .fg(palette.warning)
-                        .add_modifier(Modifier::BOLD),
-                )
-            })
+                state.duplicates.as_ref().map(|r| {
+                    Span::styled(
+                        format!(" {} ", format_bytes(r.total_wasted_bytes)),
+                        Style::default()
+                            .fg(palette.warning)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                })
+            }
         }
         DiskSubView::Tree => {
             let color_lbl = match state.disk_color_mode {
@@ -80,10 +148,22 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 DiskColorMode::ByAge => tr(state.language, "space_lens.color_by_age"),
                 DiskColorMode::BySize => tr(state.language, "space_lens.color_by_size"),
             };
+            let root_name = state
+                .disk_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| state.disk_root.display().to_string());
+            let root_hint = format!("[o] {}", truncate_display(&root_name, 14));
             if !state.collector_basket.is_empty() {
                 Some(Span::styled(
                     format!(
-                        " [c] {color_lbl} │ Basket: {} • {} ",
+                        " {root_hint} │ [c] {color_lbl} │ {}: {} • {} ",
+                        match state.language {
+                            Language::En => "Basket",
+                            Language::Vi => "Giỏ",
+                        },
                         state.collector_basket.len(),
                         format_bytes(state.collector_basket.total_bytes())
                     ),
@@ -92,18 +172,38 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             } else if state.disk_bar_mode {
                 Some(Span::styled(
                     format!(
-                        " [b] {} │ [c] {color_lbl} ",
+                        " {root_hint} │ [b] {} │ [c] {color_lbl} ",
                         tr(state.language, "disk.tree_bars_badge")
                     ),
                     palette.pill_accent_style(),
                 ))
             } else {
                 Some(Span::styled(
-                    format!(" [c] {color_lbl} "),
+                    format!(" {root_hint} │ [c] {color_lbl} "),
                     palette.pill_secondary_style(),
                 ))
             }
         }
+        DiskSubView::Basket => {
+            if !state.collector_basket.is_empty() {
+                Some(Span::styled(
+                    format!(
+                        " {} • {} ",
+                        state.collector_basket.len(),
+                        format_bytes(state.collector_basket.total_bytes())
+                    ),
+                    palette.pill_accent_style(),
+                ))
+            } else {
+                None
+            }
+        }
+        DiskSubView::Insights => (!state.hidden_space_insights.is_empty()).then(|| {
+            Span::styled(
+                format!(" {} ", state.hidden_space_insights.len()),
+                palette.pill_secondary_style(),
+            )
+        }),
     };
 
     let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
@@ -122,6 +222,8 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         DiskSubView::Tree => render_disk_tree(frame, rows[1], state),
         DiskSubView::LargeOld => render_large_old(frame, rows[1], state),
         DiskSubView::Duplicates => render_duplicates(frame, rows[1], state),
+        DiskSubView::Basket => render_collector_basket_view(frame, rows[1], state),
+        DiskSubView::Insights => render_insights_view(frame, rows[1], state),
     }
 }
 
@@ -265,7 +367,7 @@ fn render_tree_master(
         body_area = chunks[1];
     }
 
-    if show_compact_insights && body_area.height >= 3 {
+    if show_compact_insights && body_area.height >= 8 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(2), Constraint::Length(1)])
@@ -274,10 +376,11 @@ fn render_tree_master(
         body_area = chunks[0];
     }
 
-    if (state.volume_space_breakdown.is_some()
-        || state.package_ownership.is_some()
-        || !state.collector_basket.is_empty())
-        && body_area.height >= 4
+    if body_area.width >= 95
+        && body_area.height >= 10
+        && (state.volume_space_breakdown.is_some()
+            || state.package_ownership.is_some()
+            || !state.collector_basket.is_empty())
     {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -329,11 +432,7 @@ fn render_tree_master(
                     now,
                     &palette,
                 );
-                let in_basket = state
-                    .collector_basket
-                    .items()
-                    .iter()
-                    .any(|b| b.path == row.path);
+                let basket_status = state.basket_path_status(&row.path);
                 let indent = if row.depth == 0 {
                     String::new()
                 } else {
@@ -372,8 +471,9 @@ fn render_tree_master(
                     Span::styled(label, name_style),
                     Span::styled(format!(" {color_tag}"), Style::default().fg(bar_color)),
                 ];
-                if in_basket {
-                    spans.push(Span::styled(" [B]", palette.pill_accent_style()));
+                if let Some((badge, style)) = basket_status_badge(basket_status, &palette) {
+                    spans.push(Span::raw(" "));
+                    spans.push(Span::styled(badge, style));
                 }
                 ListItem::new(Line::from(spans))
             })
@@ -426,18 +526,14 @@ fn render_tree_master(
             now,
             &palette,
         );
-        let in_basket = state
-            .collector_basket
-            .items()
-            .iter()
-            .any(|b| b.path == child.path);
+        let basket_status = state.basket_path_status(&child.path);
         let mut entry_spans = vec![
             Span::raw(format!("{icon} {}{kind} ", child.name)),
             Span::styled(color_tag, Style::default().fg(bar_color)),
         ];
-        if in_basket {
+        if let Some((badge, style)) = basket_status_badge(basket_status, &palette) {
             entry_spans.push(Span::raw(" "));
-            entry_spans.push(Span::styled("[B]", palette.pill_accent_style()));
+            entry_spans.push(Span::styled(badge, style));
         }
         table_rows.push(Row::new(vec![
             Cell::from(Line::from(entry_spans)),
@@ -1203,7 +1299,14 @@ fn append_cloud_storage_lines(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" · {} placeholders", cs.total_dataless_placeholders),
+            format!(
+                " · {} {}",
+                cs.total_dataless_placeholders,
+                match state.language {
+                    Language::En => "placeholders",
+                    Language::Vi => tr(Language::Vi, "cloud.placeholders"),
+                }
+            ),
             palette.muted_style(),
         ),
     ]));
@@ -1241,12 +1344,20 @@ fn append_disk_snapshots_lines(
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(Span::styled(
-        format!(
-            "[n] {} · [D] {} · [E] {}",
-            tr(state.language, "snapshot.save"),
-            tr(state.language, "snapshot.diff"),
-            tr(state.language, "snapshot.export_ncdu"),
-        ),
+        match state.language {
+            Language::En => format!(
+                "[n] {} · [N] Label · [D] {} · [g] Diff Pair · [x] Del · [E] {}",
+                tr(state.language, "snapshot.save"),
+                tr(state.language, "snapshot.diff"),
+                tr(state.language, "snapshot.export_ncdu"),
+            ),
+            Language::Vi => format!(
+                "[n] {} · [N] Nhãn · [D] {} · [g] So 2 bản · [x] Xóa · [E] {}",
+                tr(state.language, "snapshot.save"),
+                tr(state.language, "snapshot.diff"),
+                tr(state.language, "snapshot.export_ncdu"),
+            ),
+        },
         palette.muted_style(),
     )));
 
@@ -1540,14 +1651,22 @@ fn render_large_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
             } else {
                 palette.muted_style()
             };
+            let (cat_tag, cat_color) =
+                format_large_file_badge(&entry.path, state.language, &palette);
+            let bucket_tag = format_size_bucket_tag(entry.size_bytes);
             let ratio = (entry.size_bytes as f64 / max_size as f64).clamp(0.0, 1.0);
             let bar = fractional_bar(ratio, bar_w, state.icon_set);
+            let path_line = Line::from(vec![
+                Span::styled(format!("[{cat_tag}] "), Style::default().fg(cat_color)),
+                Span::styled(format!("[{bucket_tag}] "), palette.muted_style()),
+                Span::raw(entry.path.display().to_string()),
+            ]);
             Row::new(vec![
                 check_cell,
                 Cell::from(format!("{:>9}", format_bytes(entry.size_bytes))),
                 Cell::from(Span::styled(bar, Style::default().fg(palette.accent))),
                 Cell::from(Span::styled(format!("{:>4}d", entry.age_days), age_style)),
-                Cell::from(entry.path.display().to_string()),
+                Cell::from(path_line),
             ])
         })
         .collect();
@@ -1703,6 +1822,13 @@ fn render_large_inspector(
         palette.fg_muted
     };
 
+    let (cat_tag, cat_color) = format_large_file_badge(&entry.path, state.language, &palette);
+    let bucket_tag = format_size_bucket_tag(entry.size_bytes);
+    let type_lbl = match state.language {
+        Language::En => "Category",
+        Language::Vi => "Phân loại",
+    };
+
     let lines = vec![
         Line::from(vec![
             Span::styled(
@@ -1710,6 +1836,14 @@ fn render_large_inspector(
                 palette.muted_style(),
             ),
             Span::raw(entry.path.display().to_string()),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("{type_lbl}: "), palette.muted_style()),
+            Span::styled(
+                format!("[{cat_tag}] "),
+                Style::default().fg(cat_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("[{bucket_tag}]"), palette.muted_style()),
         ]),
         Line::from(vec![
             Span::styled(
@@ -1751,6 +1885,460 @@ fn render_large_inspector(
         )),
     ];
 
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn basket_status_badge(
+    status: BasketPathStatus,
+    palette: &ThemePalette,
+) -> Option<(String, Style)> {
+    match status {
+        BasketPathStatus::Unstaged => None,
+        BasketPathStatus::StagedDirect => Some(("[✓]".to_string(), palette.pill_accent_style())),
+        BasketPathStatus::CoveredByAncestor => {
+            Some(("[↑]".to_string(), Style::default().fg(palette.info)))
+        }
+        BasketPathStatus::ContainsStagedDescendants(n) => {
+            Some((format!("[+{n}]"), Style::default().fg(palette.warning)))
+        }
+    }
+}
+
+fn format_large_file_badge(
+    path: &std::path::Path,
+    lang: Language,
+    palette: &ThemePalette,
+) -> (&'static str, Color) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "flv"
+    ) {
+        return match lang {
+            Language::En => ("Video", palette.accent),
+            Language::Vi => ("Video", palette.accent),
+        };
+    }
+    if matches!(
+        ext.as_str(),
+        "iso" | "dmg" | "img" | "vhd" | "vhdx" | "qcow2" | "vmdk"
+    ) {
+        return match lang {
+            Language::En => ("Disk Image", palette.warning),
+            Language::Vi => ("Ảnh đĩa", palette.warning),
+        };
+    }
+    if matches!(
+        ext.as_str(),
+        "gguf" | "onnx" | "safetensors" | "pt" | "pth" | "bin" | "parquet" | "sqlite" | "db"
+    ) {
+        return match lang {
+            Language::En => ("Model/Data", palette.accent_secondary),
+            Language::Vi => ("Mô hình/Dữ liệu", palette.accent_secondary),
+        };
+    }
+    match classify_file_visual_category(path) {
+        FileVisualCategory::Media => (
+            match lang {
+                Language::En => "Media",
+                Language::Vi => "Đa phương tiện",
+            },
+            palette.accent,
+        ),
+        FileVisualCategory::Archive => (
+            match lang {
+                Language::En => "Archive",
+                Language::Vi => "Lưu trữ",
+            },
+            palette.warning,
+        ),
+        FileVisualCategory::Code => (
+            match lang {
+                Language::En => "Code",
+                Language::Vi => "Mã nguồn",
+            },
+            palette.info,
+        ),
+        FileVisualCategory::Document => (
+            match lang {
+                Language::En => "Docs",
+                Language::Vi => "Tài liệu",
+            },
+            palette.success,
+        ),
+        FileVisualCategory::AppOrBinary => (
+            match lang {
+                Language::En => "App/Bin",
+                Language::Vi => "Ứng dụng",
+            },
+            palette.accent_secondary,
+        ),
+        FileVisualCategory::SystemOrCache => (
+            match lang {
+                Language::En => "Cache",
+                Language::Vi => "Bộ nhớ đệm",
+            },
+            palette.danger,
+        ),
+        FileVisualCategory::Other => (
+            match lang {
+                Language::En => "Other",
+                Language::Vi => "Khác",
+            },
+            palette.fg_muted,
+        ),
+    }
+}
+
+fn format_size_bucket_tag(size_bytes: u64) -> &'static str {
+    const MIB: u64 = 1024 * 1024;
+    if size_bytes >= 1024 * MIB {
+        ">=1G"
+    } else if size_bytes >= 500 * MIB {
+        ">=500M"
+    } else if size_bytes >= 100 * MIB {
+        ">=100M"
+    } else {
+        ">=50M"
+    }
+}
+
+fn render_collector_basket_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let (split_inspector, compact_inspector) = should_show_split_inspector(area, state);
+    if compact_inspector {
+        state.list_body_area = Rect::default();
+        render_basket_inspector(frame, area, state, true);
+        return;
+    }
+    if split_inspector {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(area);
+        render_basket_master(frame, cols[0], state);
+        render_basket_inspector(frame, cols[1], state, false);
+    } else {
+        render_basket_master(frame, area, state);
+    }
+}
+
+fn render_basket_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let items = state.collector_basket.items();
+    let row_count = items.len();
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = format!(
+        " {} ({} · {}) ",
+        tr(lang, "gui.disk.tab_basket"),
+        row_count,
+        format_bytes(state.collector_basket.total_bytes()),
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        state.disk_basket_list_state.select(None);
+        let hint = format!(
+            "{}\n\n{}",
+            tr(lang, "space_lens.basket_empty"),
+            tr(lang, "space_lens.basket_empty_hint"),
+        );
+        frame.render_widget(
+            Paragraph::new(hint)
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+
+    let content_w = inner.width.saturating_sub(2) as usize;
+    let list_items: Vec<ListItem<'_>> = items
+        .iter()
+        .map(|item| {
+            let (cat_lbl, cat_color) = format_large_file_badge(&item.path, lang, &palette);
+            let kind_lbl = if item.is_dir {
+                tr(lang, "disk.kind_dir")
+            } else {
+                tr(lang, "disk.kind_file")
+            };
+            let right = format!("{:>9}", format_bytes(item.size_bytes));
+            let badge = format!("[{cat_lbl} · {kind_lbl}] ");
+            let fixed = display_width(&badge) + display_width(&right) + 2;
+            let path_s = truncate_display(
+                &item.path.display().to_string(),
+                content_w.saturating_sub(fixed).max(8),
+            );
+            let pad = content_w.saturating_sub(fixed + display_width(&path_s));
+            ListItem::new(Line::from(vec![
+                Span::styled(badge, Style::default().fg(cat_color)),
+                Span::styled(path_s, Style::default().fg(palette.fg)),
+                Span::raw(" ".repeat(pad.max(1))),
+                Span::styled(right, Style::default().fg(palette.warning)),
+            ]))
+        })
+        .collect();
+
+    state.list_body_area = inner;
+    let selected = state.disk_basket_selected.min(row_count - 1);
+    let mut list_state = std::mem::take(&mut state.disk_basket_list_state);
+    list_state.select(Some(selected));
+    let list = List::new(list_items)
+        .highlight_style(palette.highlight_style())
+        .highlight_symbol("▶ ");
+    frame.render_stateful_widget(list, inner, &mut list_state);
+    state.disk_basket_list_state = list_state;
+}
+
+fn render_basket_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_fullscreen: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = if compact_fullscreen {
+        format!(
+            " {} · {} ",
+            tr(lang, "gui.disk.tab_basket"),
+            tr(lang, "cleaner.back_list_hint")
+        )
+    } else {
+        format!(" {} ", tr(lang, "gui.disk.tab_basket"))
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines = Vec::new();
+    append_collector_basket_lines(&mut lines, state, &palette);
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        tr(lang, "disk.trash_safety_note"),
+        Style::default().fg(palette.success),
+    )));
+    if let Some(item) = state.collector_basket.items().get(
+        state
+            .disk_basket_selected
+            .min(state.collector_basket.len().saturating_sub(1)),
+    ) {
+        lines.push(Line::from(""));
+        lines.push(Line::from(format!(
+            "{}: {}",
+            tr(lang, "cleaner.path"),
+            item.path.display()
+        )));
+        lines.push(Line::from(format!(
+            "{}: {}",
+            tr(lang, "disk.exact_size"),
+            format_bytes(item.size_bytes)
+        )));
+    }
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn render_insights_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let (split_inspector, compact_inspector) = should_show_split_inspector(area, state);
+    if compact_inspector {
+        state.list_body_area = Rect::default();
+        render_insights_inspector(frame, area, state, true);
+        return;
+    }
+    if split_inspector {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(area);
+        render_insights_master(frame, cols[0], state);
+        render_insights_inspector(frame, cols[1], state, false);
+    } else {
+        render_insights_master(frame, area, state);
+    }
+}
+
+fn render_insights_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let row_count = state.hidden_space_insights.len();
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = format!(" {} ({row_count}) ", tr(lang, "disk.hidden_insights_title"));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let list_area = if (state.volume_space_breakdown.is_some() || state.package_ownership.is_some())
+        && inner.height >= 4
+    {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_space_lens_summary_strip(frame, chunks[0], state, &palette);
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        state.disk_insights_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(lang, "disk.tree_empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            list_area,
+        );
+        return;
+    }
+
+    let content_w = list_area.width.saturating_sub(2) as usize;
+    let items: Vec<ListItem<'_>> = state
+        .hidden_space_insights
+        .iter()
+        .map(|ins| {
+            let guidance_tag = match classify_hidden_space_insight(ins) {
+                HiddenSpaceInsightGuidance::Actionable(_) => (
+                    match lang {
+                        Language::En => "[Clean]",
+                        Language::Vi => "[Dọn]",
+                    },
+                    palette.success,
+                ),
+                HiddenSpaceInsightGuidance::ReviewInLargeOld { .. } => (
+                    match lang {
+                        Language::En => "[Review]",
+                        Language::Vi => "[Xem]",
+                    },
+                    palette.info,
+                ),
+                HiddenSpaceInsightGuidance::ManualOnly { .. } => (
+                    match lang {
+                        Language::En => "[Manual]",
+                        Language::Vi => "[Thủ công]",
+                    },
+                    palette.warning,
+                ),
+            };
+            let right = format!("{:>9}", format_bytes(ins.size_bytes));
+            let fixed = display_width(guidance_tag.0) + display_width(&right) + 3;
+            let lbl = truncate_display(&ins.label, content_w.saturating_sub(fixed).max(8));
+            let pad = content_w.saturating_sub(fixed + display_width(&lbl));
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{} ", guidance_tag.0),
+                    Style::default()
+                        .fg(guidance_tag.1)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(lbl, Style::default().fg(palette.fg)),
+                Span::raw(" ".repeat(pad.max(1))),
+                Span::styled(right, Style::default().fg(palette.warning)),
+            ]))
+        })
+        .collect();
+
+    state.list_body_area = list_area;
+    let selected = state.disk_insights_selected.min(row_count - 1);
+    let mut list_state = std::mem::take(&mut state.disk_insights_list_state);
+    list_state.select(Some(selected));
+    let list = List::new(items)
+        .highlight_style(palette.highlight_style())
+        .highlight_symbol("▶ ");
+    frame.render_stateful_widget(list, list_area, &mut list_state);
+    state.disk_insights_list_state = list_state;
+}
+
+fn render_insights_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_fullscreen: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = if compact_fullscreen {
+        format!(
+            " {} · {} ",
+            tr(lang, "disk.hidden_insights_title"),
+            tr(lang, "cleaner.back_list_hint")
+        )
+    } else {
+        format!(" {} ", tr(lang, "disk.hidden_insights_title"))
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    append_hidden_space_insights_lines(&mut lines, state, &palette);
+    append_volume_space_breakdown_lines(&mut lines, state, &palette);
+    append_package_ownership_lines(&mut lines, state, &palette);
+    append_disk_snapshots_lines(&mut lines, state, &palette);
+    append_cloud_storage_lines(&mut lines, state, &palette);
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
     state.inspector_max_scroll = Some(max_scroll);
@@ -2357,6 +2945,13 @@ fn render_hygiene_pane(
                 ),
                 Style::default().fg(palette.warning),
             ),
+            Span::styled(
+                match state.language {
+                    Language::En => "  ([x] Clean broken/bad)",
+                    Language::Vi => "  ([x] Dọn tệp lỗi/sai đuôi)",
+                },
+                palette.muted_style(),
+            ),
         ]);
         frame.render_widget(Paragraph::new(summary_line), chunks[0]);
         frame.render_widget(Paragraph::new(deep_line), chunks[1]);
@@ -2413,8 +3008,10 @@ fn render_hygiene_pane(
         row_map.push(idx);
         row_map.push(idx);
         let fmt_tag = entry.format.to_ascii_uppercase();
+        let is_sel = state.selected_broken_paths.contains(&entry.path);
         items.push(ListItem::new(vec![
             Line::from(vec![
+                checkbox_span_with(is_sel, false, state.icon_set, &palette),
                 Span::styled(
                     format!("{} ", tr(state.language, "disk.broken_file_tag")),
                     Style::default()
@@ -2445,8 +3042,10 @@ fn render_hygiene_pane(
         let idx = items.len();
         row_map.push(idx);
         row_map.push(idx);
+        let is_sel = state.selected_broken_paths.contains(&entry.path);
         items.push(ListItem::new(vec![
             Line::from(vec![
+                checkbox_span_with(is_sel, false, state.icon_set, &palette),
                 Span::styled(
                     format!("{} ", tr(state.language, "disk.bad_ext_tag")),
                     Style::default()

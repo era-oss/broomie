@@ -7,6 +7,7 @@ use broomie_cleaners::dev::AiDevCleaner;
 use broomie_cleaners::dev::docker::{
     DOCKER_BUILDX_INACTIVE_ID, build_inactive_buildx_item, parse_inactive_buildx_builders,
 };
+use broomie_cleaners::system::common::{collect_common_candidates, should_skip_xdg_user_cache};
 use broomie_cleaners::system::macos::should_skip_macos_library_cache;
 use broomie_cleaners::{
     CleanMethod, CleanerCategory, CleanerModule, CleanerRegistry, DEFAULT_MIN_ATTACHMENT_AGE_DAYS,
@@ -1086,4 +1087,93 @@ async fn data03_and_bug04_symlink_sqlite_temp_macos_logs_and_rayon_rust_sweep() 
             .all(|i| i.cleaner_id == "dev.projects" && i.selected_by_default),
         "stale target/ selected for full deletion must not emit overlapping dev.rust.sweep items"
     );
+}
+
+#[tokio::test]
+async fn common_system_cleaner_discovers_general_xdg_user_caches_without_duplicating_dev_or_app_rules()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+    let cache_dir = root.join(".cache");
+
+    // Unowned general user app caches -> MUST be discovered with allowed_root == ~/.cache
+    write_bytes(&cache_dir.join("acme-reader/render.bin"), b"acme-cache");
+    write_bytes(&cache_dir.join("gimp-2.10/tiles.raw"), b"gimp-cache");
+    // Dedicated thumbnails & fontconfig -> handled once without duplicating as "User Cache:"
+    write_bytes(&cache_dir.join("thumbnails/thumb.png"), b"thumb");
+    write_bytes(&cache_dir.join("fontconfig/fc.cache"), b"fc");
+    // Dedicated Dev / AI / Agent / Browser / App entries -> MUST be skipped
+    write_bytes(&cache_dir.join("huggingface/hub/m.bin"), b"hf");
+    write_bytes(&cache_dir.join("opencode/snapshot/s.bin"), b"oc");
+    write_bytes(&cache_dir.join("uv/wheels/w.whl"), b"uv");
+    write_bytes(&cache_dir.join("google-chrome/Default/Cache/c"), b"chrome");
+    write_bytes(&cache_dir.join("zed/db.sqlite"), b"zed");
+    write_bytes(&cache_dir.join(".hidden-cache/x"), b"hidden");
+
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside-target");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        std::os::unix::fs::symlink(&outside, cache_dir.join("symlinked-cache")).expect("symlink");
+    }
+
+    assert!(should_skip_xdg_user_cache("huggingface"));
+    assert!(should_skip_xdg_user_cache("opencode"));
+    assert!(should_skip_xdg_user_cache("uv"));
+    assert!(should_skip_xdg_user_cache("thumbnails"));
+    assert!(!should_skip_xdg_user_cache("acme-reader"));
+
+    let cands = collect_common_candidates(&paths);
+    let labels: Vec<&str> = cands.iter().map(|c| c.label.as_str()).collect();
+    assert!(labels.contains(&"User Cache: acme-reader"));
+    assert!(labels.contains(&"User Cache: gimp-2.10"));
+    assert!(labels.contains(&"Thumbnail Cache"));
+    assert!(labels.contains(&"Fontconfig Cache"));
+    assert!(!labels.contains(&"User Cache: thumbnails"));
+    assert!(!labels.contains(&"User Cache: fontconfig"));
+    assert!(!labels.contains(&"User Cache: huggingface"));
+    assert!(!labels.contains(&"User Cache: opencode"));
+    assert!(!labels.contains(&"User Cache: uv"));
+    assert!(!labels.contains(&"User Cache: google-chrome"));
+    assert!(!labels.contains(&"User Cache: zed"));
+    assert!(!labels.contains(&"User Cache: .hidden-cache"));
+    assert!(!labels.contains(&"User Cache: symlinked-cache"));
+
+    let acme = cands
+        .iter()
+        .find(|c| c.label == "User Cache: acme-reader")
+        .expect("acme-reader candidate");
+    assert_eq!(acme.allowed_root.as_deref(), Some(cache_dir.as_path()));
+
+    let inspector = MockProcessBackend::new(Vec::new(), 1);
+    let profile = fake_profile(OsKind::MacOs {
+        version: "15.2".to_string(),
+    });
+    let ctx = ScanContext {
+        profile: &profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let items = broomie_cleaners::system::CommonSystemCleaner
+        .scan(&ctx, &CancellationToken::new())
+        .await
+        .expect("scan CommonSystemCleaner");
+    assert!(
+        items
+            .iter()
+            .any(|i| i.label == "User Cache: acme-reader" && i.size_bytes > 0)
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|i| i.path == cache_dir.join("huggingface"))
+    );
+    assert!(!items.iter().any(|i| i.path == cache_dir.join("opencode")));
 }

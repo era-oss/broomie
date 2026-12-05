@@ -6,9 +6,15 @@ use broomie_platform::{OsKind, PlatformProfile, StandardPaths, SupportStatus};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
+#[cfg(unix)]
+use crate::fs_util::current_unix_uid;
 use crate::fs_util::{
     MIN_TEMP_ENTRY_AGE, emit_progress, is_excluded, is_protected_cleaner_target, is_real_dir,
     is_temp_entry_aged_at_least, make_item_id, measure_path, run_blocking_scan,
+};
+use crate::system::linux::{
+    LinuxTempRootSpec, collect_linux_tmp_candidates_with_roots_and_cancel,
+    default_linux_temp_roots, is_protected_linux_tmp_entry_name,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -28,39 +34,76 @@ pub struct CommonCandidate {
 
 /// Collects pure candidate paths for [`CommonSystemCleaner`] from [`StandardPaths`].
 pub fn collect_common_candidates(paths: &StandardPaths) -> Vec<CommonCandidate> {
-    collect_common_candidates_inner(paths, true)
+    collect_common_candidates_inner(
+        paths,
+        true,
+        cfg!(target_os = "linux"),
+        &CancellationToken::new(),
+    )
+    .unwrap_or_default()
 }
 
 /// Collects pure candidate paths for [`CommonSystemCleaner`] scoped by [`PlatformProfile`].
 ///
 /// On Windows, `%TEMP%` is handled exclusively by [`crate::system::WindowsSystemCleaner`]
 /// so `%TEMP%` is not scanned twice and `%TEMP%\chocolatey` stays deduplicated.
+/// On Linux, covers `paths.temp_dir`, `/tmp`, and `/var/tmp` (deduplicated by canonical path)
+/// using the 5-layer Linux temporary directory safety architecture.
 pub fn collect_common_candidates_for_profile(
     profile: &PlatformProfile,
     paths: &StandardPaths,
 ) -> Vec<CommonCandidate> {
+    collect_common_candidates_for_profile_with_cancel(profile, paths, &CancellationToken::new())
+        .unwrap_or_default()
+}
+
+fn collect_common_candidates_for_profile_with_cancel(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    cancel: &CancellationToken,
+) -> Result<Vec<CommonCandidate>, CleanerError> {
     let include_temp = !matches!(profile.os, OsKind::Windows { .. });
-    collect_common_candidates_inner(paths, include_temp)
+    let is_linux = matches!(profile.os, OsKind::Linux(_));
+    collect_common_candidates_inner(paths, include_temp, is_linux, cancel)
 }
 
 fn collect_common_candidates_inner(
     paths: &StandardPaths,
     include_temp: bool,
-) -> Vec<CommonCandidate> {
+    is_linux: bool,
+    cancel: &CancellationToken,
+) -> Result<Vec<CommonCandidate>, CleanerError> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
 
     // 1. User temp entries (skipped on Windows where WindowsSystemCleaner owns %TEMP%)
     if include_temp {
-        for entry_path in collect_safe_temp_entries(&paths.temp_dir) {
-            if seen.insert(entry_path.clone()) {
-                candidates.push(CommonCandidate {
-                    label: "User Temporary Files".to_string(),
-                    allowed_root: Some(paths.temp_dir.clone()),
-                    path: entry_path,
-                    risk: RiskLevel::Safe,
-                    notes: None,
-                });
+        if is_linux {
+            let roots = default_linux_temp_roots(paths);
+            for cand in
+                collect_linux_tmp_candidates_with_roots_and_cancel(paths, &roots, None, cancel)?
+            {
+                if seen.insert(cand.path.clone()) {
+                    candidates.push(CommonCandidate {
+                        label: cand.label,
+                        allowed_root: Some(cand.allowed_root),
+                        path: cand.path,
+                        risk: cand.risk,
+                        notes: Some(cand.notes),
+                    });
+                }
+            }
+        } else {
+            for entry_path in collect_safe_temp_entries(&paths.temp_dir) {
+                if seen.insert(entry_path.clone()) {
+                    candidates.push(CommonCandidate {
+                        label: "User Temporary Files".to_string(),
+                        allowed_root: Some(paths.temp_dir.clone()),
+                        path: entry_path,
+                        risk: RiskLevel::Safe,
+                        notes: None,
+                    });
+                }
             }
         }
     }
@@ -97,7 +140,186 @@ fn collect_common_candidates_inner(
         }
     }
 
-    candidates
+    // 4. General unowned user application caches under $XDG_CACHE_HOME/* / ~/.cache/*
+    let mut seen_cache_roots = HashSet::new();
+    for root_tmpl in ["$XDG_CACHE_HOME", "~/.cache"] {
+        let Some(cache_root) = paths.expand_template(root_tmpl) else {
+            continue;
+        };
+        if !is_real_dir(&cache_root) {
+            continue;
+        }
+        let canon_root = std::fs::canonicalize(&cache_root).unwrap_or_else(|_| cache_root.clone());
+        if !seen_cache_roots.insert(canon_root) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&cache_root) else {
+            continue;
+        };
+        let mut child_paths: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.is_empty() || name.starts_with('.') || should_skip_xdg_user_cache(&name) {
+                    return None;
+                }
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+                if dir_contains_socket_or_fifo(&path) || is_protected_cleaner_target(&path) {
+                    return None;
+                }
+                Some((name, path))
+            })
+            .collect();
+        child_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, path) in child_paths {
+            if seen.insert(path.clone()) {
+                candidates.push(CommonCandidate {
+                    label: format!("User Cache: {name}"),
+                    allowed_root: Some(cache_root.clone()),
+                    path,
+                    risk: RiskLevel::Safe,
+                    notes: Some("General user application cache (~/.cache)".to_string()),
+                });
+            }
+        }
+    }
+
+    Ok(candidates)
+}
+
+/// Subdirectories under `~/.cache` / `$XDG_CACHE_HOME` already handled by dedicated
+/// system, dev/AI, coding-agent, browser, or application cleaners so `system.common`
+/// never duplicates or bypasses their dedicated guards.
+const XDG_SKIPPED_CACHE_NAMES: &[&str] = &[
+    // Dedicated system / Broomie entries
+    "thumbnails",
+    "fontconfig",
+    "yay",
+    "paru",
+    "broomie",
+    // Dev & AI Model / Toolchain caches
+    "huggingface",
+    "lm-studio",
+    "mlx",
+    "llama.cpp",
+    "torch",
+    "vllm",
+    "gpt4all",
+    "fastembed",
+    "chroma",
+    "ms-playwright",
+    "puppeteer",
+    "chrome-devtools-mcp",
+    "opencode",
+    "aider",
+    "uv",
+    "mise",
+    "nix",
+    "go-build",
+    "golangci-lint",
+    "bazel",
+    "gh",
+    "node",
+    "nx",
+    "pnpm",
+    "yarn",
+    "bun",
+    "cargo",
+    "pip",
+    "pypoetry",
+    "mamba",
+    "micromamba",
+    "composer",
+    "ccache",
+    "sccache",
+    "cypress",
+    "ruff",
+    "mypy",
+    "pre-commit",
+    "turbo",
+    "deno",
+    "zig",
+    "gem",
+    "dart",
+    "terraform",
+    // Coding agent rules
+    "claude-cli-nodejs",
+    "copilot",
+    "orca",
+    "devin",
+    "gemini",
+    "windsurf",
+    "kiro",
+    "amazon-q",
+    "goose",
+    "continue",
+    "conductor",
+    "superset",
+    "claude-squad",
+    "vibe-kanban",
+    "gastown",
+    "amp",
+    "junie",
+    "factory",
+    "pi-coding-agent",
+    "vibe",
+    "qwen-code",
+    "augment",
+    "warp-terminal",
+    "openhands",
+    "openclaw",
+    "crush",
+    // Browser rules
+    "google-chrome",
+    "chromium",
+    "bravesoftware",
+    "mozilla",
+    "zen",
+    "microsoft-edge",
+    "vivaldi",
+    "opera",
+    // App & virtualization rules
+    "zed",
+    "sublime-text",
+    "sublime-text-3",
+    "thunderbird",
+    "vmware",
+    "lima",
+    "onedrive",
+    "spotify",
+    "jetbrains",
+];
+
+const XDG_SKIPPED_CACHE_PREFIXES: &[&str] = &[
+    "com.apple.",
+    "com.crowdstrike.",
+    "com.sentinelone.",
+    "com.jamf.",
+    "com.eset.",
+    "com.paloaltonetworks.",
+    "com.cisco.",
+];
+
+/// Returns `true` if a `~/.cache/<name>` directory is owned by a dedicated cleaner or system/EDR guard.
+pub fn should_skip_xdg_user_cache(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("orbstack") {
+        return true;
+    }
+    if XDG_SKIPPED_CACHE_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    XDG_SKIPPED_CACHE_NAMES
+        .iter()
+        .any(|skipped| skipped.eq_ignore_ascii_case(name))
 }
 
 fn is_shared_tmp_dir(temp_dir: &Path) -> bool {
@@ -145,21 +367,6 @@ fn dir_contains_socket_or_fifo(dir: &Path) -> bool {
     false
 }
 
-#[cfg(unix)]
-fn current_unix_uid() -> Option<u32> {
-    static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *UID.get_or_init(|| {
-        let out = std::process::Command::new("id").arg("-u").output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u32>()
-            .ok()
-    })
-}
-
 fn collect_safe_temp_entries(temp_dir: &Path) -> Vec<PathBuf> {
     if !is_real_dir(temp_dir) {
         return Vec::new();
@@ -185,20 +392,7 @@ fn collect_safe_temp_entries(temp_dir: &Path) -> Vec<PathBuf> {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with('.')
-            || name_str.starts_with("systemd-private-")
-            || name_str.starts_with("ssh-")
-            || name_str.starts_with("wayland-")
-            || name_str.starts_with("dbus-")
-            || name_str.starts_with("orbit-")
-            || name_str.starts_with("pulse-")
-            || name_str.starts_with("tmux-")
-            || name_str.starts_with("gpg-")
-            || name_str.starts_with("nvim")
-            || name_str.starts_with("vscode-")
-            || name_str.starts_with("com.apple.")
-            || name_str == "TemporaryItems"
-        {
+        if is_protected_linux_tmp_entry_name(&name_str) {
             continue;
         }
 
@@ -281,43 +475,10 @@ impl CleanerModule for CommonSystemCleaner {
         let cancel_bg = cancel.clone();
 
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
-            let candidates = collect_common_candidates_for_profile(&profile, &paths);
-            let mut items = Vec::new();
-            let mut total_files = 0u64;
-            let mut total_bytes = 0u64;
-
-            for cand in candidates {
-                if cancel_bg.is_cancelled() {
-                    return Err(CleanerError::Cancelled);
-                }
-                if is_excluded(&cand.path, &excludes) || is_protected_cleaner_target(&cand.path) {
-                    continue;
-                }
-                let (size_bytes, file_count) = measure_path(&cand.path, &cancel_bg)?;
-                if size_bytes == 0 && file_count == 0 {
-                    continue;
-                }
-                total_files = total_files.saturating_add(file_count);
-                total_bytes = total_bytes.saturating_add(size_bytes);
-
-                items.push(CleanItem {
-                    id: make_item_id("system.common", &cand.path.to_string_lossy()),
-                    cleaner_id: "system.common".to_string(),
-                    label: cand.label,
-                    path: cand.path,
-                    allowed_root: cand.allowed_root,
-                    size_bytes,
-                    file_count,
-                    category: CleanerCategory::System,
-                    risk: cand.risk,
-                    method: CleanMethod::FileDelete,
-                    selected_by_default: cand.risk == RiskLevel::Safe,
-                    requires_elevation: None,
-                    active_pids: Vec::new(),
-                    activity: None,
-                    notes: cand.notes,
-                });
-            }
+            let candidates =
+                collect_common_candidates_for_profile_with_cancel(&profile, &paths, &cancel_bg)?;
+            let (mut items, mut total_files, mut total_bytes) =
+                common_candidates_to_clean_items(candidates, &excludes, &cancel_bg)?;
 
             for trash_item in collect_empty_trash_items(&profile, &paths, &excludes, &cancel_bg)? {
                 total_files = total_files.saturating_add(trash_item.file_count);
@@ -335,6 +496,80 @@ impl CleanerModule for CommonSystemCleaner {
 
         Ok(items)
     }
+}
+
+/// Converts pure Linux temporary candidates across explicit roots into [`CleanItem`]s using the
+/// same measurement, exclude filtering, and selection defaults as [`CommonSystemCleaner::scan`].
+pub fn scan_linux_tmp_items_with_roots(
+    paths: &StandardPaths,
+    roots: &[LinuxTempRootSpec],
+    open_paths_override: Option<&HashSet<PathBuf>>,
+    excludes: &[String],
+    cancel: &CancellationToken,
+) -> Result<Vec<CleanItem>, CleanerError> {
+    let linux_cands = collect_linux_tmp_candidates_with_roots_and_cancel(
+        paths,
+        roots,
+        open_paths_override,
+        cancel,
+    )?;
+    let candidates = linux_cands
+        .into_iter()
+        .map(|cand| CommonCandidate {
+            label: cand.label,
+            allowed_root: Some(cand.allowed_root),
+            path: cand.path,
+            risk: cand.risk,
+            notes: Some(cand.notes),
+        })
+        .collect();
+    let (items, _, _) = common_candidates_to_clean_items(candidates, excludes, cancel)?;
+    Ok(items)
+}
+
+fn common_candidates_to_clean_items(
+    candidates: Vec<CommonCandidate>,
+    excludes: &[String],
+    cancel: &CancellationToken,
+) -> Result<(Vec<CleanItem>, u64, u64), CleanerError> {
+    let mut items = Vec::new();
+    let mut total_files = 0u64;
+    let mut total_bytes = 0u64;
+
+    for cand in candidates {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        if is_excluded(&cand.path, excludes) || is_protected_cleaner_target(&cand.path) {
+            continue;
+        }
+        let (size_bytes, file_count) = measure_path(&cand.path, cancel)?;
+        if size_bytes == 0 && file_count == 0 {
+            continue;
+        }
+        total_files = total_files.saturating_add(file_count);
+        total_bytes = total_bytes.saturating_add(size_bytes);
+
+        items.push(CleanItem {
+            id: make_item_id("system.common", &cand.path.to_string_lossy()),
+            cleaner_id: "system.common".to_string(),
+            label: cand.label,
+            path: cand.path,
+            allowed_root: cand.allowed_root,
+            size_bytes,
+            file_count,
+            category: CleanerCategory::System,
+            risk: cand.risk,
+            method: CleanMethod::FileDelete,
+            selected_by_default: cand.risk == RiskLevel::Safe,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: cand.notes,
+        });
+    }
+
+    Ok((items, total_files, total_bytes))
 }
 
 fn collect_empty_trash_items(

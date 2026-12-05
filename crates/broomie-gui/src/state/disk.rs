@@ -4,13 +4,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use broomie_core::analyzer::{
-    DiskTreeNode, LargeFileEntry, MediaKind, TreemapRect, compute_squarified_treemap,
+    BasketAddOutcome, DiskTreeNode, LargeFileEntry, MediaKind, TreemapRect,
+    compute_squarified_treemap,
 };
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{
-    DeletionMode, HiddenSpaceInsightGuidance, classify_hidden_space_insight,
-    clean_item_from_duplicate_path, clean_item_from_hygiene_path, clean_item_from_large_file,
+    CleanSummary, DeletionMode, HiddenSpaceInsightGuidance, Language,
+    classify_hidden_space_insight, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
+    clean_item_from_large_file,
 };
 use broomie_i18n::tr;
 
@@ -66,18 +68,41 @@ pub enum DiskSubView {
     SpaceLens,
     LargeOld,
     Duplicates,
+    Basket,
+    Insights,
 }
 
 impl DiskSubView {
-    pub const ALL: [Self; 3] = [Self::SpaceLens, Self::LargeOld, Self::Duplicates];
+    pub const ALL: [Self; 5] = [
+        Self::SpaceLens,
+        Self::LargeOld,
+        Self::Duplicates,
+        Self::Basket,
+        Self::Insights,
+    ];
 
     pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::SpaceLens => "gui.disk.tab_lens",
             Self::LargeOld => "gui.disk.tab_large",
             Self::Duplicates => "gui.disk.tab_dupes",
+            Self::Basket => "gui.disk.tab_basket",
+            Self::Insights => "gui.disk.tab_insights",
         }
     }
+}
+
+/// Staging status of a path inside Space Lens relative to [`GuiState::collector_basket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BasketPathStatus {
+    /// Neither the path nor any ancestor/descendant is staged.
+    Unstaged,
+    /// The exact path is staged directly in the basket.
+    StagedDirect,
+    /// An ancestor directory is already staged in the basket.
+    CoveredByAncestor,
+    /// One or more descendant paths inside this directory are staged in the basket.
+    ContainsStagedDescendants(usize),
 }
 
 /// Toggle between exact BLAKE3 file duplicates and perceptual media duplicates.
@@ -756,6 +781,233 @@ impl GuiState {
     pub fn dismiss_hidden_insight_result(&mut self) {
         self.last_hidden_insight_result = None;
     }
+
+    /// Classifies `path` relative to the items currently staged in [`Self::collector_basket`].
+    pub fn basket_path_status(&self, path: &Path) -> BasketPathStatus {
+        let items = self.collector_basket.items();
+        if items.iter().any(|item| item.path == path) {
+            return BasketPathStatus::StagedDirect;
+        }
+        if items
+            .iter()
+            .any(|item| item.is_dir && path != item.path && path.starts_with(&item.path))
+        {
+            return BasketPathStatus::CoveredByAncestor;
+        }
+        let nested = items
+            .iter()
+            .filter(|item| item.path != path && item.path.starts_with(path))
+            .count();
+        if nested > 0 {
+            BasketPathStatus::ContainsStagedDescendants(nested)
+        } else {
+            BasketPathStatus::Unstaged
+        }
+    }
+
+    /// Adds `path` to [`Self::collector_basket`] with ancestor/descendant deduplication and
+    /// localized status feedback.
+    pub fn add_to_collector_basket(
+        &mut self,
+        path: PathBuf,
+        size_bytes: u64,
+        is_dir: bool,
+    ) -> BasketAddOutcome {
+        let outcome = self.collector_basket.add(&path, size_bytes, is_dir);
+        self.basket_item_outcomes
+            .retain(|p, _| self.collector_basket.items().iter().any(|i| &i.path == p));
+        if matches!(
+            outcome,
+            BasketAddOutcome::Added | BasketAddOutcome::ReplacedChildren(_)
+        ) {
+            self.basket_panel_expanded = true;
+        }
+        let lang = self.active_lang();
+        self.status_message = match outcome {
+            BasketAddOutcome::Added => match lang {
+                Language::En => format!("Staged {} in Collector Basket", path.display()),
+                Language::Vi => format!("Đã thêm {} vào Giỏ thu gom", path.display()),
+            },
+            BasketAddOutcome::AlreadyPresent => match lang {
+                Language::En => format!("{} is already in Collector Basket", path.display()),
+                Language::Vi => format!("{} đã có trong Giỏ thu gom", path.display()),
+            },
+            BasketAddOutcome::AlreadyCoveredByAncestor => match lang {
+                Language::En => format!(
+                    "{} is already covered by a staged parent folder",
+                    path.display()
+                ),
+                Language::Vi => format!("{} đã nằm trong thư mục cha được chọn", path.display()),
+            },
+            BasketAddOutcome::ReplacedChildren(n) => match lang {
+                Language::En => format!(
+                    "Staged {} in Collector Basket (replaced {n} nested item(s))",
+                    path.display()
+                ),
+                Language::Vi => format!(
+                    "Đã thêm {} vào Giỏ thu gom (gộp {n} mục con)",
+                    path.display()
+                ),
+            },
+        };
+        outcome
+    }
+
+    /// Toggles `path` in [`Self::collector_basket`]: removes if directly staged, otherwise adds.
+    ///
+    /// Returns `None` when removed, or `Some(outcome)` when added/covered/deduplicated.
+    pub fn toggle_collector_basket_item(
+        &mut self,
+        path: PathBuf,
+        size_bytes: u64,
+        is_dir: bool,
+    ) -> Option<BasketAddOutcome> {
+        if self.collector_basket.remove(&path) {
+            self.basket_item_outcomes.remove(&path);
+            let lang = self.active_lang();
+            self.status_message = match lang {
+                Language::En => format!("Removed {} from Collector Basket", path.display()),
+                Language::Vi => format!("Đã bỏ {} khỏi Giỏ thu gom", path.display()),
+            };
+            None
+        } else {
+            Some(self.add_to_collector_basket(path, size_bytes, is_dir))
+        }
+    }
+
+    /// Removes a single staged path from [`Self::collector_basket`] and clears any outcome note.
+    pub fn remove_from_collector_basket(&mut self, path: &Path) -> bool {
+        self.basket_item_outcomes.remove(path);
+        let removed = self.collector_basket.remove(path);
+        if removed {
+            let lang = self.active_lang();
+            self.status_message = match lang {
+                Language::En => format!("Removed {} from Collector Basket", path.display()),
+                Language::Vi => format!("Đã bỏ {} khỏi Giỏ thu gom", path.display()),
+            };
+        }
+        removed
+    }
+
+    /// Empties [`Self::collector_basket`] and clears any retained per-item error/skip outcomes.
+    pub fn clear_collector_basket(&mut self) {
+        self.collector_basket.clear();
+        self.basket_item_outcomes.clear();
+        let lang = self.active_lang();
+        self.status_message = match lang {
+            Language::En => "Cleared Collector Basket".to_string(),
+            Language::Vi => "Đã xóa sạch Giỏ thu gom".to_string(),
+        };
+    }
+
+    /// Records per-item outcomes and prunes cleaned paths from [`Self::disk_tree`] when a
+    /// Collector Basket `CleanCompleted` summary arrives.
+    pub(crate) fn apply_basket_clean_completed(&mut self, summary: &CleanSummary) {
+        let is_basket_clean = summary.outcomes.iter().any(|outcome| {
+            outcome.item_id.starts_with("basket:")
+                || self
+                    .collector_basket
+                    .items()
+                    .iter()
+                    .any(|item| item.path == outcome.path)
+        });
+        if !is_basket_clean {
+            return;
+        }
+
+        self.basket_clean_summary = Some(summary.clone());
+
+        let mut pruned_paths = BTreeSet::new();
+        for outcome in &summary.outcomes {
+            let is_cleaned = outcome.error.is_none()
+                && matches!(
+                    outcome.outcome.as_str(),
+                    "Deleted" | "Trashed" | "Dehydrated"
+                );
+            if summary.mode != DeletionMode::DryRun && is_cleaned {
+                self.basket_item_outcomes.remove(&outcome.path);
+                pruned_paths.insert(outcome.path.clone());
+            } else {
+                self.basket_item_outcomes
+                    .insert(outcome.path.clone(), outcome.clone());
+            }
+        }
+
+        if summary.mode != DeletionMode::DryRun && !pruned_paths.is_empty() {
+            self.prune_cleaned_disk_tree_paths(&pruned_paths);
+        }
+    }
+
+    /// Immediately removes cleaned paths from [`Self::disk_tree`] and recomputes parent totals
+    /// so Space Lens cards reflect deletions before the background rescan returns.
+    pub(crate) fn prune_cleaned_disk_tree_paths(&mut self, pruned_paths: &BTreeSet<PathBuf>) {
+        if pruned_paths.is_empty() {
+            return;
+        }
+        if let Some(root) = self.disk_tree.as_mut() {
+            if pruned_paths.contains(&root.path) {
+                self.disk_tree = None;
+                self.disk_breadcrumb.clear();
+            } else {
+                prune_disk_tree_node_recursive(root, pruned_paths);
+                self.disk_breadcrumb = valid_breadcrumb_prefix(root, &self.disk_breadcrumb);
+            }
+        }
+        self.treemap_hovered_path = None;
+        self.treemap_cache.invalidate();
+        #[cfg(feature = "rune-ui")]
+        self.sync_active_disk_tree_widget();
+    }
+}
+
+/// Returns the longest prefix of `breadcrumb` that still resolves to a directory inside `tree`.
+pub(crate) fn valid_breadcrumb_prefix(tree: &DiskTreeNode, breadcrumb: &[String]) -> Vec<String> {
+    let mut valid = Vec::with_capacity(breadcrumb.len());
+    let mut node = tree;
+    for segment in breadcrumb {
+        if let Some(child) = node
+            .children
+            .iter()
+            .find(|c| c.is_dir && &c.name == segment)
+        {
+            valid.push(segment.clone());
+            node = child;
+        } else {
+            break;
+        }
+    }
+    valid
+}
+
+fn prune_disk_tree_node_recursive(
+    node: &mut DiskTreeNode,
+    pruned_paths: &BTreeSet<PathBuf>,
+) -> bool {
+    if node.children.is_empty() {
+        return false;
+    }
+    let before = node.children.len();
+    node.children.retain(|c| !pruned_paths.contains(&c.path));
+    let removed_direct = node.children.len() < before;
+    let mut child_changed = false;
+    for child in &mut node.children {
+        if prune_disk_tree_node_recursive(child, pruned_paths) {
+            child_changed = true;
+        }
+    }
+    if removed_direct || child_changed {
+        if node.children.is_empty() {
+            node.size_bytes = 0;
+            node.apparent_bytes = 0;
+            node.file_count = 0;
+            node.dir_count = 0;
+        } else {
+            recompute_dir_totals_from_children(node);
+        }
+        true
+    } else {
+        false
+    }
 }
 
 fn resolve_active_disk_node<'a>(
@@ -1261,5 +1513,258 @@ mod hidden_insight_tests {
         );
         state.navigate_disk_breadcrumb(0);
         assert!(state.disk_breadcrumb.is_empty());
+    }
+
+    fn mk_disk_node(
+        name: &str,
+        path: &str,
+        size_bytes: u64,
+        children: Vec<DiskTreeNode>,
+    ) -> DiskTreeNode {
+        let is_dir = !children.is_empty() || !name.contains('.');
+        DiskTreeNode {
+            name: name.to_string(),
+            path: PathBuf::from(path),
+            size_bytes,
+            apparent_bytes: size_bytes,
+            file_count: u64::from(!is_dir),
+            dir_count: u64::from(is_dir),
+            is_dir,
+            modified_at: None,
+            children,
+        }
+    }
+
+    #[test]
+    fn space_lens_staging_basket_deduplicates_nested_paths_and_persists_across_breadcrumbs() {
+        use broomie_core::analyzer::BasketAddOutcome;
+
+        let mut state = test_state(Language::En);
+        let child_node = mk_disk_node("sub", "/data/projects/sub", 2_000, Vec::new());
+        let parent_node = mk_disk_node(
+            "projects",
+            "/data/projects",
+            5_000,
+            vec![
+                child_node,
+                mk_disk_node("other.tar", "/data/projects/other.tar", 3_000, Vec::new()),
+            ],
+        );
+        let logs_node = mk_disk_node("logs", "/data/logs", 1_500, Vec::new());
+        let root_node = mk_disk_node("data", "/data", 6_500, vec![parent_node, logs_node]);
+        state.apply_event(CoreEvent::DiskTreeReady(root_node));
+
+        // Drill into /data/projects and stage nested child /data/projects/sub.
+        state.drill_into_disk_path(Path::new("/data/projects"));
+        assert_eq!(state.disk_breadcrumb, vec!["projects".to_string()]);
+        assert_eq!(
+            state.toggle_collector_basket_item(PathBuf::from("/data/projects/sub"), 2_000, true),
+            Some(BasketAddOutcome::Added)
+        );
+        assert_eq!(state.collector_basket.len(), 1);
+        assert_eq!(state.collector_basket.total_bytes(), 2_000);
+
+        // Navigate back to root: basket persists and /data/projects reports nested staged child.
+        state.navigate_disk_breadcrumb(0);
+        assert!(state.disk_breadcrumb.is_empty());
+        assert_eq!(
+            state.basket_path_status(Path::new("/data/projects")),
+            BasketPathStatus::ContainsStagedDescendants(1)
+        );
+        assert_eq!(state.collector_basket.len(), 1);
+
+        // Stage sibling /data/logs and then stage parent /data/projects -> replaces nested child.
+        assert_eq!(
+            state.toggle_collector_basket_item(PathBuf::from("/data/logs"), 1_500, true),
+            Some(BasketAddOutcome::Added)
+        );
+        assert_eq!(
+            state.toggle_collector_basket_item(PathBuf::from("/data/projects"), 5_000, true),
+            Some(BasketAddOutcome::ReplacedChildren(1))
+        );
+        assert_eq!(state.collector_basket.len(), 2);
+        assert_eq!(state.collector_basket.total_bytes(), 6_500);
+        assert_eq!(
+            state.basket_path_status(Path::new("/data/projects")),
+            BasketPathStatus::StagedDirect
+        );
+
+        // Drill back into /data/projects: /data/projects/sub is CoveredByAncestor, cannot double-add.
+        state.drill_into_disk_path(Path::new("/data/projects"));
+        assert_eq!(
+            state.basket_path_status(Path::new("/data/projects/sub")),
+            BasketPathStatus::CoveredByAncestor
+        );
+        assert_eq!(
+            state.add_to_collector_basket(PathBuf::from("/data/projects/sub"), 2_000, true),
+            BasketAddOutcome::AlreadyCoveredByAncestor
+        );
+        assert_eq!(state.collector_basket.len(), 2);
+        assert_eq!(state.collector_basket.total_bytes(), 6_500);
+
+        // Toggle /data/projects off removes it, then clear empties the rest.
+        assert_eq!(
+            state.toggle_collector_basket_item(PathBuf::from("/data/projects"), 5_000, true),
+            None
+        );
+        assert_eq!(state.collector_basket.len(), 1);
+        assert_eq!(state.collector_basket.total_bytes(), 1_500);
+        state.clear_collector_basket();
+        assert!(state.collector_basket.is_empty());
+    }
+
+    #[test]
+    fn basket_clean_completed_prunes_cleaned_keeps_failures_and_updates_disk_tree() {
+        use broomie_core::{CleanItemOutcome, CleanSummary};
+
+        let mut state = test_state(Language::En);
+        let root_node = mk_disk_node(
+            "data",
+            "/data",
+            9_000,
+            vec![
+                mk_disk_node("cache", "/data/cache", 4_000, Vec::new()),
+                mk_disk_node("locked", "/data/locked", 3_000, Vec::new()),
+                mk_disk_node("protected", "/data/protected", 2_000, Vec::new()),
+            ],
+        );
+        state.apply_event(CoreEvent::DiskTreeReady(root_node));
+
+        state.add_to_collector_basket(PathBuf::from("/data/cache"), 4_000, true);
+        state.add_to_collector_basket(PathBuf::from("/data/locked"), 3_000, true);
+        state.add_to_collector_basket(PathBuf::from("/data/protected"), 2_000, true);
+        assert_eq!(state.collector_basket.len(), 3);
+
+        // Dry-run leaves basket and disk_tree untouched while populating summary.
+        state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "s-dry".to_string(),
+            mode: DeletionMode::DryRun,
+            freed_bytes: 9_000,
+            succeeded_count: 3,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: vec![CleanItemOutcome {
+                item_id: "basket:/data/cache".to_string(),
+                path: PathBuf::from("/data/cache"),
+                size_bytes: 4_000,
+                outcome: "Dry-run".to_string(),
+                error: None,
+            }],
+        }));
+        assert_eq!(state.collector_basket.len(), 3);
+        assert_eq!(state.disk_tree.as_ref().expect("tree").children.len(), 3);
+
+        // Live Trash CleanCompleted: cache trashed, locked failed, protected skipped.
+        state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "s-live".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 4_000,
+            succeeded_count: 1,
+            failed_count: 1,
+            skipped_count: 1,
+            outcomes: vec![
+                CleanItemOutcome {
+                    item_id: "basket:/data/cache".to_string(),
+                    path: PathBuf::from("/data/cache"),
+                    size_bytes: 4_000,
+                    outcome: "Trashed".to_string(),
+                    error: None,
+                },
+                CleanItemOutcome {
+                    item_id: "basket:/data/locked".to_string(),
+                    path: PathBuf::from("/data/locked"),
+                    size_bytes: 3_000,
+                    outcome: "Failed".to_string(),
+                    error: Some("Permission denied".to_string()),
+                },
+                CleanItemOutcome {
+                    item_id: "basket:/data/protected".to_string(),
+                    path: PathBuf::from("/data/protected"),
+                    size_bytes: 2_000,
+                    outcome: "Skipped".to_string(),
+                    error: Some("Protected system path".to_string()),
+                },
+            ],
+        }));
+
+        // Cleaned path is removed from basket & disk_tree; Failed & Skipped stay with reasons!
+        assert_eq!(state.collector_basket.len(), 2);
+        assert_eq!(state.collector_basket.total_bytes(), 5_000);
+        assert!(
+            state
+                .basket_item_outcomes
+                .get(Path::new("/data/locked"))
+                .is_some_and(|o| o.error.as_deref() == Some("Permission denied"))
+        );
+        assert!(
+            state
+                .basket_item_outcomes
+                .get(Path::new("/data/protected"))
+                .is_some_and(|o| o.error.as_deref() == Some("Protected system path"))
+        );
+        assert!(
+            !state
+                .basket_item_outcomes
+                .contains_key(Path::new("/data/cache"))
+        );
+        let tree = state.disk_tree.as_ref().expect("tree");
+        assert_eq!(tree.children.len(), 2);
+        assert_eq!(tree.size_bytes, 5_000);
+        assert!(
+            state
+                .basket_clean_summary
+                .as_ref()
+                .is_some_and(|s| s.succeeded_count == 1
+                    && s.failed_count == 1
+                    && s.skipped_count == 1)
+        );
+
+        // Removing a remaining item clears its outcome note too.
+        assert!(state.remove_from_collector_basket(Path::new("/data/locked")));
+        assert!(
+            !state
+                .basket_item_outcomes
+                .contains_key(Path::new("/data/locked"))
+        );
+        assert_eq!(state.collector_basket.len(), 1);
+    }
+
+    #[test]
+    fn post_clean_disk_tree_refresh_preserves_valid_breadcrumb_prefix() {
+        let mut state = test_state(Language::En);
+        let initial = mk_disk_node(
+            "root",
+            "/root",
+            5_000,
+            vec![mk_disk_node(
+                "projects",
+                "/root/projects",
+                5_000,
+                vec![mk_disk_node("old", "/root/projects/old", 5_000, Vec::new())],
+            )],
+        );
+        state.apply_event(CoreEvent::DiskTreeReady(initial));
+        state.drill_into_disk_path(Path::new("/root/projects/old"));
+        assert_eq!(
+            state.disk_breadcrumb,
+            vec!["projects".to_string(), "old".to_string()]
+        );
+
+        // Rescan after deleting `/root/projects/old` keeps `/root/projects` active!
+        state.preserve_disk_breadcrumb_on_next_scan = true;
+        let rescanned = mk_disk_node(
+            "root",
+            "/root",
+            1_000,
+            vec![mk_disk_node(
+                "projects",
+                "/root/projects",
+                1_000,
+                Vec::new(),
+            )],
+        );
+        state.apply_event(CoreEvent::DiskTreeReady(rescanned));
+        assert!(!state.preserve_disk_breadcrumb_on_next_scan);
+        assert_eq!(state.disk_breadcrumb, vec!["projects".to_string()]);
     }
 }

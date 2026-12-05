@@ -14,6 +14,13 @@ use crate::error::CleanerError;
 use crate::traits::{CleanerProgress, ScanContext};
 
 pub(crate) const MIN_TEMP_ENTRY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const VAR_TMP_MIN_ENTRY_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Returns the effective Unix UID of the current process.
+#[cfg(unix)]
+pub(crate) fn current_unix_uid() -> Option<u32> {
+    Some(nix::unistd::geteuid().as_raw())
+}
 
 /// Creates a serial `jwalk::WalkDir` (safe inside `rayon::into_par_iter()` without deadlocking).
 pub(crate) fn serial_walk_dir(path: &Path) -> WalkDir {
@@ -479,41 +486,9 @@ pub fn has_glob_meta(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('[')
 }
 
-/// Checks whether `program` exists as an executable in `PATH`.
+/// Checks whether `program` exists as an executable in `PATH` or standard toolchain directories.
 pub fn is_program_in_path(program: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let full = dir.join(program);
-        if is_executable_file(&full) {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            for ext in [".exe", ".cmd", ".bat"] {
-                if dir.join(format!("{program}{ext}")).is_file() {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
-    }
+    broomie_platform::find_executable_in_enriched_path(program).is_some()
 }
 
 /// Returns `true` if `path` falls inside a high-risk protected path that cleaners must never

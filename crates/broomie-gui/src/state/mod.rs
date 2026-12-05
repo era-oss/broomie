@@ -14,26 +14,32 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use broomie_core::analyzer::{
-    AppRemnant, BrokenFilesReport, BrowserExtensionInfo, CollectorBasket, ConfigReference,
-    DiskColorMode, DiskSnapshotDiff, DiskTreeNode, DuplicateReport, HiddenSpaceInsight,
-    HygieneScanReport, InstallDiffReport, InstallSnapshot, InstalledApp, LargeFileEntry,
-    MachineBundle, MachineBundleDiff, MediaDuplicateReport, OrphanedAppEntry, OutdatedReport,
-    PackageOwnershipReport, PersistenceAuditReport, PrivacyPermissionsReport, SecretHygieneReport,
-    StartupEntry, UpgradePlan, VolumeSpaceBreakdown, ZeroLossDedupeReport,
+    AppRemnant, AppSource, BrokenFilesReport, BrowserExtensionInfo, CollectorBasket,
+    ConfigReference, DiskColorMode, DiskSnapshotDiff, DiskTreeNode, DuplicateReport,
+    HiddenSpaceInsight, HygieneScanReport, InstallDiffReport, InstallSnapshot, InstalledApp,
+    LargeFileEntry, MachineBundle, MachineBundleDiff, MediaDuplicateReport, OrphanedAppEntry,
+    OutdatedReport, PackageOwnershipReport, PersistenceAuditReport, PersistenceCategory,
+    PersistenceScope, PrivacyPermissionsReport, SecretHygieneReport, StartupEntry, UpgradePlan,
+    VolumeSpaceBreakdown, ZeroLossDedupeReport,
 };
 use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, OsTraceEntry};
 use broomie_core::cleaners::{
-    AgentStorageReport, AiModelInventory, CleanItem, CleanerCategory, CleanerMlImportReport,
-    CloudStorageSummary, DomainStorageEntry, GitHygieneReport, ProjectActivityStatus, RiskLevel,
+    AgentStorageKind, AgentStorageReport, AiModelInventory, CleanItem, CleanerCategory,
+    CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry, GitHygieneReport,
+    ProjectActivityStatus, RiskLevel,
 };
 use broomie_core::monitor::{
-    AgentRole, AgentState, AgentTreeSnapshot, BootProfileReport, DeepSensorsSnapshot,
-    HardwareHealthSnapshot, JunkReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapReport,
-    ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation, SmartHealthGrade,
-    SmartPredictiveReport, SmartTrendDelta, TimerStatus,
+    AgentRole, AgentState, AgentTreeSnapshot, BootPhaseKind, BootProfileReport,
+    DeepSensorsSnapshot, HardwareHealthSnapshot, JunkReport, ProcessBandwidthSnapshot,
+    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
+    SmartHealthGrade, SmartPredictiveReport, SmartTrendDelta, TimerStatus,
 };
 use broomie_core::platform::{
-    LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, VolumeSanitizationProfile,
+    CloudProvider, DevToolchain, ElevationPlan, LinuxDistro, OsKind, PackageManager,
+    PlatformProfile, PrivilegeLevel, TrustStatus, VolumeSanitizationProfile,
+};
+use broomie_core::recovery::{
+    EncryptionStatus, PartitionScheme, Recoverability, SnapshotProvider, ValidationLevel,
 };
 use broomie_core::storage::{
     AuditRecord, DiskSnapshotSummary, InstallTraceRecord, SentinelEventRecord,
@@ -49,7 +55,7 @@ use broomie_core::{
     SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult, SmartCareReport, ThemeKind,
     TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult, UpdateCheckResult, UpdateMethod,
     UpdateProgress, UpdateStage, VirusTotalHashVerdict, detect_install_packaging,
-    detect_update_install_target,
+    detect_update_install_target, load_logs_cleared_after,
 };
 use broomie_i18n::tr;
 use chrono::{DateTime, Utc};
@@ -57,14 +63,21 @@ use serde::{Deserialize, Serialize};
 
 pub use actions::{FilePickTarget, FolderPickTarget, GuiAction};
 pub use agents::FlatAgentRow;
-pub use cleaner::{CargoSweepOption, CleanerCategoryFilter, DevCachesSubView, RiskFilter};
-pub use disk::{AgeThresholdFilter, DiskSubView, DupesMode, GUI_LARGE_FILE_THRESHOLDS_MB};
-pub use logs::GuiLogFilter;
+pub use cleaner::{
+    CargoSweepOption, CleanerCategoryFilter, CleanerSubView, DevCachesSubView, DevCleanItemMeta,
+    DevEcosystem, DevEcosystemStat, DomainFilterMode, DomainSortBy, DomainStorageStats, RiskFilter,
+    classify_dev_ecosystem,
+};
+pub use disk::{
+    AgeThresholdFilter, BasketPathStatus, DiskSubView, DupesMode, GUI_LARGE_FILE_THRESHOLDS_MB,
+};
+pub use logs::{GuiLogFilter, GuiLogSessionFilter};
 pub use modals::{
     CommandPaletteAction, CommandPaletteEntry, CommandPaletteState, ElevationTarget,
     GuiCleanAction, GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiOptimizeAction,
     GuiOptimizeConfirmOutcome, GuiToast, GuiToastLevel, UninstallLeftoverChoice,
-    UninstallReviewState, build_apply_update_confirm_modal,
+    UninstallReviewState, build_apply_update_confirm_modal, build_clean_items_confirm_modal,
+    build_smart_care_confirm_modal,
 };
 pub use monitor::{MONITOR_HISTORY_CAP, ProcessSort};
 pub use permissions::{
@@ -74,10 +87,14 @@ pub use permissions::{
 };
 pub use radar::{RadarSubView, RadarWindow};
 pub use recovery::{
-    ALL_MEDIA_CATEGORIES, RecoveryState, RecoverySubTab, RecoveryViewMode, format_sector_hex_dump,
-    media_category_label, recoverability_filter_key,
+    ALL_MEDIA_CATEGORIES, DDRESCUE_SIZE_PRESETS, RecoveryInspectorTarget, RecoveryState,
+    RecoverySubTab, RecoveryViewMode, format_ddrescue_size_label, format_sector_hex_dump,
+    media_category_label, parse_ddrescue_size_bytes, recoverability_filter_key,
 };
-pub use tools::{AppSortBy, AppsSubView, OptimizeSubView, RemnantConfidenceFilter};
+pub use tools::{
+    AppSortBy, AppsSubView, OptimizeSubView, RemnantConfidenceFilter, is_package_pinned,
+    recompute_upgrade_plan_counts,
+};
 
 const MAX_ACTIVE_TOASTS: usize = 6;
 /// Maximum rows rendered per page in large GUI lists before pagination controls appear.
@@ -87,6 +104,8 @@ pub const GUI_LIST_PAGE_SIZE: usize = 50;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GuiListKind {
     Cleaner,
+    BrowserDomains,
+    CloudItems,
     DevCaches,
     AppsInstalled,
     AppsOrphans,
@@ -156,24 +175,28 @@ impl GuiNavGroup {
     }
 }
 
-/// CleanMyMac-style 6-hub top-level sidebar destinations mapping cleanly onto [`GuiSection`].
+/// CleanMyMac-style 8-hub top-level sidebar destinations mapping cleanly onto [`GuiSection`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GuiHub {
     Home,
     Cleanup,
-    StorageRecovery,
+    Storage,
+    Recovery,
     MonitorAgents,
-    AppsSecurity,
+    AppsStartup,
+    Optimize,
     Settings,
 }
 
 impl GuiHub {
-    pub const ALL: [GuiHub; 6] = [
+    pub const ALL: [GuiHub; 8] = [
         Self::Home,
         Self::Cleanup,
-        Self::StorageRecovery,
+        Self::Storage,
+        Self::Recovery,
         Self::MonitorAgents,
-        Self::AppsSecurity,
+        Self::AppsStartup,
+        Self::Optimize,
         Self::Settings,
     ];
 
@@ -182,11 +205,13 @@ impl GuiHub {
         match section {
             GuiSection::Dashboard => Some(Self::Home),
             GuiSection::Cleaner | GuiSection::DevCaches => Some(Self::Cleanup),
-            GuiSection::Disk | GuiSection::Recovery => Some(Self::StorageRecovery),
+            GuiSection::Disk => Some(Self::Storage),
+            GuiSection::Recovery => Some(Self::Recovery),
             GuiSection::Monitor | GuiSection::Agents | GuiSection::JunkRadar => {
                 Some(Self::MonitorAgents)
             }
-            GuiSection::AppsStartup | GuiSection::Optimize => Some(Self::AppsSecurity),
+            GuiSection::AppsStartup => Some(Self::AppsStartup),
+            GuiSection::Optimize => Some(Self::Optimize),
             GuiSection::Settings | GuiSection::Update => Some(Self::Settings),
             GuiSection::Logs => None,
         }
@@ -197,9 +222,11 @@ impl GuiHub {
         match self {
             Self::Home => GuiSection::Dashboard,
             Self::Cleanup => GuiSection::Cleaner,
-            Self::StorageRecovery => GuiSection::Disk,
+            Self::Storage => GuiSection::Disk,
+            Self::Recovery => GuiSection::Recovery,
             Self::MonitorAgents => GuiSection::Monitor,
-            Self::AppsSecurity => GuiSection::AppsStartup,
+            Self::AppsStartup => GuiSection::AppsStartup,
+            Self::Optimize => GuiSection::Optimize,
             Self::Settings => GuiSection::Settings,
         }
     }
@@ -209,9 +236,11 @@ impl GuiHub {
         match self {
             Self::Home => "nav-dashboard",
             Self::Cleanup => "nav-cleaner",
-            Self::StorageRecovery => "nav-disk",
+            Self::Storage => "nav-disk",
+            Self::Recovery => "nav-recovery",
             Self::MonitorAgents => "nav-monitor",
-            Self::AppsSecurity => "nav-apps",
+            Self::AppsStartup => "nav-apps",
+            Self::Optimize => "nav-optimize",
             Self::Settings => "nav-settings",
         }
     }
@@ -223,12 +252,16 @@ impl GuiHub {
             (Self::Home, Language::Vi) => "Trang chủ",
             (Self::Cleanup, Language::En) => "Cleanup",
             (Self::Cleanup, Language::Vi) => "Dọn dẹp",
-            (Self::StorageRecovery, Language::En) => "Storage & Recovery",
-            (Self::StorageRecovery, Language::Vi) => "Ổ đĩa & Khôi phục",
+            (Self::Storage, Language::En) => "Storage",
+            (Self::Storage, Language::Vi) => "Lưu trữ",
+            (Self::Recovery, Language::En) => "Recovery",
+            (Self::Recovery, Language::Vi) => "Khôi phục",
             (Self::MonitorAgents, Language::En) => "Monitor & Agents",
             (Self::MonitorAgents, Language::Vi) => "Giám sát & Agents",
-            (Self::AppsSecurity, Language::En) => "Apps & Security",
-            (Self::AppsSecurity, Language::Vi) => "Ứng dụng & Bảo mật",
+            (Self::AppsStartup, Language::En) => "Apps & Startup",
+            (Self::AppsStartup, Language::Vi) => "Ứng dụng & Khởi động",
+            (Self::Optimize, Language::En) => "Optimize",
+            (Self::Optimize, Language::Vi) => "Tối ưu",
             (Self::Settings, Language::En) => "Settings",
             (Self::Settings, Language::Vi) => "Cài đặt",
         }
@@ -305,6 +338,15 @@ impl MonitorSubView {
             (Self::NetworkBoot, Language::Vi) => "Kết nối & Khởi động",
         }
     }
+}
+
+/// Chart series identifier inside Monitor for hover tooltips and Wave B telemetry cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorChartKind {
+    Cpu,
+    Memory,
+    Network,
+    CpuCore,
 }
 
 /// Top-level navigation sections rendered in the `broomie` desktop GUI (13 sections across 5 groups).
@@ -385,7 +427,7 @@ impl GuiSection {
         match self {
             Self::Dashboard => "Dashboard",
             Self::Cleaner => "Cleaner",
-            Self::DevCaches => "Dev Caches",
+            Self::DevCaches => "Developer Cleanup",
             Self::Disk => "Disk & Space Lens",
             Self::Recovery => "Recovery",
             Self::Monitor => "Monitor",
@@ -451,6 +493,7 @@ pub struct GuiState {
     pub config: BroomieConfig,
     pub settings_draft: BroomieConfig,
     pub settings_dirty: bool,
+    pub settings_save_pending: bool,
     pub selected_autostart_mode: AutoStartMode,
     pub runtime_info: BackendRuntimeInfo,
     pub daemon_status: Option<DaemonStatusInfo>,
@@ -466,10 +509,13 @@ pub struct GuiState {
     pub clean_summary: Option<CleanSummary>,
     pub cleaner_item_outcomes: BTreeMap<String, CleanItemOutcome>,
     pub clean_banner_visible: bool,
+    pub cleaner_subview: CleanerSubView,
     pub selected_clean_ids: BTreeSet<String>,
     pub cleaner_category_filter: CleanerCategoryFilter,
     pub cleaner_risk_filter: RiskFilter,
     pub cleaner_admin_only: bool,
+    pub post_clean_impact_dismissed: bool,
+    pub last_health_score_before_clean: Option<u8>,
     pub dev_idle_days: u64,
     pub dev_include_recent: bool,
     pub dev_sweep_days: CargoSweepOption,
@@ -479,15 +525,37 @@ pub struct GuiState {
     pub external_total_bytes: u64,
     pub external_scan_duration_ms: Option<u64>,
     pub cloud_storage: Option<CloudStorageSummary>,
+    pub cloud_search_query: String,
+    pub cloud_provider_filter: Option<CloudProvider>,
+    pub selected_cleaner_item_id: Option<String>,
     pub browser_domains: Vec<DomainStorageEntry>,
+    pub domain_search_query: String,
+    pub domain_filter_mode: DomainFilterMode,
+    pub domain_browser_filter: Option<String>,
+    pub domain_sort_by: DomainSortBy,
+    pub selected_browser_domains: BTreeSet<String>,
+    pub selected_browser_domain: Option<String>,
 
     // v0.4.0 Dev, Persistence, Privacy & Plan State
     pub dev_caches_subview: DevCachesSubView,
+    pub dev_ecosystem_filter: DevEcosystem,
+    pub selected_dev_item_id: Option<String>,
+    pub dev_settings_popover_open: bool,
     pub ai_models: Option<AiModelInventory>,
     pub agent_storage: Option<AgentStorageReport>,
     pub selected_agent_storage_ids: BTreeSet<String>,
     pub git_hygiene: Option<GitHygieneReport>,
+    pub selected_worktree_ids: BTreeSet<String>,
     pub dev_infra: Option<DevInfraInventory>,
+    pub dev_clean_report: Option<CleanSummary>,
+    pub dev_clean_report_meta: BTreeMap<String, DevCleanItemMeta>,
+    pub dev_clean_report_visible: bool,
+    pub dev_clean_report_expanded: bool,
+    pub dev_clean_report_subview: Option<DevCachesSubView>,
+    pub dev_item_outcomes: BTreeMap<String, CleanItemOutcome>,
+    pub pending_dev_clean_subview: Option<DevCachesSubView>,
+    pub pending_dev_clean_meta: BTreeMap<String, DevCleanItemMeta>,
+    pub dev_clean_rescan_needed: Option<DevCachesSubView>,
     pub persistence_audit: Option<PersistenceAuditReport>,
     pub persistence_hide_verified_os: bool,
     pub last_vt_verdict: Option<VirusTotalHashVerdict>,
@@ -503,6 +571,11 @@ pub struct GuiState {
     // Dashboard & Smart Care
     pub smart_care_report: Option<SmartCareReport>,
     pub last_smart_care_result: Option<SmartCareApplyResult>,
+    pub dashboard_chart_hover: Option<usize>,
+    pub smart_care_scanning: bool,
+    pub smart_care_applying: bool,
+    pub smart_care_auto_prompt_after_scan: bool,
+    pub clean_safe_auto_prompt_after_scan: bool,
     pub auto_start_status: Option<AutoStartStatus>,
 
     // Monitor
@@ -515,10 +588,15 @@ pub struct GuiState {
     pub deep_sensors: Option<DeepSensorsSnapshot>,
     pub boot_profile: Option<BootProfileReport>,
     pub cpu_history: VecDeque<f32>,
+    pub mem_history: VecDeque<f32>,
     pub net_rx_history: VecDeque<f32>,
     pub net_tx_history: VecDeque<f32>,
     pub monitor_live: bool,
     pub process_sort: ProcessSort,
+    pub monitor_cpu_chart_hover: Option<usize>,
+    pub monitor_mem_chart_hover: Option<usize>,
+    pub monitor_net_chart_hover: Option<usize>,
+    pub monitor_cpu_core_hover: Option<usize>,
 
     // Coding Agents
     pub agents: Option<AgentTreeSnapshot>,
@@ -527,6 +605,9 @@ pub struct GuiState {
     pub last_reap: Option<ReapReport>,
     pub agents_anomalies_only: bool,
     pub selected_agent_pid: Option<u32>,
+    pub agents_catalog_expanded: bool,
+    pub agents_catalog_user_collapsed: bool,
+    pub agents_catalog_filter: String,
 
     // Disk & Space Lens
     pub disk_subview: DiskSubView,
@@ -534,6 +615,10 @@ pub struct GuiState {
     pub disk_breadcrumb: Vec<String>,
     pub disk_drill_scanning_path: Option<PathBuf>,
     pub disk_drill_scanned_paths: BTreeSet<PathBuf>,
+    pub disk_scanned_root: Option<PathBuf>,
+    pub disk_rescan_needed: bool,
+    pub large_files_scanned_root: Option<PathBuf>,
+    pub pending_large_files_root: Option<PathBuf>,
     pub treemap_hovered_path: Option<PathBuf>,
     pub disk_tree: Option<DiskTreeNode>,
     pub treemap_cache: disk::TreemapCache,
@@ -543,6 +628,7 @@ pub struct GuiState {
     pub last_hidden_insight_result: Option<HiddenSpaceInsightCleanResult>,
     pub large_min_size_mb: u64,
     pub large_age_filter: AgeThresholdFilter,
+    pub large_files_size_bucket: Option<usize>,
     pub selected_large_paths: BTreeSet<PathBuf>,
     pub dupes_mode: DupesMode,
     pub duplicates: Option<DuplicateReport>,
@@ -563,6 +649,10 @@ pub struct GuiState {
     pub volume_space_breakdown: Option<VolumeSpaceBreakdown>,
     pub disk_color_mode: DiskColorMode,
     pub collector_basket: CollectorBasket,
+    pub basket_panel_expanded: bool,
+    pub basket_clean_summary: Option<CleanSummary>,
+    pub basket_item_outcomes: BTreeMap<PathBuf, CleanItemOutcome>,
+    pub preserve_disk_breadcrumb_on_next_scan: bool,
 
     // Junk Radar & Sentinel & Audit
     pub radar_subview: RadarSubView,
@@ -604,6 +694,8 @@ pub struct GuiState {
     pub browser_extensions: Vec<BrowserExtensionInfo>,
     pub factory_reset_preview: Option<(InstalledApp, Vec<AppRemnant>)>,
     pub forced_uninstall_preview: Option<(PathBuf, Vec<AppRemnant>)>,
+    pub pending_dropped_app_path: Option<PathBuf>,
+    pub apps_reload_needed: bool,
 
     // Optimize, Auto-Hygiene & Utilities
     pub optimize_subview: OptimizeSubView,
@@ -658,15 +750,24 @@ pub struct GuiState {
     // Diagnostics & Toasts
     pub diagnostic_logs: Vec<DiagnosticEntry>,
     pub log_filter: GuiLogFilter,
+    pub log_session_filter: GuiLogSessionFilter,
     pub selected_log_id: Option<u64>,
     pub log_detail_modal_open: bool,
+    pub log_raw_detail_expanded: BTreeSet<u64>,
     pub unread_error_count: usize,
     pub logs_cleared_after: Option<DateTime<Utc>>,
     pub toasts: Vec<GuiToast>,
     next_toast_id: u64,
     next_synthetic_diag_id: u64,
+    pub selected_recovery_inspector_target: Option<RecoveryInspectorTarget>,
+    pub shortcuts_modal_open: bool,
+    pub onboarding_open: bool,
+    pub onboarding_step: u8,
+    pub drag_drop_hover: bool,
+    pub keyboard_list_cursor: Option<usize>,
 
     // Global Status
+    pub backend_read_only: bool,
     pub status_message: String,
     pub busy: bool,
     pub active_slot_count: usize,
@@ -700,6 +801,7 @@ impl GuiState {
             config,
             settings_draft,
             settings_dirty: false,
+            settings_save_pending: false,
             selected_autostart_mode: AutoStartMode::Daemon,
             runtime_info: BackendRuntimeInfo {
                 mode: BackendMode::Standalone,
@@ -714,10 +816,13 @@ impl GuiState {
             clean_summary: None,
             cleaner_item_outcomes: BTreeMap::new(),
             clean_banner_visible: false,
+            cleaner_subview: CleanerSubView::default(),
             selected_clean_ids: BTreeSet::new(),
             cleaner_category_filter: CleanerCategoryFilter::All,
             cleaner_risk_filter: RiskFilter::All,
             cleaner_admin_only: false,
+            post_clean_impact_dismissed: false,
+            last_health_score_before_clean: None,
             dev_idle_days,
             dev_include_recent: true,
             dev_sweep_days: CargoSweepOption::Off,
@@ -727,13 +832,35 @@ impl GuiState {
             external_total_bytes: 0,
             external_scan_duration_ms: None,
             cloud_storage: None,
+            cloud_search_query: String::new(),
+            cloud_provider_filter: None,
+            selected_cleaner_item_id: None,
             browser_domains: Vec::new(),
+            domain_search_query: String::new(),
+            domain_filter_mode: DomainFilterMode::default(),
+            domain_browser_filter: None,
+            domain_sort_by: DomainSortBy::default(),
+            selected_browser_domains: BTreeSet::new(),
+            selected_browser_domain: None,
             dev_caches_subview: DevCachesSubView::DevCaches,
+            dev_ecosystem_filter: DevEcosystem::All,
+            selected_dev_item_id: None,
+            dev_settings_popover_open: false,
             ai_models: None,
             agent_storage: None,
             selected_agent_storage_ids: BTreeSet::new(),
             git_hygiene: None,
+            selected_worktree_ids: BTreeSet::new(),
             dev_infra: None,
+            dev_clean_report: None,
+            dev_clean_report_meta: BTreeMap::new(),
+            dev_clean_report_visible: false,
+            dev_clean_report_expanded: false,
+            dev_clean_report_subview: None,
+            dev_item_outcomes: BTreeMap::new(),
+            pending_dev_clean_subview: None,
+            pending_dev_clean_meta: BTreeMap::new(),
+            dev_clean_rescan_needed: None,
             persistence_audit: None,
             persistence_hide_verified_os: true,
             last_vt_verdict: None,
@@ -747,6 +874,11 @@ impl GuiState {
             privacy_hygiene_drawer_open: false,
             smart_care_report: None,
             last_smart_care_result: None,
+            dashboard_chart_hover: None,
+            smart_care_scanning: false,
+            smart_care_applying: false,
+            smart_care_auto_prompt_after_scan: false,
+            clean_safe_auto_prompt_after_scan: false,
             auto_start_status: None,
             resources: None,
             hardware_health: None,
@@ -757,21 +889,33 @@ impl GuiState {
             deep_sensors: None,
             boot_profile: None,
             cpu_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
+            mem_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             net_rx_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             net_tx_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             monitor_live: true,
             process_sort: ProcessSort::Cpu,
+            monitor_cpu_chart_hover: None,
+            monitor_mem_chart_hover: None,
+            monitor_net_chart_hover: None,
+            monitor_cpu_core_hover: None,
             agents: None,
             cached_flattened_agents: Vec::new(),
             cached_filtered_agent_indices: Vec::new(),
             last_reap: None,
             agents_anomalies_only: false,
             selected_agent_pid: None,
+            agents_catalog_expanded: false,
+            agents_catalog_user_collapsed: false,
+            agents_catalog_filter: String::new(),
             disk_subview: DiskSubView::SpaceLens,
             disk_root: PathBuf::new(),
             disk_breadcrumb: Vec::new(),
             disk_drill_scanning_path: None,
             disk_drill_scanned_paths: BTreeSet::new(),
+            disk_scanned_root: None,
+            disk_rescan_needed: false,
+            large_files_scanned_root: None,
+            pending_large_files_root: None,
             treemap_hovered_path: None,
             disk_tree: None,
             treemap_cache: disk::TreemapCache::default(),
@@ -781,6 +925,7 @@ impl GuiState {
             last_hidden_insight_result: None,
             large_min_size_mb: 50,
             large_age_filter: AgeThresholdFilter::Any,
+            large_files_size_bucket: None,
             selected_large_paths: BTreeSet::new(),
             dupes_mode: DupesMode::Exact,
             duplicates: None,
@@ -801,6 +946,10 @@ impl GuiState {
             volume_space_breakdown: None,
             disk_color_mode: DiskColorMode::ByType,
             collector_basket: CollectorBasket::new(),
+            basket_panel_expanded: true,
+            basket_clean_summary: None,
+            basket_item_outcomes: BTreeMap::new(),
+            preserve_disk_breadcrumb_on_next_scan: false,
             radar_subview: RadarSubView::WritersGrowth,
             radar_window: RadarWindow::Days7,
             radar_since_hours: 168,
@@ -838,6 +987,8 @@ impl GuiState {
             browser_extensions: Vec::new(),
             factory_reset_preview: None,
             forced_uninstall_preview: None,
+            pending_dropped_app_path: None,
+            apps_reload_needed: false,
             optimize_subview: OptimizeSubView::Rules,
             optimizations: None,
             selected_opt_id: None,
@@ -879,13 +1030,22 @@ impl GuiState {
             package_ownership: None,
             diagnostic_logs: Vec::new(),
             log_filter: GuiLogFilter::default(),
+            log_session_filter: GuiLogSessionFilter::default(),
             selected_log_id: None,
             log_detail_modal_open: false,
+            log_raw_detail_expanded: BTreeSet::new(),
             unread_error_count: 0,
             logs_cleared_after: None,
             toasts: Vec::new(),
             next_toast_id: 1,
             next_synthetic_diag_id: 1,
+            selected_recovery_inspector_target: None,
+            shortcuts_modal_open: false,
+            onboarding_open: false,
+            onboarding_step: 0,
+            drag_drop_hover: false,
+            keyboard_list_cursor: None,
+            backend_read_only: false,
             status_message: "Ready".to_string(),
             busy: false,
             active_slot_count: 0,
@@ -900,7 +1060,10 @@ impl GuiState {
     pub fn from_backend(backend: &dyn CoreBackend) -> Self {
         let mut state = Self::new(backend.profile(), backend.config());
         state.runtime_info = backend.runtime_info();
-        state.disk_root = backend.paths().home;
+        state.backend_read_only = backend.is_read_only();
+        let paths = backend.paths();
+        state.disk_root = paths.home.clone();
+        state.logs_cleared_after = load_logs_cleared_after(&paths);
         state
     }
 
@@ -963,6 +1126,9 @@ impl GuiState {
                     );
                 }
                 self.busy = false;
+                if std::mem::take(&mut self.clean_safe_auto_prompt_after_scan) {
+                    self.open_clean_safe_confirm_modal_or_feedback();
+                }
             }
             CoreEvent::CleanProgress {
                 completed,
@@ -975,6 +1141,7 @@ impl GuiState {
                 );
             }
             CoreEvent::CleanCompleted(summary) => {
+                self.apply_basket_clean_completed(&summary);
                 self.apply_clean_completed_event(summary);
             }
             CoreEvent::ElevationAuthFailed(msg) => {
@@ -1084,10 +1251,17 @@ impl GuiState {
                     config.idle_days,
                     format_scan_profile(config.default_profile)
                 );
-                self.dev_idle_days = config.idle_days;
+                let from_settings_save = std::mem::take(&mut self.settings_save_pending);
                 self.config = config.clone();
-                self.settings_draft = config;
-                self.settings_dirty = false;
+                if from_settings_save || !self.settings_dirty {
+                    self.dev_idle_days = config.idle_days;
+                    self.settings_draft = config;
+                    self.settings_dirty = false;
+                } else {
+                    self.settings_draft.pinned_packages = config.pinned_packages.clone();
+                    self.settings_draft.whitelist_domains = config.whitelist_domains.clone();
+                    self.settings_draft.onboarding_completed = config.onboarding_completed;
+                }
                 for entry in &mut self.browser_domains {
                     entry.is_allowlisted = self
                         .config
@@ -1134,13 +1308,23 @@ impl GuiState {
                 }
                 self.disk_drill_scanning_path = None;
                 self.disk_drill_scanned_paths.clear();
+                self.disk_scanned_root = Some(tree.path.clone());
+                self.disk_rescan_needed = false;
                 self.status_message = format!(
                     "Disk scan ready: {} ({})",
                     tree.name,
                     format_bytes(tree.size_bytes)
                 );
+                let prev_root = self.disk_root.clone();
                 self.disk_root = tree.path.clone();
-                self.disk_breadcrumb.clear();
+                if self.preserve_disk_breadcrumb_on_next_scan && prev_root == tree.path {
+                    self.preserve_disk_breadcrumb_on_next_scan = false;
+                    self.disk_breadcrumb =
+                        disk::valid_breadcrumb_prefix(&tree, &self.disk_breadcrumb);
+                } else {
+                    self.preserve_disk_breadcrumb_on_next_scan = false;
+                    self.disk_breadcrumb.clear();
+                }
                 self.treemap_hovered_path = None;
                 self.treemap_cache.invalidate();
                 self.disk_tree = Some(tree);
@@ -1164,6 +1348,8 @@ impl GuiState {
                     .unwrap_or_else(|| result.insight_id.clone());
                 let lang = self.active_lang();
                 if result.succeeded {
+                    self.disk_rescan_needed = true;
+                    self.large_files_scanned_root = None;
                     let msg = if result.reclaimed_bytes > 0 {
                         format!(
                             "{} ({insight_label} • {} freed)",
@@ -1223,6 +1409,14 @@ impl GuiState {
             }
             CoreEvent::LargeOldReady(entries) => {
                 self.status_message = format!("Found {} large/old files", entries.len());
+                self.large_files_scanned_root =
+                    Some(self.pending_large_files_root.take().unwrap_or_else(|| {
+                        if !self.disk_root.as_os_str().is_empty() {
+                            self.disk_root.clone()
+                        } else {
+                            self.disk_scanned_root.clone().unwrap_or_default()
+                        }
+                    }));
                 self.large_files = entries;
                 let present: BTreeSet<PathBuf> =
                     self.large_files.iter().map(|e| e.path.clone()).collect();
@@ -1301,12 +1495,27 @@ impl GuiState {
                     apps.len(),
                     remnants.len()
                 );
-                let keep_selected = self
-                    .selected_app_id
-                    .as_ref()
-                    .is_some_and(|id| apps.iter().any(|a| &a.identifier == id));
-                if !keep_selected {
-                    self.selected_app_id = apps.first().map(|a| a.identifier.clone());
+                let dropped_match = self
+                    .pending_dropped_app_path
+                    .as_deref()
+                    .and_then(|p| match_installed_app_for_bundle(&apps, p));
+                if let Some(matched_id) = dropped_match {
+                    self.pending_dropped_app_path = None;
+                    self.selected_app_id = Some(matched_id);
+                    self.apps_search_query.clear();
+                    #[cfg(feature = "rune-ui")]
+                    {
+                        self.widgets.apps_search_edit.clear();
+                        self.widgets.inspector_pane.set_open(true);
+                    }
+                } else {
+                    let keep_selected = self
+                        .selected_app_id
+                        .as_ref()
+                        .is_some_and(|id| apps.iter().any(|a| &a.identifier == id));
+                    if !keep_selected {
+                        self.selected_app_id = apps.first().map(|a| a.identifier.clone());
+                    }
                 }
                 self.installed_apps = apps;
                 self.app_remnants = remnants;
@@ -1474,19 +1683,50 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::SmartCareReady(report) => {
-                self.status_message = format!(
+                self.smart_care_scanning = false;
+                let safe_count = report.safe_clean_items.len();
+                let safe_bytes = report.safe_reclaimable_bytes;
+                let summary_msg = format!(
                     "Smart Care scan ready: {} safe item(s) ({}), {} skipped, {} optimization(s)",
-                    report.safe_clean_items.len(),
-                    format_bytes(report.safe_reclaimable_bytes),
+                    safe_count,
+                    format_bytes(safe_bytes),
                     report.skipped_non_safe_count,
                     report.optimizations.recommendations.len(),
                 );
+                self.status_message = summary_msg.clone();
                 self.smart_care_report = Some(*report);
                 self.busy = false;
+                if std::mem::take(&mut self.smart_care_auto_prompt_after_scan) {
+                    self.open_smart_care_confirm_modal_or_feedback();
+                } else {
+                    self.push_toast(
+                        if safe_count > 0 {
+                            GuiToastLevel::Success
+                        } else {
+                            GuiToastLevel::Info
+                        },
+                        "Smart Care",
+                        summary_msg,
+                        None,
+                    );
+                }
             }
             CoreEvent::SmartCareApplied(res) => {
+                self.smart_care_applying = false;
+                self.clean_summary = Some(res.clean_summary.clone());
                 if !res.dry_run && res.clean_summary.mode != DeletionMode::DryRun {
+                    if res.clean_summary.succeeded_count > 0 {
+                        self.recovery.loaded_once = false;
+                    }
                     self.prune_cleaned_outcomes(&res.clean_summary);
+                    self.post_clean_impact_dismissed = false;
+                    if self.last_health_score_before_clean.is_none() {
+                        self.last_health_score_before_clean = self
+                            .smart_care_report
+                            .as_ref()
+                            .and_then(|r| r.pre_health.as_ref().map(|h| h.score))
+                            .or_else(|| self.health_score().map(|h| h.score));
+                    }
                 }
                 let pre_score = self
                     .smart_care_report
@@ -1522,7 +1762,16 @@ impl GuiState {
                     );
                 } else {
                     let dry_tag = if res.dry_run { " (dry-run)" } else { "" };
-                    self.push_toast(
+                    let undo_session = if !res.dry_run
+                        && res.clean_summary.mode == DeletionMode::Trash
+                        && res.clean_summary.succeeded_count > 0
+                        && !res.clean_summary.session_id.is_empty()
+                    {
+                        Some(res.clean_summary.session_id.clone())
+                    } else {
+                        None
+                    };
+                    self.push_toast_with_undo(
                         GuiToastLevel::Success,
                         "Smart Care",
                         format!(
@@ -1532,6 +1781,7 @@ impl GuiState {
                             res.skipped_non_safe_or_elevated,
                         ),
                         None,
+                        undo_session,
                     );
                 }
                 self.status_message = format!(
@@ -1550,6 +1800,9 @@ impl GuiState {
                 summary,
             } => {
                 if summary.mode != DeletionMode::DryRun {
+                    if summary.succeeded_count > 0 {
+                        self.recovery.loaded_once = false;
+                    }
                     self.prune_cleaned_outcomes(&summary);
                 }
                 if summary.failed_count > 0 {
@@ -1738,7 +1991,7 @@ impl GuiState {
                 } else {
                     format!("Up to date (v{})", res.current_version)
                 };
-                let lang = self.config.lang;
+                let lang = self.active_lang();
                 if std::mem::take(&mut self.update_prompt_after_check) {
                     if res.update_available {
                         if !self.update_applying && self.confirm_modal.is_none() {
@@ -1768,13 +2021,13 @@ impl GuiState {
                 self.update_applying = progress.stage != UpdateStage::Completed;
                 self.status_message = format!(
                     "{} ({:.0}%)",
-                    tr(self.config.lang, progress.stage.i18n_key()),
+                    tr(self.active_lang(), progress.stage.i18n_key()),
                     progress.overall_fraction() * 100.0
                 );
                 self.update_progress = Some(progress);
             }
             CoreEvent::UpdateApplied(res) => {
-                let lang = self.config.lang;
+                let lang = self.active_lang();
                 self.update_applying = false;
                 self.update_banner_dismissed = true;
                 self.update_progress = Some(UpdateProgress::stage(
@@ -1954,7 +2207,11 @@ impl GuiState {
                         Some((source_path.clone(), dest_dir.clone(), check.clone()));
                 }
                 if self.recovery.image_dest_path.as_ref() == Some(&dest_dir) {
-                    self.recovery.image_dest_check = Some((source_path, dest_dir, check));
+                    self.recovery.image_dest_check =
+                        Some((source_path.clone(), dest_dir.clone(), check.clone()));
+                }
+                if self.recovery.trash_restore_dest.as_ref() == Some(&dest_dir) {
+                    self.recovery.trash_dest_check = Some((source_path, dest_dir, check));
                 }
                 self.busy = false;
             }
@@ -2155,7 +2412,7 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::ZeroLossDedupeCompleted(report) => {
-                let title = broomie_i18n::tr(self.config.lang, "dedupe.reclaimed_zero_loss");
+                let title = broomie_i18n::tr(self.active_lang(), "dedupe.reclaimed_zero_loss");
                 let summary_msg = format!(
                     "{title}: {} ({} succeeded, {} skipped, {} failed){}",
                     format_bytes(report.total_reclaimed_bytes),
@@ -2172,6 +2429,10 @@ impl GuiState {
                     GuiToastLevel::Success
                 };
                 if !report.dry_run {
+                    if report.succeeded_count > 0 {
+                        self.disk_rescan_needed = true;
+                        self.large_files_scanned_root = None;
+                    }
                     for item in &report.results {
                         if item.succeeded {
                             self.selected_dupe_paths.remove(&item.target);
@@ -2310,14 +2571,22 @@ impl GuiState {
                         None,
                     );
                 } else {
-                    let lang = self.config.lang;
-                    self.confirm_modal = Some(GuiConfirmModal {
-                        title: broomie_i18n::tr(lang, "apps.sentinel_clean_leftovers").to_string(),
-                        message: format!(
+                    let lang = self.active_lang();
+                    let msg = match lang {
+                        Language::En => format!(
                             "Move {} leftover item(s) ({}) from Sentinel event #{event_id} to Trash?",
                             items.len(),
                             format_bytes(total_bytes)
                         ),
+                        Language::Vi => format!(
+                            "Chuyển {} mục tàn dư ({}) từ sự kiện Sentinel #{event_id} vào Thùng rác?",
+                            items.len(),
+                            format_bytes(total_bytes)
+                        ),
+                    };
+                    self.confirm_modal = Some(GuiConfirmModal {
+                        title: broomie_i18n::tr(lang, "apps.sentinel_clean_leftovers").to_string(),
+                        message: msg,
                         is_danger: false,
                         requires_checkbox: false,
                         danger_acknowledged: false,
@@ -2337,6 +2606,7 @@ impl GuiState {
                 self.status_message =
                     format!("Browser domain storage: {} domain(s)", entries.len());
                 self.browser_domains = entries;
+                self.prune_domain_selection();
                 self.busy = false;
             }
             CoreEvent::BrowserExtensionsReady(extensions) => {
@@ -2408,6 +2678,18 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::GitHygieneReady(report) => {
+                let present: BTreeSet<String> = report
+                    .worktrees
+                    .iter()
+                    .filter(|w| w.is_removable())
+                    .map(|w| w.clean_item_id())
+                    .collect();
+                self.selected_worktree_ids.retain(|id| present.contains(id));
+                for wt in &report.worktrees {
+                    if wt.is_default_selected() {
+                        self.selected_worktree_ids.insert(wt.clean_item_id());
+                    }
+                }
                 let orphaned = report.worktrees.iter().filter(|w| w.is_orphaned).count();
                 self.status_message = format!(
                     "Git hygiene: {} repo(s), {orphaned} orphaned worktree(s) ({})",
@@ -2688,12 +2970,20 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::BootProfileReady(report) => {
-                self.status_message = format!(
-                    "Boot profile: {} ms ({} phase(s), {} slow service(s))",
-                    report.total_boot_ms,
-                    report.phases.len(),
-                    report.slowest_services.len(),
-                );
+                self.status_message = match self.active_lang() {
+                    Language::En => format!(
+                        "Boot profile: {} ms ({} phase(s), {} slow service(s))",
+                        report.total_boot_ms,
+                        report.phases.len(),
+                        report.slowest_services.len(),
+                    ),
+                    Language::Vi => format!(
+                        "Hồ sơ khởi động: {} ms ({} giai đoạn, {} dịch vụ chậm)",
+                        report.total_boot_ms,
+                        report.phases.len(),
+                        report.slowest_services.len(),
+                    ),
+                };
                 self.boot_profile = Some(*report);
                 self.busy = false;
             }
@@ -2951,6 +3241,10 @@ impl GuiState {
                 self.update_applying = false;
                 self.update_progress = None;
                 self.update_prompt_after_check = false;
+                self.smart_care_scanning = false;
+                self.smart_care_applying = false;
+                self.smart_care_auto_prompt_after_scan = false;
+                self.clean_safe_auto_prompt_after_scan = false;
                 self.disk_drill_scanning_path = None;
                 self.recovery.scanning = false;
                 self.recovery.imaging = false;
@@ -3067,9 +3361,23 @@ impl GuiState {
         message: impl Into<String>,
         detail: Option<String>,
     ) {
+        self.push_toast_with_undo(level, source, message, detail, None);
+    }
+
+    /// Pushes a floating toast notification with an optional `undo_session_id` (used on live
+    /// Trash clean `Success` toasts to expose a 1-click `Undo` button directly in the toast).
+    pub fn push_toast_with_undo(
+        &mut self,
+        level: GuiToastLevel,
+        source: impl Into<String>,
+        message: impl Into<String>,
+        detail: Option<String>,
+        undo_session_id: Option<String>,
+    ) {
         let source = source.into();
         let message = message.into();
         let now_ms = now_epoch_ms();
+        let dedupe_key = format!("{level:?}:{message}");
 
         if let Some(existing) = self
             .toasts
@@ -3081,6 +3389,22 @@ impl GuiState {
             if detail.is_some() {
                 existing.detail = detail;
             }
+            if undo_session_id.is_some() {
+                existing.undo_session_id = undo_session_id;
+            }
+            let existing_id = existing.id;
+            let ttl_secs = existing.ttl_ms as f64 / 1_000.0;
+            #[cfg(feature = "rune-ui")]
+            {
+                let _ = self.widgets.toast_stack.step(rune_kit::ToastEvent::Shown {
+                    key: dedupe_key,
+                    options: existing_id,
+                    secs: Some(ttl_secs),
+                    now: now_ms as f64 / 1_000.0,
+                });
+            }
+            #[cfg(not(feature = "rune-ui"))]
+            let _ = (existing_id, ttl_secs, dedupe_key);
             return;
         }
 
@@ -3100,32 +3424,164 @@ impl GuiState {
             repeat_count: 1,
             created_at_ms: now_ms,
             ttl_ms,
+            undo_session_id,
         });
+        #[cfg(feature = "rune-ui")]
+        {
+            let _ = self.widgets.toast_stack.step(rune_kit::ToastEvent::Shown {
+                key: dedupe_key,
+                options: id,
+                secs: Some(ttl_ms as f64 / 1_000.0),
+                now: now_ms as f64 / 1_000.0,
+            });
+        }
+        #[cfg(not(feature = "rune-ui"))]
+        let _ = dedupe_key;
         while self.toasts.len() > MAX_ACTIVE_TOASTS {
-            self.toasts.remove(0);
+            let removed = self.toasts.remove(0);
+            #[cfg(feature = "rune-ui")]
+            {
+                let entry_id = self
+                    .widgets
+                    .toast_stack
+                    .entries()
+                    .iter()
+                    .find(|e| e.options == removed.id)
+                    .map(|e| e.id);
+                if let Some(eid) = entry_id {
+                    let _ = self
+                        .widgets
+                        .toast_stack
+                        .step(rune_kit::ToastEvent::Dismissed {
+                            id: Some(eid),
+                            now: now_ms as f64 / 1_000.0,
+                        });
+                }
+                self.widgets.toast_heights.remove(&removed.id);
+            }
+            let _ = removed;
         }
     }
 
     /// Dismisses the active toast matching `id`.
     pub fn dismiss_toast(&mut self, id: u64) {
         self.toasts.retain(|toast| toast.id != id);
+        #[cfg(feature = "rune-ui")]
+        {
+            let now = now_epoch_ms() as f64 / 1_000.0;
+            let entry_id = self
+                .widgets
+                .toast_stack
+                .entries()
+                .iter()
+                .find(|e| e.options == id)
+                .map(|e| e.id);
+            if let Some(eid) = entry_id {
+                let _ = self
+                    .widgets
+                    .toast_stack
+                    .step(rune_kit::ToastEvent::Dismissed { id: Some(eid), now });
+            }
+            self.widgets.toast_heights.remove(&id);
+        }
     }
 
     /// Dismisses all active toasts.
     pub fn dismiss_all_toasts(&mut self) {
         self.toasts.clear();
+        #[cfg(feature = "rune-ui")]
+        {
+            let _ = self
+                .widgets
+                .toast_stack
+                .step(rune_kit::ToastEvent::Dismissed {
+                    id: None,
+                    now: now_epoch_ms() as f64 / 1_000.0,
+                });
+            self.widgets.toast_heights.clear();
+        }
+    }
+
+    /// Expands the Sonner toast stack and pauses all auto-dismiss timers while hovered.
+    pub fn toast_stack_pointer_over(&mut self) {
+        #[cfg(feature = "rune-ui")]
+        {
+            let _ = self
+                .widgets
+                .toast_stack
+                .step(rune_kit::ToastEvent::PointerOver {
+                    now: now_epoch_ms() as f64 / 1_000.0,
+                });
+        }
+    }
+
+    /// Collapses the Sonner toast stack and resumes auto-dismiss timers with their remaining TTL.
+    pub fn toast_stack_pointer_left(&mut self) {
+        #[cfg(feature = "rune-ui")]
+        {
+            let now_ms = now_epoch_ms();
+            let now = now_ms as f64 / 1_000.0;
+            let _ = self
+                .widgets
+                .toast_stack
+                .step(rune_kit::ToastEvent::PointerLeft { now });
+            // Align GuiToast timestamps with the resumed ToastStack deadlines.
+            for entry in self.widgets.toast_stack.entries() {
+                if let rune_kit::ToastTimer::Running { due } = entry.timer
+                    && let Some(toast) = self.toasts.iter_mut().find(|t| t.id == entry.options)
+                {
+                    let remaining_ms = ((due - now).max(0.1) * 1_000.0) as u64;
+                    toast.created_at_ms = now_ms;
+                    toast.ttl_ms = remaining_ms;
+                }
+            }
+        }
     }
 
     /// Prunes toasts whose TTL has elapsed as of `now_ms`. Returns `true` if any toast was removed.
+    /// Auto-pauses while the pointer is hovering over the expanded Sonner toast stack.
     pub fn prune_expired_toasts(&mut self, now_ms: u64) -> bool {
+        #[cfg(feature = "rune-ui")]
+        {
+            if self.widgets.toast_stack.stack().expanded() {
+                return false;
+            }
+        }
         let before = self.toasts.len();
         self.toasts
             .retain(|toast| now_ms.saturating_sub(toast.created_at_ms) < toast.ttl_ms);
-        self.toasts.len() != before
+        let removed_any = self.toasts.len() != before;
+        #[cfg(feature = "rune-ui")]
+        if removed_any {
+            let live_ids: BTreeSet<u64> = self.toasts.iter().map(|t| t.id).collect();
+            let stale_entry_ids: Vec<u64> = self
+                .widgets
+                .toast_stack
+                .entries()
+                .iter()
+                .filter(|e| !live_ids.contains(&e.options))
+                .map(|e| e.id)
+                .collect();
+            let now = now_ms as f64 / 1_000.0;
+            for eid in stale_entry_ids {
+                let _ = self
+                    .widgets
+                    .toast_stack
+                    .step(rune_kit::ToastEvent::Dismissed { id: Some(eid), now });
+            }
+            self.widgets
+                .toast_heights
+                .retain(|id, _| live_ids.contains(id));
+        }
+        removed_any
     }
 
-    /// Returns the shortest remaining TTL across active toasts, if any.
+    /// Returns the shortest remaining TTL across active toasts, if any (`None` while paused).
     pub fn next_toast_expiry_ms(&self, now_ms: u64) -> Option<u64> {
+        #[cfg(feature = "rune-ui")]
+        if self.widgets.toast_stack.stack().expanded() {
+            return None;
+        }
         self.toasts
             .iter()
             .map(|t| {
@@ -3209,6 +3665,7 @@ pub fn format_deletion_mode(mode: DeletionMode) -> &'static str {
 pub fn theme_i18n_key(theme: ThemeKind) -> &'static str {
     match theme {
         ThemeKind::Adaptive => "theme.adaptive",
+        ThemeKind::StudioLight => "theme.studio_light",
         ThemeKind::Catppuccin => "theme.catppuccin",
         ThemeKind::TokyoNight => "theme.tokyo_night",
         ThemeKind::Gruvbox => "theme.gruvbox",
@@ -3506,12 +3963,284 @@ pub fn format_activity(activity: Option<&ProjectActivityStatus>) -> &'static str
     }
 }
 
+/// Matches a dropped `.app` bundle path against discovered [`InstalledApp`] entries.
+pub(crate) fn match_installed_app_for_bundle(
+    apps: &[InstalledApp],
+    app_path: &std::path::Path,
+) -> Option<String> {
+    let stem = app_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .trim();
+    let lower_stem = stem.to_ascii_lowercase();
+    apps.iter()
+        .find(|a| {
+            a.install_path.as_deref() == Some(app_path)
+                || (!lower_stem.is_empty() && a.name.to_ascii_lowercase() == lower_stem)
+                || (!lower_stem.is_empty() && a.name.to_ascii_lowercase().contains(&lower_stem))
+        })
+        .map(|a| a.identifier.clone())
+}
+
+fn format_cli_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '$' | '`'))
+    {
+        let escaped = arg.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    } else {
+        arg.to_string()
+    }
+}
+
+/// Formats an [`ElevationPlan`] into its full command preview (`target_program` + `target_args`,
+/// falling back to `command` + `args`) so previews never truncate to bare `"pkexec"` / `"sudo"`.
+pub fn format_elevation_plan_command(plan: &ElevationPlan) -> String {
+    let (prog, args): (&str, &[String]) = if !plan.target_program.trim().is_empty() {
+        (&plan.target_program, &plan.target_args)
+    } else if let Some((t_prog, t_args)) = plan.target_command() {
+        (t_prog, t_args)
+    } else {
+        (&plan.command, &plan.args)
+    };
+    let prog = prog.trim();
+    if prog.is_empty() {
+        return String::new();
+    }
+    if args.is_empty() {
+        prog.to_string()
+    } else {
+        let rendered_args: Vec<String> = args.iter().map(|a| format_cli_arg(a)).collect();
+        format!("{prog} {}", rendered_args.join(" "))
+    }
+}
+
+/// Formats an [`AppSource`] into a human-readable source badge label.
+pub fn format_app_source(source: AppSource) -> &'static str {
+    match source {
+        AppSource::Pacman => "Pacman",
+        AppSource::Apt => "APT",
+        AppSource::Dnf => "DNF",
+        AppSource::Flatpak => "Flatpak",
+        AppSource::Brew => "Homebrew",
+        AppSource::MacAppBundle => "macOS App",
+        AppSource::WindowsUninstall => "Windows App",
+        AppSource::Other => "Other",
+    }
+}
+
+/// Formats a [`PersistenceCategory`] into a readable localized label.
+pub fn format_persistence_category(cat: PersistenceCategory, lang: Language) -> &'static str {
+    match (cat, lang) {
+        (PersistenceCategory::LoginItem, Language::En) => "Login Item",
+        (PersistenceCategory::LoginItem, Language::Vi) => "Mục đăng nhập",
+        (PersistenceCategory::LaunchAgent, _) => "LaunchAgent",
+        (PersistenceCategory::LaunchDaemon, _) => "LaunchDaemon",
+        (PersistenceCategory::SystemExtension, Language::En) => "System Extension",
+        (PersistenceCategory::SystemExtension, Language::Vi) => "Phần mở rộng hệ thống",
+        (PersistenceCategory::BackgroundTaskBtm, Language::En) => "Background Task",
+        (PersistenceCategory::BackgroundTaskBtm, Language::Vi) => "Tác vụ nền",
+        (PersistenceCategory::WindowsRunKey, Language::En) => "Registry Run",
+        (PersistenceCategory::WindowsRunKey, Language::Vi) => "Registry khởi động",
+        (PersistenceCategory::WindowsScheduledTask, Language::En) => "Scheduled Task",
+        (PersistenceCategory::WindowsScheduledTask, Language::Vi) => "Tác vụ định kỳ",
+        (PersistenceCategory::WindowsService, Language::En) => "Windows Service",
+        (PersistenceCategory::WindowsService, Language::Vi) => "Dịch vụ Windows",
+        (PersistenceCategory::WindowsShellContextMenu, Language::En) => "Shell Menu",
+        (PersistenceCategory::WindowsShellContextMenu, Language::Vi) => "Menu chuột phải",
+        (PersistenceCategory::SystemdUserUnit, Language::En) => "systemd User",
+        (PersistenceCategory::SystemdUserUnit, Language::Vi) => "systemd Người dùng",
+        (PersistenceCategory::SystemdSystemUnit, Language::En) => "systemd System",
+        (PersistenceCategory::SystemdSystemUnit, Language::Vi) => "systemd Hệ thống",
+        (PersistenceCategory::SystemdTimer, _) => "systemd Timer",
+        (PersistenceCategory::XdgAutostart, _) => "XDG Autostart",
+        (PersistenceCategory::CronJob, _) => "Cron Job",
+        (PersistenceCategory::AgentHook, _) => "Agent Hook",
+    }
+}
+
+/// Formats a [`PersistenceScope`] into a localized label.
+pub fn format_persistence_scope(scope: PersistenceScope, lang: Language) -> &'static str {
+    match (scope, lang) {
+        (PersistenceScope::User, Language::En) => "User",
+        (PersistenceScope::User, Language::Vi) => "Người dùng",
+        (PersistenceScope::System, Language::En) => "System",
+        (PersistenceScope::System, Language::Vi) => "Hệ thống",
+    }
+}
+
+/// Formats a [`TrustStatus`] into a localized label.
+pub fn format_trust_status(status: TrustStatus, lang: Language) -> &'static str {
+    match (status, lang) {
+        (TrustStatus::VerifiedOs, Language::En) => "Verified OS",
+        (TrustStatus::VerifiedOs, Language::Vi) => "Đã xác minh OS",
+        (TrustStatus::VerifiedThirdParty, Language::En) => "Signed",
+        (TrustStatus::VerifiedThirdParty, Language::Vi) => "Đã ký",
+        (TrustStatus::Unsigned, Language::En) => "Unsigned",
+        (TrustStatus::Unsigned, Language::Vi) => "Chưa ký",
+        (TrustStatus::InvalidSignature, Language::En) => "Invalid Signature",
+        (TrustStatus::InvalidSignature, Language::Vi) => "Chữ ký lỗi",
+        (TrustStatus::MissingBinary, Language::En) => "Missing Binary",
+        (TrustStatus::MissingBinary, Language::Vi) => "Thiếu tệp thực thi",
+        (TrustStatus::Unknown, Language::En) => "Unknown",
+        (TrustStatus::Unknown, Language::Vi) => "Không rõ",
+    }
+}
+
+/// Formats a [`BootPhaseKind`] into a localized label.
+pub fn format_boot_phase_kind(kind: BootPhaseKind, lang: Language) -> &'static str {
+    match (kind, lang) {
+        (BootPhaseKind::Firmware, _) => "Firmware",
+        (BootPhaseKind::Bootloader, _) => "Bootloader",
+        (BootPhaseKind::Kernel, _) => "Kernel",
+        (BootPhaseKind::Initrd, _) => "Initrd",
+        (BootPhaseKind::Userspace, Language::En) => "Userspace",
+        (BootPhaseKind::Userspace, Language::Vi) => "Không gian người dùng",
+        (BootPhaseKind::Service, Language::En) => "Service",
+        (BootPhaseKind::Service, Language::Vi) => "Dịch vụ",
+        (BootPhaseKind::Graphical, Language::En) => "Graphical",
+        (BootPhaseKind::Graphical, Language::Vi) => "Đồ họa",
+        (BootPhaseKind::Other, Language::En) => "Other",
+        (BootPhaseKind::Other, Language::Vi) => "Khác",
+    }
+}
+
+/// Formats a [`DevToolchain`] into a clean human-readable tool name.
+pub fn format_dev_toolchain(tc: DevToolchain) -> &'static str {
+    match tc {
+        DevToolchain::Rust => "Rust",
+        DevToolchain::Go => "Go",
+        DevToolchain::Node => "Node.js",
+        DevToolchain::Npm => "npm",
+        DevToolchain::Pnpm => "pnpm",
+        DevToolchain::Yarn => "Yarn",
+        DevToolchain::Bun => "Bun",
+        DevToolchain::Python => "Python",
+        DevToolchain::Pip => "pip",
+        DevToolchain::Uv => "uv",
+        DevToolchain::Poetry => "Poetry",
+        DevToolchain::Conda => "Conda",
+        DevToolchain::Docker => "Docker",
+        DevToolchain::Podman => "Podman",
+        DevToolchain::Gradle => "Gradle",
+        DevToolchain::Maven => "Maven",
+        DevToolchain::XcodeBuild => "Xcode",
+        DevToolchain::Dotnet => ".NET",
+        DevToolchain::Composer => "Composer",
+        DevToolchain::Bazel => "Bazel",
+        DevToolchain::Ccache => "ccache",
+    }
+}
+
+/// Formats a [`PackageManager`] into a clean package manager name.
+pub fn format_package_manager(pm: PackageManager) -> &'static str {
+    match pm {
+        PackageManager::Pacman => "pacman",
+        PackageManager::Yay => "yay",
+        PackageManager::Paru => "paru",
+        PackageManager::Apt => "apt",
+        PackageManager::Dnf => "dnf",
+        PackageManager::Flatpak => "Flatpak",
+        PackageManager::Snap => "Snap",
+        PackageManager::Nix => "Nix",
+        PackageManager::Brew => "Homebrew",
+        PackageManager::Winget => "winget",
+        PackageManager::Scoop => "Scoop",
+        PackageManager::Choco => "Chocolatey",
+    }
+}
+
+/// Formats an [`AgentStorageKind`] into a localized category label.
+pub fn format_agent_storage_kind(kind: AgentStorageKind, lang: Language) -> &'static str {
+    match (kind, lang) {
+        (AgentStorageKind::CursorStateDb, Language::En) => "Cursor SQLite DB",
+        (AgentStorageKind::CursorStateDb, Language::Vi) => "CSDL SQLite Cursor",
+        (AgentStorageKind::ClaudeTranscripts, Language::En) => "Session Transcripts",
+        (AgentStorageKind::ClaudeTranscripts, Language::Vi) => "Lịch sử phiên Claude",
+        (AgentStorageKind::ClaudeFileHistory, Language::En) => "File Snapshots",
+        (AgentStorageKind::ClaudeFileHistory, Language::Vi) => "Lịch sử tệp Claude",
+        (AgentStorageKind::ClineCheckpoints, Language::En) => "Cline Checkpoints",
+        (AgentStorageKind::ClineCheckpoints, Language::Vi) => "Điểm lưu Cline",
+        (AgentStorageKind::RooCheckpoints, Language::En) => "Roo Checkpoints",
+        (AgentStorageKind::RooCheckpoints, Language::Vi) => "Điểm lưu Roo",
+        (AgentStorageKind::CodexLogs, Language::En) => "Codex Logs",
+        (AgentStorageKind::CodexLogs, Language::Vi) => "Nhật ký Codex",
+        (AgentStorageKind::AiderCache, Language::En) => "Aider Cache",
+        (AgentStorageKind::AiderCache, Language::Vi) => "Bộ nhớ đệm Aider",
+        (AgentStorageKind::Other, Language::En) => "Agent Storage",
+        (AgentStorageKind::Other, Language::Vi) => "Dữ liệu Agent",
+    }
+}
+
+/// Formats a [`Recoverability`] enum into a localized human-readable label.
+pub fn format_recoverability(rec: Recoverability, lang: Language) -> String {
+    match rec {
+        Recoverability::High => tr(lang, "recovery.score.high").to_string(),
+        Recoverability::Partial { intact_pct } => {
+            format!("{} ({intact_pct}%)", tr(lang, "recovery.score.partial"))
+        }
+        Recoverability::Overwritten => tr(lang, "recovery.score.overwritten").to_string(),
+        Recoverability::TrimSuspected => tr(lang, "recovery.score.trim_suspected").to_string(),
+        Recoverability::Unverified => tr(lang, "recovery.score.unverified").to_string(),
+    }
+}
+
+/// Formats a [`ValidationLevel`] into a localized label.
+pub fn format_validation_level(val: ValidationLevel, lang: Language) -> &'static str {
+    match (val, lang) {
+        (ValidationLevel::Validated, Language::En) => "Validated",
+        (ValidationLevel::Validated, Language::Vi) => "Đã xác thực",
+        (ValidationLevel::Heuristic, Language::En) => "Heuristic",
+        (ValidationLevel::Heuristic, Language::Vi) => "Suy đoán",
+        (ValidationLevel::Unverified, Language::En) => "Unverified",
+        (ValidationLevel::Unverified, Language::Vi) => "Chưa xác minh",
+    }
+}
+
+/// Formats a [`SnapshotProvider`] into a human-readable backend label.
+pub fn format_snapshot_provider(prov: SnapshotProvider) -> &'static str {
+    match prov {
+        SnapshotProvider::Snapper => "Btrfs Snapper",
+        SnapshotProvider::Timeshift => "Timeshift",
+        SnapshotProvider::Zfs => "ZFS Snapshot",
+        SnapshotProvider::ApfsTimeMachine => "APFS Time Machine",
+        SnapshotProvider::WindowsVss => "Windows VSS",
+    }
+}
+
+/// Formats a [`PartitionScheme`] into a readable partition table label.
+pub fn format_partition_scheme(scheme: PartitionScheme) -> &'static str {
+    match scheme {
+        PartitionScheme::Gpt => "GPT",
+        PartitionScheme::Mbr => "MBR",
+        PartitionScheme::Superfloppy => "Unpartitioned",
+        PartitionScheme::Unknown => "Unknown Scheme",
+    }
+}
+
+/// Formats an [`EncryptionStatus`] into a localized label.
+pub fn format_encryption_status(enc: EncryptionStatus, lang: Language) -> String {
+    match (enc, lang) {
+        (EncryptionStatus::Unencrypted, Language::En) => "Unencrypted".to_string(),
+        (EncryptionStatus::Unencrypted, Language::Vi) => "Không mã hóa".to_string(),
+        (EncryptionStatus::Luks { version }, _) => format!("LUKS v{version}"),
+        (EncryptionStatus::BitLocker, _) => "BitLocker".to_string(),
+        (EncryptionStatus::FileVault, _) => "FileVault".to_string(),
+        (EncryptionStatus::DmCrypt, _) => "dm-crypt".to_string(),
+        (EncryptionStatus::Unknown, Language::En) => "Unknown Encryption".to_string(),
+        (EncryptionStatus::Unknown, Language::Vi) => "Không rõ mã hóa".to_string(),
+    }
+}
+
 /// Formats an [`AgentState`] into a readable badge string.
 pub fn format_agent_state(state: AgentState) -> &'static str {
     match state {
         AgentState::Active => "Active",
-        AgentState::TrueZombie => "TrueZombie",
-        AgentState::OrphanedHelper => "OrphanedHelper",
+        AgentState::TrueZombie => "True Zombie",
+        AgentState::OrphanedHelper => "Orphaned Helper",
         AgentState::Runaway => "Runaway",
     }
 }
@@ -3564,6 +4293,7 @@ pub enum TaskSlot {
     DevGitHygiene,
     DevInfra,
     DiskTree,
+    DiskMeta,
     DiskInsightCleanup,
     LargeFiles,
     Dupes,
@@ -3604,6 +4334,7 @@ impl TaskSlot {
             Self::DevGitHygiene => "dev-git-hygiene",
             Self::DevInfra => "dev-infra",
             Self::DiskTree => "disk-tree",
+            Self::DiskMeta => "disk-meta",
             Self::DiskInsightCleanup => "disk-insight-cleanup",
             Self::LargeFiles => "large-files",
             Self::Dupes => "dupes",
@@ -3642,8 +4373,8 @@ impl TaskSlot {
             (Self::MonitorTick, Language::Vi) => "Cập nhật Giám sát",
             (Self::CleanerScan, Language::En) => "Cleaner & Privacy Scan",
             (Self::CleanerScan, Language::Vi) => "Quét dọn dẹp & Quyền riêng tư",
-            (Self::DevScan, Language::En) => "Dev & AI Caches Scan",
-            (Self::DevScan, Language::Vi) => "Quét bộ nhớ Dev & AI",
+            (Self::DevScan, Language::En) => "Developer Cleanup Scan",
+            (Self::DevScan, Language::Vi) => "Quét Dọn dẹp Developer",
             (Self::DevAiModels, Language::En) => "AI Model Inventory Scan",
             (Self::DevAiModels, Language::Vi) => "Quét kho mô hình AI",
             (Self::DevAgentStorage, Language::En) => "Agent Storage Scan",
@@ -3654,6 +4385,8 @@ impl TaskSlot {
             (Self::DevInfra, Language::Vi) => "Quét hạ tầng Dev",
             (Self::DiskTree, Language::En) => "Disk & Space Lens Scan",
             (Self::DiskTree, Language::Vi) => "Quét ổ đĩa & Không gian",
+            (Self::DiskMeta, Language::En) => "Disk Metadata & Insights",
+            (Self::DiskMeta, Language::Vi) => "Thông tin ổ đĩa & Dung lượng ẩn",
             (Self::DiskInsightCleanup, Language::En) => "Hidden Space Insight Cleanup",
             (Self::DiskInsightCleanup, Language::Vi) => "Dọn dẹp mục dung lượng ẩn",
             (Self::LargeFiles, Language::En) => "Large & Old Files Scan",

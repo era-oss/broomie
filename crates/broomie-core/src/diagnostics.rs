@@ -5,11 +5,11 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use broomie_platform::{LinuxDistro, OsKind, PlatformProfile};
+use broomie_platform::{LinuxDistro, OsKind, PlatformProfile, StandardPaths};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::field::{Field, Visit};
@@ -19,6 +19,17 @@ pub const DEFAULT_DIAGNOSTIC_CAPACITY: usize = 500;
 const MAX_MESSAGE_CHARS: usize = 512;
 const MAX_DETAIL_CHARS: usize = 4096;
 const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
+const DIAGNOSTICS_STATE_FILENAME: &str = "diagnostics_state.json";
+
+/// Origin indicating whether a [`DiagnosticEntry`] was captured live in the current session
+/// or loaded from the persisted `broomie.log` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticOrigin {
+    #[default]
+    Live,
+    PersistedFile,
+}
 
 /// Severity level for a recorded [`DiagnosticEntry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -54,6 +65,16 @@ pub struct DiagnosticEntry {
     pub source: String,
     pub message: String,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub origin: DiagnosticOrigin,
+}
+
+impl DiagnosticEntry {
+    /// Returns `true` when this entry was loaded from the persisted `broomie.log` file
+    /// rather than captured live in the current session.
+    pub fn is_persisted_history(&self) -> bool {
+        self.origin == DiagnosticOrigin::PersistedFile
+    }
 }
 
 /// Summary counts of entries currently retained in a [`DiagnosticLogStore`].
@@ -116,6 +137,7 @@ impl DiagnosticLogStore {
             source,
             message,
             detail,
+            origin: DiagnosticOrigin::Live,
         };
         while guard.len() >= self.capacity {
             guard.pop_front();
@@ -194,16 +216,32 @@ pub fn format_bug_report(entry: &DiagnosticEntry, profile: &PlatformProfile) -> 
         format!(" [{}]", env_flags.join(", "))
     };
 
+    let (version_line, origin_line) = match entry.origin {
+        DiagnosticOrigin::Live => (
+            env!("CARGO_PKG_VERSION").to_string(),
+            "- **Session**: Current session".to_string(),
+        ),
+        DiagnosticOrigin::PersistedFile => (
+            format!(
+                "{} (current app; entry loaded from persisted broomie.log)",
+                env!("CARGO_PKG_VERSION")
+            ),
+            "- **Origin**: Persisted broomie.log (previous session)".to_string(),
+        ),
+    };
+
     let mut out = format!(
         "## Broomie Diagnostic Report\n\n\
          - **Broomie Version**: {}\n\
+         {}\n\
          - **OS / Arch**: {} / {}{}\n\
          - **Privilege**: {:?}\n\
          - **Timestamp**: {}\n\
          - **Severity**: {}\n\
          - **Source**: `{}`\n\n\
          ### Message\n\n{}\n",
-        env!("CARGO_PKG_VERSION"),
+        version_line,
+        origin_line,
         format_os(&profile.os),
         profile.arch,
         env_suffix,
@@ -228,9 +266,89 @@ pub fn format_bug_report(entry: &DiagnosticEntry, profile: &PlatformProfile) -> 
     out
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedDiagnosticsState {
+    logs_cleared_after: Option<DateTime<Utc>>,
+}
+
+/// Returns the path to the persisted diagnostic state file (`paths.state_dir/diagnostics_state.json`).
+pub fn diagnostics_state_path(paths: &StandardPaths) -> PathBuf {
+    paths.state_dir.join(DIAGNOSTICS_STATE_FILENAME)
+}
+
+/// Loads the persisted `logs_cleared_after` watermark timestamp without creating or modifying files.
+pub fn load_logs_cleared_after(paths: &StandardPaths) -> Option<DateTime<Utc>> {
+    let state_path = diagnostics_state_path(paths);
+    let raw = std::fs::read_to_string(&state_path).ok()?;
+    let parsed: PersistedDiagnosticsState = serde_json::from_str(&raw).ok()?;
+    parsed.logs_cleared_after
+}
+
+/// Atomically persists `logs_cleared_after` into `paths.state_dir/diagnostics_state.json`.
+pub fn save_logs_cleared_after(
+    paths: &StandardPaths,
+    cleared_at: DateTime<Utc>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let state_path = diagnostics_state_path(paths);
+    let parent = state_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let payload = PersistedDiagnosticsState {
+        logs_cleared_after: Some(cleared_at),
+    };
+    let serialized = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&serialized)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&state_path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Persists the `logs_cleared_after` watermark and performs a best-effort truncation of
+/// `paths.broomie_log_file()`.
+///
+/// Never fails if `broomie.log` does not exist or cannot be truncated due to an open file
+/// lock (e.g. on Windows), because the persisted watermark guarantees older lines remain
+/// suppressed across reloads and restarts.
+pub fn clear_persisted_logs(
+    paths: &StandardPaths,
+    cleared_at: DateTime<Utc>,
+) -> std::io::Result<()> {
+    save_logs_cleared_after(paths, cleared_at)?;
+    let log_path = paths.broomie_log_file();
+    if let Ok(meta) = std::fs::symlink_metadata(&log_path)
+        && meta.is_file()
+    {
+        drop(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&log_path),
+        );
+    }
+    Ok(())
+}
+
 /// Reads recent `tracing_subscriber::fmt` lines from the tail (up to 256 KiB) of `log_path`
 /// without ever creating or modifying the file. Returns entries newest-first, capped at `max_entries`.
 pub fn read_recent_log_file(log_path: &Path, max_entries: usize) -> Vec<DiagnosticEntry> {
+    read_recent_log_file_after(log_path, max_entries, None)
+}
+
+/// Reads recent `tracing_subscriber::fmt` lines from the tail (up to 256 KiB) of `log_path`
+/// strictly newer than `after` (when provided) without ever creating or modifying the file.
+/// Returns entries newest-first, capped at `max_entries`.
+pub fn read_recent_log_file_after(
+    log_path: &Path,
+    max_entries: usize,
+    after: Option<DateTime<Utc>>,
+) -> Vec<DiagnosticEntry> {
     if max_entries == 0 {
         return Vec::new();
     }
@@ -265,7 +383,9 @@ pub fn read_recent_log_file(log_path: &Path, max_entries: usize) -> Vec<Diagnost
 
     let mut parsed = Vec::new();
     for raw_line in lines {
-        if let Some(entry) = parse_fmt_log_line(raw_line, parsed.len() as u64) {
+        if let Some(entry) = parse_fmt_log_line(raw_line, parsed.len() as u64)
+            && after.is_none_or(|cutoff| entry.timestamp > cutoff)
+        {
             parsed.push(entry);
         }
     }
@@ -542,6 +662,7 @@ fn parse_fmt_log_line(raw_line: &str, synthetic_id: u64) -> Option<DiagnosticEnt
         source,
         message: truncate_chars(message, MAX_MESSAGE_CHARS),
         detail: None,
+        origin: DiagnosticOrigin::PersistedFile,
     })
 }
 
@@ -778,10 +899,15 @@ mod tests {
             source: "broomie_core::safety".to_string(),
             message: "Refused to remove protected path".to_string(),
             detail: Some("path=/etc/passwd".to_string()),
+            origin: DiagnosticOrigin::Live,
         };
 
         let report = format_bug_report(&entry, &profile);
-        assert!(report.contains(env!("CARGO_PKG_VERSION")));
+        assert!(report.contains(&format!(
+            "- **Broomie Version**: {}\n",
+            env!("CARGO_PKG_VERSION")
+        )));
+        assert!(report.contains("- **Session**: Current session"));
         assert!(report.contains("Linux (Omarchy)"));
         assert!(report.contains("x86_64"));
         assert!(report.contains("User"));
@@ -791,12 +917,93 @@ mod tests {
         assert!(report.contains("Refused to remove protected path"));
         assert!(report.contains("```text\npath=/etc/passwd\n```"));
 
+        let persisted = DiagnosticEntry {
+            origin: DiagnosticOrigin::PersistedFile,
+            ..entry.clone()
+        };
+        let persisted_report = format_bug_report(&persisted, &profile);
+        assert!(persisted_report.contains(&format!(
+            "- **Broomie Version**: {} (current app; entry loaded from persisted broomie.log)",
+            env!("CARGO_PKG_VERSION")
+        )));
+        assert!(
+            persisted_report.contains("- **Origin**: Persisted broomie.log (previous session)")
+        );
+
         let no_detail = DiagnosticEntry {
             detail: None,
             ..entry
         };
         let compact = format_bug_report(&no_detail, &profile);
         assert!(!compact.contains("### Details"));
+    }
+
+    #[test]
+    fn diagnostic_entry_origin_serde_defaults_to_live_for_backward_compat() {
+        let legacy_json = serde_json::json!({
+            "id": 42,
+            "timestamp": "2026-12-04T14:17:00Z",
+            "level": "Error",
+            "source": "broomie_core::safety",
+            "message": "legacy entry",
+            "detail": null
+        });
+        let decoded: DiagnosticEntry =
+            serde_json::from_value(legacy_json).expect("deserialize legacy DiagnosticEntry");
+        assert_eq!(decoded.origin, DiagnosticOrigin::Live);
+        assert!(!decoded.is_persisted_history());
+
+        let persisted_entry = DiagnosticEntry {
+            origin: DiagnosticOrigin::PersistedFile,
+            ..decoded
+        };
+        let roundtrip_json = serde_json::to_string(&persisted_entry).expect("serialize");
+        let roundtrip: DiagnosticEntry = serde_json::from_str(&roundtrip_json).expect("roundtrip");
+        assert_eq!(roundtrip.origin, DiagnosticOrigin::PersistedFile);
+        assert!(roundtrip.is_persisted_history());
+    }
+
+    #[test]
+    fn clear_persisted_logs_saves_watermark_truncates_and_filters_older_lines() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().join("home"));
+        assert_eq!(load_logs_cleared_after(&paths), None);
+        assert!(!paths.state_dir.exists());
+
+        let log_path = paths.broomie_log_file();
+        std::fs::create_dir_all(log_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &log_path,
+            "2026-12-04T14:17:00Z ERROR broomie_old: old v0.5.0 failure\n\
+             2026-12-04T14:21:00Z  WARN broomie_old: old v0.6.0 warning\n",
+        )
+        .expect("write old log lines");
+
+        let cleared_at = DateTime::parse_from_rfc3339("2026-12-05T01:00:00Z")
+            .expect("valid ts")
+            .with_timezone(&Utc);
+        clear_persisted_logs(&paths, cleared_at).expect("clear persisted logs");
+
+        assert_eq!(load_logs_cleared_after(&paths), Some(cleared_at));
+        assert_eq!(
+            std::fs::read_to_string(&log_path).expect("read truncated log"),
+            ""
+        );
+
+        // Even if an external process re-writes or failed to truncate old lines <= watermark,
+        // `read_recent_log_file_after` filters them out while keeping lines written after `cleared_at`.
+        std::fs::write(
+            &log_path,
+            "2026-12-04T14:17:00Z ERROR broomie_old: locked file still has ancient error\n\
+             2026-12-05T01:00:00Z ERROR broomie_old: exact boundary error\n\
+             2026-12-05T01:00:05Z ERROR broomie_new: fresh error after clear\n",
+        )
+        .expect("rewrite simulated unlocked/locked log");
+
+        let reloaded = read_recent_log_file_after(&log_path, 50, load_logs_cleared_after(&paths));
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].message, "fresh error after clear");
+        assert!(reloaded[0].is_persisted_history());
     }
 
     #[test]

@@ -1,22 +1,66 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use broomie_core::cleaners::dev::docker::{
     conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
 };
+use broomie_core::cleaners::fs_util::make_item_id;
 use broomie_core::cleaners::privacy::os_traces_to_clean_items;
 use broomie_core::cleaners::{
     CleanItem, CleanMethod, CleanerCategory, DomainStorageEntry, ProjectActivityStatus, RiskLevel,
     agent_storage_to_clean_items, git_worktrees_to_clean_items,
+    git_worktrees_to_selected_clean_items,
 };
-use broomie_core::platform::ElevationPlan;
+use broomie_core::platform::{CloudProvider, ElevationPlan, detect_cloud_provider_for_path};
 use broomie_core::{
     CleanItemOutcome, CleanSummary, DeletionMode, DiagnosticLevel, Language, ScanProfile,
     ScanSummary,
 };
+use broomie_i18n::tr;
 
-use super::modals::{ElevationTarget, GuiCleanAction, GuiElevationPrompt, GuiToastLevel};
+use super::modals::{
+    ElevationTarget, GuiCleanAction, GuiConfirmAction, GuiElevationPrompt, GuiToastLevel,
+    build_clean_items_confirm_modal, build_smart_care_confirm_modal,
+};
 use super::{GuiSection, GuiState, format_bytes, format_deletion_mode};
+
+/// Sub-tabs inside the System & Junk Cleaner view (Wave B promotes Domain Privacy & Cloud Storage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CleanerSubView {
+    #[default]
+    CachesJunk,
+    UserCache,
+    DomainPrivacy,
+    CloudStorage,
+    ExternalVolume,
+    PrivacyHygiene,
+}
+
+impl CleanerSubView {
+    pub const ALL: [Self; 6] = [
+        Self::CachesJunk,
+        Self::UserCache,
+        Self::DomainPrivacy,
+        Self::CloudStorage,
+        Self::ExternalVolume,
+        Self::PrivacyHygiene,
+    ];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::CachesJunk => "gui.cleaner.sub_caches",
+            Self::UserCache => "gui.cleaner.sub_user_cache",
+            Self::DomainPrivacy => "gui.cleaner.sub_domain_privacy",
+            Self::CloudStorage => "gui.cleaner.sub_cloud_storage",
+            Self::ExternalVolume => "gui.cleaner.sub_external",
+            Self::PrivacyHygiene => "gui.cleaner.sub_privacy_hygiene",
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        tr(lang, self.i18n_key())
+    }
+}
 
 /// Category filter pill in the Cleaner view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,6 +68,7 @@ pub enum CleanerCategoryFilter {
     #[default]
     All,
     System,
+    UserCache,
     Browser,
     App,
     Privacy,
@@ -32,9 +77,10 @@ pub enum CleanerCategoryFilter {
 }
 
 impl CleanerCategoryFilter {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::All,
         Self::System,
+        Self::UserCache,
         Self::Browser,
         Self::App,
         Self::Privacy,
@@ -46,11 +92,86 @@ impl CleanerCategoryFilter {
         match self {
             Self::All => "gui.cleaner.cat_all",
             Self::System => "gui.cleaner.cat_system",
+            Self::UserCache => "gui.cleaner.cat_user_cache",
             Self::Browser => "gui.cleaner.cat_browser",
             Self::App => "gui.cleaner.cat_app",
             Self::Privacy => "gui.cleaner.cat_privacy",
             Self::Installers => "gui.cleaner.cat_installers",
             Self::ExternalVolume => "gui.cleaner.cat_external",
+        }
+    }
+}
+
+fn is_installer_clean_item(item: &CleanItem) -> bool {
+    let lower = item.label.to_ascii_lowercase();
+    item.cleaner_id.contains("installer")
+        || lower.contains("installer")
+        || lower.contains(".dmg")
+        || lower.contains(".pkg")
+}
+
+/// Returns `true` if `item` belongs in the dedicated **User Cache** filter tab
+/// (`~/Library/Caches/*`, `~/.cache/*` common user caches, and per-app cache entries).
+pub fn is_user_cache_clean_item(item: &CleanItem) -> bool {
+    if is_installer_clean_item(item) {
+        return false;
+    }
+    if item.cleaner_id == "system.macos" {
+        return item.id.starts_with("system.macos:cache_")
+            || item.id.starts_with("system.macos:cache:")
+            || item.label.starts_with("macOS Cache:");
+    }
+    if item.cleaner_id == "system.common" {
+        return item.label == "Thumbnail Cache"
+            || item.label == "Fontconfig Cache"
+            || item.label.starts_with("User Cache:")
+            || item.id.contains("thumbnails")
+            || item.id.contains("fontconfig")
+            || item.id.contains("user_cache");
+    }
+    if item.category == CleanerCategory::App {
+        let lower_id = item.id.to_ascii_lowercase();
+        let lower_label = item.label.to_ascii_lowercase();
+        let path_str = item.path.to_string_lossy().to_ascii_lowercase();
+        return lower_id.contains("cache")
+            || lower_label.contains("cache")
+            || path_str.contains("/caches/")
+            || path_str.contains("\\caches\\")
+            || path_str.contains("/.cache/")
+            || path_str.contains("\\.cache\\");
+    }
+    false
+}
+
+/// Metadata captured for an item inside a Dev & AI Cache clean batch so the post-clean report
+/// stays descriptive even after cleaned items are pruned or rescanned.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DevCleanItemMeta {
+    pub label: String,
+    pub cleaner_id: String,
+    pub command_display: Option<String>,
+    pub is_sqlite_vacuum: bool,
+    pub pre_clean_bytes: u64,
+}
+
+impl DevCleanItemMeta {
+    pub fn from_clean_item(item: &CleanItem) -> Self {
+        let command_display = match &item.method {
+            CleanMethod::CliCommand { program, args } => {
+                if args.is_empty() {
+                    Some(program.clone())
+                } else {
+                    Some(format!("{program} {}", args.join(" ")))
+                }
+            }
+            _ => None,
+        };
+        Self {
+            label: item.label.clone(),
+            cleaner_id: item.cleaner_id.clone(),
+            command_display,
+            is_sqlite_vacuum: matches!(item.method, CleanMethod::SqliteVacuum),
+            pre_clean_bytes: item.size_bytes,
         }
     }
 }
@@ -150,7 +271,264 @@ impl DevCachesSubView {
     }
 }
 
-/// Aggregated item counts and deduplicated byte totals for a Cleanup / Dev Caches list.
+/// Developer ecosystem / resource classification for Developer Cleanup badges and filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum DevEcosystem {
+    #[default]
+    All,
+    Rust,
+    Go,
+    NodeJs,
+    Python,
+    Ruby,
+    SwiftXcode,
+    JavaJvm,
+    BrewToolchains,
+    DockerVm,
+    AiAgents,
+    CppZig,
+    OtherLangs,
+    Other,
+}
+
+impl DevEcosystem {
+    pub const ALL: [Self; 14] = [
+        Self::All,
+        Self::Rust,
+        Self::Go,
+        Self::NodeJs,
+        Self::Python,
+        Self::Ruby,
+        Self::SwiftXcode,
+        Self::JavaJvm,
+        Self::BrewToolchains,
+        Self::DockerVm,
+        Self::AiAgents,
+        Self::CppZig,
+        Self::OtherLangs,
+        Self::Other,
+    ];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::All => "dev.eco.all",
+            Self::Rust => "dev.eco.rust",
+            Self::Go => "dev.eco.go",
+            Self::NodeJs => "dev.eco.nodejs",
+            Self::Python => "dev.eco.python",
+            Self::Ruby => "dev.eco.ruby",
+            Self::SwiftXcode => "dev.eco.swift_xcode",
+            Self::JavaJvm => "dev.eco.java_jvm",
+            Self::BrewToolchains => "dev.eco.brew_toolchains",
+            Self::DockerVm => "dev.eco.docker_vm",
+            Self::AiAgents => "dev.eco.ai_agents",
+            Self::CppZig => "dev.eco.cpp_zig",
+            Self::OtherLangs => "dev.eco.other_langs",
+            Self::Other => "dev.eco.other",
+        }
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Rust => "rust",
+            Self::Go => "go",
+            Self::NodeJs => "nodejs",
+            Self::Python => "python",
+            Self::Ruby => "ruby",
+            Self::SwiftXcode => "swift-xcode",
+            Self::JavaJvm => "java-jvm",
+            Self::BrewToolchains => "brew-toolchains",
+            Self::DockerVm => "docker-vm",
+            Self::AiAgents => "ai-agents",
+            Self::CppZig => "cpp-zig",
+            Self::OtherLangs => "other-langs",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Aggregated item count and byte footprint for one detected [`DevEcosystem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevEcosystemStat {
+    pub ecosystem: DevEcosystem,
+    pub count: usize,
+    pub total_bytes: u64,
+}
+
+const DEV_ECO_KEYWORDS: &[(DevEcosystem, &[&str])] = &[
+    (
+        DevEcosystem::SwiftXcode,
+        &[
+            "xcode",
+            "swift",
+            "cocoapods",
+            "coresimulator",
+            "devicesupport",
+            "deriveddata",
+            ".swiftpm",
+        ],
+    ),
+    (
+        DevEcosystem::JavaJvm,
+        &["gradle", "maven", "android", ".m2", "jvm", "kotlin"],
+    ),
+    (DevEcosystem::Rust, &["cargo", "rust", "sccache"]),
+    (
+        DevEcosystem::Go,
+        &[
+            "gocache",
+            "gomodcache",
+            "go-build",
+            "golangci-lint",
+            "go build",
+            "go module",
+            "go scattered",
+            "go/pkg/mod",
+            "go\\pkg\\mod",
+            "golang",
+        ],
+    ),
+    (
+        DevEcosystem::NodeJs,
+        &[
+            "node_modules",
+            "npm",
+            "pnpm",
+            "yarn",
+            "bun",
+            "deno",
+            "turbo",
+            "next.js",
+            ".next",
+            "nuxt",
+            "vite",
+            "webpack",
+            "parcel",
+            "svelte",
+            "playwright",
+            "cypress",
+            "corepack",
+            "nx global",
+            "/.nx",
+            "/nx",
+        ],
+    ),
+    (
+        DevEcosystem::Python,
+        &[
+            "python",
+            "pip",
+            "uv ",
+            "/uv",
+            "pypoetry",
+            "poetry",
+            "conda",
+            "micromamba",
+            "ruff",
+            "mypy",
+            "pytest",
+            "pre-commit",
+            ".venv",
+            "__pycache__",
+            ".tox",
+        ],
+    ),
+    (
+        DevEcosystem::Ruby,
+        &["ruby", "bundler", "rubygems", ".bundle", ".gem", "/gem"],
+    ),
+    (
+        DevEcosystem::DockerVm,
+        &[
+            "docker",
+            "podman",
+            "colima",
+            "orbstack",
+            "lima",
+            "utm",
+            "parallels",
+            "vmware",
+            "wsl",
+            "qemu",
+        ],
+    ),
+    (
+        DevEcosystem::AiAgents,
+        &[
+            "ollama",
+            "huggingface",
+            "hugging face",
+            "lm-studio",
+            "lm studio",
+            "mlx",
+            "llama.cpp",
+            "gpt4all",
+            "comfyui",
+            "pytorch",
+            "triton",
+            "claude",
+            "codex",
+            "cursor",
+            "opencode",
+            "gemini",
+            "windsurf",
+            "aider",
+            "copilot",
+        ],
+    ),
+    (
+        DevEcosystem::BrewToolchains,
+        &[
+            "homebrew", "brew", "mise", "nix", "asdf", "volta", "fnm", "rustup", "pyenv", "rbenv",
+        ],
+    ),
+    (
+        DevEcosystem::CppZig,
+        &["ccache", "bazel", "zig", "cmake", "ninja", "c/c++"],
+    ),
+    (
+        DevEcosystem::OtherLangs,
+        &[
+            "nuget",
+            ".net",
+            "composer",
+            "php",
+            "dart",
+            "flutter",
+            ".pub-cache",
+            "pub cache",
+        ],
+    ),
+];
+
+/// Classifies a Developer Cleanup item into its primary [`DevEcosystem`].
+pub fn classify_dev_ecosystem(item: &CleanItem) -> DevEcosystem {
+    let id = item.cleaner_id.as_str();
+    match id {
+        "dev.rust" | "dev.rust.sweep" => return DevEcosystem::Rust,
+        "dev.go" => return DevEcosystem::Go,
+        "dev.nodejs" => return DevEcosystem::NodeJs,
+        "dev.python" => return DevEcosystem::Python,
+        "dev.xcode" => return DevEcosystem::SwiftXcode,
+        "dev.android_gradle" => return DevEcosystem::JavaJvm,
+        "dev.docker" | "dev.vm_compact" => return DevEcosystem::DockerVm,
+        "dev.ai_dev" | "agent.storage" => return DevEcosystem::AiAgents,
+        "dev.mise" | "dev.homebrew" => return DevEcosystem::BrewToolchains,
+        _ if id.starts_with("ai.") => return DevEcosystem::AiAgents,
+        _ => {}
+    }
+
+    let hay = format!("{} {}", item.label, item.path.display()).to_ascii_lowercase();
+    for &(eco, keywords) in DEV_ECO_KEYWORDS {
+        if keywords.iter().any(|kw| hay.contains(kw)) {
+            return eco;
+        }
+    }
+    DevEcosystem::Other
+}
+
+/// Aggregated item counts and deduplicated byte totals for a Cleanup / Developer Cleanup list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CleanSelectionStats {
     pub visible_count: usize,
@@ -161,6 +539,73 @@ pub struct CleanSelectionStats {
     pub section_selected_count: usize,
     pub section_total_bytes: u64,
     pub section_selected_bytes: u64,
+}
+
+/// Protection filter pills for the Domain Storage Inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DomainFilterMode {
+    #[default]
+    All,
+    Protected,
+    Unprotected,
+    SuggestedLogins,
+}
+
+impl DomainFilterMode {
+    pub const ALL: [Self; 4] = [
+        Self::All,
+        Self::Protected,
+        Self::Unprotected,
+        Self::SuggestedLogins,
+    ];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::All => "privacy_domains.filter_all",
+            Self::Protected => "privacy_domains.filter_protected",
+            Self::Unprotected => "privacy_domains.filter_unprotected",
+            Self::SuggestedLogins => "privacy_domains.filter_suggested",
+        }
+    }
+}
+
+/// Sort order for Domain Storage Inspector entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DomainSortBy {
+    #[default]
+    SizeDesc,
+    CookiesDesc,
+    NameAsc,
+}
+
+impl DomainSortBy {
+    pub const ALL: [Self; 3] = [Self::SizeDesc, Self::CookiesDesc, Self::NameAsc];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::SizeDesc => "privacy_domains.sort_size",
+            Self::CookiesDesc => "privacy_domains.sort_cookies",
+            Self::NameAsc => "privacy_domains.sort_name",
+        }
+    }
+}
+
+/// Aggregated statistics for Domain Storage Inspector overview tiles & proportional bars.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DomainStorageStats {
+    pub total_domains: usize,
+    pub visible_domains: usize,
+    pub total_bytes: u64,
+    pub protected_count: usize,
+    pub protected_bytes: u64,
+    pub unprotected_count: usize,
+    pub unprotected_bytes: u64,
+    pub suggested_unprotected_count: usize,
+    pub total_cookies: u64,
+    pub total_history: u64,
+    pub selected_count: usize,
+    pub selected_bytes: u64,
+    pub max_domain_bytes: u64,
 }
 
 impl GuiState {
@@ -192,7 +637,10 @@ impl GuiState {
                 }
                 let cat_ok = match self.cleaner_category_filter {
                     CleanerCategoryFilter::All => true,
-                    CleanerCategoryFilter::System => item.category == CleanerCategory::System,
+                    CleanerCategoryFilter::System => {
+                        item.category == CleanerCategory::System && !is_user_cache_clean_item(item)
+                    }
+                    CleanerCategoryFilter::UserCache => is_user_cache_clean_item(item),
                     CleanerCategoryFilter::Browser => item.category == CleanerCategory::Browser,
                     CleanerCategoryFilter::App => {
                         matches!(
@@ -201,12 +649,7 @@ impl GuiState {
                         )
                     }
                     CleanerCategoryFilter::Privacy => item.category == CleanerCategory::Privacy,
-                    CleanerCategoryFilter::Installers => {
-                        item.cleaner_id.contains("installer")
-                            || item.label.to_ascii_lowercase().contains("installer")
-                            || item.label.to_ascii_lowercase().contains(".dmg")
-                            || item.label.to_ascii_lowercase().contains(".pkg")
-                    }
+                    CleanerCategoryFilter::Installers => is_installer_clean_item(item),
                     CleanerCategoryFilter::ExternalVolume => false,
                 };
                 if !cat_ok {
@@ -238,20 +681,90 @@ impl GuiState {
             .unwrap_or_default()
     }
 
-    /// Returns filtered dev cache items matching the search query.
+    /// Returns filtered Developer Cleanup items matching the active ecosystem filter and search query.
     pub fn filtered_dev_cache_items(&self) -> Vec<&CleanItem> {
         let query = self.search_query.trim().to_ascii_lowercase();
+        let eco_filter = self.dev_ecosystem_filter;
         self.dev_cache_items()
             .into_iter()
             .filter(|item| {
+                if eco_filter != DevEcosystem::All && classify_dev_ecosystem(item) != eco_filter {
+                    return false;
+                }
                 if query.is_empty() {
                     return true;
                 }
-                let hay = format!("{} {} {}", item.label, item.path.display(), item.cleaner_id)
-                    .to_ascii_lowercase();
+                let eco_label = tr(self.active_lang(), classify_dev_ecosystem(item).i18n_key());
+                let hay = format!(
+                    "{} {} {} {}",
+                    item.label,
+                    item.path.display(),
+                    item.cleaner_id,
+                    eco_label
+                )
+                .to_ascii_lowercase();
                 hay.contains(&query)
             })
             .collect()
+    }
+
+    /// Returns the developer cache item currently focused for the Global Right Inspector,
+    /// falling back to the first checked or visible dev cache item.
+    pub fn selected_dev_cache_item(&self) -> Option<&CleanItem> {
+        let items = self.filtered_dev_cache_items();
+        if let Some(id) = self.selected_dev_item_id.as_deref()
+            && let Some(found) = items.iter().copied().find(|i| i.id == id)
+        {
+            return Some(found);
+        }
+        items
+            .iter()
+            .copied()
+            .find(|i| self.selected_clean_ids.contains(&i.id))
+            .or_else(|| items.first().copied())
+    }
+
+    /// Returns per-ecosystem item counts and byte totals for all Developer Cleanup items
+    /// matching the current search query, sorted by descending byte total.
+    pub fn dev_ecosystem_counts(&self) -> Vec<DevEcosystemStat> {
+        let query = self.search_query.trim().to_ascii_lowercase();
+        let lang = self.active_lang();
+        let mut by_eco: BTreeMap<DevEcosystem, (usize, u64)> = BTreeMap::new();
+        for item in self.dev_cache_items() {
+            let eco = classify_dev_ecosystem(item);
+            if !query.is_empty() {
+                let eco_label = tr(lang, eco.i18n_key());
+                let hay = format!(
+                    "{} {} {} {}",
+                    item.label,
+                    item.path.display(),
+                    item.cleaner_id,
+                    eco_label
+                )
+                .to_ascii_lowercase();
+                if !hay.contains(&query) {
+                    continue;
+                }
+            }
+            let entry = by_eco.entry(eco).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(item.size_bytes);
+        }
+        let mut stats: Vec<DevEcosystemStat> = by_eco
+            .into_iter()
+            .map(|(ecosystem, (count, total_bytes))| DevEcosystemStat {
+                ecosystem,
+                count,
+                total_bytes,
+            })
+            .collect();
+        stats.sort_by(|a, b| {
+            b.total_bytes
+                .cmp(&a.total_bytes)
+                .then_with(|| b.count.cmp(&a.count))
+                .then_with(|| a.ecosystem.cmp(&b.ecosystem))
+        });
+        stats
     }
 
     /// Replaces `self.scan_summary` with `incoming`, pruning vanished IDs from
@@ -336,8 +849,9 @@ impl GuiState {
         )
     }
 
-    /// Selects all safe, non-elevated items currently visible in Cleaner.
-    pub fn select_safe_cleaner_items(&mut self) {
+    /// Selects all safe, non-elevated items currently visible in Cleaner and returns the count
+    /// of active safe selections.
+    pub fn select_safe_cleaner_items_counted(&mut self) -> usize {
         let ids: Vec<String> = self
             .filtered_cleaner_items()
             .into_iter()
@@ -345,6 +859,156 @@ impl GuiState {
             .map(|item| item.id.clone())
             .collect();
         self.select_ids_respecting_conflicts(ids);
+        self.filtered_cleaner_items()
+            .into_iter()
+            .filter(|item| {
+                item.risk == RiskLevel::Safe
+                    && item.requires_elevation.is_none()
+                    && self.selected_clean_ids.contains(&item.id)
+            })
+            .count()
+    }
+
+    /// Selects all safe, non-elevated items currently visible in Cleaner.
+    pub fn select_safe_cleaner_items(&mut self) {
+        let _ = self.select_safe_cleaner_items_counted();
+    }
+
+    /// Returns all safe, non-elevated Cleaner items (respecting container mutual exclusion).
+    /// When `ignore_filters` is `false`, respects active Cleaner category/risk/search filters.
+    pub fn eligible_safe_cleaner_items(&self, ignore_filters: bool) -> Vec<CleanItem> {
+        let source = if ignore_filters {
+            self.cleaner_items()
+        } else {
+            self.filtered_cleaner_items()
+        };
+        let mut items: Vec<CleanItem> = source
+            .into_iter()
+            .filter(|item| item.risk == RiskLevel::Safe && item.requires_elevation.is_none())
+            .cloned()
+            .collect();
+        deduplicate_overlapping_prune_items(&mut items);
+        items
+    }
+
+    /// Opens the Smart Care confirmation modal when safe fixes exist, or records immediate toast
+    /// and status feedback if blocked by read-only mode, unscanned state, or an empty result set.
+    pub fn open_smart_care_confirm_modal_or_feedback(&mut self) -> bool {
+        let lang = self.active_lang();
+        if self.backend_read_only {
+            let msg = tr(lang, "gui.dash.smart_care_readonly").to_string();
+            self.status_message = msg.clone();
+            self.push_toast(GuiToastLevel::Warn, "Smart Care", msg, None);
+            return false;
+        }
+        let Some(report) = &self.smart_care_report else {
+            let msg = tr(lang, "gui.dash.smart_care_unscanned_hint").to_string();
+            self.status_message = msg.clone();
+            self.push_toast(GuiToastLevel::Info, "Smart Care", msg, None);
+            return false;
+        };
+        if report.safe_clean_items.is_empty() {
+            let msg = tr(lang, "gui.dash.smart_care_empty_msg").to_string();
+            self.status_message = msg.clone();
+            self.push_toast(GuiToastLevel::Info, "Smart Care", msg, None);
+            return false;
+        }
+        let items = report.safe_clean_items.clone();
+        let total_bytes = report.safe_reclaimable_bytes;
+        self.status_message = match lang {
+            Language::En => format!(
+                "Smart Care: review {} safe item(s) ({}) before applying fixes.",
+                items.len(),
+                format_bytes(total_bytes)
+            ),
+            Language::Vi => format!(
+                "Smart Care: kiểm tra {} mục an toàn ({}) trước khi dọn.",
+                items.len(),
+                format_bytes(total_bytes)
+            ),
+        };
+        self.confirm_modal = Some(build_smart_care_confirm_modal(
+            lang,
+            items,
+            total_bytes,
+            false,
+        ));
+        true
+    }
+
+    /// Opens the Clean Safe Items confirmation modal when eligible safe Cleaner items exist, or
+    /// records immediate toast and status feedback when blocked, unscanned, filtered out, or empty.
+    pub fn open_clean_safe_confirm_modal_or_feedback(&mut self) -> bool {
+        let lang = self.active_lang();
+        if self.backend_read_only {
+            let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+            self.status_message = msg.clone();
+            self.push_toast(
+                GuiToastLevel::Warn,
+                tr(lang, "nav.section.cleaner"),
+                msg,
+                None,
+            );
+            return false;
+        }
+        if self.scan_summary.is_none() {
+            let msg = tr(lang, "gui.cleaner.clean_safe_empty").to_string();
+            self.status_message = msg.clone();
+            self.push_toast(
+                GuiToastLevel::Info,
+                tr(lang, "nav.section.cleaner"),
+                msg,
+                None,
+            );
+            return false;
+        }
+        let ignore_filters = self.section != GuiSection::Cleaner;
+        let items = self.eligible_safe_cleaner_items(ignore_filters);
+        if items.is_empty() {
+            let filtered_out =
+                !ignore_filters && !self.eligible_safe_cleaner_items(true).is_empty();
+            let (level, msg) = if filtered_out {
+                (
+                    GuiToastLevel::Warn,
+                    tr(lang, "gui.cleaner.clean_safe_filtered_empty").to_string(),
+                )
+            } else {
+                (
+                    GuiToastLevel::Info,
+                    tr(lang, "gui.cleaner.clean_safe_empty").to_string(),
+                )
+            };
+            self.status_message = msg.clone();
+            self.push_toast(level, tr(lang, "nav.section.cleaner"), msg, None);
+            return false;
+        }
+        let total_bytes: u64 = items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        let mode = self.deletion_mode;
+        self.status_message = match lang {
+            Language::En => format!(
+                "Review {} safe item(s) ({}) before cleaning.",
+                items.len(),
+                format_bytes(total_bytes)
+            ),
+            Language::Vi => format!(
+                "Kiểm tra {} mục an toàn ({}) trước khi dọn.",
+                items.len(),
+                format_bytes(total_bytes)
+            ),
+        };
+        self.confirm_modal = Some(build_clean_items_confirm_modal(
+            lang,
+            items.clone(),
+            mode,
+            GuiConfirmAction::CleanItems {
+                section: GuiSection::Cleaner,
+                items,
+                mode,
+            },
+        ));
+        true
     }
 
     /// Selects all items currently visible in Cleaner (respecting container mutual exclusion).
@@ -652,10 +1316,151 @@ impl GuiState {
         self.cleaner_item_outcomes.get(item_id)
     }
 
+    /// Returns the last [`CleanItemOutcome`] recorded for `item_id` across Dev & AI Cache
+    /// sub-views (surviving automatic post-clean background rescans until dismissed).
+    pub fn dev_item_outcome(&self, item_id: &str) -> Option<&CleanItemOutcome> {
+        self.dev_item_outcomes
+            .get(item_id)
+            .or_else(|| self.cleaner_item_outcomes.get(item_id))
+    }
+
+    /// Captures item metadata before a clean batch starts so the Post-Clean Result Report can
+    /// render descriptive labels, exact CLI commands, and pre-clean sizes even after pruning.
+    pub fn record_pending_dev_clean_batch(
+        &mut self,
+        section: GuiSection,
+        subview_override: Option<DevCachesSubView>,
+        items: &[CleanItem],
+    ) {
+        self.pending_dev_clean_meta.clear();
+        for item in items {
+            self.pending_dev_clean_meta
+                .insert(item.id.clone(), DevCleanItemMeta::from_clean_item(item));
+        }
+        let is_dev_batch =
+            section == GuiSection::DevCaches || items.iter().any(is_dev_related_item);
+        if is_dev_batch {
+            self.pending_dev_clean_subview =
+                Some(subview_override.unwrap_or(self.dev_caches_subview));
+        } else {
+            self.pending_dev_clean_subview = None;
+        }
+    }
+
+    /// Clears the Dev & AI Cache Clean Result Report and its preserved row outcome badges.
+    pub fn clear_dev_clean_report(&mut self) {
+        self.dev_clean_report = None;
+        self.dev_clean_report_meta.clear();
+        self.dev_clean_report_visible = false;
+        self.dev_clean_report_expanded = false;
+        self.dev_clean_report_subview = None;
+        self.dev_item_outcomes.clear();
+    }
+
+    fn resolve_dev_clean_meta_for_outcome(&self, outcome: &CleanItemOutcome) -> DevCleanItemMeta {
+        if let Some(meta) = self.pending_dev_clean_meta.get(&outcome.item_id) {
+            return meta.clone();
+        }
+        if let Some(item) = self
+            .scan_summary
+            .as_ref()
+            .and_then(|s| s.items.iter().find(|i| i.id == outcome.item_id))
+        {
+            return DevCleanItemMeta::from_clean_item(item);
+        }
+        if let Some(entry) = self
+            .agent_storage
+            .as_ref()
+            .and_then(|r| r.entries.iter().find(|e| e.id == outcome.item_id))
+        {
+            return DevCleanItemMeta {
+                label: entry.agent_name.clone(),
+                cleaner_id: "ai.agent_storage".to_string(),
+                command_display: None,
+                is_sqlite_vacuum: entry.can_vacuum,
+                pre_clean_bytes: entry.size_bytes,
+            };
+        }
+        if let Some(wt) = self.git_hygiene.as_ref().and_then(|r| {
+            r.worktrees
+                .iter()
+                .find(|w| w.clean_item_id() == outcome.item_id)
+        }) && let Some(item) =
+            broomie_core::cleaners::git_worktree_to_clean_item(wt, wt.is_dirty)
+        {
+            return DevCleanItemMeta::from_clean_item(&item);
+        }
+        if let Some(blob) = self.ai_models.as_ref().and_then(|inv| {
+            inv.orphan_blobs.iter().find(|b| {
+                make_item_id("dev.ai_models", &b.path.to_string_lossy()) == outcome.item_id
+                    || b.path == outcome.path
+            })
+        }) {
+            return DevCleanItemMeta {
+                label: format!("Orphaned AI Blob: {}", blob.path.display()),
+                cleaner_id: "dev.ai_models".to_string(),
+                command_display: None,
+                is_sqlite_vacuum: false,
+                pre_clean_bytes: blob.size_bytes,
+            };
+        }
+        let fallback_label = outcome
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| outcome.path.display().to_string());
+        DevCleanItemMeta {
+            label: fallback_label,
+            cleaner_id: String::new(),
+            command_display: None,
+            is_sqlite_vacuum: false,
+            pre_clean_bytes: outcome.size_bytes,
+        }
+    }
+
     pub(crate) fn apply_clean_completed_event(&mut self, summary: CleanSummary) {
         self.elevation_prompt = None;
         self.cleaner_item_outcomes.clear();
+
+        let mut meta_snapshot: BTreeMap<String, DevCleanItemMeta> = BTreeMap::new();
+        for outcome in &summary.outcomes {
+            meta_snapshot.insert(
+                outcome.item_id.clone(),
+                self.resolve_dev_clean_meta_for_outcome(outcome),
+            );
+        }
+        let is_dev_batch = self.pending_dev_clean_subview.is_some()
+            || self.section == GuiSection::DevCaches
+            || summary.outcomes.iter().any(|o| {
+                let is_dev_prefix = o.item_id.starts_with("dev.")
+                    || o.item_id.starts_with("ai.")
+                    || o.item_id.starts_with("agent.");
+                let known_dev_store = self
+                    .agent_storage
+                    .as_ref()
+                    .is_some_and(|r| r.entries.iter().any(|e| e.id == o.item_id))
+                    || self.git_hygiene.as_ref().is_some_and(|r| {
+                        r.worktrees.iter().any(|w| w.clean_item_id() == o.item_id)
+                    })
+                    || meta_snapshot.get(&o.item_id).is_some_and(|m| {
+                        m.cleaner_id.starts_with("dev.")
+                            || m.cleaner_id.starts_with("ai.")
+                            || self.scan_summary.as_ref().is_some_and(|s| {
+                                s.items
+                                    .iter()
+                                    .any(|i| i.id == o.item_id && is_dev_category(i.category))
+                            })
+                    });
+                is_dev_prefix || known_dev_store
+            });
+
         if summary.mode != DeletionMode::DryRun {
+            if summary.succeeded_count > 0 {
+                self.disk_rescan_needed = true;
+                self.large_files_scanned_root = None;
+            }
             self.prune_cleaned_outcomes(&summary);
         }
         for outcome in &summary.outcomes {
@@ -664,7 +1469,54 @@ impl GuiState {
                     .insert(outcome.item_id.clone(), outcome.clone());
             }
         }
+        if is_dev_batch {
+            let inferred_subview = self.pending_dev_clean_subview.take().unwrap_or_else(|| {
+                infer_dev_subview_from_outcomes(&summary, &meta_snapshot, self.dev_caches_subview)
+            });
+            self.dev_item_outcomes.clear();
+            for outcome in &summary.outcomes {
+                let is_vacuum = meta_snapshot
+                    .get(&outcome.item_id)
+                    .is_some_and(|m| m.is_sqlite_vacuum);
+                if summary.mode == DeletionMode::DryRun
+                    || !is_cleaned_item_outcome(outcome)
+                    || is_vacuum
+                {
+                    self.dev_item_outcomes
+                        .insert(outcome.item_id.clone(), outcome.clone());
+                }
+            }
+            self.dev_clean_report = Some(summary.clone());
+            self.dev_clean_report_meta = meta_snapshot;
+            self.dev_clean_report_visible = true;
+            self.dev_clean_report_expanded = true;
+            self.dev_clean_report_subview = Some(inferred_subview);
+            self.dev_clean_rescan_needed = if summary.mode != DeletionMode::DryRun {
+                Some(inferred_subview)
+            } else {
+                None
+            };
+        } else {
+            self.pending_dev_clean_subview = None;
+        }
+        let is_apps_batch = self.section == GuiSection::AppsStartup
+            || summary.outcomes.iter().any(|o| {
+                (o.item_id.starts_with("app.")
+                    && !o.item_id.starts_with("app.official_uninstaller:"))
+                    || o.item_id.starts_with("remnant:")
+                    || o.item_id.starts_with("orphan:")
+            });
+        if summary.mode != DeletionMode::DryRun && summary.succeeded_count > 0 {
+            self.recovery.loaded_once = false;
+        }
+        if summary.mode != DeletionMode::DryRun && is_apps_batch && summary.succeeded_count > 0 {
+            self.apps_reload_needed = true;
+        }
+        self.pending_dev_clean_meta.clear();
         self.clean_banner_visible = true;
+        if summary.mode != DeletionMode::DryRun {
+            self.post_clean_impact_dismissed = false;
+        }
         if matches!(summary.mode, DeletionMode::Permanent | DeletionMode::Shred) {
             self.deletion_mode = DeletionMode::Trash;
         }
@@ -684,7 +1536,15 @@ impl GuiState {
                 None,
             );
         } else {
-            self.push_toast(
+            let undo_session = if summary.mode == DeletionMode::Trash
+                && summary.succeeded_count > 0
+                && !summary.session_id.is_empty()
+            {
+                Some(summary.session_id.clone())
+            } else {
+                None
+            };
+            self.push_toast_with_undo(
                 GuiToastLevel::Success,
                 "Cleaner",
                 format!(
@@ -693,6 +1553,7 @@ impl GuiState {
                     super::format_bytes(summary.freed_bytes)
                 ),
                 None,
+                undo_session,
             );
         }
         self.status_message = format!(
@@ -725,11 +1586,38 @@ impl GuiState {
                 .retain(|id| !pruned_ids.contains(id));
             self.selected_external_ids
                 .retain(|id| !pruned_ids.contains(id));
+            self.selected_agent_storage_ids
+                .retain(|id| !pruned_ids.contains(id));
+            self.selected_worktree_ids
+                .retain(|id| !pruned_ids.contains(id));
             self.external_items
                 .retain(|item| !pruned_ids.contains(&item.id));
             if let Some(scan) = &mut self.scan_summary {
                 scan.items.retain(|item| !pruned_ids.contains(&item.id));
                 recompute_scan_bytes(scan, &self.selected_clean_ids);
+            }
+            if let Some(report) = &mut self.agent_storage {
+                let freed_by_id: BTreeMap<&str, u64> = summary
+                    .outcomes
+                    .iter()
+                    .filter(|o| pruned_ids.contains(&o.item_id))
+                    .map(|o| (o.item_id.as_str(), o.size_bytes))
+                    .collect();
+                report.entries.retain_mut(|entry| {
+                    let Some(&freed) = freed_by_id.get(entry.id.as_str()) else {
+                        return true;
+                    };
+                    if entry.can_vacuum {
+                        entry.size_bytes = entry.size_bytes.saturating_sub(freed);
+                        entry.size_bytes > 0
+                    } else {
+                        false
+                    }
+                });
+                report.total_bytes = report
+                    .entries
+                    .iter()
+                    .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
             }
             if let Some(report) = &mut self.smart_care_report {
                 report
@@ -740,6 +1628,44 @@ impl GuiState {
                 report.safe_reclaimable_bytes = dedup_safe
                     .iter()
                     .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+            }
+        }
+
+        let uninstalled_app_ids: BTreeSet<String> = summary
+            .outcomes
+            .iter()
+            .filter(|outcome| {
+                outcome.error.is_none()
+                    && matches!(
+                        outcome.outcome.as_str(),
+                        "Deleted" | "Trashed" | "Dehydrated" | "CommandRan"
+                    )
+            })
+            .filter_map(|outcome| {
+                if outcome.item_id.starts_with("app.")
+                    && !outcome.item_id.starts_with("app.official_uninstaller:")
+                {
+                    outcome
+                        .item_id
+                        .split_once(':')
+                        .map(|(_, app_id)| app_id.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !uninstalled_app_ids.is_empty() {
+            self.installed_apps
+                .retain(|app| !uninstalled_app_ids.contains(&app.identifier));
+            if self
+                .selected_app_id
+                .as_ref()
+                .is_some_and(|id| uninstalled_app_ids.contains(id))
+            {
+                self.selected_app_id = self
+                    .installed_apps
+                    .first()
+                    .map(|app| app.identifier.clone());
             }
         }
 
@@ -770,6 +1696,39 @@ impl GuiState {
                 .retain(|path| !pruned_paths.contains(path));
             for p in &pruned_paths {
                 self.collector_basket.remove(p);
+            }
+            if let Some(inv) = &mut self.ai_models {
+                let mut removed_bytes = 0u64;
+                inv.orphan_blobs.retain(|blob| {
+                    let blob_id = make_item_id("dev.ai_models", &blob.path.to_string_lossy());
+                    let pruned = pruned_ids.contains(&blob_id) || pruned_paths.contains(&blob.path);
+                    if pruned {
+                        removed_bytes = removed_bytes.saturating_add(blob.size_bytes);
+                    }
+                    !pruned
+                });
+                inv.orphan_bytes = inv
+                    .orphan_blobs
+                    .iter()
+                    .fold(0u64, |acc, b| acc.saturating_add(b.size_bytes));
+                inv.total_bytes = inv.total_bytes.saturating_sub(removed_bytes);
+            }
+            if let Some(report) = &mut self.git_hygiene {
+                report.worktrees.retain(|wt| {
+                    let wt_id = wt.clean_item_id();
+                    !(pruned_ids.contains(&wt_id)
+                        || pruned_paths.contains(&wt.gitdir_admin_path)
+                        || pruned_paths.contains(&wt.worktree_path))
+                });
+                let remaining_wt_ids: BTreeSet<String> =
+                    report.worktrees.iter().map(|w| w.clean_item_id()).collect();
+                self.selected_worktree_ids
+                    .retain(|id| remaining_wt_ids.contains(id));
+                report.total_orphaned_worktree_bytes = report
+                    .worktrees
+                    .iter()
+                    .filter(|w| w.is_orphaned)
+                    .fold(0u64, |acc, w| acc.saturating_add(w.size_bytes));
             }
             if let Some(report) = &mut self.media_duplicates {
                 for group in &mut report.groups {
@@ -820,8 +1779,17 @@ impl GuiState {
                     .bad_extensions
                     .retain(|e| !pruned_paths.contains(&e.path));
             }
+            self.app_remnants
+                .retain(|r| !pruned_paths.contains(&r.path));
             self.orphaned_app_data
                 .retain(|o| !pruned_paths.contains(&o.path));
+            let remaining_orphan_ids: BTreeSet<String> = self
+                .orphaned_app_data
+                .iter()
+                .map(|o| o.id.clone())
+                .collect();
+            self.selected_orphan_ids
+                .retain(|id| remaining_orphan_ids.contains(id));
             if let Some((_, remnants)) = &mut self.factory_reset_preview {
                 remnants.retain(|r| !pruned_paths.contains(&r.path));
             }
@@ -845,19 +1813,374 @@ impl GuiState {
             .any(|d| d.eq_ignore_ascii_case(needle))
     }
 
-    /// Returns browser domain storage entries filtered by [`Self::search_query`].
+    /// Returns sorted distinct browser names detected across [`Self::browser_domains`].
+    pub fn available_domain_browsers(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for entry in &self.browser_domains {
+            for b in &entry.browsers {
+                let trimmed = b.trim();
+                if !trimmed.is_empty() {
+                    set.insert(trimmed.to_string());
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Returns browser domain storage entries filtered by [`Self::search_query`],
+    /// [`Self::domain_search_query`], [`Self::domain_filter_mode`], and
+    /// [`Self::domain_browser_filter`], sorted by [`Self::domain_sort_by`].
     pub fn filtered_browser_domains(&self) -> Vec<&DomainStorageEntry> {
-        let query = self.search_query.trim().to_ascii_lowercase();
-        self.browser_domains
+        let global_q = self.search_query.trim().to_ascii_lowercase();
+        let local_q = self.domain_search_query.trim().to_ascii_lowercase();
+        let browser_q = self
+            .domain_browser_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut list: Vec<&DomainStorageEntry> = self
+            .browser_domains
             .iter()
             .filter(|entry| {
-                if query.is_empty() {
-                    return true;
+                let allowlisted = entry.is_allowlisted || self.is_domain_allowlisted(&entry.domain);
+                let mode_ok = match self.domain_filter_mode {
+                    DomainFilterMode::All => true,
+                    DomainFilterMode::Protected => allowlisted,
+                    DomainFilterMode::Unprotected => !allowlisted,
+                    DomainFilterMode::SuggestedLogins => entry.is_suggested_login,
+                };
+                if !mode_ok {
+                    return false;
                 }
-                let hay =
-                    format!("{} {}", entry.domain, entry.browsers.join(" ")).to_ascii_lowercase();
-                hay.contains(&query)
+                if let Some(bf) = browser_q
+                    && !entry.browsers.iter().any(|b| b.eq_ignore_ascii_case(bf))
+                {
+                    return false;
+                }
+                if !global_q.is_empty() || !local_q.is_empty() {
+                    let hay = format!("{} {}", entry.domain, entry.browsers.join(" "))
+                        .to_ascii_lowercase();
+                    if !global_q.is_empty() && !hay.contains(&global_q) {
+                        return false;
+                    }
+                    if !local_q.is_empty() && !hay.contains(&local_q) {
+                        return false;
+                    }
+                }
+                true
             })
+            .collect();
+
+        match self.domain_sort_by {
+            DomainSortBy::SizeDesc => {
+                list.sort_by(|a, b| {
+                    b.total_bytes
+                        .cmp(&a.total_bytes)
+                        .then_with(|| {
+                            (b.cookie_count + b.history_count)
+                                .cmp(&(a.cookie_count + a.history_count))
+                        })
+                        .then_with(|| a.domain.cmp(&b.domain))
+                });
+            }
+            DomainSortBy::CookiesDesc => {
+                list.sort_by(|a, b| {
+                    b.cookie_count
+                        .cmp(&a.cookie_count)
+                        .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+                        .then_with(|| a.domain.cmp(&b.domain))
+                });
+            }
+            DomainSortBy::NameAsc => {
+                list.sort_by(|a, b| {
+                    a.domain
+                        .to_ascii_lowercase()
+                        .cmp(&b.domain.to_ascii_lowercase())
+                        .then_with(|| a.domain.cmp(&b.domain))
+                });
+            }
+        }
+        list
+    }
+
+    /// Computes overview summary stats for Domain Storage Inspector.
+    pub fn domain_storage_stats(&self) -> DomainStorageStats {
+        let mut stats = DomainStorageStats {
+            total_domains: self.browser_domains.len(),
+            visible_domains: self.filtered_browser_domains().len(),
+            ..DomainStorageStats::default()
+        };
+        for entry in &self.browser_domains {
+            let allowlisted = entry.is_allowlisted || self.is_domain_allowlisted(&entry.domain);
+            stats.total_bytes = stats.total_bytes.saturating_add(entry.total_bytes);
+            stats.total_cookies = stats.total_cookies.saturating_add(entry.cookie_count);
+            stats.total_history = stats.total_history.saturating_add(entry.history_count);
+            stats.max_domain_bytes = stats.max_domain_bytes.max(entry.total_bytes);
+            if allowlisted {
+                stats.protected_count += 1;
+                stats.protected_bytes = stats.protected_bytes.saturating_add(entry.total_bytes);
+            } else {
+                stats.unprotected_count += 1;
+                stats.unprotected_bytes = stats.unprotected_bytes.saturating_add(entry.total_bytes);
+                if entry.is_suggested_login {
+                    stats.suggested_unprotected_count += 1;
+                }
+            }
+            if self.selected_browser_domains.contains(&entry.domain) {
+                stats.selected_count += 1;
+                stats.selected_bytes = stats.selected_bytes.saturating_add(entry.total_bytes);
+            }
+        }
+        stats
+    }
+
+    /// Returns the currently focused [`DomainStorageEntry`] for the right-hand Inspector.
+    pub fn selected_browser_domain_entry(&self) -> Option<&DomainStorageEntry> {
+        let target = self.selected_browser_domain.as_deref()?;
+        self.browser_domains
+            .iter()
+            .find(|e| e.domain.eq_ignore_ascii_case(target))
+    }
+
+    /// Toggles selection of a single domain in Domain Storage Inspector.
+    pub fn toggle_domain_selection(&mut self, domain: &str) {
+        if !self.selected_browser_domains.remove(domain) {
+            self.selected_browser_domains.insert(domain.to_string());
+        }
+    }
+
+    /// Returns `true` when every currently filtered domain is selected.
+    pub fn are_all_filtered_domains_selected(&self) -> bool {
+        let filtered = self.filtered_browser_domains();
+        !filtered.is_empty()
+            && filtered
+                .iter()
+                .all(|e| self.selected_browser_domains.contains(&e.domain))
+    }
+
+    /// Toggles selecting all currently filtered domains vs deselecting them.
+    pub fn toggle_select_all_filtered_domains(&mut self) {
+        let visible: Vec<String> = self
+            .filtered_browser_domains()
+            .into_iter()
+            .map(|e| e.domain.clone())
+            .collect();
+        if visible.is_empty() {
+            return;
+        }
+        if visible
+            .iter()
+            .all(|d| self.selected_browser_domains.contains(d))
+        {
+            for d in &visible {
+                self.selected_browser_domains.remove(d);
+            }
+        } else {
+            for d in visible {
+                self.selected_browser_domains.insert(d);
+            }
+        }
+    }
+
+    /// Clears all selected domains in Domain Storage Inspector.
+    pub fn clear_domain_selection(&mut self) {
+        self.selected_browser_domains.clear();
+    }
+
+    /// Prunes domain selections that disappeared after a rescan.
+    pub fn prune_domain_selection(&mut self) {
+        let present: BTreeSet<String> = self
+            .browser_domains
+            .iter()
+            .map(|e| e.domain.clone())
+            .collect();
+        self.selected_browser_domains
+            .retain(|d| present.contains(d));
+        if let Some(sel) = &self.selected_browser_domain
+            && !self
+                .browser_domains
+                .iter()
+                .any(|e| e.domain.eq_ignore_ascii_case(sel))
+        {
+            self.selected_browser_domain = None;
+        }
+    }
+
+    /// Protects or unprotects a batch of domains in `whitelist_domains`, returning count changed.
+    pub fn set_allowlist_for_domains(&mut self, domains: &[String], protect: bool) -> usize {
+        let mut changed = 0usize;
+        for raw in domains {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let exists = self
+                .config
+                .whitelist_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(trimmed));
+            if protect && !exists {
+                self.config.whitelist_domains.push(trimmed.to_string());
+                if !self
+                    .settings_draft
+                    .whitelist_domains
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(trimmed))
+                {
+                    self.settings_draft
+                        .whitelist_domains
+                        .push(trimmed.to_string());
+                }
+                changed += 1;
+            } else if !protect && exists {
+                self.config
+                    .whitelist_domains
+                    .retain(|d| !d.eq_ignore_ascii_case(trimmed));
+                self.settings_draft
+                    .whitelist_domains
+                    .retain(|d| !d.eq_ignore_ascii_case(trimmed));
+                changed += 1;
+            }
+        }
+        for entry in &mut self.browser_domains {
+            entry.is_allowlisted = self
+                .config
+                .whitelist_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&entry.domain));
+        }
+        changed
+    }
+
+    /// Returns `privacy.browser` [`CleanItem`]s from the active scan summary with `whitelist_domains`
+    /// synchronized to the current [`Self::config`].
+    pub fn browser_privacy_clean_items(&self) -> Vec<CleanItem> {
+        let Some(scan) = &self.scan_summary else {
+            return Vec::new();
+        };
+        scan.items
+            .iter()
+            .filter(|item| item.cleaner_id == "privacy.browser")
+            .cloned()
+            .map(|mut item| {
+                if let CleanMethod::SqliteDomainPrune {
+                    ref mut whitelist_domains,
+                    ..
+                } = item.method
+                {
+                    *whitelist_domains = self.config.whitelist_domains.clone();
+                }
+                item
+            })
+            .collect()
+    }
+
+    /// Returns `true` if `item` belongs to Cloud Storage dehydration or internal cloud sync caches.
+    pub fn is_cloud_clean_item(item: &CleanItem) -> bool {
+        item.cleaner_id == "system.cloud_dehydrate"
+            || item.cleaner_id == "cloud.dehydrate"
+            || matches!(item.method, CleanMethod::CloudDehydrate)
+    }
+
+    /// Resolves the [`CloudProvider`] associated with a cloud storage [`CleanItem`].
+    pub fn cloud_item_provider(item: &CleanItem) -> CloudProvider {
+        if let Some(prov) = detect_cloud_provider_for_path(&item.path) {
+            return prov;
+        }
+        let hay = format!("{} {}", item.label, item.id).to_ascii_lowercase();
+        if hay.contains("icloud") || hay.contains("clouddocs") {
+            CloudProvider::ICloud
+        } else if hay.contains("onedrive") {
+            CloudProvider::OneDrive
+        } else if hay.contains("dropbox") {
+            CloudProvider::Dropbox
+        } else if hay.contains("google") || hay.contains("drivefs") {
+            CloudProvider::GoogleDrive
+        } else {
+            CloudProvider::Other
+        }
+    }
+
+    /// Returns all cloud dehydration / local cache [`CleanItem`]s from the active scan summary.
+    pub fn cloud_clean_items(&self) -> Vec<&CleanItem> {
+        self.scan_summary
+            .as_ref()
+            .map(|scan| {
+                scan.items
+                    .iter()
+                    .filter(|item| Self::is_cloud_clean_item(item))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns filtered cloud storage [`CleanItem`]s matching search and provider filter.
+    pub fn filtered_cloud_clean_items(&self) -> Vec<&CleanItem> {
+        let global_q = self.search_query.trim().to_ascii_lowercase();
+        let local_q = self.cloud_search_query.trim().to_ascii_lowercase();
+        self.cloud_clean_items()
+            .into_iter()
+            .filter(|item| {
+                if let Some(filter_prov) = self.cloud_provider_filter
+                    && Self::cloud_item_provider(item) != filter_prov
+                {
+                    return false;
+                }
+                if !global_q.is_empty() || !local_q.is_empty() {
+                    let hay = format!("{} {} {}", item.label, item.path.display(), item.cleaner_id)
+                        .to_ascii_lowercase();
+                    if !global_q.is_empty() && !hay.contains(&global_q) {
+                        return false;
+                    }
+                    if !local_q.is_empty() && !hay.contains(&local_q) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// Returns selection stats for cloud dehydration / cache [`CleanItem`]s.
+    pub fn cloud_selection_stats(&self) -> CleanSelectionStats {
+        compute_selection_stats(
+            &self.cloud_clean_items(),
+            &self.filtered_cloud_clean_items(),
+            &self.selected_clean_ids,
+        )
+    }
+
+    /// Returns `true` when every visible cloud cache [`CleanItem`] is selected.
+    pub fn are_all_filtered_cloud_items_selected(&self) -> bool {
+        are_all_selectable_selected(&self.filtered_cloud_clean_items(), &self.selected_clean_ids)
+    }
+
+    /// Toggles selection of all visible cloud cache [`CleanItem`]s.
+    pub fn toggle_select_all_cloud_items(&mut self) {
+        if self.are_all_filtered_cloud_items_selected() {
+            let visible_ids: BTreeSet<String> = self
+                .filtered_cloud_clean_items()
+                .into_iter()
+                .map(|item| item.id.clone())
+                .collect();
+            self.deselect_ids(&visible_ids);
+        } else {
+            let ids: Vec<String> = self
+                .filtered_cloud_clean_items()
+                .into_iter()
+                .map(|item| item.id.clone())
+                .collect();
+            self.select_ids_respecting_conflicts(ids);
+        }
+    }
+
+    /// Returns selected cloud dehydration / cache [`CleanItem`]s for confirmation.
+    pub fn selected_cloud_clean_items(&self) -> Vec<CleanItem> {
+        self.cloud_clean_items()
+            .into_iter()
+            .filter(|item| self.is_item_selected(&item.id))
+            .cloned()
             .collect()
     }
 
@@ -996,6 +2319,106 @@ impl GuiState {
             return Vec::new();
         };
         git_worktrees_to_clean_items(report)
+    }
+
+    /// Toggles selection of a removable linked Git worktree ID (never selects primary or locked
+    /// worktrees).
+    pub fn toggle_worktree_selection(&mut self, id: &str) {
+        let removable = self.git_hygiene.as_ref().is_some_and(|report| {
+            report
+                .worktrees
+                .iter()
+                .any(|wt| wt.clean_item_id() == id && wt.is_removable())
+        });
+        if !self.selected_worktree_ids.remove(id) && removable {
+            self.selected_worktree_ids.insert(id.to_string());
+        }
+    }
+
+    /// Returns `true` when all safe/removable worktrees (excluding primary, locked, dirty, and
+    /// unmerged worktrees) are selected.
+    pub fn are_all_safe_worktrees_selected(&self) -> bool {
+        self.git_hygiene.as_ref().is_some_and(|report| {
+            let mut safe_count = 0usize;
+            for wt in &report.worktrees {
+                if wt.is_safe_for_select_all() {
+                    safe_count += 1;
+                    if !self.selected_worktree_ids.contains(&wt.clean_item_id()) {
+                        return false;
+                    }
+                }
+            }
+            safe_count > 0
+        })
+    }
+
+    /// Toggles between selecting all safe/removable worktrees (never primary/dirty/locked) and
+    /// clearing the worktree selection.
+    pub fn toggle_select_all_worktrees(&mut self) {
+        if self.are_all_safe_worktrees_selected() {
+            self.selected_worktree_ids.clear();
+        } else if let Some(report) = &self.git_hygiene {
+            for wt in &report.worktrees {
+                if wt.is_safe_for_select_all() {
+                    self.selected_worktree_ids.insert(wt.clean_item_id());
+                }
+            }
+        }
+    }
+
+    /// Returns `(selected_count, removable_count, safe_count, selected_bytes, total_bytes)` for
+    /// discovered Git worktrees.
+    pub fn worktree_selection_stats(&self) -> (usize, usize, usize, u64, u64) {
+        let Some(report) = &self.git_hygiene else {
+            return (0, 0, 0, 0, 0);
+        };
+        let mut selected_count = 0usize;
+        let mut removable_count = 0usize;
+        let mut safe_count = 0usize;
+        let mut selected_bytes = 0u64;
+        let mut total_bytes = 0u64;
+        for wt in &report.worktrees {
+            total_bytes = total_bytes.saturating_add(wt.size_bytes);
+            if wt.is_removable() {
+                removable_count += 1;
+                if wt.is_safe_for_select_all() {
+                    safe_count += 1;
+                }
+                if self.selected_worktree_ids.contains(&wt.clean_item_id()) {
+                    selected_count += 1;
+                    selected_bytes = selected_bytes.saturating_add(wt.size_bytes);
+                }
+            }
+        }
+        (
+            selected_count,
+            removable_count,
+            safe_count,
+            selected_bytes,
+            total_bytes,
+        )
+    }
+
+    /// Converts user-selected removable Git worktrees into validated [`CleanItem`]s alongside lists
+    /// of selected dirty and unmerged worktree names for explicit confirmation warnings.
+    pub fn selected_worktrees_for_clean(&self) -> (Vec<CleanItem>, Vec<String>, Vec<String>) {
+        let Some(report) = &self.git_hygiene else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        let items = git_worktrees_to_selected_clean_items(report, &self.selected_worktree_ids);
+        let mut dirty_names = Vec::new();
+        let mut unmerged_names = Vec::new();
+        for wt in &report.worktrees {
+            let id = wt.clean_item_id();
+            if wt.is_removable() && self.selected_worktree_ids.contains(&id) {
+                if wt.is_dirty {
+                    dirty_names.push(wt.worktree_name.clone());
+                } else if wt.is_unmerged && !wt.is_orphaned {
+                    unmerged_names.push(wt.worktree_name.clone());
+                }
+            }
+        }
+        (items, dirty_names, unmerged_names)
     }
 
     /// Converts safe-to-clean OS activity trace entries into [`CleanItem`]s.
@@ -1191,6 +2614,44 @@ pub(crate) fn is_dev_category(category: CleanerCategory) -> bool {
     )
 }
 
+pub(crate) fn is_dev_related_item(item: &CleanItem) -> bool {
+    is_dev_category(item.category)
+        || item.cleaner_id.starts_with("dev.")
+        || item.cleaner_id.starts_with("ai.")
+        || item.id.starts_with("dev.")
+        || item.id.starts_with("ai.")
+        || item.id.starts_with("agent.")
+}
+
+fn infer_dev_subview_from_outcomes(
+    summary: &CleanSummary,
+    meta: &BTreeMap<String, DevCleanItemMeta>,
+    fallback: DevCachesSubView,
+) -> DevCachesSubView {
+    if summary.outcomes.iter().any(|o| {
+        meta.get(&o.item_id)
+            .is_some_and(|m| m.cleaner_id == "ai.agent_storage")
+            || o.item_id.starts_with("agent.")
+    }) {
+        return DevCachesSubView::AgentStorage;
+    }
+    if summary.outcomes.iter().any(|o| {
+        meta.get(&o.item_id)
+            .is_some_and(|m| m.cleaner_id == "dev.git_hygiene")
+            || o.item_id.starts_with("dev.git_hygiene:")
+    }) {
+        return DevCachesSubView::GitHygiene;
+    }
+    if summary.outcomes.iter().any(|o| {
+        meta.get(&o.item_id)
+            .is_some_and(|m| m.cleaner_id == "dev.ai_models")
+            || o.item_id.starts_with("dev.ai_models:")
+    }) {
+        return DevCachesSubView::AiModels;
+    }
+    fallback
+}
+
 #[cfg(test)]
 mod tests {
     use broomie_core::cleaners::{CleanMethod, CleanerCategory, RiskLevel};
@@ -1336,5 +2797,573 @@ mod tests {
                 .map(|o| o.outcome.as_str()),
             Some("DryRun")
         );
+    }
+
+    #[test]
+    fn dev_caches_live_clean_prunes_agent_storage_ai_orphans_and_git_worktrees_and_persists_report()
+    {
+        use broomie_core::cleaners::{
+            AgentStorageEntry, AgentStorageKind, AgentStorageReport, AiModelEntry,
+            AiModelInventory, AiModelRuntime, GitHygieneReport, GitWorktreeInfo,
+        };
+
+        let mut state = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        state.section = GuiSection::DevCaches;
+        state.dev_caches_subview = DevCachesSubView::AgentStorage;
+
+        state.apply_event(CoreEvent::AgentStorageReady(Box::new(AgentStorageReport {
+            entries: vec![
+                AgentStorageEntry {
+                    id: "agent.cursor:state".to_string(),
+                    agent_name: "Cursor".to_string(),
+                    kind: AgentStorageKind::CursorStateDb,
+                    path: PathBuf::from("/tmp/.config/Cursor/state.vscdb"),
+                    size_bytes: 200_000,
+                    item_count: 1,
+                    age_days: 0,
+                    safe_action_hint: "VACUUM".to_string(),
+                    can_vacuum: true,
+                    is_selected_by_default: false,
+                },
+                AgentStorageEntry {
+                    id: "agent.opencode:cache".to_string(),
+                    agent_name: "OpenCode".to_string(),
+                    kind: AgentStorageKind::Other,
+                    path: PathBuf::from("/tmp/.cache/opencode"),
+                    size_bytes: 50_000,
+                    item_count: 10,
+                    age_days: 3,
+                    safe_action_hint: "Trash cache".to_string(),
+                    can_vacuum: false,
+                    is_selected_by_default: true,
+                },
+                AgentStorageEntry {
+                    id: "agent.codex:logs".to_string(),
+                    agent_name: "Codex".to_string(),
+                    kind: AgentStorageKind::CodexLogs,
+                    path: PathBuf::from("/tmp/.codex/log"),
+                    size_bytes: 12_000,
+                    item_count: 2,
+                    age_days: 15,
+                    safe_action_hint: "Trash logs".to_string(),
+                    can_vacuum: false,
+                    is_selected_by_default: true,
+                },
+            ],
+            total_bytes: 262_000,
+            advisories: Vec::new(),
+        })));
+        state.toggle_agent_storage_selection("agent.cursor:state");
+
+        state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "ag-1".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 130_000,
+            succeeded_count: 2,
+            failed_count: 1,
+            skipped_count: 0,
+            outcomes: vec![
+                CleanItemOutcome {
+                    item_id: "agent.cursor:state".to_string(),
+                    path: PathBuf::from("/tmp/.config/Cursor/state.vscdb"),
+                    size_bytes: 80_000,
+                    outcome: "Deleted".to_string(),
+                    error: None,
+                },
+                CleanItemOutcome {
+                    item_id: "agent.opencode:cache".to_string(),
+                    path: PathBuf::from("/tmp/.cache/opencode"),
+                    size_bytes: 50_000,
+                    outcome: "Trashed".to_string(),
+                    error: None,
+                },
+                CleanItemOutcome {
+                    item_id: "agent.codex:logs".to_string(),
+                    path: PathBuf::from("/tmp/.codex/log"),
+                    size_bytes: 12_000,
+                    outcome: "Failed".to_string(),
+                    error: Some("Permission denied".to_string()),
+                },
+            ],
+        }));
+
+        let ag = state.agent_storage.as_ref().expect("agent storage remains");
+        assert_eq!(ag.entries.len(), 2);
+        assert_eq!(ag.entries[0].id, "agent.cursor:state");
+        assert_eq!(ag.entries[0].size_bytes, 120_000);
+        assert_eq!(ag.entries[1].id, "agent.codex:logs");
+        assert_eq!(ag.total_bytes, 132_000);
+        assert!(
+            !state
+                .selected_agent_storage_ids
+                .contains("agent.opencode:cache")
+        );
+        assert!(state.dev_clean_report_visible);
+        assert_eq!(
+            state.dev_clean_rescan_needed,
+            Some(DevCachesSubView::AgentStorage)
+        );
+
+        // Automatic ScanCompleted (for DevCaches) must NOT wipe dev_clean_report_visible
+        state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Dev,
+            items: vec![test_item("dev.keep:1", "Remaining Dev Cache")],
+            total_bytes: 2048,
+            selected_bytes: 0,
+            duration_ms: 1,
+        }));
+        assert!(!state.clean_banner_visible);
+        assert!(state.dev_clean_report_visible);
+        assert_eq!(
+            state
+                .dev_item_outcome("agent.codex:logs")
+                .and_then(|o| o.error.as_deref()),
+            Some("Permission denied")
+        );
+
+        // AI orphan & Git worktree pruning
+        let orphan_path = PathBuf::from("/tmp/.ollama/models/blobs/sha256-dead");
+        state.apply_event(CoreEvent::AiModelsReady(Box::new(AiModelInventory {
+            models: Vec::new(),
+            orphan_blobs: vec![AiModelEntry {
+                id: "orphan-1".to_string(),
+                runtime: AiModelRuntime::Ollama,
+                model_name: "dead-blob".to_string(),
+                quant: None,
+                size_bytes: 4096,
+                last_used: None,
+                path: orphan_path.clone(),
+                blob_paths: Vec::new(),
+                sha256: None,
+                is_orphan: true,
+            }],
+            duplicate_clusters: Vec::new(),
+            total_bytes: 10_000,
+            orphan_bytes: 4096,
+            duplicate_reclaimable_bytes: 0,
+        })));
+        let wt = GitWorktreeInfo {
+            repo_root: PathBuf::from("/tmp/repo"),
+            worktree_name: "wt-1".to_string(),
+            worktree_path: PathBuf::from("/tmp/wt-1"),
+            gitdir_admin_path: PathBuf::from("/tmp/repo/.git/worktrees/wt-1"),
+            is_orphaned: true,
+            is_prunable: true,
+            size_bytes: 8192,
+            ..Default::default()
+        };
+        let wt_id = wt.clean_item_id();
+        state.apply_event(CoreEvent::GitHygieneReady(Box::new(GitHygieneReport {
+            repos: Vec::new(),
+            worktrees: vec![wt],
+            total_orphaned_worktree_bytes: 8192,
+            total_bloated_git_bytes: 0,
+        })));
+        assert!(state.selected_worktree_ids.contains(&wt_id));
+
+        state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "mix-1".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 12_288,
+            succeeded_count: 2,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: vec![
+                CleanItemOutcome {
+                    item_id: make_item_id("dev.ai_models", &orphan_path.to_string_lossy()),
+                    path: orphan_path,
+                    size_bytes: 4096,
+                    outcome: "Trashed".to_string(),
+                    error: None,
+                },
+                CleanItemOutcome {
+                    item_id: wt_id.clone(),
+                    path: PathBuf::from("/tmp/repo/.git/worktrees/wt-1"),
+                    size_bytes: 8192,
+                    outcome: "Deleted".to_string(),
+                    error: None,
+                },
+            ],
+        }));
+        let inv = state.ai_models.as_ref().expect("ai models");
+        assert!(inv.orphan_blobs.is_empty());
+        assert_eq!(inv.orphan_bytes, 0);
+        assert_eq!(inv.total_bytes, 5904);
+
+        let gh = state.git_hygiene.as_ref().expect("git hygiene");
+        assert!(gh.worktrees.is_empty());
+        assert_eq!(gh.total_orphaned_worktree_bytes, 0);
+        assert!(!state.selected_worktree_ids.contains(&wt_id));
+    }
+
+    #[test]
+    fn git_worktree_selection_never_selects_primary_or_dirty_on_select_all_and_warns_dirty() {
+        use broomie_core::cleaners::{GitHygieneReport, GitWorktreeInfo};
+
+        let mut state = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        let primary = GitWorktreeInfo {
+            repo_root: PathBuf::from("/tmp/main-repo"),
+            worktree_name: "main".to_string(),
+            worktree_path: PathBuf::from("/tmp/main-repo"),
+            gitdir_admin_path: PathBuf::from("/tmp/main-repo/.git/worktrees/main"),
+            is_primary: true,
+            size_bytes: 50_000,
+            ..Default::default()
+        };
+        let safe_wt = GitWorktreeInfo {
+            repo_root: PathBuf::from("/tmp/main-repo"),
+            worktree_name: "feat-safe".to_string(),
+            worktree_path: PathBuf::from("/tmp/wt-safe"),
+            gitdir_admin_path: PathBuf::from("/tmp/main-repo/.git/worktrees/feat-safe"),
+            size_bytes: 4_000,
+            ..Default::default()
+        };
+        let dirty_wt = GitWorktreeInfo {
+            repo_root: PathBuf::from("/tmp/main-repo"),
+            worktree_name: "feat-dirty".to_string(),
+            worktree_path: PathBuf::from("/tmp/wt-dirty"),
+            gitdir_admin_path: PathBuf::from("/tmp/main-repo/.git/worktrees/feat-dirty"),
+            is_dirty: true,
+            dirty_count: 3,
+            size_bytes: 8_000,
+            ..Default::default()
+        };
+        let p_id = primary.clean_item_id();
+        let s_id = safe_wt.clean_item_id();
+        let d_id = dirty_wt.clean_item_id();
+
+        state.apply_event(CoreEvent::GitHygieneReady(Box::new(GitHygieneReport {
+            repos: Vec::new(),
+            worktrees: vec![primary, safe_wt, dirty_wt],
+            total_orphaned_worktree_bytes: 0,
+            total_bloated_git_bytes: 0,
+        })));
+
+        // Cannot toggle primary even directly
+        state.toggle_worktree_selection(&p_id);
+        assert!(!state.selected_worktree_ids.contains(&p_id));
+
+        // Select All picks safe_wt only, never primary and never dirty
+        state.toggle_select_all_worktrees();
+        assert!(!state.selected_worktree_ids.contains(&p_id));
+        assert!(state.selected_worktree_ids.contains(&s_id));
+        assert!(!state.selected_worktree_ids.contains(&d_id));
+
+        // Manual toggle of dirty worktree populates dirty_names warning
+        state.toggle_worktree_selection(&d_id);
+        let (items, dirty_names, _) = state.selected_worktrees_for_clean();
+        assert_eq!(items.len(), 2);
+        assert_eq!(dirty_names, vec!["feat-dirty".to_string()]);
+    }
+
+    #[test]
+    fn safe_fix_and_clean_safe_state_auto_prompt_and_feedback_never_silent() {
+        use broomie_core::{MockCoreBackend, OptimizationReport, SmartCareReport};
+
+        // 1. Read-only backend sets backend_read_only and blocks both flows with immediate Warn toast.
+        let ro_backend = MockCoreBackend::new().with_read_only(true);
+        let mut ro_state = GuiState::from_backend(&ro_backend);
+        assert!(ro_state.backend_read_only);
+        assert!(!ro_state.open_smart_care_confirm_modal_or_feedback());
+        assert!(ro_state.confirm_modal.is_none());
+        assert!(ro_state.status_message.contains("Smart Care"));
+        assert!(
+            ro_state
+                .toasts
+                .iter()
+                .any(|t| t.level == GuiToastLevel::Warn)
+        );
+        ro_state.toasts.clear();
+        assert!(!ro_state.open_clean_safe_confirm_modal_or_feedback());
+        assert!(ro_state.confirm_modal.is_none());
+        assert!(
+            ro_state
+                .toasts
+                .iter()
+                .any(|t| t.level == GuiToastLevel::Warn)
+        );
+
+        // 2. Unscanned state yields clear feedback + toast instead of silent drop.
+        let mut state = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        assert!(!state.open_smart_care_confirm_modal_or_feedback());
+        assert!(state.status_message.contains("Smart Care"));
+        assert!(!state.toasts.is_empty());
+        state.toasts.clear();
+        assert!(!state.open_clean_safe_confirm_modal_or_feedback());
+        assert!(!state.toasts.is_empty());
+
+        // 3. Pending clean_safe_auto_prompt_after_scan opens CleanItems modal for safe non-dev,
+        // non-elevated items once ScanCompleted arrives.
+        state.section = GuiSection::Cleaner;
+        state.clean_safe_auto_prompt_after_scan = true;
+        let safe_sys = test_item("sys:safe", "Safe System Cache");
+        let mut mod_sys = test_item("sys:mod", "Moderate Log");
+        mod_sys.risk = RiskLevel::Moderate;
+        let mut dev_safe = test_item("dev:safe", "Cargo Cache");
+        dev_safe.category = CleanerCategory::DevGlobal;
+
+        state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![safe_sys.clone(), mod_sys.clone(), dev_safe],
+            total_bytes: 6144,
+            selected_bytes: 2048,
+            duration_ms: 5,
+        }));
+        assert!(!state.clean_safe_auto_prompt_after_scan);
+        let modal = state
+            .confirm_modal
+            .take()
+            .expect("auto-prompt should open Clean Safe Items confirm modal");
+        assert!(matches!(
+            modal.action,
+            GuiConfirmAction::CleanItems {
+                section: GuiSection::Cleaner,
+                ref items,
+                ..
+            } if items.len() == 1 && items[0].id == "sys:safe"
+        ));
+
+        // 4. Filter hiding safe items informs user explicitly instead of saying zero items exist.
+        state.toasts.clear();
+        state.cleaner_risk_filter = RiskFilter::Moderate;
+        assert!(!state.open_clean_safe_confirm_modal_or_feedback());
+        assert!(
+            state
+                .toasts
+                .iter()
+                .any(|t| t.level == GuiToastLevel::Warn && t.message.contains("filter"))
+        );
+
+        // 5. Pending smart_care_auto_prompt_after_scan opens SmartCareApply modal on SmartCareReady,
+        // and empty safe items after apply yields an Info toast + "Smart Care" status.
+        state.smart_care_scanning = true;
+        state.smart_care_auto_prompt_after_scan = true;
+        state.apply_event(CoreEvent::SmartCareReady(Box::new(SmartCareReport {
+            pre_health: None,
+            safe_clean_items: vec![safe_sys],
+            safe_reclaimable_bytes: 2048,
+            skipped_non_safe_count: 1,
+            optimizations: OptimizationReport {
+                recommendations: Vec::new(),
+                scanned_rules: 0,
+                duration_ms: 1,
+            },
+            agent_anomalies: 0,
+            hygiene_count: 0,
+            duration_ms: 4,
+        })));
+        assert!(!state.smart_care_scanning);
+        assert!(!state.smart_care_auto_prompt_after_scan);
+        let sc_modal = state
+            .confirm_modal
+            .take()
+            .expect("auto-prompt should open Smart Care confirm modal");
+        assert!(matches!(
+            sc_modal.action,
+            GuiConfirmAction::SmartCareApply { ref items, dry_run: false } if items.len() == 1
+        ));
+
+        state.smart_care_applying = true;
+        state.apply_event(CoreEvent::SmartCareApplied(Box::new(
+            broomie_core::SmartCareApplyResult {
+                clean_summary: CleanSummary {
+                    session_id: "sc-1".to_string(),
+                    mode: DeletionMode::Trash,
+                    freed_bytes: 2048,
+                    succeeded_count: 1,
+                    failed_count: 0,
+                    skipped_count: 0,
+                    outcomes: vec![CleanItemOutcome {
+                        item_id: "sys:safe".to_string(),
+                        path: PathBuf::from("/tmp/sys:safe"),
+                        size_bytes: 2048,
+                        outcome: "Trashed".to_string(),
+                        error: None,
+                    }],
+                },
+                skipped_non_safe_or_elevated: 0,
+                post_health: None,
+                dry_run: false,
+            },
+        )));
+        assert!(!state.smart_care_applying);
+        state.toasts.clear();
+        assert!(!state.open_smart_care_confirm_modal_or_feedback());
+        assert!(state.confirm_modal.is_none());
+        assert!(state.status_message.contains("Smart Care"));
+        assert!(!state.toasts.is_empty());
+    }
+
+    #[test]
+    fn classify_dev_ecosystem_and_filter_respects_selected_stats() {
+        use broomie_core::cleaners::CleanMethod;
+
+        let mut state = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        let samples = vec![
+            (
+                "rust1",
+                "dev.rust",
+                "Cargo Registry Cache",
+                "/h/.cargo/registry/cache",
+                400,
+            ),
+            (
+                "rust2",
+                "dev.rust",
+                "sccache Compiler Cache",
+                "/h/.cache/sccache",
+                100,
+            ),
+            (
+                "go1",
+                "dev.go",
+                "Go Build Cache (GOCACHE)",
+                "/h/.cache/go-build",
+                300,
+            ),
+            (
+                "node1",
+                "dev.nodejs",
+                "Bun Install Cache",
+                "/h/.bun/install/cache",
+                250,
+            ),
+            ("py1", "dev.python", "uv Package Cache", "/h/.cache/uv", 200),
+            (
+                "ruby1",
+                "dev.other_langs",
+                "RubyGems Cache",
+                "/h/.gem/cache",
+                150,
+            ),
+            (
+                "swift1",
+                "dev.jvm_mobile",
+                "Xcode DerivedData",
+                "/h/Library/Developer/Xcode/DerivedData",
+                500,
+            ),
+            (
+                "java1",
+                "dev.jvm_mobile",
+                "Gradle Global Caches",
+                "/h/.gradle/caches",
+                180,
+            ),
+            (
+                "brew1",
+                "dev.mise",
+                "mise Downloads Cache",
+                "/h/.local/share/mise/downloads",
+                90,
+            ),
+            (
+                "docker1",
+                "dev.docker",
+                "Docker Build Cache",
+                "/var/lib/docker",
+                600,
+            ),
+            (
+                "ai1",
+                "dev.ai_dev",
+                "HuggingFace Hub Cache",
+                "/h/.cache/huggingface",
+                700,
+            ),
+            (
+                "cpp1",
+                "dev.other_langs",
+                "Zig Global Cache",
+                "/h/.cache/zig",
+                120,
+            ),
+            (
+                "dart1",
+                "dev.other_langs",
+                "Dart / Flutter Pub Cache",
+                "/h/.pub-cache",
+                110,
+            ),
+            (
+                "other1",
+                "dev.other_langs",
+                "Terraform Plugin Cache",
+                "/h/.terraform.d/plugin-cache",
+                80,
+            ),
+        ];
+
+        let items: Vec<CleanItem> = samples
+            .into_iter()
+            .map(|(id, cleaner_id, label, path, size_bytes)| CleanItem {
+                id: id.to_string(),
+                cleaner_id: cleaner_id.to_string(),
+                label: label.to_string(),
+                path: PathBuf::from(path),
+                allowed_root: None,
+                size_bytes,
+                file_count: 2,
+                category: CleanerCategory::DevGlobal,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            })
+            .collect();
+
+        assert_eq!(classify_dev_ecosystem(&items[0]), DevEcosystem::Rust);
+        assert_eq!(classify_dev_ecosystem(&items[1]), DevEcosystem::Rust);
+        assert_eq!(classify_dev_ecosystem(&items[2]), DevEcosystem::Go);
+        assert_eq!(classify_dev_ecosystem(&items[3]), DevEcosystem::NodeJs);
+        assert_eq!(classify_dev_ecosystem(&items[4]), DevEcosystem::Python);
+        assert_eq!(classify_dev_ecosystem(&items[5]), DevEcosystem::Ruby);
+        assert_eq!(classify_dev_ecosystem(&items[6]), DevEcosystem::SwiftXcode);
+        assert_eq!(classify_dev_ecosystem(&items[7]), DevEcosystem::JavaJvm);
+        assert_eq!(
+            classify_dev_ecosystem(&items[8]),
+            DevEcosystem::BrewToolchains
+        );
+        assert_eq!(classify_dev_ecosystem(&items[9]), DevEcosystem::DockerVm);
+        assert_eq!(classify_dev_ecosystem(&items[10]), DevEcosystem::AiAgents);
+        assert_eq!(classify_dev_ecosystem(&items[11]), DevEcosystem::CppZig);
+        assert_eq!(classify_dev_ecosystem(&items[12]), DevEcosystem::OtherLangs);
+        assert_eq!(classify_dev_ecosystem(&items[13]), DevEcosystem::Other);
+
+        state.sync_scan_summary(ScanSummary {
+            profile: ScanProfile::Dev,
+            items,
+            total_bytes: 3780,
+            selected_bytes: 3780,
+            duration_ms: 10,
+        });
+
+        let counts = state.dev_ecosystem_counts();
+        assert_eq!(counts.len(), 13);
+        assert_eq!(counts[0].ecosystem, DevEcosystem::AiAgents);
+        assert_eq!(counts[0].total_bytes, 700);
+        let rust_stat = counts
+            .iter()
+            .find(|s| s.ecosystem == DevEcosystem::Rust)
+            .expect("rust stat");
+        assert_eq!(rust_stat.count, 2);
+        assert_eq!(rust_stat.total_bytes, 500);
+
+        state.dev_ecosystem_filter = DevEcosystem::Rust;
+        let filtered = state.filtered_dev_cache_items();
+        assert_eq!(filtered.len(), 2);
+
+        state.deselect_filtered_dev_cache_items();
+        let stats_after_deselect = state.dev_cache_selection_stats();
+        assert_eq!(stats_after_deselect.visible_selected_count, 0);
+        assert_eq!(stats_after_deselect.section_selected_count, 12);
+
+        state.toggle_select_all_dev_cache_items();
+        let stats_after_reselect = state.dev_cache_selection_stats();
+        assert_eq!(stats_after_reselect.visible_selected_count, 2);
+        assert_eq!(stats_after_reselect.visible_selected_bytes, 500);
     }
 }

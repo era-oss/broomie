@@ -2,6 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use broomie_analyzer::{
     BasketItem, BrokenFilesReport, DedupeAction, DiskSnapshotDiff, DiskTreeNode, DuplicateReport,
@@ -10,6 +11,7 @@ use broomie_analyzer::{
     deduplicate_group_zero_loss, diff_disk_snapshots, export_ncdu_json,
     find_broken_and_mismatched_files, find_duplicates, find_empty_and_broken, find_large_old_files,
     find_media_duplicates, inspect_volume_space_breakdown, scan_disk_tree,
+    scan_disk_tree_with_progress,
 };
 use broomie_cleaners::CleanItem;
 use broomie_storage::{AuditRecord, DiskSnapshotRecord, DiskSnapshotSummary};
@@ -29,6 +31,14 @@ use super::RealCoreBackend;
 static DISK_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl RealCoreBackend {
+    pub(super) fn invalidate_disk_scan_metrics(&self) {
+        let mut guard = self
+            .last_disk_scan_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
     pub(super) async fn cmd_scan_disk(
         &self,
         root: PathBuf,
@@ -37,10 +47,34 @@ impl RealCoreBackend {
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
         let cancel_bg = cancel.clone();
-        let tree =
-            tokio::task::spawn_blocking(move || scan_disk_tree(&root, max_depth, &cancel_bg))
-                .await
-                .map_err(|e| BroomieError::Other(format!("disk scan join error: {e}")))??;
+        let events_bg = events.clone();
+        let root_bg = root.clone();
+        let (tree, cloud_stats) = tokio::task::spawn_blocking(move || {
+            let progress_cb = |progress: broomie_analyzer::DiskScanProgress| {
+                drop(events_bg.try_send(CoreEvent::ScanProgress {
+                    module_id: "disk_tree".to_string(),
+                    scanned_files: progress.scanned_files,
+                    found_bytes: progress.found_bytes,
+                }));
+            };
+            scan_disk_tree_with_progress(&root_bg, max_depth, &cancel_bg, Some(&progress_cb))
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("disk scan join error: {e}")))??;
+
+        {
+            let mut guard = self
+                .last_disk_scan_metrics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(super::CachedDiskScanMetrics {
+                root,
+                captured_at: Instant::now(),
+                scanned_bytes: tree.size_bytes,
+                cloud_apparent_bytes: cloud_stats.placeholder_apparent_bytes,
+            });
+        }
+
         Self::emit(&events, CoreEvent::DiskTreeReady(tree)).await;
         Ok(())
     }
@@ -92,6 +126,9 @@ impl RealCoreBackend {
             BroomieError::Other(format!("hidden space insight cleanup join error: {e}"))
         })??;
 
+        if result.succeeded {
+            self.invalidate_disk_scan_metrics();
+        }
         Self::emit(&events, CoreEvent::HiddenSpaceInsightCleaned(result)).await;
         Ok(())
     }
@@ -358,6 +395,9 @@ impl RealCoreBackend {
             .await
             .map_err(|e| BroomieError::Other(format!("zero-loss dedupe join error: {e}")))??;
 
+        if !report.dry_run && report.succeeded_count > 0 {
+            self.invalidate_disk_scan_metrics();
+        }
         Self::emit(
             &events,
             CoreEvent::ZeroLossDedupeCompleted(Box::new(report)),
@@ -609,8 +649,24 @@ impl RealCoreBackend {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
+        let (eff_scanned, eff_cloud) = if scanned_bytes == 0 && cloud_apparent_bytes == 0 {
+            let guard = self
+                .last_disk_scan_metrics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.root == root
+                && cached.captured_at.elapsed() < Duration::from_secs(120)
+            {
+                (cached.scanned_bytes, cached.cloud_apparent_bytes)
+            } else {
+                (scanned_bytes, cloud_apparent_bytes)
+            }
+        } else {
+            (scanned_bytes, cloud_apparent_bytes)
+        };
         let breakdown: VolumeSpaceBreakdown = tokio::task::spawn_blocking(move || {
-            inspect_volume_space_breakdown(&root, scanned_bytes, cloud_apparent_bytes)
+            inspect_volume_space_breakdown(&root, eff_scanned, eff_cloud)
         })
         .await
         .map_err(|e| {

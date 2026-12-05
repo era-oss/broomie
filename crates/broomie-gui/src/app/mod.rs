@@ -17,7 +17,7 @@ use broomie_core::{
 use broomie_i18n::tr;
 use rune::{
     App, AppSpec, CloseResponse, Cx, El, Env, FieldMenuRequest, PopupMenuRequest, Runtime,
-    ScrollSpec, Spring, Titlebar, Tx, col, el, row, text,
+    ScrollSpec, Spring, Titlebar, Tx, col, el, icon, row, text,
 };
 use rune_kit::shell::{PaneMotion, SidebarPeek, SidebarToggle, SplitView};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, glyphs};
@@ -28,7 +28,7 @@ use crate::components::header::build_toolbar;
 use crate::components::inspector::hub_tabs_bar;
 use crate::components::modals::{OverlayMenuState, mount_global_overlays};
 use crate::components::sidebar::render_sidebar;
-use crate::components::toasts::render_toast_region;
+use crate::components::toasts::render_toast_stack;
 use crate::state::{GuiAction, GuiHub, GuiSection, GuiState};
 use crate::theme::BroomieTheme;
 use crate::views;
@@ -70,11 +70,17 @@ fn render_hub_subbar<S: GuiHost>(
     gui: &GuiState,
     theme: &BroomieTheme,
     lang: broomie_core::Language,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> Option<El> {
     let hub = GuiHub::from_section(gui.section)?;
     let tabs: Vec<(&str, bool, GuiAction)> = match hub {
-        GuiHub::Home | GuiHub::Settings => return None,
+        GuiHub::Home
+        | GuiHub::Storage
+        | GuiHub::Recovery
+        | GuiHub::AppsStartup
+        | GuiHub::Optimize
+        | GuiHub::Settings => return None,
         GuiHub::Cleanup => vec![
             (
                 match lang {
@@ -86,29 +92,11 @@ fn render_hub_subbar<S: GuiHost>(
             ),
             (
                 match lang {
-                    broomie_core::Language::En => "Dev & AI Caches",
-                    broomie_core::Language::Vi => "Dev & Bộ nhớ AI",
+                    broomie_core::Language::En => "Developer Cleanup",
+                    broomie_core::Language::Vi => "Dọn dẹp Developer",
                 },
                 gui.section == GuiSection::DevCaches,
                 GuiAction::Navigate(GuiSection::DevCaches),
-            ),
-        ],
-        GuiHub::StorageRecovery => vec![
-            (
-                match lang {
-                    broomie_core::Language::En => "Space Lens & Dupes",
-                    broomie_core::Language::Vi => "Không gian & Trùng lặp",
-                },
-                gui.section == GuiSection::Disk,
-                GuiAction::Navigate(GuiSection::Disk),
-            ),
-            (
-                match lang {
-                    broomie_core::Language::En => "Recovery & CoW Vault",
-                    broomie_core::Language::Vi => "Khôi phục & Kho CoW",
-                },
-                gui.section == GuiSection::Recovery,
-                GuiAction::Navigate(GuiSection::Recovery),
             ),
         ],
         GuiHub::MonitorAgents => vec![
@@ -137,24 +125,6 @@ fn render_hub_subbar<S: GuiHost>(
                 GuiAction::Navigate(GuiSection::JunkRadar),
             ),
         ],
-        GuiHub::AppsSecurity => vec![
-            (
-                match lang {
-                    broomie_core::Language::En => "Apps, Upgrades & Startup",
-                    broomie_core::Language::Vi => "Ứng dụng & Khởi động",
-                },
-                gui.section == GuiSection::AppsStartup,
-                GuiAction::Navigate(GuiSection::AppsStartup),
-            ),
-            (
-                match lang {
-                    broomie_core::Language::En => "Optimize & Security",
-                    broomie_core::Language::Vi => "Tối ưu & Bảo mật",
-                },
-                gui.section == GuiSection::Optimize,
-                GuiAction::Navigate(GuiSection::Optimize),
-            ),
-        ],
     };
 
     Some(el().w_full().px(20.0).pt(8.0).pb(4.0).child(hub_tabs_bar(
@@ -162,6 +132,7 @@ fn render_hub_subbar<S: GuiHost>(
         "hub-section-tabs",
         &tabs,
         None,
+        reduced_motion,
         dispatch,
     )))
 }
@@ -191,7 +162,7 @@ fn render_shell<S: GuiHost>(
     let k = &theme.kit;
 
     let mut layer = Vec::new();
-    let sidebar_el = render_sidebar(gui, theme, active_lang, dispatch);
+    let sidebar_el = render_sidebar(gui, theme, active_lang, cx.is_reduced_motion(), dispatch);
     let toolbar = build_toolbar(gui, theme, active_lang, dispatch);
     let content_el = views::render_active_section(host, gui, theme, cx, &mut layer, dispatch);
 
@@ -203,7 +174,9 @@ fn render_shell<S: GuiHost>(
         .min_w(0.0)
         .fill(k.c.bg_base);
 
-    if let Some(hub_bar) = render_hub_subbar(gui, theme, active_lang, dispatch) {
+    if let Some(hub_bar) =
+        render_hub_subbar(gui, theme, active_lang, cx.is_reduced_motion(), dispatch)
+    {
         main_pane = main_pane.child(hub_bar);
     }
 
@@ -262,15 +235,18 @@ fn render_shell<S: GuiHost>(
                     .key("update-banner-open-btn"),
             )
             .child(
-                Button::new("Dismiss")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .icon(&glyphs::CLOSE)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::DismissUpdateBanner);
-                    })
-                    .build(k)
-                    .key("update-banner-dismiss-btn"),
+                Button::new(match active_lang {
+                    broomie_core::Language::En => "Dismiss",
+                    broomie_core::Language::Vi => "Đóng",
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .icon(&glyphs::CLOSE)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::DismissUpdateBanner);
+                })
+                .build(k)
+                .key("update-banner-dismiss-btn"),
             );
         main_pane = main_pane.child(banner);
     }
@@ -337,6 +313,7 @@ fn render_shell<S: GuiHost>(
         gui,
         theme,
         active_lang,
+        cx.is_reduced_motion(),
         OverlayMenuState {
             popup_menu,
             field_menu,
@@ -347,13 +324,72 @@ fn render_shell<S: GuiHost>(
         dispatch,
     );
 
-    if let Some(toast_overlay) = render_toast_region(gui, theme, active_lang, dispatch) {
+    if gui.drag_drop_hover {
+        let k = &theme.kit;
+        let zone = col()
+            .key("global-drop-overlay-card")
+            .w_full()
+            .max_w(460.0)
+            .min_w(0.0)
+            .px(32.0)
+            .py(28.0)
+            .gap(8.0)
+            .center()
+            .radius(k.radius.xl)
+            .fill(if theme.allows_glass() {
+                theme.surface_glass
+            } else {
+                k.c.layer_01
+            })
+            .border(2.0, k.c.bg_accent)
+            .child(icon(&glyphs::FOLDER, 32.0).color(k.c.bg_accent))
+            .child(
+                text(tr(active_lang, "gui.drop.overlay_title"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(
+                text(tr(active_lang, "gui.drop.overlay_hint"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            );
+        let zone = if theme.allows_glass() {
+            k.elevate(zone.backdrop_blur(16.0), &k.elevation.overlay)
+        } else {
+            zone
+        };
+        layer.push(
+            el().key("global-drop-overlay")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .px(24.0)
+                .fill(k.c.scrim)
+                .center()
+                .a11y_hidden()
+                .child(zone),
+        );
+    }
+
+    if let Some(toast_overlay) =
+        render_toast_stack(gui, theme, active_lang, cx.is_reduced_motion(), dispatch)
+    {
         layer.push(toast_overlay);
     }
 
     el().key("broomie-root")
         .w_full()
         .h_full()
+        .on_drop_hover(move |s: &mut S, over: bool, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SetDragDropHover(over));
+        })
+        .on_drop_files(
+            move |s: &mut S, files: &[std::path::PathBuf], tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::DropFiles(files.to_vec()));
+            },
+        )
         .child(rune_kit::root(
             el().w_full().h_full().fill(k.c.bg_deep).child(shell),
             layer,
@@ -473,6 +509,15 @@ pub fn run_gui_headless_preview() -> ! {
     std::process::exit(0);
 }
 
+/// Returns `true` only on genuine first desktop run when no saved config file exists on disk
+/// and onboarding has not previously been completed or skipped.
+pub(crate) fn should_auto_open_onboarding(
+    config_exists_on_disk: bool,
+    config: &broomie_core::BroomieConfig,
+) -> bool {
+    !config_exists_on_disk && !config.onboarding_completed
+}
+
 /// Launches the native GPU desktop UI wired to `backend` and an existing Tokio [`tokio::runtime::Handle`].
 pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runtime::Handle) -> ! {
     if let Err(err) = rune::set_app_icon(EMBEDDED_APP_PNG.to_vec()) {
@@ -480,7 +525,12 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
     }
 
     let adapter = GuiAdapter::new(Arc::clone(&backend));
-    let initial_gui = adapter.initial_state();
+    let mut initial_gui = adapter.initial_state();
+    let config_exists = backend.paths().broomie_config_path().exists();
+    if should_auto_open_onboarding(config_exists, &initial_gui.config) {
+        initial_gui.onboarding_open = true;
+        initial_gui.onboarding_step = 0;
+    }
     let initial_theme = BroomieTheme::resolve(initial_gui.config.theme, true);
     let home_dir = backend.paths().home;
     let last_diag_id = Arc::new(AtomicU64::new(global_diagnostics().latest_id()));

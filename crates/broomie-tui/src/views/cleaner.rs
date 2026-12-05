@@ -8,7 +8,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
 
-use crate::app::{AppState, CleanerSubView, FocusPane};
+use crate::app::{AppState, CleanerCategoryFilter, CleanerSubView, DomainFilterMode, FocusPane};
 use crate::components::widgets::{
     checkbox_span_with, display_width, format_bytes, format_category_label,
     format_elevation_tool_label, format_method_label, fractional_bar, glyphs,
@@ -18,9 +18,10 @@ use crate::components::widgets::{
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
 
-/// Renders `[2] Cleaner`: 1-row subview strip (`Items` / `OS Traces`), grouped category list
-/// with subtotals, NIST SP 800-88 Rev. 2 shred warning when Shred mode is active, Verified Plan
-/// preview, and responsive scrollable Inspector.
+/// Renders `[2] Cleaner`: 1-row subview strip (`Items` / `OS Traces` / `Domain Privacy` /
+/// `Cloud Storage`), category filter pills including `User Cache`, grouped category list with
+/// subtotals, NIST SP 800-88 Rev. 2 shred warning when Shred mode is active, Verified Plan preview,
+/// and responsive scrollable Inspector.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     if area.width < 4 || area.height < 4 {
         state.list_body_area = Rect::default();
@@ -33,26 +34,99 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .constraints([Constraint::Length(1), Constraint::Min(3)])
         .split(area);
 
-    let sub_labels = [
-        tr(state.language, "cleaner.items_title"),
-        tr(state.language, "privacy.os_traces"),
-    ];
+    let sub_labels = if area.width < 110 {
+        match state.language {
+            Language::En => ["Items", "Traces", "Domains", "Cloud", "External"],
+            Language::Vi => ["Mục dọn", "Dấu vết", "Tên miền", "Đám mây", "Ổ ngoài"],
+        }
+    } else {
+        match state.language {
+            Language::En => [
+                "Items",
+                "OS Traces",
+                "Domain Privacy",
+                "Cloud Storage",
+                "External",
+            ],
+            Language::Vi => [
+                "Mục dọn",
+                "Dấu vết HĐH",
+                "Riêng tư tên miền",
+                "Đám mây",
+                "Ổ đĩa ngoài",
+            ],
+        }
+    };
     let active_idx = match state.cleaner_subview {
         CleanerSubView::Items => 0,
         CleanerSubView::OsTraces => 1,
+        CleanerSubView::DomainPrivacy => 2,
+        CleanerSubView::CloudStorage => 3,
+        CleanerSubView::External => 4,
     };
-    let right_badge = if state.cleaner_deletion_mode == DeletionMode::Shred {
-        Some(Span::styled(
-            format!(" [m] {} ", tr(state.language, "delete_mode.shred")),
-            palette.pill_danger_style(),
-        ))
-    } else if state.last_cleanup_plan.is_some() {
-        Some(Span::styled(
-            format!(" {} ", tr(state.language, "plan.verify_sha256")),
-            palette.pill_success_style(),
-        ))
-    } else {
-        None
+    let right_badge = match state.cleaner_subview {
+        CleanerSubView::Items => {
+            if state.cleaner_deletion_mode != DeletionMode::Trash {
+                let badge_style = match state.cleaner_deletion_mode {
+                    DeletionMode::Shred | DeletionMode::Permanent => palette.pill_danger_style(),
+                    DeletionMode::DryRun => palette.pill_accent_style(),
+                    DeletionMode::Trash => palette.pill_secondary_style(),
+                };
+                Some(Span::styled(
+                    format!(
+                        " [M] {} ",
+                        state.deletion_mode_short_label(state.cleaner_deletion_mode)
+                    ),
+                    badge_style,
+                ))
+            } else if state.cleaner_category_filter != CleanerCategoryFilter::All {
+                Some(Span::styled(
+                    format!(
+                        " [f] {} ",
+                        format_category_filter_label(state.cleaner_category_filter, state.language)
+                    ),
+                    palette.pill_accent_style(),
+                ))
+            } else if state.last_cleanup_plan.is_some() {
+                Some(Span::styled(
+                    format!(" {} ", tr(state.language, "plan.verify_sha256")),
+                    palette.pill_success_style(),
+                ))
+            } else {
+                Some(Span::styled(
+                    format!(" [F] {} ", tr(state.language, "gui.cleaner.clean_safe")),
+                    palette.pill_secondary_style(),
+                ))
+            }
+        }
+        CleanerSubView::DomainPrivacy => Some(Span::styled(
+            format!(
+                " [f] {} ",
+                format_domain_filter_label(state.domain_filter_mode, state.language)
+            ),
+            palette.pill_secondary_style(),
+        )),
+        CleanerSubView::CloudStorage => state.cloud_storage.as_ref().map(|cs| {
+            Span::styled(
+                format!(
+                    " {} ",
+                    format_bytes(cs.total_hydrated_bytes.saturating_add(cs.total_cache_bytes))
+                ),
+                palette.pill_secondary_style(),
+            )
+        }),
+        CleanerSubView::OsTraces => None,
+        CleanerSubView::External => Some(Span::styled(
+            state
+                .external_volume_root
+                .as_ref()
+                .map(|r| format!(" [o] {} ", r.display()))
+                .unwrap_or_else(|| match state.language {
+                    Language::En => " [o] Select Path ".to_string(),
+                    Language::Vi => " [o] Chọn Đường dẫn ".to_string(),
+                }),
+            palette.pill_accent_style(),
+        )),
     };
 
     let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
@@ -92,6 +166,9 @@ fn render_cleaner_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
     match state.cleaner_subview {
         CleanerSubView::Items => render_list_pane(frame, area, state),
         CleanerSubView::OsTraces => render_os_traces_master(frame, area, state),
+        CleanerSubView::DomainPrivacy => render_domains_master(frame, area, state),
+        CleanerSubView::CloudStorage => render_cloud_master(frame, area, state),
+        CleanerSubView::External => render_external_master(frame, area, state),
     }
 }
 
@@ -105,6 +182,15 @@ fn render_cleaner_inspector(
         CleanerSubView::Items => render_inspector_pane(frame, area, state, compact_fullscreen),
         CleanerSubView::OsTraces => {
             render_os_traces_inspector(frame, area, state, compact_fullscreen)
+        }
+        CleanerSubView::DomainPrivacy => {
+            render_domains_inspector(frame, area, state, compact_fullscreen)
+        }
+        CleanerSubView::CloudStorage => {
+            render_cloud_inspector(frame, area, state, compact_fullscreen)
+        }
+        CleanerSubView::External => {
+            render_external_inspector(frame, area, state, compact_fullscreen)
         }
     }
 }
@@ -141,6 +227,7 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             CleanerCategory::Browser,
             CleanerCategory::App,
             CleanerCategory::Privacy,
+            CleanerCategory::Remnant,
         ];
         let mut cursor = 0usize;
         for cat in categories {
@@ -195,8 +282,10 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let _ = max_size;
     state.cleaner_row_map = row_map;
 
+    let cat_filter_lbl =
+        format_category_filter_label(state.cleaner_category_filter, state.language);
     let title = format!(
-        " {} ({items_len}) · {}: {sel_count} ({}) ",
+        " {} · [f] {cat_filter_lbl} ({items_len}) · {}: {sel_count} ({}) ",
         tr(state.language, "cleaner.items_title"),
         tr(state.language, "cleaner.selected"),
         format_bytes(sel_bytes),
@@ -221,11 +310,22 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         return;
     }
 
-    let mut body_area = if searching && inner.height >= 2 {
+    let mut body_area = if inner.height >= 4 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(inner);
+        render_cleaner_category_filter_strip(frame, chunks[0], state, &palette);
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if searching && body_area.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(body_area);
         render_inline_search_bar(
             frame,
             chunks[0],
@@ -237,10 +337,8 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             state.language,
             &palette,
         );
-        chunks[1]
-    } else {
-        inner
-    };
+        body_area = chunks[1];
+    }
 
     let mut list_area = if let Some(cs) = &state.cloud_storage
         && (cs.total_hydrated_bytes > 0 || cs.total_dataless_placeholders > 0)
@@ -250,6 +348,10 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(body_area);
+        let ph_word = match state.language {
+            Language::En => "placeholders",
+            Language::Vi => tr(Language::Vi, "cloud.placeholders"),
+        };
         let cloud_line = Line::from(vec![
             Span::styled(
                 format!(" {} ", tr(state.language, "cloud.title")),
@@ -257,7 +359,7 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             ),
             Span::styled(
                 format!(
-                    " {} ({} {}) · {} placeholders",
+                    " {} ({} {}) · {} {ph_word}",
                     format_bytes(cs.total_hydrated_bytes),
                     cs.total_hydrated_files,
                     tr(state.language, "cleaner.files"),
@@ -303,8 +405,13 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     if items_len == 0 {
         state.list_body_area = Rect::default();
         state.cleaner_list_state.select(None);
+        let empty_msg = if state.scan_summary.is_none() {
+            tr(state.language, "cleaner.no_scan")
+        } else {
+            tr(state.language, "gui.cleaner.select_safe_empty")
+        };
         frame.render_widget(
-            Paragraph::new(tr(state.language, "cleaner.no_scan"))
+            Paragraph::new(empty_msg)
                 .style(palette.muted_style())
                 .wrap(Wrap { trim: false }),
             list_area,
@@ -627,16 +734,580 @@ fn append_cleanup_plan_inspector(
         plan.items.len(),
         format_bytes(plan.selected_bytes),
     )));
+    let plan_hint = match state.language {
+        Language::En => "[D] Dry-Run Plan  [g] Export JSON  [V] Verify JSON  [X] MD Report",
+        Language::Vi => "[D] Chạy thử  [g] Xuất JSON  [V] Xác minh JSON  [X] Báo cáo MD",
+    };
+    lines.push(Line::from(Span::styled(plan_hint, palette.muted_style())));
+    if let Some(ver) = &state.last_plan_verification {
+        lines.push(Line::from(Span::styled(
+            ver.clone(),
+            Style::default().fg(palette.info),
+        )));
+    }
 }
 
-fn format_os_trace_kind(kind: OsTraceKind) -> &'static str {
-    match kind {
-        OsTraceKind::RecentFilesXbel => "Recent Files (XBEL)",
-        OsTraceKind::MacOsRecentItems => "macOS Recent Items",
-        OsTraceKind::WindowsJumpLists => "Windows Jump Lists",
-        OsTraceKind::WindowsRecentDocs => "Windows Recent Docs",
-        OsTraceKind::ShellHistoryAuditNote => "Shell History (Audit Only)",
+fn format_os_trace_kind(kind: OsTraceKind, lang: Language) -> &'static str {
+    match (kind, lang) {
+        (OsTraceKind::RecentFilesXbel, Language::En) => "Recent Files (XBEL)",
+        (OsTraceKind::RecentFilesXbel, Language::Vi) => "Tệp gần đây (XBEL)",
+        (OsTraceKind::MacOsRecentItems, Language::En) => "macOS Recent Items",
+        (OsTraceKind::MacOsRecentItems, Language::Vi) => "Mục gần đây macOS",
+        (OsTraceKind::WindowsJumpLists, Language::En) => "Windows Jump Lists",
+        (OsTraceKind::WindowsJumpLists, Language::Vi) => "Danh sách Jump Windows",
+        (OsTraceKind::WindowsRecentDocs, Language::En) => "Windows Recent Docs",
+        (OsTraceKind::WindowsRecentDocs, Language::Vi) => "Tài liệu gần đây Windows",
+        (OsTraceKind::ShellHistoryAuditNote, Language::En) => "Shell History (Audit Only)",
+        (OsTraceKind::ShellHistoryAuditNote, Language::Vi) => "Lịch sử Shell (Chỉ kiểm tra)",
     }
+}
+
+fn format_category_filter_label(filter: CleanerCategoryFilter, lang: Language) -> &'static str {
+    match filter {
+        CleanerCategoryFilter::All => tr(lang, "gui.cleaner.cat_all"),
+        CleanerCategoryFilter::System => tr(lang, "gui.cleaner.cat_system"),
+        CleanerCategoryFilter::UserCache => tr(lang, "gui.cleaner.cat_user_cache"),
+        CleanerCategoryFilter::Browser => tr(lang, "gui.cleaner.cat_browser"),
+        CleanerCategoryFilter::App => tr(lang, "gui.cleaner.cat_app"),
+        CleanerCategoryFilter::Privacy => tr(lang, "gui.cleaner.cat_privacy"),
+        CleanerCategoryFilter::Installers => tr(lang, "gui.cleaner.cat_installers"),
+    }
+}
+
+fn format_domain_filter_label(mode: DomainFilterMode, lang: Language) -> &'static str {
+    match mode {
+        DomainFilterMode::All => tr(lang, "privacy_domains.filter_all"),
+        DomainFilterMode::Protected => tr(lang, "privacy_domains.filter_protected"),
+        DomainFilterMode::Unprotected => tr(lang, "privacy_domains.filter_unprotected"),
+        DomainFilterMode::SuggestedLogins => tr(lang, "privacy_domains.filter_suggested"),
+    }
+}
+
+fn render_cleaner_category_filter_strip(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let filters = [
+        CleanerCategoryFilter::All,
+        CleanerCategoryFilter::System,
+        CleanerCategoryFilter::UserCache,
+        CleanerCategoryFilter::Browser,
+        CleanerCategoryFilter::App,
+        CleanerCategoryFilter::Privacy,
+        CleanerCategoryFilter::Installers,
+    ];
+    let mut spans = vec![Span::styled("[f] ", palette.muted_style())];
+    let mut used = 4usize;
+    let max_w = area.width as usize;
+    for filter in filters {
+        let lbl = format_category_filter_label(filter, state.language);
+        let pill = format!(" {lbl} ");
+        let w = display_width(&pill) + 1;
+        if used + w > max_w && filter != state.cleaner_category_filter {
+            continue;
+        }
+        let style = if filter == state.cleaner_category_filter {
+            palette.pill_accent_style()
+        } else {
+            palette.muted_style()
+        };
+        spans.push(Span::styled(pill, style));
+        spans.push(Span::raw(" "));
+        used += w;
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_domains_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let filtered = state.filtered_browser_domains();
+    let total_count = state.browser_domains.len();
+    let row_count = filtered.len();
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = format!(
+        " {} ({row_count}/{total_count}) · [f] {} ",
+        tr(lang, "privacy.domains"),
+        format_domain_filter_label(state.domain_filter_mode, lang),
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let body_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            lang,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        state.cleaner_domains_list_state.select(None);
+        let msg = if state.browser_domains.is_empty() {
+            tr(lang, "privacy_domains.empty_hint")
+        } else {
+            tr(lang, "privacy_domains.no_match")
+        };
+        frame.render_widget(
+            Paragraph::new(msg)
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            body_area,
+        );
+        return;
+    }
+
+    let content_w = body_area.width.saturating_sub(2) as usize;
+    let items: Vec<ListItem<'_>> = filtered
+        .iter()
+        .map(|entry| {
+            let is_sel = state.selected_domain_names.contains(&entry.domain);
+            let check = checkbox_span_with(is_sel, false, state.icon_set, &palette);
+            let badge = if entry.is_allowlisted {
+                Span::styled(
+                    format!("[{}] ", tr(lang, "privacy_domains.protected")),
+                    Style::default()
+                        .fg(palette.success)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else if entry.is_suggested_login {
+                Span::styled(
+                    format!("[{}] ", tr(lang, "privacy_domains.suggested")),
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    format!("[{}] ", tr(lang, "privacy_domains.unprotected")),
+                    palette.muted_style(),
+                )
+            };
+            let right = format!(
+                "{} ({}c)",
+                format_bytes(entry.total_bytes),
+                entry.cookie_count
+            );
+            let fixed = check.width() + badge.width() + display_width(&right) + 2;
+            let dom_trim = truncate_display(&entry.domain, content_w.saturating_sub(fixed).max(8));
+            let pad = content_w.saturating_sub(fixed + display_width(&dom_trim));
+            ListItem::new(Line::from(vec![
+                check,
+                badge,
+                Span::styled(dom_trim, Style::default().fg(palette.fg)),
+                Span::raw(" ".repeat(pad.max(1))),
+                Span::styled(right, palette.muted_style()),
+            ]))
+        })
+        .collect();
+    drop(filtered);
+
+    state.list_body_area = body_area;
+    let selected_idx = state.domain_selected.min(row_count - 1);
+    let mut list_state = std::mem::take(&mut state.cleaner_domains_list_state);
+    list_state.select(Some(selected_idx));
+    let list = List::new(items)
+        .highlight_style(palette.highlight_style())
+        .highlight_symbol("▶ ");
+    frame.render_stateful_widget(list, body_area, &mut list_state);
+    state.cleaner_domains_list_state = list_state;
+}
+
+fn render_domains_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_fullscreen: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = if compact_fullscreen {
+        format!(
+            " {} · {} ",
+            tr(lang, "privacy.domains"),
+            tr(lang, "cleaner.back_list_hint")
+        )
+    } else {
+        format!(" {} ", tr(lang, "privacy.domains"))
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            tr(lang, "privacy_domains.subtitle"),
+            palette.muted_style(),
+        )),
+        Line::from(""),
+    ];
+    let filtered = state.filtered_browser_domains();
+    if let Some(entry) = filtered
+        .get(state.domain_selected.min(filtered.len().saturating_sub(1)))
+        .copied()
+    {
+        let status_lbl = if entry.is_allowlisted {
+            tr(lang, "privacy_domains.protected")
+        } else {
+            tr(lang, "privacy_domains.unprotected")
+        };
+        let status_style = if entry.is_allowlisted {
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(palette.warning)
+        };
+        lines.extend([
+            Line::from(Span::styled(entry.domain.clone(), palette.title_style())),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(lang, "privacy.allowlist")),
+                    palette.muted_style(),
+                ),
+                Span::styled(status_lbl, status_style),
+            ]),
+            Line::from(format!(
+                "{}: {} · {}: {}",
+                tr(lang, "privacy_domains.cookies"),
+                entry.cookie_count,
+                tr(lang, "privacy_domains.history"),
+                entry.history_count
+            )),
+            Line::from(format!(
+                "{}: {} · {}: {} · {}: {}",
+                tr(lang, "privacy_domains.local_storage"),
+                format_bytes(entry.local_storage_bytes),
+                tr(lang, "privacy_domains.indexed_db"),
+                format_bytes(entry.indexed_db_bytes),
+                tr(lang, "privacy_domains.service_worker"),
+                format_bytes(entry.service_worker_bytes),
+            )),
+            Line::from(format!(
+                "{}: {}",
+                tr(lang, "privacy_domains.total_footprint"),
+                format_bytes(entry.total_bytes)
+            )),
+        ]);
+        if !entry.browsers.is_empty() {
+            let browsers_lbl = match lang {
+                Language::En => "Browsers",
+                Language::Vi => "Trình duyệt",
+            };
+            lines.push(Line::from(format!(
+                "{browsers_lbl}: {}",
+                entry.browsers.join(", ")
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "[u] {}  ·  [c] {}",
+                if entry.is_allowlisted {
+                    tr(lang, "privacy_domains.unprotect_btn")
+                } else {
+                    tr(lang, "privacy_domains.protect_btn")
+                },
+                tr(lang, "privacy_domains.clean_unprotected"),
+            ),
+            Style::default().fg(palette.info),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "privacy_domains.empty_hint"),
+            palette.muted_style(),
+        )));
+    }
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn render_cloud_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let cloud_items = state.cloud_clean_items();
+    let row_count = cloud_items.len();
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = format!(" {} ({row_count}) ", tr(lang, "cloud.title"));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let mut body_area = if let Some(cs) = &state.cloud_storage
+        && inner.height >= 4
+    {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(2), Constraint::Min(1)])
+            .split(inner);
+        let summary_lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(lang, "cloud.hydrated_local")),
+                    palette.muted_style(),
+                ),
+                Span::styled(
+                    format!(
+                        "{} ({})  ",
+                        format_bytes(cs.total_hydrated_bytes),
+                        cs.total_hydrated_files
+                    ),
+                    Style::default()
+                        .fg(palette.info)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{}: ", tr(lang, "cloud.internal_cache")),
+                    palette.muted_style(),
+                ),
+                Span::styled(
+                    format!("{}  ", format_bytes(cs.total_cache_bytes)),
+                    Style::default().fg(palette.warning),
+                ),
+                Span::styled(
+                    format!(
+                        "{}: {}",
+                        tr(lang, "cloud.placeholders"),
+                        cs.total_dataless_placeholders
+                    ),
+                    Style::default().fg(palette.success),
+                ),
+            ]),
+            Line::from(Span::styled(
+                tr(lang, "cloud.scan_items_hint"),
+                palette.muted_style(),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(summary_lines), chunks[0]);
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if searching && body_area.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(body_area);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            row_count,
+            state.icon_set,
+            lang,
+            &palette,
+        );
+        body_area = chunks[1];
+    }
+
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        state.cleaner_cloud_list_state.select(None);
+        let empty_msg = if state.cloud_storage.is_none() {
+            tr(lang, "cloud.scan_items_hint")
+        } else {
+            tr(lang, "cloud.empty")
+        };
+        frame.render_widget(
+            Paragraph::new(empty_msg)
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            body_area,
+        );
+        return;
+    }
+
+    let content_w = body_area.width.saturating_sub(2) as usize;
+    let items: Vec<ListItem<'_>> = cloud_items
+        .iter()
+        .map(|item| {
+            let is_sel = state.selected_item_ids.contains(&item.id);
+            let check = checkbox_span_with(
+                is_sel,
+                item.requires_elevation.is_some(),
+                state.icon_set,
+                &palette,
+            );
+            let badge = if matches!(item.method, CleanMethod::CloudDehydrate) {
+                Span::styled(
+                    format!("[{}] ", tr(lang, "cloud.status_dehydrate_safe")),
+                    Style::default().fg(palette.info),
+                )
+            } else {
+                Span::styled(
+                    format!("[{}] ", tr(lang, "cloud.status_local_cache")),
+                    Style::default().fg(palette.warning),
+                )
+            };
+            let right = format!("{:>9}", format_bytes(item.size_bytes));
+            let fixed = check.width() + badge.width() + display_width(&right) + 2;
+            let lbl_trim = truncate_display(&item.label, content_w.saturating_sub(fixed).max(8));
+            let pad = content_w.saturating_sub(fixed + display_width(&lbl_trim));
+            ListItem::new(Line::from(vec![
+                check,
+                badge,
+                Span::styled(lbl_trim, Style::default().fg(palette.fg)),
+                Span::raw(" ".repeat(pad.max(1))),
+                Span::styled(right, palette.muted_style()),
+            ]))
+        })
+        .collect();
+    drop(cloud_items);
+
+    state.list_body_area = body_area;
+    let selected_idx = state.cloud_selected.min(row_count - 1);
+    let mut list_state = std::mem::take(&mut state.cleaner_cloud_list_state);
+    list_state.select(Some(selected_idx));
+    let list = List::new(items)
+        .highlight_style(palette.highlight_style())
+        .highlight_symbol("▶ ");
+    frame.render_stateful_widget(list, body_area, &mut list_state);
+    state.cleaner_cloud_list_state = list_state;
+}
+
+fn render_cloud_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_fullscreen: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = if compact_fullscreen {
+        format!(
+            " {} · {} ",
+            tr(lang, "cloud.title"),
+            tr(lang, "cleaner.back_list_hint")
+        )
+    } else {
+        format!(" {} ", tr(lang, "cloud.title"))
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            tr(lang, "cloud.subtitle"),
+            palette.muted_style(),
+        )),
+        Line::from(Span::styled(
+            tr(lang, "cloud.safety_note"),
+            Style::default().fg(palette.info),
+        )),
+    ];
+    let cloud_items = state.cloud_clean_items();
+    if let Some(item) = cloud_items
+        .get(
+            state
+                .cloud_selected
+                .min(cloud_items.len().saturating_sub(1)),
+        )
+        .copied()
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            item.label.clone(),
+            palette.title_style(),
+        )));
+        lines.push(Line::from(format!(
+            "{}: {}",
+            tr(lang, "cleaner.path"),
+            item.path.display()
+        )));
+        lines.push(Line::from(format!(
+            "{}: {}",
+            tr(lang, "cleaner.size"),
+            format_bytes(item.size_bytes)
+        )));
+        lines.push(Line::from(format!(
+            "{}: {}",
+            tr(lang, "cleaner.method"),
+            format_method_label(&item.method, lang)
+        )));
+    }
+    append_cloud_storage_inspector(&mut lines, state, &palette);
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
 }
 
 fn render_os_traces_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -758,13 +1429,31 @@ fn render_os_traces_inspector(
         return;
     };
 
+    let (lbl_kind, lbl_path, lbl_size, lbl_safe, lbl_note) = match state.language {
+        Language::En => ("Kind", "Path", "Size", "Safe to clean", "Note"),
+        Language::Vi => (
+            "Loại",
+            "Đường dẫn",
+            "Kích thước",
+            "An toàn để dọn",
+            "Ghi chú",
+        ),
+    };
+    let safe_val = if t.safe_to_clean {
+        tr(state.language, "tools.on")
+    } else {
+        tr(state.language, "tools.off")
+    };
     let lines = vec![
         Line::from(Span::styled(t.name.clone(), palette.title_style())),
-        Line::from(format!("Kind: {}", format_os_trace_kind(t.kind))),
-        Line::from(format!("Path: {}", t.path.display())),
-        Line::from(format!("Size: {}", format_bytes(t.size_bytes))),
-        Line::from(format!("Safe to clean: {}", t.safe_to_clean)),
-        Line::from(format!("Note: {}", t.note)),
+        Line::from(format!(
+            "{lbl_kind}: {}",
+            format_os_trace_kind(t.kind, state.language)
+        )),
+        Line::from(format!("{lbl_path}: {}", t.path.display())),
+        Line::from(format!("{lbl_size}: {}", format_bytes(t.size_bytes))),
+        Line::from(format!("{lbl_safe}: {safe_val}")),
+        Line::from(format!("{lbl_note}: {}", t.note)),
     ];
 
     let max_scroll =
@@ -797,6 +1486,10 @@ fn append_cloud_storage_inspector(
         )));
         return;
     }
+    let ph_word = match state.language {
+        Language::En => "placeholders",
+        Language::Vi => tr(Language::Vi, "cloud.placeholders"),
+    };
     lines.push(Line::from(vec![
         Span::styled(
             format!("{}: ", tr(state.language, "cloud.reclaim_local")),
@@ -804,7 +1497,7 @@ fn append_cloud_storage_inspector(
         ),
         Span::styled(
             format!(
-                "{} ({} {}) · {} placeholders",
+                "{} ({} {}) · {} {ph_word}",
                 format_bytes(cs.total_hydrated_bytes),
                 cs.total_hydrated_files,
                 tr(state.language, "cleaner.files"),
@@ -821,16 +1514,17 @@ fn append_cloud_storage_inspector(
             CloudProvider::OneDrive => "OneDrive",
             CloudProvider::Dropbox => "Dropbox",
             CloudProvider::GoogleDrive => "Google Drive",
-            CloudProvider::Other => "Cloud Storage",
+            CloudProvider::Other => tr(state.language, "cloud.title"),
         };
         lines.push(Line::from(vec![
             Span::styled("  • ", palette.muted_style()),
             Span::styled(format!("{name}: "), Style::default().fg(palette.fg)),
             Span::styled(
                 format!(
-                    "{} ({} files, {} placeholders)",
+                    "{} ({} {}, {} {ph_word})",
                     format_bytes(p.hydrated_bytes),
                     p.hydrated_files,
+                    tr(state.language, "cleaner.files"),
                     p.dataless_placeholders
                 ),
                 palette.muted_style(),
@@ -910,4 +1604,213 @@ fn append_browser_domains_inspector(
             palette.muted_style(),
         )));
     }
+}
+
+fn render_external_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.external_volume_items.len();
+    let items: Vec<CleanItem> = state
+        .filtered_external_volume_items()
+        .into_iter()
+        .cloned()
+        .collect();
+    let row_count = items.len();
+    let root_lbl = state
+        .external_volume_root
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "—".to_string());
+    let title = format!(
+        " External ({root_lbl}) · {row_count} · [M] {} ",
+        state.deletion_mode_short_label(state.cleaner_deletion_mode),
+    );
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let body_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if items.is_empty() {
+        state.list_body_area = Rect::default();
+        state.external_volume_list_state.select(None);
+        let hint = match state.language {
+            Language::En => {
+                "External Volume Cleaner — press [o] to choose mount path, then [r] to scan. Non-destructive until [c] Clean."
+            }
+            Language::Vi => {
+                "Dọn Ổ đĩa Ngoài — nhấn [o] để chọn đường dẫn gắn kết, sau đó nhấn [r] để quét."
+            }
+        };
+        frame.render_widget(
+            Paragraph::new(hint)
+                .wrap(Wrap { trim: false })
+                .style(palette.muted_style()),
+            body_area,
+        );
+        return;
+    }
+
+    state.list_body_area = body_area;
+    let selected_idx = state.external_volume_selected.min(row_count - 1);
+    let rows: Vec<ListItem<'_>> = items
+        .iter()
+        .map(|item| {
+            let checked = state.external_volume_selected_ids.contains(&item.id);
+            ListItem::new(Line::from(vec![
+                checkbox_span_with(
+                    checked,
+                    item.requires_elevation.is_some(),
+                    state.icon_set,
+                    &palette,
+                ),
+                risk_badge(item.risk, &palette),
+                Span::raw(format!(
+                    " {} ({})",
+                    item.label,
+                    format_bytes(item.size_bytes)
+                )),
+            ]))
+        })
+        .collect();
+    let mut ls = std::mem::take(&mut state.external_volume_list_state);
+    ls.select(Some(selected_idx));
+    frame.render_stateful_widget(
+        List::new(rows)
+            .highlight_style(palette.highlight_style())
+            .highlight_symbol("▶ "),
+        body_area,
+        &mut ls,
+    );
+    state.external_volume_list_state = ls;
+}
+
+fn render_external_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_fullscreen: bool,
+) {
+    let palette = state.palette();
+    let ext_lbl = match state.language {
+        Language::En => "External Volume",
+        Language::Vi => "Ổ đĩa ngoài",
+    };
+    let title = if compact_fullscreen {
+        format!(
+            " {ext_lbl} · {} ",
+            tr(state.language, "cleaner.back_list_hint")
+        )
+    } else {
+        format!(" {ext_lbl} ")
+    };
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let items = state.filtered_external_volume_items();
+    let root_lbl = match state.language {
+        Language::En => "Root",
+        Language::Vi => "Thư mục gốc",
+    };
+    let scanned_lbl = match state.language {
+        Language::En => "Total scanned",
+        Language::Vi => "Tổng đã quét",
+    };
+    let hint_line = match state.language {
+        Language::En => {
+            "[o] Select mount path  [r] Scan  [Space] Toggle  [a] Select Safe  [c] Clean"
+        }
+        Language::Vi => "[o] Chọn đường dẫn  [r] Quét  [Space] Chọn  [a] Chọn an toàn  [c] Dọn",
+    };
+    let mut lines = vec![
+        Line::from(format!(
+            "{root_lbl}: {}",
+            state
+                .external_volume_root
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "—".to_string())
+        )),
+        Line::from(format!(
+            "{scanned_lbl}: {}",
+            format_bytes(state.external_volume_total_bytes)
+        )),
+        Line::from(hint_line),
+        Line::from(""),
+    ];
+    if let Some(item) = items
+        .get(
+            state
+                .external_volume_selected
+                .min(items.len().saturating_sub(1)),
+        )
+        .copied()
+    {
+        lines.push(Line::from(Span::styled(
+            item.label.clone(),
+            palette.title_style(),
+        )));
+        lines.push(Line::from(item.path.display().to_string()));
+        lines.push(Line::from(match state.language {
+            Language::En => format!(
+                "Size: {}  Files: {}",
+                format_bytes(item.size_bytes),
+                item.file_count
+            ),
+            Language::Vi => format!(
+                "Dung lượng: {}  Tệp: {}",
+                format_bytes(item.size_bytes),
+                item.file_count
+            ),
+        }));
+    }
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
 }

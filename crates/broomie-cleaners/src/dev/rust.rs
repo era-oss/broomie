@@ -338,10 +338,18 @@ impl CleanerModule for RustDevCleaner {
                 notes: None,
             },
             DevTargetSpec {
+                label: "Cargo Git Checkouts",
+                env_overrides: &[("CARGO_HOME", "git/checkouts")],
+                templates: &["~/.cargo/git/checkouts"],
+                risk: RiskLevel::Safe,
+                notes: Some("Unpacked Cargo git dependency checkouts (re-fetched on next build)"),
+            },
+            DevTargetSpec {
                 label: "sccache Compiler Cache",
                 env_overrides: &[("SCCACHE_DIR", "")],
                 templates: &[
                     "$XDG_CACHE_HOME/sccache",
+                    "~/.cache/sccache",
                     "~/Library/Caches/Mozilla.sccache",
                     "%LOCALAPPDATA%/Mozilla/sccache",
                 ],

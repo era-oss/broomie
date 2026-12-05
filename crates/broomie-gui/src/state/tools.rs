@@ -262,6 +262,7 @@ impl GuiState {
             .iter()
             .filter(|app| {
                 if let Some(src) = &self.apps_source_filter
+                    && !super::format_app_source(app.source).eq_ignore_ascii_case(src)
                     && !format!("{:?}", app.source).eq_ignore_ascii_case(src)
                 {
                     return false;
@@ -310,7 +311,8 @@ impl GuiState {
                     cmp_opt_ord(a.installed_at.as_ref(), b.installed_at.as_ref(), desc)
                 }
                 AppSortBy::Source => {
-                    let o = format!("{:?}", a.source).cmp(&format!("{:?}", b.source));
+                    let o =
+                        super::format_app_source(a.source).cmp(super::format_app_source(b.source));
                     if desc { o.reverse() } else { o }
                 }
             };
@@ -724,5 +726,90 @@ pub fn outdated_manager_matches_filter(manager: &str, filter: Option<&str>) -> b
         Some("cat:os") => !is_dev_package_manager(manager),
         Some("cat:dev") => is_dev_package_manager(manager),
         Some(mgr) => manager.eq_ignore_ascii_case(mgr),
+    }
+}
+
+/// Checks whether `(manager, name)` matches any entry in `pinned` (unscoped or `manager:name`).
+pub fn is_package_pinned(pinned: &[String], manager: &str, name: &str) -> bool {
+    let scoped = format!("{manager}:{name}");
+    pinned.iter().any(|pin| {
+        let trimmed = pin.trim();
+        trimmed.eq_ignore_ascii_case(name) || trimmed.eq_ignore_ascii_case(&scoped)
+    })
+}
+
+/// Recomputes summary decision counts on [`UpgradePlan`] after in-place pin/filter toggles.
+pub fn recompute_upgrade_plan_counts(plan: &mut UpgradePlan) {
+    let mut ready = 0usize;
+    let mut pinned = 0usize;
+    let mut cooldown = 0usize;
+    let mut manual = 0usize;
+    for item in &plan.items {
+        match item.decision {
+            UpgradeDecision::Ready => ready += 1,
+            UpgradeDecision::SkippedPinned => pinned += 1,
+            UpgradeDecision::SkippedCooldown { .. } => cooldown += 1,
+            UpgradeDecision::ManualOnly { .. } => manual += 1,
+            UpgradeDecision::SkippedFiltered => {}
+        }
+    }
+    plan.ready_count = ready;
+    plan.skipped_pinned_count = pinned;
+    plan.skipped_cooldown_count = cooldown;
+    plan.manual_only_count = manual;
+}
+
+impl GuiState {
+    /// Toggles pinned status for `(manager, name)` across `config.pinned_packages`,
+    /// `settings_draft.pinned_packages`, and any cached `universal_upgrade_plan`.
+    /// Returns `true` when the package is now pinned, `false` when unpinned.
+    pub fn toggle_package_pin(&mut self, manager: &str, name: &str) -> bool {
+        let scoped = format!("{manager}:{name}");
+        let was_pinned = is_package_pinned(&self.config.pinned_packages, manager, name)
+            || is_package_pinned(&self.settings_draft.pinned_packages, manager, name);
+        let remove_matches = |list: &mut Vec<String>| {
+            list.retain(|pin| {
+                let trimmed = pin.trim();
+                !trimmed.eq_ignore_ascii_case(name) && !trimmed.eq_ignore_ascii_case(&scoped)
+            });
+        };
+        if was_pinned {
+            remove_matches(&mut self.config.pinned_packages);
+            remove_matches(&mut self.settings_draft.pinned_packages);
+        } else {
+            if !is_package_pinned(&self.config.pinned_packages, manager, name) {
+                self.config.pinned_packages.push(scoped.clone());
+            }
+            if !is_package_pinned(&self.settings_draft.pinned_packages, manager, name) {
+                self.settings_draft.pinned_packages.push(scoped);
+            }
+        }
+        if let Some(plan) = &mut self.universal_upgrade_plan {
+            plan.policy.pinned_packages = self.config.pinned_packages.clone();
+            for item in &mut plan.items {
+                if item.candidate.manager.eq_ignore_ascii_case(manager)
+                    && item.candidate.name.eq_ignore_ascii_case(name)
+                {
+                    if was_pinned {
+                        if matches!(item.decision, UpgradeDecision::SkippedPinned) {
+                            item.decision = if item.candidate.requires_elevation
+                                || item.candidate.manager.eq_ignore_ascii_case("sparkle")
+                                || item.candidate.argv.is_empty()
+                            {
+                                UpgradeDecision::ManualOnly {
+                                    reason: "Manual upgrade required".to_string(),
+                                }
+                            } else {
+                                UpgradeDecision::Ready
+                            };
+                        }
+                    } else {
+                        item.decision = UpgradeDecision::SkippedPinned;
+                    }
+                }
+            }
+            recompute_upgrade_plan_counts(plan);
+        }
+        !was_pinned
     }
 }

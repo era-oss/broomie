@@ -1,61 +1,139 @@
-//! Live Monitor view: 2s polling toggle, CPU/Network `LineChart`s, Per-Core CPU meter grid,
-//! Memory & Swap, Thermals & GPU, Disks & I/O, Hardware S.M.A.R.T. + Battery, Top Processes,
-//! and Active Network Processes.
+//! Live Monitor 2.0 view: unified live status pulse, interactive CPU/Memory/Network
+//! `LineChart`s with tabular hover readouts, Compact Per-Core CPU Thermal Equalizer,
+//! skeleton loading placeholders, Memory & Swap, Thermals & GPU, Disks & I/O,
+//! Hardware S.M.A.R.T. + Battery, Top Processes, and Active Network Processes.
 
 use std::borrow::Cow;
 
 use broomie_core::Language;
 use broomie_core::monitor::{
     BandwidthCaptureMode, BootPhaseKind, BootProfileReport, DeepSensorsSnapshot, DiskSmartHealth,
-    DiskStats, HardwareHealthSnapshot, ProcessBandwidthSnapshot, ProcessSocketSummary,
+    DiskStats, HardwareHealthSnapshot, HealthGrade, ProcessBandwidthSnapshot, ProcessSocketSummary,
     PsiResourceMetrics, ResourceSnapshot, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
     SmartTrendDelta, SystemHealthScore,
 };
 use broomie_i18n::tr;
-use rune::{Align, Color, Cx, El, Tx, col, el, row, spacer, text};
+use rune::{Align, Color, Cx, El, LoopSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, ControlSize, Progress, ProgressMetrics, SegmentedControl, SortDir,
-    Switch, Table, TableColumn, TableStyle,
+    Switch, Table, TableColumn, TableStyle, glyphs,
 };
 
-use crate::components::charts::sparkline_chart;
-use crate::components::inspector::{
-    empty_state, hub_tabs_bar, kv_row, neutral_badge, section_card, status_pill,
+use crate::components::charts::{
+    interactive_sparkline_chart, render_cpu_core_equalizer_interactive,
 };
+use crate::components::inspector::{
+    HubTabItem, apply_card_surface, empty_state, hub_tabs_bar_with_badges, kv_row, neutral_badge,
+    section_card, status_pill, unified_empty_state,
+};
+use crate::components::skeleton::{skeleton_kpi_row, skeleton_table_rows};
 use crate::state::{
-    GuiAction, GuiSection, GuiState, MonitorSubView, ProcessSort, RecoverySubTab, format_bytes,
-    format_rate,
+    GuiAction, GuiSection, GuiState, MonitorSubView, ProcessSort, RecoverySubTab,
+    format_boot_phase_kind, format_bytes, format_rate,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
-const MAX_RENDERED_CORES: usize = 32;
+fn localized_health_grade(lang: Language, grade: HealthGrade) -> &'static str {
+    match (lang, grade) {
+        (Language::En, HealthGrade::Healthy) => "Healthy",
+        (Language::En, HealthGrade::Fair) => "Fair",
+        (Language::En, HealthGrade::Warning) => "Warning",
+        (Language::En, HealthGrade::Critical) => "Critical",
+        (Language::Vi, HealthGrade::Healthy) => "Tốt",
+        (Language::Vi, HealthGrade::Fair) => "Khá",
+        (Language::Vi, HealthGrade::Warning) => "Cảnh báo",
+        (Language::Vi, HealthGrade::Critical) => "Nguy kịch",
+    }
+}
+
+fn sample_time_label(lang: Language, idx: usize, len: usize) -> String {
+    if len == 0 || idx + 1 >= len {
+        match lang {
+            Language::En => "Now".to_string(),
+            Language::Vi => "Hiện tại".to_string(),
+        }
+    } else {
+        format!("-{}s", (len - 1 - idx) * 2)
+    }
+}
 
 /// Renders the Live System Monitor view organized into 4 focused sub-tabs.
 pub fn render<S: GuiHost>(
     host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
-    _cx: &mut Cx<S>,
+    cx: &mut Cx<S>,
     _layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    let lang = state.config.lang;
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let reduced_motion = cx.is_reduced_motion();
     let health = state.health_score();
-    let controls = render_controls_bar(state, theme, lang, health.as_ref(), dispatch);
+    let controls = render_controls_bar(
+        state,
+        theme,
+        lang,
+        health.as_ref(),
+        reduced_motion,
+        dispatch,
+    );
 
-    let sub_tabs: Vec<(&str, bool, GuiAction)> = MonitorSubView::ALL
+    let proc_count = state
+        .resources
+        .as_ref()
+        .map(|r| r.top_processes.len())
+        .unwrap_or(0);
+    let smart_alert_count = state
+        .predictive_smart_reports
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.grade,
+                SmartHealthGrade::Warning | SmartHealthGrade::Failing
+            )
+        })
+        .count();
+    let net_proc_count = state.process_network.len();
+
+    let sub_tabs: Vec<HubTabItem<'_>> = MonitorSubView::ALL
         .iter()
         .map(|&sv| {
-            (
+            let mut item = HubTabItem::new(
                 sv.label(lang),
                 state.monitor_subview == sv,
                 GuiAction::SetMonitorSubView(sv),
-            )
+            );
+            match sv {
+                MonitorSubView::Processes if proc_count > 0 => {
+                    item = item.badge(proc_count.to_string());
+                }
+                MonitorSubView::Hardware if smart_alert_count > 0 => {
+                    item = item
+                        .badge(format!("{smart_alert_count}!"))
+                        .badge_color(k.c.danger.fg);
+                }
+                MonitorSubView::NetworkBoot if net_proc_count > 0 => {
+                    item = item.badge(net_proc_count.to_string());
+                }
+                _ => {}
+            }
+            item
         })
         .collect();
 
-    let tab_bar = hub_tabs_bar(theme, "monitor-subview-tabs", &sub_tabs, None, dispatch);
+    let tab_bar = hub_tabs_bar_with_badges(
+        theme,
+        "monitor-subview-tabs",
+        &sub_tabs,
+        None,
+        reduced_motion,
+        dispatch,
+    );
+
+    let is_initial_loading =
+        state.resources.is_none() && (state.busy || state.active_slot_count > 0);
 
     let mut root_col = col()
         .key("view-monitor")
@@ -71,15 +149,39 @@ pub fn render<S: GuiHost>(
             if let Some(res) = &state.resources {
                 root_col = root_col
                     .child(render_summary_strip(theme, lang, res, health.as_ref()))
-                    .child(render_charts_row(state, theme, lang, res))
-                    .child(render_compute_memory_thermals(theme, lang, res))
+                    .child(render_charts_row::<S>(state, theme, lang, res))
+                    .child(render_compute_memory_thermals::<S>(state, theme, lang, res))
                     .child(render_disks_section(theme, lang, &res.disks));
+            } else if is_initial_loading {
+                root_col = root_col
+                    .child(skeleton_kpi_row(
+                        theme,
+                        "monitor-skeleton-kpi",
+                        4,
+                        reduced_motion,
+                    ))
+                    .child(skeleton_table_rows(
+                        theme,
+                        "monitor-skeleton-rows",
+                        4,
+                        reduced_motion,
+                    ));
             } else {
-                root_col = root_col.child(empty_state(
+                let cta = Button::new(tr(lang, "gui.monitor.refresh_now"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RefreshMonitorNow);
+                    })
+                    .build(k);
+                root_col = root_col.child(unified_empty_state(
                     theme,
                     "monitor-empty",
+                    &glyphs::SPARKLE,
+                    Some(k.c.info.fg),
                     tr(lang, "nav.section.monitor"),
                     tr(lang, "monitor.no_telemetry"),
+                    Some(cta),
                 ));
             }
         }
@@ -87,12 +189,29 @@ pub fn render<S: GuiHost>(
             if state.resources.is_some() {
                 root_col =
                     root_col.child(render_processes_section(host, state, theme, lang, dispatch));
+            } else if is_initial_loading {
+                root_col = root_col.child(skeleton_table_rows(
+                    theme,
+                    "monitor-procs-skeleton",
+                    6,
+                    reduced_motion,
+                ));
             } else {
-                root_col = root_col.child(empty_state(
+                let cta = Button::new(tr(lang, "gui.monitor.refresh_now"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RefreshMonitorNow);
+                    })
+                    .build(k);
+                root_col = root_col.child(unified_empty_state(
                     theme,
                     "monitor-empty",
+                    &glyphs::SPARKLE,
+                    Some(k.c.info.fg),
                     tr(lang, "monitor.processes"),
                     tr(lang, "monitor.no_telemetry"),
+                    Some(cta),
                 ));
             }
             root_col = root_col.child(render_bandwidth_section(
@@ -105,6 +224,13 @@ pub fn render<S: GuiHost>(
         MonitorSubView::Hardware => {
             if let Some(hw) = &state.hardware_health {
                 root_col = root_col.child(render_hardware_health(theme, lang, hw));
+            } else if is_initial_loading {
+                root_col = root_col.child(skeleton_kpi_row(
+                    theme,
+                    "monitor-hw-skeleton",
+                    3,
+                    reduced_motion,
+                ));
             }
             if !state.predictive_smart_reports.is_empty() {
                 root_col = root_col.child(render_predictive_smart_section(
@@ -129,6 +255,13 @@ pub fn render<S: GuiHost>(
                     lang,
                     &state.process_network,
                 ));
+            } else if is_initial_loading {
+                root_col = root_col.child(skeleton_table_rows(
+                    theme,
+                    "monitor-net-skeleton",
+                    4,
+                    reduced_motion,
+                ));
             }
             root_col = root_col.child(render_boot_profile_section(
                 theme,
@@ -147,6 +280,7 @@ fn render_controls_bar<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
     health: Option<&SystemHealthScore>,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -158,41 +292,74 @@ fn render_controls_bar<S: GuiHost>(
         .iter()
         .position(|&s| s == state.process_sort);
 
-    let live_switch = Switch::new(state.monitor_live)
-        .label(if state.monitor_live {
-            tr(lang, "gui.monitor.live")
+    // Unified Live Status Pill with a single pulsing dot (no duplicate Live badges).
+    let live_dot_color = if state.monitor_live {
+        k.c.success.fg
+    } else {
+        k.c.text_faint
+    };
+    let mut status_dot = el()
+        .key("monitor-live-dot")
+        .size(7.0, 7.0)
+        .radius(3.5)
+        .fill(live_dot_color)
+        .a11y_hidden();
+    if state.monitor_live && !reduced_motion && !theme.is_high_contrast() {
+        status_dot = status_dot.looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0));
+    }
+    let live_status_text = if state.monitor_live {
+        match lang {
+            Language::En => "Live · 2s",
+            Language::Vi => "Trực tiếp · 2s",
+        }
+    } else {
+        tr(lang, "gui.monitor.paused")
+    };
+    let live_pill = row()
+        .key("monitor-live-pill")
+        .role("status")
+        .label(live_status_text)
+        .h(24.0)
+        .px(9.0)
+        .gap(6.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .continuous_corners()
+        .fill(if state.monitor_live {
+            k.c.success.bg
         } else {
-            tr(lang, "gui.monitor.paused")
+            k.c.layer_02
+        })
+        .border(
+            1.0,
+            if state.monitor_live {
+                k.c.success.border
+            } else {
+                k.c.border_muted
+            },
+        )
+        .child(status_dot)
+        .child(
+            text(live_status_text)
+                .font(k.ty.small_medium)
+                .color(if state.monitor_live {
+                    k.c.success.fg
+                } else {
+                    k.c.text_muted
+                })
+                .a11y_hidden(),
+        );
+
+    let live_switch = Switch::new(state.monitor_live)
+        .label(match lang {
+            Language::En => "Auto-poll",
+            Language::Vi => "Tự cập nhật",
         })
         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleMonitorLive);
         })
         .build(k)
         .key("monitor-live-switch");
-
-    let live_badge = status_pill(
-        theme,
-        if state.monitor_live {
-            tr(lang, "gui.monitor.live")
-        } else {
-            tr(lang, "gui.monitor.paused")
-        },
-        if state.monitor_live {
-            k.c.success.fg
-        } else {
-            k.c.text_muted
-        },
-        if state.monitor_live {
-            k.c.success.bg
-        } else {
-            k.c.layer_02
-        },
-        if state.monitor_live {
-            k.c.success.border
-        } else {
-            k.c.border_muted
-        },
-    );
 
     let refresh_btn = Button::new(tr(lang, "gui.monitor.refresh_now"))
         .variant(ButtonVariant::Outline)
@@ -204,7 +371,14 @@ fn render_controls_bar<S: GuiHost>(
         .key("monitor-refresh-btn");
 
     let health_label = health
-        .map(|h| format!("{} {}/100 ({:?})", tr(lang, "hud.health"), h.score, h.grade))
+        .map(|h| {
+            format!(
+                "{} {}/100 ({})",
+                tr(lang, "hud.health"),
+                h.score,
+                localized_health_grade(lang, h.grade)
+            )
+        })
         .unwrap_or_else(|| format!("{} —", tr(lang, "hud.health")));
     let health_color = health
         .map(|h| theme.health_color(h.grade))
@@ -218,18 +392,16 @@ fn render_controls_bar<S: GuiHost>(
     )
     .key("monitor-health");
 
-    row()
+    let bar = row()
         .key("monitor-controls")
         .w_full()
+        .min_w(0.0)
         .padding(10.0)
         .gap(10.0)
         .center_y()
         .flex_wrap()
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
+        .child(live_pill)
         .child(live_switch)
-        .child(live_badge)
         .child(refresh_btn)
         .child(health_pill)
         .child(spacer())
@@ -243,143 +415,210 @@ fn render_controls_bar<S: GuiHost>(
                 })
                 .build(k)
                 .key("monitor-sort-control"),
-        )
+        );
+    apply_card_surface(bar, theme, k.radius.md)
 }
 
 fn render_summary_strip(
     theme: &BroomieTheme,
     lang: Language,
     res: &ResourceSnapshot,
-    health: Option<&SystemHealthScore>,
+    _health: Option<&SystemHealthScore>,
 ) -> El {
     let k = &theme.kit;
     let mem_frac = safe_fraction(res.mem_used_bytes as f64, res.mem_total_bytes as f64);
-    let factors_summary = health
-        .map(|h| {
-            h.factors
-                .iter()
-                .take(4)
-                .map(|f| format!("{}: {}/{}", f.name, f.score, f.max_score))
-                .collect::<Vec<_>>()
-                .join("  •  ")
-        })
-        .unwrap_or_else(|| tr(lang, "gui.monitor.refresh_hint").to_string());
+
+    let cpu_card = apply_card_surface(
+        col()
+            .key("monitor-cpu")
+            .grow(1.0)
+            .min_w(200.0)
+            .padding(12.0)
+            .gap(6.0)
+            .child(
+                Progress::new(Some((res.cpu_total_percent / 100.0).clamp(0.0, 1.0)))
+                    .label(format!("CPU {:.1}%", res.cpu_total_percent))
+                    .show_value()
+                    .build(k),
+            )
+            .child(
+                text(format!(
+                    "{}: {:.2} / {:.2} / {:.2}",
+                    tr(lang, "monitor.load_label"),
+                    res.load_avg[0],
+                    res.load_avg[1],
+                    res.load_avg[2]
+                ))
+                .font(theme.ty_mono_num)
+                .color(k.c.text_muted),
+            ),
+        theme,
+        k.radius.md,
+    );
+
+    let ram_card = apply_card_surface(
+        col()
+            .key("monitor-ram")
+            .grow(1.0)
+            .min_w(200.0)
+            .padding(12.0)
+            .gap(6.0)
+            .child(render_status_progress(
+                theme,
+                "monitor-ram-bar",
+                format!(
+                    "RAM {} / {}",
+                    format_bytes(res.mem_used_bytes),
+                    format_bytes(res.mem_total_bytes)
+                ),
+                mem_frac,
+                StatusBarKind::Memory,
+                8.0,
+            ))
+            .child(
+                text(format!(
+                    "{}: {}",
+                    tr(lang, "monitor.avail_short"),
+                    format_bytes(res.mem_available_bytes)
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate(),
+            ),
+        theme,
+        k.radius.md,
+    );
 
     row()
         .w_full()
+        .min_w(0.0)
         .gap(10.0)
         .flex_wrap()
-        .child(
-            col()
-                .key("monitor-cpu")
-                .grow(1.0)
-                .min_w(200.0)
-                .padding(12.0)
-                .gap(6.0)
-                .radius(k.radius.md)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_muted)
-                .child(
-                    Progress::new(Some((res.cpu_total_percent / 100.0).clamp(0.0, 1.0)))
-                        .label(format!("CPU {:.1}%", res.cpu_total_percent))
-                        .show_value()
-                        .build(k),
-                )
-                .child(
-                    text(format!(
-                        "{}: {:.2} / {:.2} / {:.2}",
-                        tr(lang, "monitor.load_label"),
-                        res.load_avg[0],
-                        res.load_avg[1],
-                        res.load_avg[2]
-                    ))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
-                ),
-        )
-        .child(
-            col()
-                .key("monitor-ram")
-                .grow(1.0)
-                .min_w(200.0)
-                .padding(12.0)
-                .gap(6.0)
-                .radius(k.radius.md)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_muted)
-                .child(render_status_progress(
-                    theme,
-                    "monitor-ram-bar",
-                    format!(
-                        "RAM {} / {}",
-                        format_bytes(res.mem_used_bytes),
-                        format_bytes(res.mem_total_bytes)
-                    ),
-                    mem_frac,
-                    StatusBarKind::Memory,
-                    8.0,
-                ))
-                .child(
-                    text(format!(
-                        "{}: {}  •  {factors_summary}",
-                        tr(lang, "monitor.avail_short"),
-                        format_bytes(res.mem_available_bytes)
-                    ))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .truncate(),
-                ),
-        )
+        .child(cpu_card)
+        .child(ram_card)
 }
 
-fn render_charts_row(
+fn render_charts_row<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
     res: &ResourceSnapshot,
 ) -> El {
-    let k = &theme.kit;
-    let cpu_subtitle = format!(
-        "{}: {:.1}% ({} {})",
-        tr(lang, "monitor.cpu_total"),
-        res.cpu_total_percent,
-        state.cpu_history.len(),
-        tr(lang, "gui.monitor.samples")
-    );
-    let total_lbl = tr(lang, "gui.monitor.total_short");
-    let net_subtitle = format!(
-        "RX {} ({} {total_lbl})  •  TX {} ({} {total_lbl})",
-        format_rate(res.net_rx_bytes_per_sec),
-        format_bytes(res.net_total_rx_bytes),
-        format_rate(res.net_tx_bytes_per_sec),
-        format_bytes(res.net_total_tx_bytes)
-    );
+    let cpu_len = state.cpu_history.len();
+    let cpu_readout = if let Some(idx) = state.monitor_cpu_chart_hover.filter(|&i| i < cpu_len) {
+        let val = state.cpu_history[idx];
+        format!(
+            "{} · CPU {:.1}%",
+            sample_time_label(lang, idx, cpu_len),
+            val
+        )
+    } else {
+        format!(
+            "{}: {:.1}% ({} {})",
+            tr(lang, "monitor.cpu_total"),
+            res.cpu_total_percent,
+            cpu_len,
+            tr(lang, "gui.monitor.samples")
+        )
+    };
+
+    let mem_len = state.mem_history.len();
+    let mem_pct = safe_fraction(res.mem_used_bytes as f64, res.mem_total_bytes as f64) * 100.0;
+    let mem_readout = if let Some(idx) = state.monitor_mem_chart_hover.filter(|&i| i < mem_len) {
+        let val = state.mem_history[idx];
+        format!(
+            "{} · RAM {:.1}%",
+            sample_time_label(lang, idx, mem_len),
+            val
+        )
+    } else {
+        format!(
+            "{:.1}% · {} / {}",
+            mem_pct,
+            format_bytes(res.mem_used_bytes),
+            format_bytes(res.mem_total_bytes)
+        )
+    };
+    let mem_chart_title = match lang {
+        Language::En => "Memory Usage (%)",
+        Language::Vi => "Mức dùng RAM (%)",
+    };
+
+    let net_len = state.net_rx_history.len().max(state.net_tx_history.len());
+    let net_readout = if let Some(idx) = state.monitor_net_chart_hover.filter(|&i| i < net_len) {
+        let rx_kib = state.net_rx_history.get(idx).copied().unwrap_or(0.0);
+        let tx_kib = state.net_tx_history.get(idx).copied().unwrap_or(0.0);
+        format!(
+            "{} · RX {:.1} KiB/s · TX {:.1} KiB/s",
+            sample_time_label(lang, idx, net_len),
+            rx_kib,
+            tx_kib
+        )
+    } else {
+        format!(
+            "RX {}  •  TX {}",
+            format_rate(res.net_rx_bytes_per_sec),
+            format_rate(res.net_tx_bytes_per_sec),
+        )
+    };
 
     row()
         .w_full()
+        .min_w(0.0)
         .gap(12.0)
         .flex_wrap()
         .child(chart_card(
             theme,
             "monitor-cpu-chart",
             tr(lang, "gui.monitor.cpu_chart"),
-            cpu_subtitle,
-            sparkline_chart(
+            cpu_readout,
+            state.monitor_cpu_chart_hover.is_some(),
+            theme.chart_palette[0],
+            interactive_sparkline_chart(
                 theme,
                 "cpu-spark",
                 tr(lang, "gui.monitor.cpu_chart"),
                 &[("CPU", &state.cpu_history, theme.chart_palette[0])],
-                148.0,
+                140.0,
                 Some((0.0, 100.0)),
+                None,
                 "%",
+                state.monitor_cpu_chart_hover,
+                |s: &mut S, idx| {
+                    s.gui_mut().monitor_cpu_chart_hover = idx;
+                },
+            ),
+        ))
+        .child(chart_card(
+            theme,
+            "monitor-mem-chart",
+            mem_chart_title,
+            mem_readout,
+            state.monitor_mem_chart_hover.is_some(),
+            theme.chart_palette[3],
+            interactive_sparkline_chart(
+                theme,
+                "mem-spark",
+                mem_chart_title,
+                &[("RAM", &state.mem_history, theme.chart_palette[3])],
+                140.0,
+                Some((0.0, 100.0)),
+                None,
+                "%",
+                state.monitor_mem_chart_hover,
+                |s: &mut S, idx| {
+                    s.gui_mut().monitor_mem_chart_hover = idx;
+                },
             ),
         ))
         .child(chart_card(
             theme,
             "monitor-net-chart",
             tr(lang, "gui.monitor.net_chart"),
-            net_subtitle,
-            sparkline_chart(
+            net_readout,
+            state.monitor_net_chart_hover.is_some(),
+            theme.chart_palette[1],
+            interactive_sparkline_chart(
                 theme,
                 "net-spark",
                 tr(lang, "gui.monitor.net_chart"),
@@ -387,75 +626,84 @@ fn render_charts_row(
                     ("RX", &state.net_rx_history, theme.chart_palette[1]),
                     ("TX", &state.net_tx_history, theme.chart_palette[2]),
                 ],
-                148.0,
+                140.0,
+                None,
                 None,
                 " KiB/s",
+                state.monitor_net_chart_hover,
+                |s: &mut S, idx| {
+                    s.gui_mut().monitor_net_chart_hover = idx;
+                },
             ),
         ))
-        .child(el().w(0.0).h(0.0).fill(k.c.bg_base).a11y_hidden())
 }
 
-fn chart_card(theme: &BroomieTheme, key: &str, title: &str, subtitle: String, chart: El) -> El {
+fn chart_card(
+    theme: &BroomieTheme,
+    key: &str,
+    title: &str,
+    readout: String,
+    is_hovered: bool,
+    accent: Color,
+    chart: El,
+) -> El {
     let k = &theme.kit;
-    col()
+    let card = col()
         .key(key.to_string())
         .grow(1.0)
-        .min_w(300.0)
+        .min_w(260.0)
         .padding(12.0)
         .gap(6.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
         .child(
-            text(subtitle)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(el().size(7.0, 7.0).radius(3.5).fill(accent).a11y_hidden())
+                .child(
+                    text(title)
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(readout)
+                .key(format!("{key}-readout"))
+                .font(theme.ty_mono_num)
+                .color(if is_hovered { accent } else { k.c.text_muted })
                 .truncate(),
         )
-        .child(chart)
+        .child(chart);
+    apply_card_surface(card, theme, k.radius.md)
 }
 
-fn render_compute_memory_thermals(
+fn render_compute_memory_thermals<S: GuiHost>(
+    state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
     res: &ResourceSnapshot,
 ) -> El {
     let k = &theme.kit;
 
-    // Per-Core CPU grid
-    let mut cores_grid = row().w_full().gap(8.0).flex_wrap();
-    for (idx, pct) in res.cpu_per_core.iter().take(MAX_RENDERED_CORES).enumerate() {
-        let frac = (*pct / 100.0).clamp(0.0, 1.0);
-        cores_grid = cores_grid.child(
-            col()
-                .key(format!("cpu-core-{idx}"))
-                .w(112.0)
-                .padding(6.0)
-                .gap(4.0)
-                .radius(k.radius.xs)
-                .fill(k.c.layer_02)
-                .child(
-                    Progress::new(Some(frac))
-                        .label(format!("C{idx}: {pct:.0}%"))
-                        .build(k),
-                ),
-        );
-    }
-    if res.cpu_per_core.len() > MAX_RENDERED_CORES {
-        let rem = res.cpu_per_core.len() - MAX_RENDERED_CORES;
-        cores_grid = cores_grid.child(
-            text(format!("+{rem} {}", tr(lang, "monitor.more_cores_fmt")))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        );
-    } else if res.cpu_per_core.is_empty() {
-        cores_grid = cores_grid.child(
-            text(tr(lang, "gui.monitor.no_per_core"))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        );
-    }
+    // Compact Per-Core CPU Thermal Equalizer replacing the bulky 32-box grid.
+    let cores_body = if res.cpu_per_core.is_empty() {
+        text(tr(lang, "gui.monitor.no_per_core"))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+    } else {
+        render_cpu_core_equalizer_interactive(
+            theme,
+            "monitor-cpu-equalizer",
+            &res.cpu_per_core,
+            76.0,
+            state.monitor_cpu_core_hover,
+            |s: &mut S, idx| {
+                s.gui_mut().monitor_cpu_core_hover = idx;
+            },
+        )
+    };
 
     let cores_card = section_card(
         theme,
@@ -473,7 +721,7 @@ fn render_compute_memory_thermals(
         Some(theme.chart_palette[0]),
         None,
         vec![],
-        cores_grid,
+        cores_body,
     );
 
     // Memory & Swap + Thermals & GPU side by side
@@ -974,7 +1222,8 @@ fn render_predictive_smart_section<S: GuiHost>(
 
     let mut cards_col = col().w_full().gap(8.0);
     for (idx, rep) in reports.iter().enumerate() {
-        let trend = trends.get(idx);
+        let trend =
+            crate::state::recovery::match_smart_trend_for_report(rep, idx, reports.len(), trends);
         let (grade_lbl, grade_role) = match rep.grade {
             SmartHealthGrade::Healthy => (tr(lang, "smart.healthy"), k.c.success),
             SmartHealthGrade::Warning => (tr(lang, "smart.warning"), k.c.warning),
@@ -1781,7 +2030,10 @@ fn render_boot_profile_section<S: GuiHost>(
                                     .font(k.ty.small_medium)
                                     .color(k.c.text_base),
                             )
-                            .child(neutral_badge(theme, format!("{:?}", span.kind)))
+                            .child(neutral_badge(
+                                theme,
+                                format_boot_phase_kind(span.kind, lang),
+                            ))
                             .child(spacer())
                             .child(
                                 text(format!(

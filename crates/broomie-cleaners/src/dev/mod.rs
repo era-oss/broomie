@@ -53,8 +53,8 @@ pub use docker::{
     parse_docker_images_json, parse_docker_volumes_json, probe_container_inventory,
 };
 pub use git_hygiene::{
-    GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, git_worktrees_to_clean_items,
-    scan_git_hygiene,
+    GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, git_worktree_to_clean_item,
+    git_worktrees_to_clean_items, git_worktrees_to_selected_clean_items, scan_git_hygiene,
 };
 pub use go::GoDevCleaner;
 pub use jvm_mobile::JvmMobileDevCleaner;

@@ -94,10 +94,12 @@ radar_interval_minutes = 30
     assert_eq!(parsed.theme, ThemeKind::TokyoNight);
     assert_eq!(parsed.lang, Language::Vi);
     assert_eq!(parsed.idle_days, 21);
+    assert!(!parsed.onboarding_completed);
 
     let tmp = TempDir::new().expect("tempdir");
     let paths = StandardPaths::for_home(tmp.path().to_path_buf());
     for (theme, icon_set) in [
+        (ThemeKind::StudioLight, IconSet::NerdFont),
         (ThemeKind::Dracula, IconSet::NerdFont),
         (ThemeKind::Nord, IconSet::UnicodeSafe),
         (ThemeKind::HighContrast, IconSet::Ascii),
@@ -111,6 +113,13 @@ radar_interval_minutes = 30
         let reloaded = BroomieConfig::load_or_default(&paths).expect("reload new config");
         assert_eq!(reloaded.theme, theme);
         assert_eq!(reloaded.icon_set, icon_set);
+    }
+
+    // Backward-compatible serde aliases for StudioLight
+    for alias in ["StudioLight", "Light", "light", "studio_light"] {
+        let toml_str = format!("theme = \"{alias}\"\n");
+        let parsed: BroomieConfig = toml::from_str(&toml_str).expect("parse theme alias");
+        assert_eq!(parsed.theme, ThemeKind::StudioLight);
     }
 }
 
@@ -1310,10 +1319,121 @@ async fn list_diagnostic_logs_mock_and_real_backend() {
     assert_eq!(file_only.id, 0, "persisted entry must use synthetic id 0");
     assert_eq!(file_only.level, DiagnosticLevel::Error);
     assert!(
+        file_only.is_persisted_history(),
+        "file-only entry must be marked as persisted history"
+    );
+    assert!(
+        !dup_matches[0].is_persisted_history(),
+        "live winning entry must remain live origin"
+    );
+    assert!(
         !merged
             .iter()
             .any(|e| e.message == "info line filtered from file"),
         "INFO lines from log file should be excluded"
+    );
+}
+
+#[tokio::test]
+async fn clear_diagnostic_logs_persists_watermark_and_suppresses_old_file_entries() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let profile = PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "diag-clear-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: Vec::new(),
+    };
+    let backend =
+        RealCoreBackend::with_context(profile, paths.clone(), BroomieConfig::default(), None)
+            .expect("backend");
+
+    let log_file = paths.broomie_log_file();
+    std::fs::create_dir_all(log_file.parent().expect("log parent")).expect("mkdir");
+    let old_msg = format!(
+        "old-cleared-error-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(10)
+    );
+    std::fs::write(
+        &log_file,
+        format!("2026-12-04T14:17:00Z ERROR broomie_core::old: {old_msg}\n"),
+    )
+    .expect("write log file");
+
+    let cleared_at = chrono::DateTime::parse_from_rfc3339("2026-12-05T01:00:00Z")
+        .expect("valid ts")
+        .with_timezone(&chrono::Utc);
+    let _ = dispatch(
+        &backend,
+        CoreCommand::ClearDiagnosticLogs {
+            cleared_after: Some(cleared_at),
+        },
+    )
+    .await;
+
+    assert_eq!(
+        broomie_core::load_logs_cleared_after(&paths),
+        Some(cleared_at)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log_file).expect("read truncated log"),
+        ""
+    );
+
+    // Simulate a locked log file (e.g. Windows handle lock preventing truncation) where old
+    // lines still sit alongside a newer line written after `cleared_at`.
+    let fresh_msg = format!(
+        "fresh-post-clear-error-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(20)
+    );
+    std::fs::write(
+        &log_file,
+        format!(
+            "2026-12-04T14:17:00Z ERROR broomie_core::old: {old_msg}\n\
+             2026-12-05T01:00:05Z ERROR broomie_core::new: {fresh_msg}\n"
+        ),
+    )
+    .expect("write simulated locked + new log lines");
+
+    let evs = dispatch(&backend, CoreCommand::ListDiagnosticLogs { limit: 100 }).await;
+    let listed = match evs.as_slice() {
+        [CoreEvent::DiagnosticLogsReady(entries)] => entries,
+        other => panic!("unexpected events: {other:?}"),
+    };
+    assert!(
+        !listed.iter().any(|e| e.message == old_msg),
+        "old lines <= watermark must remain suppressed even if log file was not truncated"
+    );
+    let fresh = listed
+        .iter()
+        .find(|e| e.message == fresh_msg)
+        .expect("fresh entry after watermark should load");
+    assert!(fresh.is_persisted_history());
+
+    // Read-only RealCoreBackend must refuse ClearDiagnosticLogs without mutating watermark.
+    let ro_real =
+        RealCoreBackend::new_read_only_with_paths(paths.clone()).expect("read-only real backend");
+    let (tx, _rx) = mpsc::channel(4);
+    let real_err = ro_real
+        .execute(
+            CoreCommand::ClearDiagnosticLogs {
+                cleared_after: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("read-only RealCoreBackend must refuse ClearDiagnosticLogs");
+    assert!(real_err.to_string().contains("read-only"));
+    assert_eq!(
+        broomie_core::load_logs_cleared_after(&paths),
+        Some(cleared_at)
     );
 }
 

@@ -5,7 +5,6 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use jwalk::WalkDir;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -63,52 +62,110 @@ fn is_virtual_pseudo_fs_root(path: &Path) -> bool {
     }
 }
 
-fn configure_walk(
-    root: &Path,
-    #[cfg(unix)] root_dev: Option<u64>,
+#[derive(Default)]
+struct DupPhase1Acc {
+    scanned_files: u64,
+    by_size: HashMap<u64, Vec<PathBuf>>,
+    #[cfg(unix)]
+    hardlinks: Vec<(PathBuf, u64, u64, u64)>,
+}
+
+impl DupPhase1Acc {
+    fn merge(&mut self, other: Self) {
+        self.scanned_files = self.scanned_files.saturating_add(other.scanned_files);
+        for (sz, paths) in other.by_size {
+            self.by_size.entry(sz).or_default().extend(paths);
+        }
+        #[cfg(unix)]
+        self.hardlinks.extend(other.hardlinks);
+    }
+}
+
+fn collect_dup_candidates_parallel(
+    start_dir: PathBuf,
+    root_dev: u64,
+    min_size_bytes: u64,
     cancel: &CancellationToken,
-) -> WalkDir {
-    let cancel_walk = cancel.clone();
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-    WalkDir::new(root)
-        .parallelism(jwalk::Parallelism::RayonNewPool(threads))
-        .skip_hidden(false)
-        .follow_links(false)
-        .process_read_dir(move |_depth, _path, _state, children| {
-            if cancel_walk.is_cancelled() {
-                children.clear();
-                return;
-            }
-            children.retain_mut(|res| {
-                let Ok(entry) = res else {
-                    return true;
-                };
-                if !entry.file_type.is_dir() {
-                    return true;
+) -> Result<DupPhase1Acc, AnalyzerError> {
+    let mut acc = DupPhase1Acc::default();
+    let mut stack = vec![start_dir];
+    #[cfg(not(unix))]
+    let _ = root_dev;
+
+    while let Some(dir_path) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Err(AnalyzerError::Cancelled);
+        }
+        let Ok(rd) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry_res in rd {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                if is_virtual_pseudo_fs_root(&path)
+                    || broomie_platform::is_cloud_placeholder_metadata(&meta)
+                {
+                    continue;
                 }
-                let entry_path = entry.path();
                 #[cfg(unix)]
                 {
-                    if is_virtual_pseudo_fs_root(&entry_path) {
-                        return false;
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.dev() != root_dev {
+                        continue;
                     }
-                    if let Some(expected_dev) = root_dev {
-                        use std::os::unix::fs::MetadataExt;
-                        if let Ok(meta) = entry.metadata()
-                            && meta.dev() != expected_dev
-                        {
-                            entry.read_children = None;
-                            return false;
-                        }
-                    }
-                    true
                 }
-                #[cfg(not(unix))]
-                {
-                    !is_virtual_pseudo_fs_root(&entry_path)
+                subdirs.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            if broomie_platform::is_cloud_placeholder_metadata(&meta) {
+                tracing::debug!(path = %path.display(), "skipping cloud-only placeholder during duplicate scan");
+                continue;
+            }
+            let size = meta.len();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    acc.hardlinks.push((path, size, meta.dev(), meta.ino()));
+                    continue;
                 }
-            });
-        })
+            }
+            acc.scanned_files = acc.scanned_files.saturating_add(1);
+            if size >= min_size_bytes {
+                acc.by_size.entry(size).or_default().push(path);
+            }
+        }
+
+        if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
+            let sub = subdirs
+                .into_par_iter()
+                .try_fold(DupPhase1Acc::default, |mut fold, s| {
+                    let part =
+                        collect_dup_candidates_parallel(s, root_dev, min_size_bytes, cancel)?;
+                    fold.merge(part);
+                    Ok::<DupPhase1Acc, AnalyzerError>(fold)
+                })
+                .try_reduce(DupPhase1Acc::default, |mut a, b| {
+                    a.merge(b);
+                    Ok(a)
+                })?;
+            acc.merge(sub);
+        } else {
+            stack.extend(subdirs);
+        }
+    }
+
+    Ok(acc)
 }
 
 fn hash_prefix(
@@ -193,8 +250,10 @@ pub fn find_duplicates(
     #[cfg(unix)]
     let root_dev = {
         use std::os::unix::fs::MetadataExt;
-        Some(root_meta.dev())
+        root_meta.dev()
     };
+    #[cfg(not(unix))]
+    let root_dev = 0u64;
     let walk_root = if std::fs::symlink_metadata(root)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -204,67 +263,28 @@ pub fn find_duplicates(
         root.to_path_buf()
     };
 
-    let walker = configure_walk(
-        &walk_root,
-        #[cfg(unix)]
-        root_dev,
-        cancel,
-    );
-
-    let mut scanned_files: u64 = 0;
-    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    #[cfg(unix)]
-    let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
-
-    for entry_res in walker {
-        if cancel.is_cancelled() {
-            return Err(AnalyzerError::Cancelled);
-        }
-
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(err) => {
-                tracing::debug!(error = %err, "skipping unreadable entry during duplicate scan");
-                continue;
-            }
-        };
-
-        if !entry.file_type().is_file() {
-            continue;
-        }
-
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(err) => {
-                tracing::debug!(path = %entry.path().display(), error = %err, "skipping metadata error");
-                continue;
-            }
-        };
-
-        if broomie_platform::is_cloud_placeholder_metadata(&meta) {
-            tracing::debug!(path = %entry.path().display(), "skipping cloud-only placeholder during duplicate scan");
-            continue;
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino())) {
-                continue;
-            }
-        }
-
-        scanned_files = scanned_files.saturating_add(1);
-        let size = meta.len();
-        if size < min_size_bytes {
-            continue;
-        }
-        by_size.entry(size).or_default().push(entry.path());
-    }
-
+    let mut phase1 = collect_dup_candidates_parallel(walk_root, root_dev, min_size_bytes, cancel)?;
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
     }
+
+    #[cfg(unix)]
+    if !phase1.hardlinks.is_empty() {
+        phase1.hardlinks.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+        for (path, size, dev, ino) in phase1.hardlinks {
+            if !seen_hardlinks.insert((dev, ino)) {
+                continue;
+            }
+            phase1.scanned_files = phase1.scanned_files.saturating_add(1);
+            if size >= min_size_bytes {
+                phase1.by_size.entry(size).or_default().push(path);
+            }
+        }
+    }
+
+    let scanned_files = phase1.scanned_files;
+    let by_size = phase1.by_size;
 
     // Phase 2a: 4 KiB prefix hash in parallel for size buckets with >= 2 files.
     let size_candidates: Vec<(u64, PathBuf)> = by_size
@@ -403,8 +423,10 @@ pub fn find_empty_and_broken(
     #[cfg(unix)]
     let root_dev = {
         use std::os::unix::fs::MetadataExt;
-        Some(root_meta.dev())
+        root_meta.dev()
     };
+    #[cfg(not(unix))]
+    let root_dev = 0u64;
     let walk_root = if std::fs::symlink_metadata(root)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -414,50 +436,103 @@ pub fn find_empty_and_broken(
         root.to_path_buf()
     };
 
-    let walker = configure_walk(
-        &walk_root,
-        #[cfg(unix)]
-        root_dev,
-        cancel,
-    );
+    #[derive(Default)]
+    struct HygieneAcc {
+        empty_dirs: Vec<PathBuf>,
+        broken_symlinks: Vec<PathBuf>,
+    }
 
-    let mut empty_dirs = Vec::new();
-    let mut broken_symlinks = Vec::new();
-
-    for entry_res in walker {
-        if cancel.is_cancelled() {
-            return Err(AnalyzerError::Cancelled);
-        }
-
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(err) => {
-                tracing::debug!(error = %err, "skipping unreadable entry during hygiene scan");
-                continue;
-            }
-        };
-
-        let path = entry.path();
-        let ft = entry.file_type();
-
-        if ft.is_symlink() {
-            if std::fs::symlink_metadata(&path).is_ok() && !path.exists() {
-                broken_symlinks.push(path);
-            }
-        } else if ft.is_dir()
-            && entry.depth > 0
-            && let Ok(mut rd) = std::fs::read_dir(&path)
-            && rd.next().is_none()
-        {
-            empty_dirs.push(path);
+    impl HygieneAcc {
+        fn merge(&mut self, other: Self) {
+            self.empty_dirs.extend(other.empty_dirs);
+            self.broken_symlinks.extend(other.broken_symlinks);
         }
     }
 
-    empty_dirs.sort();
-    broken_symlinks.sort();
+    fn walk_hygiene_parallel(
+        start_dir: PathBuf,
+        check_self_empty: bool,
+        root_dev: u64,
+        cancel: &CancellationToken,
+    ) -> Result<HygieneAcc, AnalyzerError> {
+        let mut acc = HygieneAcc::default();
+        let mut stack = vec![(start_dir, check_self_empty)];
+        #[cfg(not(unix))]
+        let _ = root_dev;
+
+        while let Some((dir_path, is_non_root)) = stack.pop() {
+            if cancel.is_cancelled() {
+                return Err(AnalyzerError::Cancelled);
+            }
+            let Ok(rd) = std::fs::read_dir(&dir_path) else {
+                continue;
+            };
+            let mut had_any = false;
+            let mut subdirs = Vec::new();
+            for entry_res in rd {
+                had_any = true;
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let path = entry.path();
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    if !path.exists() {
+                        acc.broken_symlinks.push(path);
+                    }
+                } else if ft.is_dir() {
+                    if is_virtual_pseudo_fs_root(&path)
+                        || broomie_platform::is_cloud_placeholder_metadata(&meta)
+                    {
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if meta.dev() != root_dev {
+                            continue;
+                        }
+                    }
+                    subdirs.push(path);
+                }
+            }
+            if !had_any && is_non_root {
+                acc.empty_dirs.push(dir_path);
+            } else if subdirs.len() >= 2 && rayon::current_num_threads() > 1 {
+                let sub = subdirs
+                    .into_par_iter()
+                    .try_fold(HygieneAcc::default, |mut fold, s| {
+                        let part = walk_hygiene_parallel(s, true, root_dev, cancel)?;
+                        fold.merge(part);
+                        Ok::<HygieneAcc, AnalyzerError>(fold)
+                    })
+                    .try_reduce(HygieneAcc::default, |mut a, b| {
+                        a.merge(b);
+                        Ok(a)
+                    })?;
+                acc.merge(sub);
+            } else {
+                for s in subdirs {
+                    stack.push((s, true));
+                }
+            }
+        }
+        Ok(acc)
+    }
+
+    let mut acc = walk_hygiene_parallel(walk_root, false, root_dev, cancel)?;
+    if cancel.is_cancelled() {
+        return Err(AnalyzerError::Cancelled);
+    }
+
+    acc.empty_dirs.sort();
+    acc.broken_symlinks.sort();
 
     Ok(HygieneScanReport {
-        empty_dirs,
-        broken_symlinks,
+        empty_dirs: acc.empty_dirs,
+        broken_symlinks: acc.broken_symlinks,
     })
 }

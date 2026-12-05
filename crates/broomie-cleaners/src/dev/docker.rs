@@ -543,13 +543,25 @@ pub fn build_container_inventory_from_outputs(
     }
 }
 
+fn build_tokio_command(program: &str) -> Command {
+    let mut cmd = match broomie_platform::find_executable_in_enriched_path(program) {
+        Some(exe) => Command::new(exe),
+        None => Command::new(program),
+    };
+    if let Some(path) = broomie_platform::enriched_path_os() {
+        cmd.env("PATH", path);
+    }
+    cmd.kill_on_drop(true);
+    cmd
+}
+
 async fn run_probe_stdout(
     program: &str,
     args: &[&str],
     cancel: &CancellationToken,
 ) -> Result<Option<String>, CleanerError> {
-    let mut cmd = Command::new(program);
-    cmd.args(args).kill_on_drop(true);
+    let mut cmd = build_tokio_command(program);
+    cmd.args(args);
     let fut = cmd.output();
     tokio::select! {
         () = cancel.cancelled() => Err(CleanerError::Cancelled),
@@ -691,8 +703,8 @@ pub fn parse_human_size(raw: &str) -> u64 {
 async fn probe_inactive_buildx_builders(
     cancel: &CancellationToken,
 ) -> Result<Vec<String>, CleanerError> {
-    let mut cmd = Command::new("docker");
-    cmd.args(["buildx", "ls"]).kill_on_drop(true);
+    let mut cmd = build_tokio_command("docker");
+    cmd.args(["buildx", "ls"]);
     let fut = cmd.output();
 
     tokio::select! {
@@ -710,9 +722,8 @@ async fn probe_reclaimable_breakdown(
     program: &str,
     cancel: &CancellationToken,
 ) -> Result<Option<DockerDfBreakdown>, CleanerError> {
-    let mut cmd = Command::new(program);
-    cmd.args(["system", "df", "--format", "{{json .}}"])
-        .kill_on_drop(true);
+    let mut cmd = build_tokio_command(program);
+    cmd.args(["system", "df", "--format", "{{json .}}"]);
     let fut = cmd.output();
 
     tokio::select! {

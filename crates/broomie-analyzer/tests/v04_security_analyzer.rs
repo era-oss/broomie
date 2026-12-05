@@ -4,9 +4,12 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+use broomie_analyzer::audit_privacy_permissions;
 use broomie_analyzer::{
-    PermissionCategory, PersistenceCategory, PersistenceEntry, PersistenceScope, SecretFindingKind,
-    SecretSeverity, audit_secret_hygiene, audit_secret_hygiene_with_roots,
+    PermissionCategory, PersistenceAuditOptions, PersistenceCategory, PersistenceEntry,
+    PersistenceScope, SecretFindingKind, SecretSeverity, audit_persistence,
+    audit_persistence_with_options, audit_secret_hygiene, audit_secret_hygiene_with_roots,
     build_persistence_report, compute_audio_fingerprint, compute_audio_fingerprint_from_bytes,
     evaluate_persistence_risk_notes, extract_executable_path, find_media_duplicates,
     hamming_distance, map_tcc_service_to_category, parse_cron_entries, parse_flatpak_override,
@@ -15,8 +18,6 @@ use broomie_analyzer::{
     parse_windows_schtasks_csv, parse_windows_services_text, parse_windows_shell_context_menu_text,
     redact_secret,
 };
-#[cfg(target_os = "linux")]
-use broomie_analyzer::{audit_persistence, audit_privacy_permissions};
 use broomie_platform::StandardPaths;
 use broomie_platform::trust::{BinaryTrustInfo, TrustStatus};
 use tempfile::tempdir;
@@ -236,6 +237,19 @@ fn f13_parses_macos_sfltool_dumpbtm_sysext_and_launch_plist() {
         daemon.executable_path.as_deref(),
         Some(Path::new("/usr/local/bin/daemon"))
     );
+}
+
+#[test]
+fn f13_default_persistence_audit_disables_macos_sfltool_btm() {
+    let default_opts = PersistenceAuditOptions::default();
+    assert!(!default_opts.include_macos_btm);
+    assert!(!default_opts.should_query_macos_btm());
+
+    let dir = tempdir().unwrap();
+    let paths = StandardPaths::for_home(dir.path().to_path_buf());
+    let report = audit_persistence(&paths, false);
+    let report_from_defaults = audit_persistence_with_options(&paths, default_opts);
+    assert_eq!(report, report_from_defaults);
 }
 
 #[test]

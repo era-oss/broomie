@@ -1,13 +1,14 @@
 //! Stateful `rune` and `rune-kit` widget models hosted inside [`crate::GuiState`]
 //! when the `rune-ui` feature is enabled.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use broomie_core::analyzer::DiskTreeNode;
 use broomie_core::recovery::{PreviewKind, PreviewPayload, VirtualTreeNode};
 use rune::{Pixels, TextEdit, Tx};
 use rune_kit::shell::PaneState;
-use rune_kit::{TableState, TreeModel};
+use rune_kit::{TableState, ToastStack, TreeModel};
 use zeroize::Zeroize;
 
 use crate::state::{GuiAction, GuiState, format_bytes};
@@ -66,6 +67,8 @@ pub struct GuiWidgets {
     pub audit_table: TableState,
     pub search_edit: TextEdit,
     pub apps_search_edit: TextEdit,
+    pub domain_search_edit: TextEdit,
+    pub cloud_search_edit: TextEdit,
     pub palette_edit: TextEdit,
     pub password_edit: TextEdit,
     pub vt_api_key_edit: TextEdit,
@@ -99,6 +102,10 @@ pub struct GuiWidgets {
     pub disk_tree_model: TreeModel<DiskTreeNodeData>,
     pub recovery_tree_model: TreeModel<RecoveryTreeNodeData>,
     pub recovery_preview_pixels: Option<(u64, Pixels)>,
+
+    // Sonner-style collapsible toast stack machine & measured toast heights
+    pub toast_stack: ToastStack<u64>,
+    pub toast_heights: HashMap<u64, f32>,
 }
 
 impl Default for GuiWidgets {
@@ -114,6 +121,8 @@ impl Default for GuiWidgets {
             audit_table: TableState::new(),
             search_edit: TextEdit::default(),
             apps_search_edit: TextEdit::default(),
+            domain_search_edit: TextEdit::default(),
+            cloud_search_edit: TextEdit::default(),
             palette_edit: TextEdit::default(),
             password_edit: TextEdit::default(),
             vt_api_key_edit: TextEdit::default(),
@@ -143,6 +152,8 @@ impl Default for GuiWidgets {
             disk_tree_model: TreeModel::new().key("disk-tree-model"),
             recovery_tree_model: TreeModel::new().key("recovery-tree-model"),
             recovery_preview_pixels: None,
+            toast_stack: ToastStack::default(),
+            toast_heights: HashMap::new(),
         }
     }
 }
@@ -160,6 +171,8 @@ impl Clone for GuiWidgets {
             audit_table: TableState::new(),
             search_edit: self.search_edit.clone(),
             apps_search_edit: self.apps_search_edit.clone(),
+            domain_search_edit: self.domain_search_edit.clone(),
+            cloud_search_edit: self.cloud_search_edit.clone(),
             palette_edit: self.palette_edit.clone(),
             password_edit: self.password_edit.clone(),
             vt_api_key_edit: self.vt_api_key_edit.clone(),
@@ -189,6 +202,8 @@ impl Clone for GuiWidgets {
             disk_tree_model: TreeModel::new().key("disk-tree-model"),
             recovery_tree_model: TreeModel::new().key("recovery-tree-model"),
             recovery_preview_pixels: self.recovery_preview_pixels.clone(),
+            toast_stack: self.toast_stack.clone(),
+            toast_heights: self.toast_heights.clone(),
         }
     }
 }

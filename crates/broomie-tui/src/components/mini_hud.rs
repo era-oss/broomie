@@ -1063,12 +1063,8 @@ fn selected_summary_for_tab(state: &AppState) -> (usize, u64) {
     }
 }
 
-fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Line<'static> {
-    if width < 10 {
-        return Line::default();
-    }
-
-    let hints: Vec<(&'static str, &'static str)> = if state.focus_pane == FocusPane::Inspector {
+pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'static str)> {
+    if state.focus_pane == FocusPane::Inspector {
         if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Duplicates {
             vec![
                 ("Space", "key.select"),
@@ -1086,6 +1082,7 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
             TabId::Dashboard => vec![
                 ("j/k", "key.scroll"),
                 ("Enter", "key.open"),
+                ("F", "gui.cleaner.clean_safe"),
                 ("s", "key.scan"),
                 ("c", "key.clean"),
                 ("Ctrl+P", "key.palette"),
@@ -1093,7 +1090,9 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
             TabId::Cleaner => match state.cleaner_subview {
                 CleanerSubView::Items => vec![
                     ("Space", "key.select"),
+                    ("f", "cleaner.category"),
                     ("a", "key.safe"),
+                    ("F", "gui.cleaner.clean_safe"),
                     ("c", "key.clean"),
                     ("e", "key.admin"),
                     ("p", "plan.title"),
@@ -1110,10 +1109,38 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                     ("s", "key.scan"),
                     ("w", "key.inspector"),
                 ],
+                CleanerSubView::DomainPrivacy => vec![
+                    ("u", "privacy_domains.protect_btn"),
+                    ("f", "privacy_domains.filter_all"),
+                    ("Space", "key.select"),
+                    ("c", "privacy_domains.clean_unprotected"),
+                    ("h/l", "key.subview"),
+                    ("r", "key.refresh"),
+                    ("w", "key.inspector"),
+                ],
+                CleanerSubView::CloudStorage => vec![
+                    ("Space", "key.select"),
+                    ("a", "key.safe"),
+                    ("c", "cloud.clean_selected"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.scan"),
+                    ("w", "key.inspector"),
+                ],
+                CleanerSubView::External => vec![
+                    ("o", "key.open"),
+                    ("Space", "key.select"),
+                    ("a", "key.safe"),
+                    ("c", "key.clean"),
+                    ("M", "delete_mode.trash"),
+                    ("h/l", "key.subview"),
+                    ("r", "key.scan"),
+                    ("w", "key.inspector"),
+                ],
             },
             TabId::DevCaches => match state.dev_subview {
                 DevSubView::Caches => vec![
                     ("Space", "key.select"),
+                    ("f", "dev.hero.ecosystems"),
                     ("a", "key.safe"),
                     ("c", "key.clean"),
                     ("e", "key.admin"),
@@ -1137,7 +1164,9 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                     ("w", "key.inspector"),
                 ],
                 DevSubView::GitHygiene => vec![
-                    ("c", "key.trash"),
+                    ("Space", "key.select"),
+                    ("a", "git_hygiene.select_all_safe"),
+                    ("c", "git_hygiene.remove_selected"),
                     ("h/l", "key.subview"),
                     ("s", "key.scan"),
                     ("w", "key.inspector"),
@@ -1181,6 +1210,23 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                     ("w", "key.hygiene"),
                     ("s", "key.scan"),
                     ("h/l", "key.subview"),
+                ],
+                DiskSubView::Basket => vec![
+                    ("X", "key.clear"),
+                    ("B", "space_lens.basket_execute"),
+                    ("j/k", "key.scroll"),
+                    ("h/l", "key.subview"),
+                    ("w", "key.inspector"),
+                ],
+                DiskSubView::Insights => vec![
+                    ("Enter/c", "key.clean"),
+                    ("n/N", "key.snapshot"),
+                    ("D/g", "snapshot.diff"),
+                    ("x", "key.clear"),
+                    ("E", "snapshot.export_ncdu"),
+                    ("s", "key.scan"),
+                    ("h/l", "key.subview"),
+                    ("w", "key.inspector"),
                 ],
             },
             TabId::Monitor => match state.monitor_subview {
@@ -1299,14 +1345,39 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                 ],
                 ToolsSubView::Upgrades => vec![
                     ("Enter", "upgrade.apply_ready"),
+                    ("p", "upgrade.pinned"),
+                    ("D", "delete_mode.dry_run"),
                     ("e", "upgrade.bundle_export"),
                     ("r", "upgrade.preview_plan"),
                     ("w", "key.inspector"),
                     ("h/l", "key.subview"),
                 ],
+                ToolsSubView::Orphans => vec![
+                    ("Space", "key.select"),
+                    ("a", "key.safe"),
+                    ("f", "cleaner.category"),
+                    ("c", "key.clean"),
+                    ("h/l", "key.subview"),
+                    ("r", "key.scan"),
+                    ("w", "key.inspector"),
+                ],
+                ToolsSubView::Extensions => vec![
+                    ("f", "cleaner.category"),
+                    ("/", "key.filter"),
+                    ("h/l", "key.subview"),
+                    ("r", "key.refresh"),
+                    ("w", "key.inspector"),
+                ],
+                ToolsSubView::Permissions => vec![
+                    ("g", "key.apply"),
+                    ("r", "key.refresh"),
+                    ("h/l", "key.subview"),
+                    ("w", "key.inspector"),
+                ],
             },
             TabId::Logs => vec![
                 ("f", "key.log_filter"),
+                ("o", "gui.logs.origin_label"),
                 ("y", "key.copy_report"),
                 ("x", "key.clear"),
                 ("w", "key.inspector"),
@@ -1390,7 +1461,15 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
                 ],
             },
         }
-    };
+    }
+}
+
+fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Line<'static> {
+    if width < 10 {
+        return Line::default();
+    }
+
+    let hints = footer_hints_for_state(state);
 
     let help_key = "[?]";
     let help_verb = tr(state.language, "key.help");

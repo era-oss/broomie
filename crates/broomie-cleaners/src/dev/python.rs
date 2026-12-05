@@ -17,8 +17,8 @@ impl CleanerModule for PythonDevCleaner {
     fn meta(&self) -> CleanerMeta {
         CleanerMeta {
             id: "dev.python".to_string(),
-            name: "Python Package Caches".to_string(),
-            description: "pip, uv, poetry, conda, and micromamba package download caches"
+            name: "Python Package & Tooling Caches".to_string(),
+            description: "pip, uv, poetry, ruff, mypy, pre-commit, conda, and micromamba caches"
                 .to_string(),
             category: CleanerCategory::DevGlobal,
             risk: RiskLevel::Safe,
@@ -35,7 +35,10 @@ impl CleanerModule for PythonDevCleaner {
         ]
         .into_iter()
         .any(|tc| profile.has_toolchain(tc))
-            || is_program_in_path("micromamba");
+            || is_program_in_path("micromamba")
+            || is_program_in_path("ruff")
+            || is_program_in_path("mypy")
+            || is_program_in_path("pre-commit");
 
         if has_any {
             SupportStatus::Supported
@@ -56,6 +59,7 @@ impl CleanerModule for PythonDevCleaner {
             env_overrides: &[("PIP_CACHE_DIR", "")],
             templates: &[
                 "$XDG_CACHE_HOME/pip",
+                "~/.cache/pip",
                 "~/Library/Caches/pip",
                 "%LOCALAPPDATA%/pip/Cache",
             ],
@@ -77,6 +81,7 @@ impl CleanerModule for PythonDevCleaner {
             env_overrides: &[("UV_CACHE_DIR", "")],
             templates: &[
                 "$XDG_CACHE_HOME/uv",
+                "~/.cache/uv",
                 "~/Library/Caches/uv",
                 "%LOCALAPPDATA%/uv/cache",
             ],
@@ -135,6 +140,7 @@ impl CleanerModule for PythonDevCleaner {
             env_overrides: &[("POETRY_CACHE_DIR", "")],
             templates: &[
                 "$XDG_CACHE_HOME/pypoetry",
+                "~/.cache/pypoetry",
                 "~/Library/Caches/pypoetry",
                 "%LOCALAPPDATA%/pypoetry/Cache",
             ],
@@ -147,6 +153,78 @@ impl CleanerModule for PythonDevCleaner {
                 CleanerCategory::DevGlobal,
                 &["poetry"],
                 &poetry_specs,
+                ctx,
+                cancel,
+            )
+            .await?,
+        );
+
+        let ruff_specs = [DevTargetSpec {
+            label: "Ruff Linter Cache",
+            env_overrides: &[("RUFF_CACHE_DIR", "")],
+            templates: &[
+                "$XDG_CACHE_HOME/ruff",
+                "~/.cache/ruff",
+                "~/Library/Caches/ruff",
+                "%LOCALAPPDATA%/ruff",
+            ],
+            risk: RiskLevel::Safe,
+            notes: None,
+        }];
+        items.extend(
+            scan_dev_targets(
+                "dev.python",
+                CleanerCategory::DevGlobal,
+                &["ruff"],
+                &ruff_specs,
+                ctx,
+                cancel,
+            )
+            .await?,
+        );
+
+        let mypy_specs = [DevTargetSpec {
+            label: "mypy Type Cache",
+            env_overrides: &[("MYPY_CACHE_DIR", "")],
+            templates: &[
+                "$XDG_CACHE_HOME/mypy",
+                "~/.cache/mypy",
+                "~/.mypy_cache",
+                "~/Library/Caches/mypy",
+            ],
+            risk: RiskLevel::Safe,
+            notes: None,
+        }];
+        items.extend(
+            scan_dev_targets(
+                "dev.python",
+                CleanerCategory::DevGlobal,
+                &["mypy"],
+                &mypy_specs,
+                ctx,
+                cancel,
+            )
+            .await?,
+        );
+
+        let pre_commit_specs = [DevTargetSpec {
+            label: "pre-commit Hook Cache",
+            env_overrides: &[("PRE_COMMIT_HOME", "")],
+            templates: &[
+                "$XDG_CACHE_HOME/pre-commit",
+                "~/.cache/pre-commit",
+                "~/Library/Caches/pre-commit",
+                "%LOCALAPPDATA%/pre-commit",
+            ],
+            risk: RiskLevel::Safe,
+            notes: Some("Cached pre-commit hook virtual environments (recreated automatically)"),
+        }];
+        items.extend(
+            scan_dev_targets(
+                "dev.python",
+                CleanerCategory::DevGlobal,
+                &["pre-commit"],
+                &pre_commit_specs,
                 ctx,
                 cancel,
             )

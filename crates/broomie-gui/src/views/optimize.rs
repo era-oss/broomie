@@ -1,21 +1,23 @@
 //! Optimize & Utilities view: System Optimizations (23 rules), Auto-Hygiene Profiles,
 //! System Doctor, and macOS Touch ID + Universal App Binary Slimmer.
 
+use broomie_core::Language;
 use broomie_core::platform::{OsKind, StandardPaths};
 use broomie_core::{
     OptimizationAction, OptimizationCategory, OptimizationOutcome, OptimizationSeverity,
 };
 use broomie_i18n::tr;
-use rune::{Cx, El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Switch, glyphs};
+use rune::{Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Switch, TextInput, glyphs};
 
 use crate::components::inspector::{
-    empty_state, hub_tabs_bar, kv_row, neutral_badge, section_card, status_pill,
+    HubTabItem, apply_card_surface, bento_card, hub_tabs_bar_with_badges, kv_row, neutral_badge,
+    section_card, status_pill, unified_empty_state,
 };
 use crate::state::{
     FolderPickTarget, GuiAction, GuiState, OptimizeSubView, format_bytes, format_cleaner_category,
-    format_optimization_category, format_optimization_outcome, format_optimization_risk, format_os,
-    format_privilege_level,
+    format_dev_toolchain, format_optimization_category, format_optimization_outcome,
+    format_optimization_risk, format_os, format_package_manager, format_privilege_level,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -57,35 +59,67 @@ pub fn render<S: GuiHost>(
     _host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
-    _cx: &mut Cx<S>,
+    cx: &mut Cx<S>,
     _layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
+    let reduced_motion = cx.is_reduced_motion();
 
-    let tab_specs: Vec<(&str, bool, GuiAction)> = OptimizeSubView::ALL
+    let rec_count = state
+        .optimizations
+        .as_ref()
+        .map_or(0, |r| r.recommendations.len());
+    let hygiene_enabled_count = state
+        .settings_draft
+        .hygiene_profiles
+        .iter()
+        .filter(|p| p.enabled)
+        .count();
+
+    let tab_items: Vec<HubTabItem<'_>> = OptimizeSubView::ALL
         .iter()
         .map(|&s| {
-            (
+            let mut item = HubTabItem::new(
                 tr(lang, s.i18n_key()),
                 state.optimize_subview == s,
                 GuiAction::SetOptimizeSubView(s),
-            )
+            );
+            match s {
+                OptimizeSubView::Rules if rec_count > 0 => {
+                    item = item.badge(rec_count.to_string()).badge_color(k.c.info.fg);
+                }
+                OptimizeSubView::Hygiene if hygiene_enabled_count > 0 => {
+                    item = item
+                        .badge(hygiene_enabled_count.to_string())
+                        .badge_color(k.c.success.fg);
+                }
+                _ => {}
+            }
+            item
         })
         .collect();
 
     let summary_text = state
         .optimizations
         .as_ref()
-        .map(|r| {
-            format!(
+        .map(|r| match lang {
+            Language::En => format!(
                 "{} recommendation(s) across {} rules",
                 r.recommendations.len(),
                 r.scanned_rules
-            )
+            ),
+            Language::Vi => format!(
+                "{} đề xuất trên {} quy tắc",
+                r.recommendations.len(),
+                r.scanned_rules
+            ),
         })
-        .unwrap_or_else(|| "Not scanned yet".to_string());
+        .unwrap_or_else(|| match lang {
+            Language::En => "Not scanned yet".to_string(),
+            Language::Vi => "Chưa quét".to_string(),
+        });
 
     let trailing = row()
         .gap(8.0)
@@ -106,17 +140,19 @@ pub fn render<S: GuiHost>(
                 .build(k),
         );
 
-    let top_bar = rune::el()
-        .key("opt-summary")
-        .w_full()
-        .min_w(0.0)
-        .child(hub_tabs_bar(
-            theme,
-            "opt-subview-tabs",
-            &tab_specs,
-            Some(trailing),
-            dispatch,
-        ));
+    let top_bar =
+        rune::el()
+            .key("opt-summary")
+            .w_full()
+            .min_w(0.0)
+            .child(hub_tabs_bar_with_badges(
+                theme,
+                "opt-subview-tabs",
+                &tab_items,
+                Some(trailing),
+                reduced_motion,
+                dispatch,
+            ));
 
     let body = match state.optimize_subview {
         OptimizeSubView::Rules => render_rules(state, theme, dispatch),
@@ -127,6 +163,7 @@ pub fn render<S: GuiHost>(
     col()
         .key("view-optimize")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(top_bar)
@@ -142,11 +179,54 @@ fn render_rules<S: GuiHost>(
     let lang = state.active_lang();
     let recs = state.filtered_optimizations();
 
-    // Category, Severity & Actionable-Only filter bar
-    let mut cat_row = row()
+    let (crit_count, warn_count, ready_count) = state
+        .optimizations
+        .as_ref()
+        .map(|rep| {
+            let mut crit = 0usize;
+            let mut warn = 0usize;
+            let mut ready = 0usize;
+            for r in &rep.recommendations {
+                match r.severity {
+                    OptimizationSeverity::Critical => crit += 1,
+                    OptimizationSeverity::Warning => warn += 1,
+                    OptimizationSeverity::Info => {}
+                }
+                if matches!(r.action, OptimizationAction::Command { .. }) {
+                    ready += 1;
+                }
+            }
+            (crit, warn, ready)
+        })
+        .unwrap_or((0, 0, 0));
+
+    // Combined filter bar: Search + Category + Severity + Actionable + Live Counts
+    let search_input = el().w(220.0).shrink().min_w(140.0).child(
+        TextInput::new(&state.widgets.search_edit)
+            .placeholder(match lang {
+                Language::En => "Filter rules or causes...",
+                Language::Vi => "Lọc quy tắc hoặc nguyên nhân...",
+            })
+            .label(match lang {
+                Language::En => "Search optimization rules",
+                Language::Vi => "Tìm kiếm quy tắc tối ưu",
+            })
+            .leading_icon(&glyphs::SEARCH)
+            .clear_button()
+            .width(None)
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.search_edit)
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                let q = s.gui().widgets.search_edit.text.clone();
+                dispatch(s, tx, GuiAction::SetSearchQuery(q));
+            })
+            .build(k)
+            .key("opt-search-input"),
+    );
+
+    let mut cat_group = row()
         .key("opt-category-filters")
-        .w_full()
-        .gap(6.0)
+        .min_w(0.0)
+        .gap(4.0)
         .flex_wrap()
         .center_y()
         .child(
@@ -155,7 +235,7 @@ fn render_rules<S: GuiHost>(
                 .color(k.c.text_muted),
         )
         .child(
-            Button::new("All")
+            Button::new(tr(lang, "upgrade.filter_all"))
                 .variant(if state.opt_category_filter.is_none() {
                     ButtonVariant::Submit
                 } else {
@@ -169,7 +249,7 @@ fn render_rules<S: GuiHost>(
         );
     for cat in ALL_OPT_CATEGORIES {
         let active = state.opt_category_filter == Some(cat);
-        cat_row = cat_row.child(
+        cat_group = cat_group.child(
             Button::new(format_optimization_category(cat))
                 .variant(if active {
                     ButtonVariant::Submit
@@ -184,10 +264,10 @@ fn render_rules<S: GuiHost>(
         );
     }
 
-    let mut sev_row = row()
+    let mut sev_group = row()
         .key("opt-severity-filters")
-        .w_full()
-        .gap(6.0)
+        .min_w(0.0)
+        .gap(4.0)
         .flex_wrap()
         .center_y()
         .child(
@@ -196,7 +276,7 @@ fn render_rules<S: GuiHost>(
                 .color(k.c.text_muted),
         )
         .child(
-            Button::new("All")
+            Button::new(tr(lang, "upgrade.filter_all"))
                 .variant(if state.opt_severity_filter.is_none() {
                     ButtonVariant::Submit
                 } else {
@@ -210,7 +290,7 @@ fn render_rules<S: GuiHost>(
         );
     for sev in ALL_OPT_SEVERITIES {
         let active = state.opt_severity_filter == Some(sev);
-        sev_row = sev_row.child(
+        sev_group = sev_group.child(
             Button::new(format_opt_severity(sev))
                 .variant(if active {
                     ButtonVariant::Submit
@@ -224,22 +304,59 @@ fn render_rules<S: GuiHost>(
                 .build(k),
         );
     }
-    sev_row = sev_row.child(
-        Checkbox::new(state.opt_actionable_only)
-            .label(tr(lang, "gui.opt.filter_actionable"))
-            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleOptActionableOnly);
-            })
-            .build(k)
-            .key("opt-actionable-only"),
+
+    let top_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(search_input)
+        .child(sev_group)
+        .child(
+            Checkbox::new(state.opt_actionable_only)
+                .label(tr(lang, "gui.opt.filter_actionable"))
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleOptActionableOnly);
+                })
+                .build(k)
+                .key("opt-actionable-only"),
+        )
+        .child(spacer())
+        .child(status_pill(
+            theme,
+            match lang {
+                Language::En => {
+                    format!("{crit_count} Critical · {warn_count} Warning · {ready_count} Ready")
+                }
+                Language::Vi => format!(
+                    "{crit_count} Nghiêm trọng · {warn_count} Cảnh báo · {ready_count} Sẵn sàng"
+                ),
+            },
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        ));
+
+    let combined_filter_bar = apply_card_surface(
+        col()
+            .key("opt-combined-filter-bar")
+            .w_full()
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(8.0)
+            .child(top_row)
+            .child(cat_group),
+        theme,
+        k.radius.lg,
     );
 
     let mut out = col()
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
-        .gap(8.0)
-        .child(cat_row)
-        .child(sev_row);
+        .gap(10.0)
+        .child(combined_filter_bar);
 
     if let Some(res) = &state.last_opt_result {
         let role = match res.outcome {
@@ -288,13 +405,19 @@ fn render_rules<S: GuiHost>(
         );
     }
 
-    let mut list_inner = col().w_full().gap(6.0);
+    let mut list_inner = col().w_full().min_w(0.0).gap(6.0);
     if recs.is_empty() {
-        list_inner = list_inner.child(empty_state(
+        list_inner = list_inner.child(unified_empty_state(
             theme,
             "opt-empty",
+            &glyphs::SEARCH,
+            Some(k.c.info.fg),
             tr(lang, "gui.opt.tab_optimizations"),
-            "No optimization recommendations match the current filter.",
+            match lang {
+                Language::En => "No optimization recommendations match the current filter.",
+                Language::Vi => "Không có đề xuất tối ưu nào khớp bộ lọc hiện tại.",
+            },
+            None,
         ));
     } else {
         for (idx, rec) in recs.iter().enumerate() {
@@ -314,61 +437,75 @@ fn render_rules<S: GuiHost>(
                 } => "[Ready]",
             };
             let sev_color = theme.opt_severity_color(rec.severity);
-            list_inner = list_inner.child(
-                row()
-                    .key(format!("opt-item-{idx}"))
-                    .role("button")
-                    .label(format!(
-                        "{} {tag} ({})",
-                        rec.title,
-                        format_opt_severity(rec.severity)
-                    ))
-                    .w_full()
-                    .padding(10.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
-                    .border(
-                        1.0,
-                        if selected {
-                            k.c.border_focus
-                        } else {
-                            k.c.border_muted
-                        },
-                    )
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SelectOptimization(id.clone()));
-                    })
-                    .child(status_pill(
-                        theme,
-                        format_opt_severity(rec.severity),
-                        sev_color,
-                        k.c.layer_02,
-                        sev_color.alpha(0.45),
-                    ))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .gap(2.0)
-                            .child(
-                                text(&rec.title)
-                                    .font(k.ty.ui_medium)
-                                    .color(k.c.text_base)
-                                    .wrap(),
-                            )
-                            .child(
-                                text(format!(
-                                    "{tag} • {} • {}",
-                                    format_optimization_category(rec.category),
-                                    format_optimization_risk(rec.risk)
-                                ))
-                                .font(k.ty.small)
-                                .color(k.c.text_muted),
-                            ),
-                    ),
-            );
+            let mut item_row = row()
+                .key(format!("opt-item-{idx}"))
+                .role("button")
+                .label(format!(
+                    "{} {tag} ({})",
+                    rec.title,
+                    format_opt_severity(rec.severity)
+                ))
+                .focusable(true)
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.md)
+                .continuous_corners()
+                .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
+                .border(
+                    1.0,
+                    if selected {
+                        k.c.border_focus
+                    } else {
+                        k.c.border_muted
+                    },
+                )
+                .hover_fill(k.c.layer_02)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectOptimization(id.clone()));
+                });
+            if selected {
+                item_row = item_row.child(
+                    el().w(2.5)
+                        .h(20.0)
+                        .radius(1.5)
+                        .fill(sev_color)
+                        .a11y_hidden(),
+                );
+            }
+            item_row = item_row
+                .child(status_pill(
+                    theme,
+                    format_opt_severity(rec.severity),
+                    sev_color,
+                    k.c.layer_02,
+                    sev_color.alpha(0.45),
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(&rec.title)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .wrap(),
+                        )
+                        .child(
+                            text(format!(
+                                "{tag} • {} • {}",
+                                format_optimization_category(rec.category),
+                                format_optimization_risk(rec.risk)
+                            ))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                        ),
+                );
+            list_inner = list_inner.child(item_row);
         }
     }
 
@@ -395,6 +532,7 @@ fn render_hygiene<S: GuiHost>(
     let mut hygiene_bar = row()
         .key("hygiene-save-bar")
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .center_y()
         .flex_wrap()
@@ -403,7 +541,8 @@ fn render_hygiene<S: GuiHost>(
                 .font(k.ty.body)
                 .color(k.c.text_muted)
                 .wrap()
-                .grow(1.0),
+                .grow(1.0)
+                .min_w(0.0),
         )
         .child(
             Button::new(tr(lang, "settings.save"))
@@ -439,7 +578,13 @@ fn render_hygiene<S: GuiHost>(
             .key("hygiene-unsaved-badge"),
         );
     }
-    let mut out = col().w_full().min_h(0.0).gap(10.0).child(hygiene_bar);
+
+    let mut bento_grid = row()
+        .key("hygiene-bento-grid")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .flex_wrap();
 
     for profile in &state.settings_draft.hygiene_profiles {
         let pname_toggle = profile.name.clone();
@@ -450,29 +595,45 @@ fn render_hygiene<S: GuiHost>(
         let timer = state.hygiene_timers.get(&profile.name);
         let timer_installed = timer.is_some_and(|t| t.installed);
 
-        let mut cat_badges = row().w_full().gap(6.0).flex_wrap().center_y().child(
-            text(format!("{}:", tr(lang, "hygiene.categories")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
+        let schedule_badge = status_pill(
+            theme,
+            match lang {
+                Language::En => format!("Every {interval}h"),
+                Language::Vi => format!("Mỗi {interval}g"),
+            },
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
         );
+
+        let mut cat_badges = row().w_full().min_w(0.0).gap(4.0).flex_wrap().center_y();
         for &cat in &profile.categories {
             cat_badges = cat_badges.child(neutral_badge(theme, format_cleaner_category(cat)));
         }
         if profile.dry_run_only {
             cat_badges = cat_badges.child(status_pill(
                 theme,
-                "Dry-Run Only",
+                match lang {
+                    Language::En => "Dry-Run Only",
+                    Language::Vi => "Chỉ chạy thử",
+                },
                 k.c.info.fg,
                 k.c.info.bg,
                 k.c.info.border,
             ));
         }
 
-        let mut interval_row = row().w_full().gap(6.0).center_y().flex_wrap().child(
-            text(format!("{}:", tr(lang, "hygiene.interval_hours")))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        );
+        let mut interval_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(format!("{}:", tr(lang, "hygiene.interval_hours")))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            );
         for &hours in &[12u64, 24, 72, 168] {
             let pname_iv = profile.name.clone();
             interval_row = interval_row.child(
@@ -511,35 +672,104 @@ fn render_hygiene<S: GuiHost>(
                 role.border,
             )
         } else {
-            neutral_badge(theme, "Not checked")
+            neutral_badge(
+                theme,
+                match lang {
+                    Language::En => "Not checked",
+                    Language::Vi => "Chưa kiểm tra",
+                },
+            )
         };
+
+        let footer_actions = row()
+            .w_full()
+            .min_w(0.0)
+            .pt(4.0)
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                Button::new(tr(lang, "hygiene.dry_run"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RunHygieneProfile {
+                                profile_name: pname_dry.clone(),
+                                dry_run: true,
+                            },
+                        );
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new(tr(lang, "hygiene.run_now"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RunHygieneProfile {
+                                profile_name: pname_run.clone(),
+                                dry_run: false,
+                            },
+                        );
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new(if timer_installed {
+                    tr(lang, "hygiene.uninstall_timer")
+                } else {
+                    tr(lang, "hygiene.install_timer")
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    if timer_installed {
+                        dispatch(s, tx, GuiAction::UninstallHygieneTimer(pname_timer.clone()));
+                    } else {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::InstallHygieneTimer {
+                                profile_name: pname_timer.clone(),
+                                interval_hours: Some(interval),
+                            },
+                        );
+                    }
+                })
+                .build(k),
+            );
 
         let mut body = col()
             .w_full()
+            .min_w(0.0)
             .gap(8.0)
-            .child(cat_badges)
-            .child(interval_row)
             .child(
                 row()
                     .w_full()
-                    .gap(8.0)
+                    .min_w(0.0)
+                    .gap(6.0)
                     .center_y()
-                    .child(
-                        text(format!("{}:", tr(lang, "hygiene.timer_status")))
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_muted),
-                    )
-                    .child(timer_badge)
-                    .child(
-                        text(
-                            timer
-                                .map(|t| t.detail.as_str())
-                                .unwrap_or("No OS timer status fetched yet"),
-                        )
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                    ),
+                    .flex_wrap()
+                    .child(schedule_badge)
+                    .child(timer_badge),
+            )
+            .child(cat_badges)
+            .child(interval_row);
+
+        if let Some(t) = timer {
+            body = body.child(
+                text(&t.detail)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
             );
+        }
         if let Some(unit_path) = timer.and_then(|t| t.unit_path.as_ref()) {
             body = body.child(kv_row(
                 theme,
@@ -548,8 +778,9 @@ fn render_hygiene<S: GuiHost>(
                 true,
             ));
         }
+        body = body.child(spacer()).child(footer_actions);
 
-        out = out.child(section_card(
+        let card = bento_card(
             theme,
             &format!("hygiene-card-{}", profile.name),
             hygiene_display_title(lang, &profile.name),
@@ -571,62 +802,19 @@ fn render_hygiene<S: GuiHost>(
                         );
                     })
                     .build(k),
-                Button::new(tr(lang, "hygiene.dry_run"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::RunHygieneProfile {
-                                profile_name: pname_dry.clone(),
-                                dry_run: true,
-                            },
-                        );
-                    })
-                    .build(k),
-                Button::new(tr(lang, "hygiene.run_now"))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::RunHygieneProfile {
-                                profile_name: pname_run.clone(),
-                                dry_run: false,
-                            },
-                        );
-                    })
-                    .build(k),
-                Button::new(if timer_installed {
-                    tr(lang, "hygiene.uninstall_timer")
-                } else {
-                    tr(lang, "hygiene.install_timer")
-                })
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    if timer_installed {
-                        dispatch(s, tx, GuiAction::UninstallHygieneTimer(pname_timer.clone()));
-                    } else {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::InstallHygieneTimer {
-                                profile_name: pname_timer.clone(),
-                                interval_hours: Some(interval),
-                            },
-                        );
-                    }
-                })
-                .build(k),
             ],
             body,
-        ));
+        );
+        bento_grid = bento_grid.child(el().grow(1.0).shrink().min_w(295.0).child(card));
     }
 
-    out
+    col()
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .child(hygiene_bar)
+        .child(bento_grid)
 }
 
 fn render_utilities<S: GuiHost>(
@@ -639,24 +827,30 @@ fn render_utilities<S: GuiHost>(
     let mut out = col().w_full().min_h(0.0).gap(12.0);
 
     let toolchains_str = if state.profile.toolchains.is_empty() {
-        "None".to_string()
+        match lang {
+            Language::En => "None".to_string(),
+            Language::Vi => "Không có".to_string(),
+        }
     } else {
         state
             .profile
             .toolchains
             .iter()
-            .map(|t| format!("{t:?}"))
+            .map(|t| format_dev_toolchain(*t))
             .collect::<Vec<_>>()
             .join(", ")
     };
     let pkg_mgrs_str = if state.profile.package_managers.is_empty() {
-        "None".to_string()
+        match lang {
+            Language::En => "None".to_string(),
+            Language::Vi => "Không có".to_string(),
+        }
     } else {
         state
             .profile
             .package_managers
             .iter()
-            .map(|p| format!("{p:?}"))
+            .map(|p| format_package_manager(*p))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -974,4 +1168,124 @@ fn render_utilities<S: GuiHost>(
     ));
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use broomie_core::{CoreBackend, Language, MockCoreBackend, ThemeKind};
+    use rune::{Env, Runtime};
+
+    use crate::GuiAdapter;
+    use crate::app::view_gui;
+    use crate::preview::audit_runtime_layout;
+    use crate::state::{GuiSection, OptimizeSubView};
+
+    async fn build_optimize_mock_state() -> crate::GuiState {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let mut state = adapter.initial_state();
+        adapter
+            .refresh_section(&mut state, GuiSection::Optimize)
+            .await
+            .expect("refresh optimize");
+        state.section = GuiSection::Optimize;
+        state
+    }
+
+    fn assert_clean_optimize_audit(
+        label: &str,
+        state: crate::GuiState,
+        viewport: (f32, f32),
+        env: Env,
+        reduced_motion: bool,
+    ) {
+        let mut rt = Runtime::new(state, view_gui, viewport, env);
+        rt.set_system_reduced_motion(reduced_motion);
+        rt.frame(0.0);
+        rt.frame(0.05);
+        let report = audit_runtime_layout(&rt, viewport);
+        assert_eq!(report.toolbar_count, 1, "[{label}] toolbar_count");
+        assert_eq!(report.empty_toolbars, 0, "[{label}] empty_toolbars");
+        assert!(
+            report.overflow_elements.is_empty(),
+            "[{label}] overflows: {:#?}",
+            report.overflow_elements
+        );
+        assert!(
+            report.debug_leak_texts.is_empty(),
+            "[{label}] debug leaks: {:#?}",
+            report.debug_leak_texts
+        );
+    }
+
+    #[tokio::test]
+    async fn optimize_combined_filter_bar_and_hygiene_bento_grid_audit_cleanly() {
+        let mut base = build_optimize_mock_state().await;
+        base.optimize_subview = OptimizeSubView::Rules;
+
+        let mut rt = Runtime::new(base.clone(), view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("opt-combined-filter-bar").is_some());
+        assert!(rt.find("opt-search-input").is_some());
+        assert!(rt.find("opt-category-filters").is_some());
+        assert!(rt.find("opt-severity-filters").is_some());
+        assert!(rt.find("opt-actionable-only").is_some());
+
+        // Auto-Hygiene Profiles 3-column bento grid
+        let mut hyg_state = base.clone();
+        hyg_state.optimize_subview = OptimizeSubView::Hygiene;
+        let mut hyg_rt = Runtime::new(
+            hyg_state.clone(),
+            view_gui,
+            (1280.0, 820.0),
+            Env::new(true, 1.0),
+        );
+        hyg_rt.frame(0.0);
+        assert!(hyg_rt.find("hygiene-bento-grid").is_some());
+        assert!(hyg_rt.find("hygiene-save-bar").is_some());
+        assert!(hyg_rt.find("hygiene-save-btn").is_some());
+
+        for (label, theme_kind, lang, vp, env, rm) in [
+            (
+                "opt-960-dark",
+                ThemeKind::Adaptive,
+                Language::En,
+                (960.0, 620.0),
+                Env::new(true, 1.0),
+                false,
+            ),
+            (
+                "opt-1280-studiolight-vi",
+                ThemeKind::StudioLight,
+                Language::Vi,
+                (1280.0, 820.0),
+                Env::new(false, 1.0),
+                true,
+            ),
+            (
+                "opt-1728-hc-2x",
+                ThemeKind::HighContrast,
+                Language::En,
+                (1728.0, 1117.0),
+                Env::new(true, 2.0),
+                false,
+            ),
+        ] {
+            let mut st_r = base.clone();
+            st_r.config.theme = theme_kind;
+            st_r.settings_draft.theme = theme_kind;
+            st_r.config.lang = lang;
+            st_r.settings_draft.lang = lang;
+            assert_clean_optimize_audit(&format!("{label}-rules"), st_r, vp, env, rm);
+
+            let mut st_h = hyg_state.clone();
+            st_h.config.theme = theme_kind;
+            st_h.settings_draft.theme = theme_kind;
+            st_h.config.lang = lang;
+            st_h.settings_draft.lang = lang;
+            assert_clean_optimize_audit(&format!("{label}-hygiene"), st_h, vp, env, rm);
+        }
+    }
 }

@@ -12,7 +12,7 @@ use broomie_core::{
 use broomie_i18n::tr;
 use serde::{Deserialize, Serialize};
 
-use super::GuiSection;
+use super::{GuiSection, format_bytes, format_deletion_mode};
 
 /// Severity level for a floating GUI toast notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +34,9 @@ pub struct GuiToast {
     pub repeat_count: u32,
     pub created_at_ms: u64,
     pub ttl_ms: u64,
+    /// Optional audit session ID enabling 1-click Undo directly on live Trash clean Success toasts.
+    #[serde(default)]
+    pub undo_session_id: Option<String>,
 }
 
 /// Target action guarded by the unified confirmation modal.
@@ -42,6 +45,12 @@ pub enum GuiConfirmAction {
     CleanItems {
         section: GuiSection,
         items: Vec<CleanItem>,
+        mode: DeletionMode,
+    },
+    CleanGitWorktrees {
+        items: Vec<CleanItem>,
+        dirty_names: Vec<String>,
+        unmerged_names: Vec<String>,
         mode: DeletionMode,
     },
     CleanMediaDuplicates {
@@ -322,10 +331,11 @@ pub enum GuiOptimizeConfirmOutcome {
     Ready(Box<OptimizationRecommendation>),
 }
 
-/// Command executed from the `Ctrl+P` Command Palette.
+/// Command executed from the `⌘K` / `Ctrl+P` Command Palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandPaletteAction {
     Navigate(GuiSection),
+    SwitchTheme(broomie_core::ThemeKind),
     CycleTheme,
     ToggleLanguage,
     RefreshCurrentSection,
@@ -337,6 +347,10 @@ pub enum CommandPaletteAction {
     SampleProcessBandwidth,
     SampleDeepSensors,
     ProfileBootTime,
+    OpenShortcuts,
+    OpenOnboarding,
+    ToggleDryRunMode,
+    CleanSafeItems,
 }
 
 /// Display entry in the Command Palette.
@@ -355,4 +369,79 @@ pub struct CommandPaletteState {
     pub open: bool,
     pub query: String,
     pub active_index: usize,
+}
+
+/// Builds a confirmation dialog for cleaning a list of selected or safe items.
+pub fn build_clean_items_confirm_modal(
+    lang: Language,
+    items: Vec<CleanItem>,
+    mode: DeletionMode,
+    action: GuiConfirmAction,
+) -> GuiConfirmModal {
+    let total_bytes: u64 = items
+        .iter()
+        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+    let is_danger = matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
+    let message = match lang {
+        Language::En => format!(
+            "Execute {} on {} selected item(s) ({})?",
+            format_deletion_mode(mode),
+            items.len(),
+            format_bytes(total_bytes)
+        ),
+        Language::Vi => format!(
+            "Thực thi {} trên {} mục đã chọn ({})?",
+            format_deletion_mode(mode),
+            items.len(),
+            format_bytes(total_bytes)
+        ),
+    };
+    GuiConfirmModal {
+        title: tr(lang, "gui.modal.confirm_clean_title").to_string(),
+        message,
+        is_danger,
+        requires_checkbox: is_danger,
+        danger_acknowledged: false,
+        item_count: items.len(),
+        total_bytes,
+        mode: Some(mode),
+        action,
+    }
+}
+
+/// Builds the Smart Care confirmation dialog for applying safe cleanup fixes.
+pub fn build_smart_care_confirm_modal(
+    lang: Language,
+    items: Vec<CleanItem>,
+    total_bytes: u64,
+    dry_run: bool,
+) -> GuiConfirmModal {
+    let mode = if dry_run {
+        DeletionMode::DryRun
+    } else {
+        DeletionMode::Trash
+    };
+    let message = match lang {
+        Language::En => format!(
+            "Move {} safe item(s) ({}) to Trash?",
+            items.len(),
+            format_bytes(total_bytes)
+        ),
+        Language::Vi => format!(
+            "Chuyển {} mục an toàn ({}) vào Thùng rác?",
+            items.len(),
+            format_bytes(total_bytes)
+        ),
+    };
+    GuiConfirmModal {
+        title: tr(lang, "modal.confirm_smart_care_title").to_string(),
+        message,
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: items.len(),
+        total_bytes,
+        mode: Some(mode),
+        action: GuiConfirmAction::SmartCareApply { items, dry_run },
+    }
 }

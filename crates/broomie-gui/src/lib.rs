@@ -22,14 +22,14 @@ pub use app::{
 };
 pub use error::GuiError;
 pub use state::{
-    AppSortBy, FlatAgentRow, GUI_LARGE_FILE_THRESHOLDS_MB, GuiAction, GuiCleanAction,
-    GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiHub, GuiLogFilter, GuiNavGroup,
-    GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToast, GuiToastLevel,
-    MonitorSubView, PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus,
-    SettingsTab, SystemPermissionsSnapshot, TrayMenuSummary, UninstallLeftoverChoice,
-    UninstallReviewState, format_autostart_backend, format_autostart_mode,
-    format_runtime_mode_badge, format_tray_menu_summary, format_tray_tooltip,
-    next_autostart_toggle_target,
+    AppSortBy, CleanerSubView, FlatAgentRow, GUI_LARGE_FILE_THRESHOLDS_MB, GuiAction,
+    GuiCleanAction, GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiHub, GuiLogFilter,
+    GuiLogSessionFilter, GuiNavGroup, GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection,
+    GuiState, GuiToast, GuiToastLevel, MonitorChartKind, MonitorSubView, PermissionEntry,
+    PermissionId, PermissionRequirement, PermissionStatus, RecoveryInspectorTarget, SettingsTab,
+    SystemPermissionsSnapshot, TrayMenuSummary, UninstallLeftoverChoice, UninstallReviewState,
+    format_autostart_backend, format_autostart_mode, format_runtime_mode_badge,
+    format_tray_menu_summary, format_tray_tooltip, next_autostart_toggle_target,
 };
 #[cfg(feature = "rune-ui")]
 pub use theme::BroomieTheme;

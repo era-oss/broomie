@@ -17,6 +17,8 @@ broomie-i18n = { workspace = true }
 chrono = { workspace = true }
 crossterm = { workspace = true }
 ratatui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 throbber-widgets-tui = { workspace = true }
 tokio = { workspace = true, features = [

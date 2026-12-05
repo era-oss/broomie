@@ -260,6 +260,9 @@ impl RealCoreBackend {
         let summary = self
             .run_clean_with_progress(items, mode, allow_active, &events, &cancel)
             .await?;
+        if mode != DeletionMode::DryRun && summary.succeeded_count > 0 {
+            self.invalidate_disk_scan_metrics();
+        }
         Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
         Ok(())
     }
@@ -310,6 +313,9 @@ impl RealCoreBackend {
 
         match res {
             Ok(summary) => {
+                if mode != DeletionMode::DryRun && summary.succeeded_count > 0 {
+                    self.invalidate_disk_scan_metrics();
+                }
                 Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
                 Ok(())
             }
@@ -371,6 +377,23 @@ impl RealCoreBackend {
             only_ids: None,
             include_elevation_locked: true,
         };
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<CleanerProgress>();
+        let events_fwd = events.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(prog) = prog_rx.recv().await {
+                if events_fwd
+                    .send(CoreEvent::ScanProgress {
+                        module_id: prog.module_id,
+                        scanned_files: prog.scanned_files,
+                        found_bytes: prog.found_bytes,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let all_items = {
             let ctx = ScanContext {
                 profile: &self.profile,
@@ -381,12 +404,15 @@ impl RealCoreBackend {
                 whitelist_domains: &cfg.whitelist_domains,
                 scan_home_projects: false,
                 include_recent_projects: false,
-                progress_tx: None,
+                progress_tx: Some(prog_tx),
             };
             self.registry
                 .scan_all(&ctx, &effective_filter, &cancel)
                 .await?
         };
+        if let Err(err) = forwarder.await {
+            tracing::debug!(%err, "smart care progress forwarder ended unexpectedly");
+        }
         let (safe_clean_items, skipped_non_safe_count) = filter_smart_care_safe_items(&all_items);
         let (safe_reclaimable_bytes, _) = compute_scan_totals(&safe_clean_items);
 
@@ -457,6 +483,9 @@ impl RealCoreBackend {
         let clean_summary = self
             .run_clean_with_progress(safe_items, mode, false, &events, &cancel)
             .await?;
+        if mode != DeletionMode::DryRun {
+            self.invalidate_disk_scan_metrics();
+        }
         let (post_health, _) = self.sample_health_and_anomalies().await;
         Self::emit(
             &events,
@@ -529,6 +558,9 @@ impl RealCoreBackend {
         let summary = self
             .run_clean_with_progress(selected, mode, false, &events, &cancel)
             .await?;
+        if mode != DeletionMode::DryRun {
+            self.invalidate_disk_scan_metrics();
+        }
         Self::emit(
             &events,
             CoreEvent::HygieneProfileCompleted {
@@ -1083,4 +1115,123 @@ pub(crate) fn compute_scan_totals(items: &[CleanItem]) -> (u64, u64) {
         .filter(|i| i.selected_by_default && !covered_ids.contains(i.id.as_str()))
         .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
     (total_bytes, selected_bytes)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use broomie_platform::{OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::config::BroomieConfig;
+    use crate::engine::CachedDiskScanMetrics;
+    use crate::hygiene::HygieneProfile;
+
+    fn test_backend_with_cached_metrics(tmp: &TempDir) -> RealCoreBackend {
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home.clone());
+        let profile = PlatformProfile {
+            os: OsKind::Linux(broomie_platform::LinuxDistro::Arch),
+            arch: "x86_64".to_string(),
+            hostname: "scan-clean-unit".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let mut cfg = BroomieConfig::default();
+        cfg.hygiene_profiles.push(HygieneProfile {
+            name: "unit-safe".to_string(),
+            description: "Unit test safe profile".to_string(),
+            enabled: true,
+            interval_hours: 24,
+            categories: vec![CleanerCategory::System],
+            max_bytes_per_run: None,
+            dry_run_only: false,
+        });
+        let backend = RealCoreBackend::with_context(profile, paths, cfg, None).expect("backend");
+        *backend.last_disk_scan_metrics.lock().expect("metrics lock") =
+            Some(CachedDiskScanMetrics {
+                root: home,
+                captured_at: Instant::now(),
+                scanned_bytes: 1234,
+                cloud_apparent_bytes: 0,
+            });
+        backend
+    }
+
+    #[tokio::test]
+    async fn smart_care_and_hygiene_live_clean_invalidate_disk_scan_metrics() {
+        let tmp = TempDir::new().expect("tempdir");
+        let backend = test_backend_with_cached_metrics(&tmp);
+        let cancel = CancellationToken::new();
+
+        // Dry-run preserves cached disk scan metrics.
+        let (tx, _rx) = mpsc::channel(16);
+        backend
+            .cmd_apply_smart_care_safe(Vec::new(), true, tx, cancel.clone())
+            .await
+            .expect("smart care dry-run");
+        assert!(
+            backend
+                .last_disk_scan_metrics
+                .lock()
+                .expect("metrics lock")
+                .is_some()
+        );
+
+        // Live Smart Care invalidates cached disk scan metrics.
+        let (tx, _rx) = mpsc::channel(16);
+        backend
+            .cmd_apply_smart_care_safe(Vec::new(), false, tx, cancel.clone())
+            .await
+            .expect("smart care live");
+        assert!(
+            backend
+                .last_disk_scan_metrics
+                .lock()
+                .expect("metrics lock")
+                .is_none()
+        );
+
+        // Re-populate cache; Hygiene Profile dry-run preserves, live run invalidates.
+        *backend.last_disk_scan_metrics.lock().expect("metrics lock") =
+            Some(CachedDiskScanMetrics {
+                root: tmp.path().join("home"),
+                captured_at: Instant::now(),
+                scanned_bytes: 5678,
+                cloud_apparent_bytes: 0,
+            });
+
+        let (tx, _rx) = mpsc::channel(16);
+        backend
+            .cmd_run_hygiene_profile("unit-safe".to_string(), true, tx, cancel.clone())
+            .await
+            .expect("hygiene dry-run");
+        assert!(
+            backend
+                .last_disk_scan_metrics
+                .lock()
+                .expect("metrics lock")
+                .is_some()
+        );
+
+        let (tx, _rx) = mpsc::channel(16);
+        backend
+            .cmd_run_hygiene_profile("unit-safe".to_string(), false, tx, cancel)
+            .await
+            .expect("hygiene live");
+        assert!(
+            backend
+                .last_disk_scan_metrics
+                .lock()
+                .expect("metrics lock")
+                .is_none()
+        );
+    }
 }

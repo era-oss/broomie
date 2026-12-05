@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use broomie_core::analyzer::LargeOldFilter;
 use broomie_core::recovery::RecoveryCandidate;
 use broomie_core::{
     BroomieError, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, DiagnosticEntry,
@@ -63,6 +62,10 @@ impl GuiTaskManager {
 
     pub(super) fn active_count(&self) -> usize {
         self.slots.len()
+    }
+
+    pub(super) fn is_slot_active(&self, slot: TaskSlot) -> bool {
+        self.slots.contains_key(&slot)
     }
 
     /// Snapshots active user-visible tasks (excluding silent periodic `MonitorTick` polls).
@@ -225,10 +228,45 @@ impl GuiTaskManager {
                                 s.gui.apply_recovery_candidate_batch(candidates);
                             }
                             if let Some(ev) = ev {
+                                let refresh_disk_root = match &ev {
+                                    CoreEvent::CleanCompleted(summary)
+                                        if summary.mode != broomie_core::DeletionMode::DryRun
+                                            && summary.succeeded_count > 0
+                                            && summary
+                                                .outcomes
+                                                .iter()
+                                                .any(|o| o.item_id.starts_with("basket:")) =>
+                                    {
+                                        Some(if s.gui.disk_root.as_os_str().is_empty() {
+                                            s.home_dir.clone()
+                                        } else {
+                                            s.gui.disk_root.clone()
+                                        })
+                                    }
+                                    _ => None,
+                                };
                                 s.gui.apply_event(reconcile_live_update_event(
                                     ev,
                                     env!("CARGO_PKG_VERSION"),
                                 ));
+                                if let Some(root) = refresh_disk_root {
+                                    s.gui.preserve_disk_breadcrumb_on_next_scan = true;
+                                    s.tasks.spawn_commands(
+                                        TaskSlot::DiskTree,
+                                        vec![
+                                            CoreCommand::ScanDisk {
+                                                root: root.clone(),
+                                                max_depth: Some(3),
+                                            },
+                                            CoreCommand::InspectVolumeSpaceBreakdown {
+                                                root,
+                                                scanned_bytes: 0,
+                                                cloud_apparent_bytes: 0,
+                                            },
+                                        ],
+                                    );
+                                    sync_task_state(&mut s.gui, &s.tasks);
+                                }
                             }
                             if has_ev {
                                 schedule_toast_prune(&s.gui, tx);
@@ -314,19 +352,7 @@ impl GuiTaskManager {
                 for entry in diags {
                     s.gui.push_diagnostic(entry, true);
                 }
-                if slot == TaskSlot::RecoveryMeta && !was_cancelled && !failed_disconnect {
-                    s.maybe_auto_fetch_recovery_details();
-                }
-                if slot == TaskSlot::DiskInsightCleanup
-                    && !was_cancelled
-                    && !failed_disconnect
-                    && s.gui
-                        .last_hidden_insight_result
-                        .as_ref()
-                        .is_some_and(|res| res.succeeded)
-                {
-                    s.refresh_disk_insights_and_usage();
-                }
+                handle_slot_post_completion(s, slot, was_cancelled, failed_disconnect);
                 s.sync_tray_menu();
                 schedule_toast_prune(&s.gui, tx);
             });
@@ -389,6 +415,52 @@ impl GuiTaskManager {
 pub(super) fn sync_task_state(gui: &mut GuiState, tasks: &GuiTaskManager) {
     gui.active_slot_count = tasks.active_count();
     gui.running_tasks = tasks.running_tasks_snapshot();
+}
+
+pub(super) fn handle_slot_post_completion(
+    s: &mut RuneAppState,
+    slot: TaskSlot,
+    was_cancelled: bool,
+    failed_disconnect: bool,
+) {
+    if was_cancelled || failed_disconnect {
+        return;
+    }
+    if slot == TaskSlot::RecoveryMeta {
+        s.maybe_auto_fetch_recovery_details();
+    }
+    if slot == TaskSlot::DiskInsightCleanup
+        && s.gui
+            .last_hidden_insight_result
+            .as_ref()
+            .is_some_and(|res| res.succeeded)
+    {
+        s.refresh_disk_insights_and_usage();
+    }
+    if slot == TaskSlot::Mutation
+        && let Some(subview) = s.gui.dev_clean_rescan_needed.take()
+    {
+        s.refresh_dev_subview_after_clean(subview);
+    }
+    if slot == TaskSlot::Apps
+        && let Some(target) = s.gui.pending_dropped_app_path.take()
+    {
+        if let Some(id) =
+            crate::state::match_installed_app_for_bundle(&s.gui.installed_apps, &target)
+        {
+            s.gui.selected_app_id = Some(id);
+            s.gui.apps_search_query.clear();
+            s.gui.widgets.apps_search_edit.clear();
+            s.gui.widgets.inspector_pane.set_open(true);
+        } else if target.exists() {
+            s.gui.widgets.inspector_pane.set_open(true);
+            s.spawn_command(TaskSlot::Apps, CoreCommand::ScanForcedUninstall { target });
+        }
+    }
+    if slot == TaskSlot::Mutation && s.gui.apps_reload_needed {
+        s.gui.apps_reload_needed = false;
+        s.refresh_apps_after_cleanup();
+    }
 }
 
 fn progress_update_from_event(ev: &CoreEvent) -> Option<(Option<f32>, String)> {
@@ -548,13 +620,28 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
         TaskSlot::RecoveryExport => {
             gui.recovery.exporting = false;
         }
+        TaskSlot::CleanerScan => {
+            gui.smart_care_scanning = false;
+            gui.smart_care_auto_prompt_after_scan = false;
+            gui.clean_safe_auto_prompt_after_scan = false;
+        }
+        TaskSlot::Apps => {
+            gui.pending_dropped_app_path = None;
+        }
         TaskSlot::Mutation => {
+            gui.apps_reload_needed = false;
+            gui.dev_clean_rescan_needed = None;
+            gui.settings_save_pending = false;
+            gui.smart_care_applying = false;
             if let Some(prompt) = &mut gui.elevation_prompt {
                 prompt.submitting = false;
             }
         }
         TaskSlot::DiskInsightCleanup => {
             gui.hidden_insight_running = None;
+        }
+        TaskSlot::LargeFiles => {
+            gui.pending_large_files_root = None;
         }
         _ => {}
     }
@@ -645,28 +732,10 @@ pub(super) fn build_section_commands(
                         root: root.clone(),
                         max_depth: Some(3),
                     },
-                    CoreCommand::FindLargeOld {
-                        root: root.clone(),
-                        filter: LargeOldFilter {
-                            min_size_bytes: gui.large_min_size_mb.saturating_mul(1024 * 1024),
-                            min_age_days: gui.large_age_filter.min_age_days(),
-                            top: 50,
-                        },
-                    },
-                    CoreCommand::ListHiddenSpaceInsights,
                     CoreCommand::InspectVolumeSpaceBreakdown {
-                        root: root.clone(),
+                        root,
                         scanned_bytes: 0,
                         cloud_apparent_bytes: 0,
-                    },
-                    CoreCommand::ScanCloudStorage,
-                    CoreCommand::ListDiskSnapshots {
-                        root: Some(root.clone()),
-                        limit: 30,
-                    },
-                    CoreCommand::InspectPackageDiskOwnership {
-                        root,
-                        max_files: 5_000,
                     },
                 ],
             )
@@ -769,6 +838,38 @@ pub(super) fn build_section_commands(
             vec![CoreCommand::ListDiagnosticLogs { limit: 200 }],
         ),
     }
+}
+
+pub(super) fn build_disk_meta_commands(
+    gui: &GuiState,
+    home_dir: &Path,
+    force_refresh: bool,
+) -> Vec<CoreCommand> {
+    let root = if gui.disk_root.as_os_str().is_empty() {
+        home_dir.to_path_buf()
+    } else {
+        gui.disk_root.clone()
+    };
+    let mut cmds = vec![
+        CoreCommand::ListHiddenSpaceInsights,
+        CoreCommand::ListDiskSnapshots {
+            root: Some(root.clone()),
+            limit: 30,
+        },
+    ];
+    if force_refresh || gui.cloud_storage.is_none() || gui.disk_rescan_needed {
+        cmds.push(CoreCommand::ScanCloudStorage);
+    }
+    #[cfg(target_os = "linux")]
+    if gui.package_ownership.is_none() {
+        cmds.push(CoreCommand::InspectPackageDiskOwnership {
+            root,
+            max_files: 5_000,
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = root;
+    cmds
 }
 
 /// Reconciles live `UpdateCheckReady` events against this GUI binary's own version so a

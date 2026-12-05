@@ -1,22 +1,51 @@
-//! Reusable Broomie design-system surfaces (`bento_card`, `grouped_section`, `setting_row`,
-//! `callout_banner`, `hub_tabs_bar`), KPI tiles, badges, wrap-safe key-value rows, and
-//! Deletion Mode selector bar.
+//! Reusable Broomie Design System 2.0 surfaces (`bento_card`, `bento_card_hero`,
+//! `grouped_section`, `setting_row`, `callout_banner`, `hub_tabs_bar`, `hub_tabs_bar_with_badges`,
+//! `MetricTile` / `metric_tile_v2`, `InteractiveRow`, `StickyActionDock`, `unified_empty_state`),
+//! badges, wrap-safe key-value rows, and Deletion Mode selector bar.
 
 use broomie_core::cleaners::RiskLevel;
 use broomie_core::{DeletionMode, Language};
 use broomie_i18n::tr;
-use rune::{Color, El, Icon, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{
+    Anim, Color, El, Icon, Shadow, Spring, TextStyle, Tx, col, el, icon, row, spacer, text,
+};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonMetrics, ButtonSkin, ButtonVariant, ControlSize, Divider,
-    State, glyphs,
+    RollingText, State, glyphs,
 };
 
 use crate::state::{GuiAction, format_risk_level};
 use crate::theme::BroomieTheme;
 
-/// Renders a clean Apple/OpenCode-style Bento card surface (`layer_01`, subtle `border_weak`,
-/// generous padding, crisp title/subtitle header with optional icon and trailing actions, and
-/// zero double borders or noisy vertical accent bars).
+/// Applies Broomie Design System 2.0 card elevation styling to `base`:
+/// - Continuous Apple-style squircle corners (`El::continuous_corners`)
+/// - Elevated `layer_01` surface fill
+/// - Dark Mode: top-lit specular `border_gradient` (`border_rim_top` -> `border_rim_bottom`) +
+///   subtle elevation shadows
+/// - Light Mode: crisp `border_weak` hairline + soft 2-layer `card_shadow`
+/// - HighContrast: opaque flat solid `border_base` with zero shadows or gradients (WCAG AAA)
+pub fn apply_card_surface(base: El, theme: &BroomieTheme, radius: f32) -> El {
+    let k = &theme.kit;
+    let mut card = base.radius(radius).continuous_corners().fill(k.c.layer_01);
+    if theme.is_high_contrast() {
+        return card.border(1.0, k.c.border_base);
+    }
+    if theme.dark {
+        card = card.border_gradient(1.0, theme.border_rim_top, theme.border_rim_bottom);
+    } else {
+        card = card.border(1.0, k.c.border_weak);
+    }
+    for shadow in &theme.card_shadow {
+        card = card.box_shadow(*shadow);
+    }
+    card
+}
+
+/// Renders a Precision Developer Craft Bento card surface (`layer_01`, continuous corners,
+/// top-rim `border_gradient` in Dark Mode, soft 2-layer `box_shadow` in Light Mode, WCAG AAA flat
+/// border in HighContrast, generous padding, crisp title/subtitle header with optional icon and
+/// trailing actions).
+#[allow(clippy::too_many_arguments)]
 pub fn bento_card(
     theme: &BroomieTheme,
     key: &str,
@@ -75,7 +104,7 @@ pub fn bento_card(
         header = header.child(row().gap(6.0).center_y().flex_wrap().children(actions));
     }
 
-    col()
+    let card = col()
         .key(key.to_string())
         .role("group")
         .label(title)
@@ -83,11 +112,35 @@ pub fn bento_card(
         .min_w(0.0)
         .padding(16.0)
         .gap(12.0)
-        .radius(k.radius.lg)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
         .child(header)
-        .child(el().w_full().min_w(0.0).child(body))
+        .child(el().w_full().min_w(0.0).child(body));
+    apply_card_surface(card, theme, k.radius.lg)
+}
+
+/// Renders a hero [`bento_card`] enhanced with a subtle top-left `radial_gradient` ambient glow
+/// tinted by `accent` (or `theme.accent_glow`). Automatically disables the gradient on
+/// [`broomie_core::ThemeKind::HighContrast`] to preserve WCAG AAA legibility.
+#[allow(clippy::too_many_arguments)]
+pub fn bento_card_hero(
+    theme: &BroomieTheme,
+    key: &str,
+    title: impl Into<String>,
+    subtitle: Option<String>,
+    accent: Option<Color>,
+    title_icon: Option<&'static Icon>,
+    actions: Vec<El>,
+    body: El,
+) -> El {
+    let card = bento_card(
+        theme, key, title, subtitle, accent, title_icon, actions, body,
+    );
+    if !theme.allows_glass() {
+        return card;
+    }
+    let glow = accent
+        .map(|c| c.alpha(if theme.dark { 0.12 } else { 0.07 }))
+        .unwrap_or(theme.accent_glow);
+    card.radial_gradient([0.08, 0.08], 280.0, [(0.0, glow), (1.0, glow.alpha(0.0))])
 }
 
 /// Backward-compatible alias delegating all legacy `section_card(...)` call sites to our clean
@@ -108,8 +161,8 @@ pub fn section_card(
     )
 }
 
-/// Apple System Settings-style grouped section: muted section heading *above* a clean rounded
-/// surface containing rows separated by crisp 1px hairline dividers.
+/// Apple System Settings-style grouped section: muted section heading *above* a clean continuous-
+/// corner surface containing rows separated by crisp 1px hairline dividers.
 pub fn grouped_section(
     theme: &BroomieTheme,
     key: &str,
@@ -118,12 +171,7 @@ pub fn grouped_section(
 ) -> El {
     let k = &theme.kit;
     let heading = heading.into();
-    let mut group_box = col()
-        .w_full()
-        .min_w(0.0)
-        .radius(k.radius.lg)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak);
+    let mut group_box = apply_card_surface(col().w_full().min_w(0.0), theme, k.radius.lg);
 
     let total = rows.len();
     for (idx, item) in rows.into_iter().enumerate() {
@@ -246,14 +294,49 @@ fn best_contrast_ink(bg: Color, preferred: Color, fallback: Color) -> Color {
     }
 }
 
+/// Tab entry for [`hub_tabs_bar_with_badges`], supporting optional numeric count badges.
+#[derive(Clone, Debug)]
+pub struct HubTabItem<'a> {
+    pub label: &'a str,
+    pub active: bool,
+    pub action: GuiAction,
+    pub badge: Option<String>,
+    pub badge_color: Option<Color>,
+}
+
+impl<'a> HubTabItem<'a> {
+    pub fn new(label: &'a str, active: bool, action: GuiAction) -> Self {
+        Self {
+            label,
+            active,
+            action,
+            badge: None,
+            badge_color: None,
+        }
+    }
+
+    pub fn badge(mut self, badge: impl Into<String>) -> Self {
+        self.badge = Some(badge.into());
+        self
+    }
+
+    pub fn badge_color(mut self, color: Color) -> Self {
+        self.badge_color = Some(color);
+        self
+    }
+}
+
 /// Renders a sleek, wrap-safe hub navigation tab strip at the top of multi-domain workspaces.
-/// Uses compact pill tabs inside a recessed bar so tabs NEVER clip past narrow viewports, with
-/// high-contrast accent fill, border ring, indicator dot, and bold ink on the active tab.
-pub fn hub_tabs_bar<S: 'static>(
+/// Uses compact continuous-corner pill tabs inside a recessed bar so tabs NEVER clip past narrow
+/// viewports, with high-contrast accent fill, spring-sliding `.matched("{key}-indicator")` active
+/// pill (`Spring::new(0.24, 0.0)`, honoring reduced motion), indicator dot, optional count badge,
+/// and bold ink on the active tab.
+pub fn hub_tabs_bar_with_badges<S: 'static>(
     theme: &BroomieTheme,
     key: &str,
-    tabs: &[(&str, bool, GuiAction)],
+    tabs: &[HubTabItem<'_>],
     trailing: Option<El>,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -262,6 +345,11 @@ pub fn hub_tabs_bar<S: 'static>(
         .button
         .unwrap_or_else(|| ButtonMetrics::kit(k))
         .small;
+    let strip_fill = if theme.dark {
+        k.c.layer_01
+    } else {
+        k.c.layer_02
+    };
     let mut tab_strip = row()
         .key(format!("{key}-strip"))
         .role("tablist")
@@ -270,14 +358,15 @@ pub fn hub_tabs_bar<S: 'static>(
         .gap(4.0)
         .padding(3.0)
         .radius(k.radius.md)
-        .fill(k.c.layer_01)
+        .continuous_corners()
+        .fill(strip_fill)
         .border(1.0, k.c.border_weak)
         .flex_wrap();
 
     let active_fill = if theme.dark {
         k.c.bg_base.mix(k.c.bg_accent, 0.17)
     } else {
-        k.c.layer_01.mix(k.c.bg_accent, 0.18)
+        k.c.layer_01.mix(k.c.bg_accent, 0.15)
     };
     let active_ring =
         k.c.layer_01
@@ -287,10 +376,18 @@ pub fn hub_tabs_bar<S: 'static>(
         weight: 600.0,
         ..k.ty.small_medium
     };
+    let badge_font = TextStyle {
+        size: 10.5,
+        weight: 600.0,
+        line_height: 14.0,
+        features: "'tnum' 1",
+        ..k.ty.small_medium
+    };
 
-    for (idx, (label, active, action)) in tabs.iter().enumerate() {
-        let act = action.clone();
-        let skin = if *active {
+    for (idx, tab) in tabs.iter().enumerate() {
+        let act = tab.action.clone();
+        let active = tab.active;
+        let skin = if active {
             ButtonSkin {
                 fill: active_fill,
                 sheen: None,
@@ -315,17 +412,39 @@ pub fn hub_tabs_bar<S: 'static>(
         let mut tab_el = row()
             .key(format!("{key}-tab-{idx}"))
             .role("tab")
-            .label(*label)
-            .checked(*active)
-            .focus_selected(*active)
+            .label(tab.label)
+            .checked(active)
+            .focus_selected(active)
             .h(m.height)
             .px(m.padding_x)
             .gap(6.0)
             .center()
-            .radius(m.radius);
+            .radius(m.radius)
+            .continuous_corners();
         tab_el = skin.paint(k, tab_el, State::Rest, true);
-        if *active {
-            tab_el = tab_el.child(
+
+        if active {
+            // Spring-sliding matched active indicator (disabled cleanly under reduced motion).
+            let mut indicator = el()
+                .key(format!("{key}-indicator"))
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radius(m.radius)
+                .continuous_corners()
+                .fill(
+                    k.c.bg_accent
+                        .alpha(if theme.is_high_contrast() { 0.0 } else { 0.06 }),
+                )
+                .border(1.0, active_ring)
+                .a11y_hidden();
+            if !reduced_motion {
+                indicator = indicator
+                    .matched(format!("{key}-indicator"))
+                    .matched_in_place()
+                    .matched_motion(Anim::from(Spring::new(0.24, 0.0)));
+            }
+            tab_el = tab_el.child(indicator).child(
                 el().key(format!("{key}-tab-{idx}-dot"))
                     .size(5.0, 5.0)
                     .radius(2.5)
@@ -333,17 +452,49 @@ pub fn hub_tabs_bar<S: 'static>(
                     .a11y_hidden(),
             );
         }
-        tab_el = tab_el
-            .child(
-                text(*label)
-                    .key(format!("{key}-tab-{idx}-label"))
-                    .font(if *active { active_font } else { k.ty.small })
-                    .color(skin.ink)
-                    .a11y_hidden(),
-            )
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, act.clone());
+
+        tab_el = tab_el.child(
+            text(tab.label)
+                .key(format!("{key}-tab-{idx}-label"))
+                .font(if active { active_font } else { k.ty.small })
+                .color(skin.ink)
+                .a11y_hidden(),
+        );
+
+        if let Some(badge_text) = &tab.badge {
+            let badge_fg = tab.badge_color.unwrap_or(if active {
+                k.c.bg_accent
+            } else {
+                k.c.text_muted
             });
+            let badge_bg = if theme.is_high_contrast() {
+                k.c.bg_deep
+            } else {
+                badge_fg.alpha(if theme.dark { 0.16 } else { 0.12 })
+            };
+            let badge_border = if theme.is_high_contrast() {
+                badge_fg
+            } else {
+                badge_fg.alpha(0.32)
+            };
+            tab_el = tab_el.child(
+                row()
+                    .key(format!("{key}-tab-{idx}-badge"))
+                    .h(16.0)
+                    .px(5.0)
+                    .center()
+                    .radius(k.radius.sm)
+                    .continuous_corners()
+                    .fill(badge_bg)
+                    .border(1.0, badge_border)
+                    .a11y_hidden()
+                    .child(text(badge_text.clone()).font(badge_font).color(badge_fg)),
+            );
+        }
+
+        tab_el = tab_el.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, act.clone());
+        });
         tab_strip = tab_strip.child(tab_el);
     }
 
@@ -362,7 +513,316 @@ pub fn hub_tabs_bar<S: 'static>(
     bar
 }
 
-/// Renders a refined KPI metric tile with clear typographic hierarchy (22px semibold hero metric).
+/// Renders a sleek, wrap-safe hub navigation tab strip (backward-compatible wrapper around
+/// [`hub_tabs_bar_with_badges`]).
+pub fn hub_tabs_bar<S: 'static>(
+    theme: &BroomieTheme,
+    key: &str,
+    tabs: &[(&str, bool, GuiAction)],
+    trailing: Option<El>,
+    reduced_motion: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let items: Vec<HubTabItem<'_>> = tabs
+        .iter()
+        .map(|(label, active, action)| HubTabItem::new(label, *active, action.clone()))
+        .collect();
+    hub_tabs_bar_with_badges(theme, key, &items, trailing, reduced_motion, dispatch)
+}
+
+/// Visual size preset for unified [`MetricTile`] KPI cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MetricTileSize {
+    /// Standard Dashboard / summary KPI tile (`20px` tabular numerals, `14px` padding).
+    #[default]
+    Regular,
+    /// Compact sub-card KPI tile (`16px` tabular numerals, `10px` padding).
+    Compact,
+}
+
+/// Unified Design System 2.0 KPI tile builder replacing fragmented `metric_tile`,
+/// `compact_kpi_tile`, and `dev_kpi_tile` helpers across views.
+#[derive(Clone, Debug)]
+pub struct MetricTile {
+    key: String,
+    title: String,
+    value: String,
+    detail: Option<String>,
+    accent: Option<Color>,
+    size: MetricTileSize,
+    rolling: bool,
+    reduced_motion: bool,
+    delta: Option<(String, Color)>,
+    progress: Option<(f32, Color)>,
+    icon: Option<&'static Icon>,
+}
+
+impl MetricTile {
+    pub fn new(key: impl Into<String>, title: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            title: title.into(),
+            value: value.into(),
+            detail: None,
+            accent: None,
+            size: MetricTileSize::Regular,
+            rolling: false,
+            reduced_motion: false,
+            delta: None,
+            progress: None,
+            icon: None,
+        }
+    }
+
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn accent(mut self, color: Color) -> Self {
+        self.accent = Some(color);
+        self
+    }
+
+    pub fn size(mut self, size: MetricTileSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn rolling(mut self, enabled: bool) -> Self {
+        self.rolling = enabled;
+        self
+    }
+
+    pub fn reduced_motion(mut self, reduced: bool) -> Self {
+        self.reduced_motion = reduced;
+        self
+    }
+
+    /// Adds a semantic delta badge pill (e.g. `"+1.2 GB"`, `"-14%"`).
+    pub fn delta(mut self, label: impl Into<String>, color: Color) -> Self {
+        self.delta = Some((label.into(), color));
+        self
+    }
+
+    /// Adds a sleek 4px continuous-corner mini progress bar along the tile's footer.
+    pub fn progress(mut self, fraction: f32, color: Color) -> Self {
+        let clamped = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.progress = Some((clamped, color));
+        self
+    }
+
+    pub fn icon(mut self, glyph: &'static Icon) -> Self {
+        self.icon = Some(glyph);
+        self
+    }
+
+    fn build_inner(self, theme: &BroomieTheme, clickable: bool) -> (El, Color) {
+        let k = &theme.kit;
+        let accent_color = self.accent.unwrap_or(k.c.text_base);
+        let (pad, gap, min_w, value_font) = match self.size {
+            MetricTileSize::Regular => (14.0, 6.0, 165.0, theme.ty_kpi),
+            MetricTileSize::Compact => (
+                10.0,
+                4.0,
+                128.0,
+                TextStyle {
+                    size: 16.0,
+                    weight: 600.0,
+                    line_height: 20.0,
+                    tracking: -0.2,
+                    features: "'tnum' 1",
+                    ..theme.ty_kpi
+                },
+            ),
+        };
+
+        let a11y_label = match &self.detail {
+            Some(d) if !d.is_empty() => format!("{}: {} ({d})", self.title, self.value),
+            _ => format!("{}: {}", self.title, self.value),
+        };
+
+        let mut header_row = row().w_full().min_w(0.0).gap(6.0).center_y();
+        if let Some(ic) = self.icon {
+            header_row = header_row.child(
+                icon(ic, 13.0)
+                    .color(self.accent.unwrap_or(k.c.text_muted))
+                    .a11y_hidden(),
+            );
+        }
+        header_row = header_row.child(
+            text(self.title.clone())
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .truncate()
+                .grow(1.0),
+        );
+        if clickable {
+            header_row = header_row.child(
+                icon(&glyphs::ARROW_RIGHT, 12.0)
+                    .color(k.c.text_faint)
+                    .a11y_hidden(),
+            );
+        }
+
+        let value_el = if self.rolling {
+            RollingText::new(format!("{}-rolling", self.key), self.value.clone())
+                .font(value_font)
+                .color(accent_color)
+                .duration(0.42)
+                .reduced_motion(self.reduced_motion)
+                .build(k)
+        } else {
+            text(self.value.clone())
+                .font(value_font)
+                .color(accent_color)
+        };
+
+        let mut value_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(value_el);
+
+        if let Some((delta_label, delta_color)) = self.delta {
+            let delta_bg = if theme.is_high_contrast() {
+                k.c.bg_deep
+            } else {
+                delta_color.alpha(if theme.dark { 0.16 } else { 0.12 })
+            };
+            let delta_border = if theme.is_high_contrast() {
+                delta_color
+            } else {
+                delta_color.alpha(0.36)
+            };
+            let delta_font = TextStyle {
+                size: 10.5,
+                weight: 600.0,
+                line_height: 14.0,
+                features: "'tnum' 1",
+                ..k.ty.small_medium
+            };
+            value_row = value_row.child(
+                row()
+                    .key(format!("{}-delta", self.key))
+                    .h(18.0)
+                    .px(6.0)
+                    .center()
+                    .radius(k.radius.sm)
+                    .continuous_corners()
+                    .fill(delta_bg)
+                    .border(1.0, delta_border)
+                    .child(text(delta_label).font(delta_font).color(delta_color)),
+            );
+        }
+
+        let mut tile = col()
+            .key(self.key.clone())
+            .role(if clickable { "button" } else { "group" })
+            .label(a11y_label)
+            .grow(1.0)
+            .min_w(min_w)
+            .padding(pad)
+            .gap(gap)
+            .child(header_row)
+            .child(value_row);
+
+        if let Some(detail) = self.detail
+            && !detail.is_empty()
+        {
+            tile = tile.child(text(detail).font(k.ty.small).color(k.c.text_faint).wrap());
+        }
+
+        if let Some((frac, bar_color)) = self.progress {
+            let clamped = frac.clamp(0.0, 1.0);
+            let track_fill = if theme.is_high_contrast() {
+                k.c.bg_deep
+            } else {
+                k.c.layer_03
+            };
+            let mut bar = row()
+                .key(format!("{}-progress", self.key))
+                .w_full()
+                .min_w(0.0)
+                .h(4.0)
+                .radius(2.0)
+                .continuous_corners()
+                .fill(track_fill)
+                .a11y_hidden();
+            if theme.is_high_contrast() {
+                bar = bar.border(1.0, k.c.border_weak);
+            }
+            if clamped > 0.001 {
+                bar = bar.child(
+                    el().grow(clamped)
+                        .min_w(0.0)
+                        .h_full()
+                        .radius(2.0)
+                        .continuous_corners()
+                        .fill(bar_color),
+                );
+            }
+            if clamped < 0.999 {
+                bar = bar.child(el().grow(1.0 - clamped).min_w(0.0).h_full());
+            }
+            tile = tile.child(bar);
+        }
+
+        let hover_accent = self.accent.unwrap_or(k.c.bg_accent);
+        let styled = apply_card_surface(tile, theme, k.radius.lg);
+        (styled, hover_accent)
+    }
+
+    /// Builds a static (non-interactive) KPI tile.
+    pub fn build(self, theme: &BroomieTheme) -> El {
+        let (tile, _) = self.build_inner(theme, false);
+        tile
+    }
+
+    /// Builds a clickable navigation KPI tile with `.hover_border(...)`, tactile
+    /// `.press_scale(0.985)` (disabled under reduced motion), and `GuiAction` dispatch.
+    pub fn build_clickable<S: 'static>(
+        self,
+        theme: &BroomieTheme,
+        action: GuiAction,
+        dispatch: fn(&mut S, &mut Tx, GuiAction),
+    ) -> El {
+        let reduced = self.reduced_motion;
+        let (mut tile, hover_accent) = self.build_inner(theme, true);
+        tile = tile
+            .focusable(true)
+            .hover_border(if theme.is_high_contrast() {
+                theme.kit.c.border_strong
+            } else {
+                hover_accent.alpha(0.55)
+            })
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, action.clone());
+            });
+        if !reduced {
+            tile = tile.press_scale(0.985);
+        }
+        tile
+    }
+}
+
+/// Convenience constructor for the unified [`MetricTile`] builder.
+pub fn metric_tile_v2(
+    key: impl Into<String>,
+    title: impl Into<String>,
+    value: impl Into<String>,
+) -> MetricTile {
+    MetricTile::new(key, title, value)
+}
+
+/// Renders a refined KPI metric tile with clear typographic hierarchy (backward-compatible helper
+/// delegating to [`MetricTile`]).
 pub fn metric_tile(
     theme: &BroomieTheme,
     key: &str,
@@ -371,24 +831,341 @@ pub fn metric_tile(
     detail: impl Into<String>,
     accent: Option<Color>,
 ) -> El {
-    let k = &theme.kit;
-    let value = value.into();
-    let detail = detail.into();
-    let accent_color = accent.unwrap_or(k.c.text_base);
-    col()
-        .key(key.to_string())
-        .role("group")
-        .label(format!("{title}: {value} ({detail})"))
-        .grow(1.0)
-        .min_w(165.0)
-        .padding(14.0)
-        .gap(6.0)
-        .radius(k.radius.lg)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
-        .child(text(title).font(k.ty.small_medium).color(k.c.text_muted))
-        .child(text(value).font(theme.ty_kpi).color(accent_color))
-        .child(text(detail).font(k.ty.small).color(k.c.text_faint).wrap())
+    let mut tile = MetricTile::new(key, title, value).detail(detail);
+    if let Some(c) = accent {
+        tile = tile.accent(c);
+    }
+    tile.build(theme)
+}
+
+/// Standardized interactive list row supporting `.hover_group()`, `.hover_fill`, left `2.5px`
+/// accent selection indicator bar, and `.group_opacity(0.0, 1.0)` hover-revealed action slot.
+pub struct InteractiveRow {
+    key: String,
+    label: String,
+    selected: bool,
+    accent: Option<Color>,
+    px: f32,
+    py: f32,
+    radius: Option<f32>,
+    leading: Option<El>,
+    body: El,
+    trailing: Option<El>,
+    hover_actions: Vec<El>,
+}
+
+impl InteractiveRow {
+    pub fn new(key: impl Into<String>, label: impl Into<String>, body: El) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            selected: false,
+            accent: None,
+            px: 10.0,
+            py: 8.0,
+            radius: None,
+            leading: None,
+            body,
+            trailing: None,
+            hover_actions: Vec::new(),
+        }
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub fn accent(mut self, color: Color) -> Self {
+        self.accent = Some(color);
+        self
+    }
+
+    pub fn padding(mut self, px: f32, py: f32) -> Self {
+        self.px = px;
+        self.py = py;
+        self
+    }
+
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+
+    pub fn leading(mut self, leading: El) -> Self {
+        self.leading = Some(leading);
+        self
+    }
+
+    pub fn trailing(mut self, trailing: El) -> Self {
+        self.trailing = Some(trailing);
+        self
+    }
+
+    pub fn hover_action(mut self, action: El) -> Self {
+        self.hover_actions.push(action);
+        self
+    }
+
+    pub fn hover_actions(mut self, actions: Vec<El>) -> Self {
+        self.hover_actions.extend(actions);
+        self
+    }
+
+    fn build_core(self, theme: &BroomieTheme, clickable: bool) -> El {
+        let k = &theme.kit;
+        let radius = self.radius.unwrap_or(k.radius.md);
+        let accent = self.accent.unwrap_or(k.c.bg_accent);
+        let base_fill = if self.selected {
+            k.c.layer_02
+        } else {
+            Color::TRANSPARENT
+        };
+
+        let mut outer = row()
+            .key(self.key.clone())
+            .role(if clickable { "button" } else { "listitem" })
+            .label(self.label)
+            .focus_selected(self.selected)
+            .w_full()
+            .min_w(0.0)
+            .px(self.px)
+            .py(self.py)
+            .gap(10.0)
+            .center_y()
+            .radius(radius)
+            .continuous_corners()
+            .fill(base_fill)
+            .hover_fill(k.c.layer_02)
+            .hover_group();
+
+        if self.selected {
+            if theme.is_high_contrast() {
+                outer = outer.border(1.0, accent);
+            }
+            outer = outer.child(
+                el().key(format!("{}-accent-bar", self.key))
+                    .w(2.5)
+                    .h(20.0)
+                    .radius(1.5)
+                    .fill(accent)
+                    .a11y_hidden(),
+            );
+        }
+
+        if let Some(lead) = self.leading {
+            outer = outer.child(lead);
+        }
+
+        outer = outer.child(el().grow(1.0).shrink().min_w(0.0).child(self.body));
+
+        if !self.hover_actions.is_empty() {
+            outer = outer.child(
+                row()
+                    .key(format!("{}-hover-actions", self.key))
+                    .gap(4.0)
+                    .center_y()
+                    .group_opacity(0.0, 1.0)
+                    .children(self.hover_actions),
+            );
+        }
+
+        if let Some(trail) = self.trailing {
+            outer = outer.child(trail);
+        }
+
+        outer
+    }
+
+    pub fn build(self, theme: &BroomieTheme) -> El {
+        self.build_core(theme, false)
+    }
+
+    pub fn build_clickable<S: 'static>(
+        self,
+        theme: &BroomieTheme,
+        action: GuiAction,
+        dispatch: fn(&mut S, &mut Tx, GuiAction),
+    ) -> El {
+        self.build_core(theme, true)
+            .focusable(true)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, action.clone());
+            })
+    }
+}
+
+/// Floating glass sticky action bar pinned to the bottom of a scrolling workspace
+/// (`El::sticky_bottom(12.0)`, GPU `backdrop_blur(18.0)`, `surface_glass`, top-rim
+/// `border_gradient`, and `stuck_shadow`). Supports a high-visibility `danger` accent mode for
+/// irreversible deletion modes (`Permanent` / `Shred`), and automatically falls back to an opaque
+/// WCAG AAA bar on [`broomie_core::ThemeKind::HighContrast`].
+pub struct StickyActionDock {
+    key: String,
+    danger: bool,
+    inset_bottom: f32,
+    leading: Vec<El>,
+    center: Vec<El>,
+    trailing: Vec<El>,
+}
+
+impl StickyActionDock {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            danger: false,
+            inset_bottom: 12.0,
+            leading: Vec::new(),
+            center: Vec::new(),
+            trailing: Vec::new(),
+        }
+    }
+
+    /// Enables irreversible-action danger border/surface emphasis (e.g. `Permanent` / `Shred`).
+    pub fn danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
+        self
+    }
+
+    /// Sets the bottom sticky viewport inset in points (default `12.0`).
+    pub fn inset_bottom(mut self, inset: f32) -> Self {
+        self.inset_bottom = inset.max(0.0);
+        self
+    }
+
+    pub fn leading(mut self, item: El) -> Self {
+        self.leading.push(item);
+        self
+    }
+
+    pub fn leading_items(mut self, items: Vec<El>) -> Self {
+        self.leading.extend(items);
+        self
+    }
+
+    pub fn center(mut self, item: El) -> Self {
+        self.center.push(item);
+        self
+    }
+
+    pub fn center_items(mut self, items: Vec<El>) -> Self {
+        self.center.extend(items);
+        self
+    }
+
+    pub fn trailing(mut self, item: El) -> Self {
+        self.trailing.push(item);
+        self
+    }
+
+    pub fn trailing_items(mut self, items: Vec<El>) -> Self {
+        self.trailing.extend(items);
+        self
+    }
+
+    pub fn build(self, theme: &BroomieTheme) -> El {
+        let k = &theme.kit;
+        let mut dock = row()
+            .key(self.key)
+            .role("region")
+            .w_full()
+            .min_w(0.0)
+            .px(14.0)
+            .py(10.0)
+            .gap(10.0)
+            .center_y()
+            .flex_wrap()
+            .radius(k.radius.lg)
+            .continuous_corners()
+            .sticky_bottom(self.inset_bottom);
+
+        if theme.is_high_contrast() {
+            let fill = if self.danger {
+                k.c.danger.bg
+            } else {
+                k.c.layer_01
+            };
+            let border = if self.danger {
+                k.c.danger.fg
+            } else {
+                k.c.border_strong
+            };
+            dock = dock.fill(fill).border(1.5, border);
+        } else {
+            let fill = if self.danger {
+                k.c.layer_01.mix(k.c.danger.bg, 0.28).alpha(0.97)
+            } else {
+                k.c.layer_01.alpha(0.97)
+            };
+            let (rim_top, rim_bottom) = if self.danger {
+                (k.c.danger.border, k.c.danger.border.alpha(0.65))
+            } else {
+                (
+                    if theme.dark {
+                        theme.border_rim_top
+                    } else {
+                        k.c.border_base
+                    },
+                    theme.border_rim_bottom,
+                )
+            };
+            let lift_shadow = Shadow {
+                x: 0.0,
+                y: -4.0,
+                blur: 18.0,
+                spread: 0.0,
+                color: Color::BLACK.alpha(if theme.dark { 0.34 } else { 0.10 }),
+                inset: false,
+            };
+            let contact_shadow = Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 8.0,
+                spread: 0.0,
+                color: Color::BLACK.alpha(if theme.dark { 0.28 } else { 0.08 }),
+                inset: false,
+            };
+            dock = dock
+                .backdrop_blur(18.0)
+                .fill(fill)
+                .border_gradient(1.0, rim_top, rim_bottom)
+                .stuck_shadow(lift_shadow)
+                .stuck_shadow(contact_shadow);
+        }
+
+        if !self.leading.is_empty() {
+            dock = dock.child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .min_w(0.0)
+                    .children(self.leading),
+            );
+        }
+        if !self.center.is_empty() {
+            dock = dock.child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .min_w(0.0)
+                    .children(self.center),
+            );
+        }
+        if !self.trailing.is_empty() {
+            dock = dock.child(spacer()).child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .min_w(0.0)
+                    .children(self.trailing),
+            );
+        }
+
+        dock
+    }
 }
 
 /// Renders a colored status badge pill.
@@ -470,9 +1247,25 @@ pub fn copyable_command_box<S: 'static>(
     toast_msg: &str,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
+    copyable_command_box_localized(theme, Language::En, key, command, toast_msg, dispatch)
+}
+
+/// Renders a copyable command snippet box with a localized Copy button label.
+pub fn copyable_command_box_localized<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    command: &str,
+    toast_msg: &str,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
     let k = &theme.kit;
     let cmd_owned = command.to_string();
     let toast_owned = toast_msg.to_string();
+    let copy_label = match lang {
+        Language::En => "Copy",
+        Language::Vi => "Sao chép",
+    };
     row()
         .key(key.to_string())
         .w_full()
@@ -493,7 +1286,7 @@ pub fn copyable_command_box<S: 'static>(
             ),
         )
         .child(
-            Button::new("Copy")
+            Button::new(copy_label)
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .icon(&glyphs::COPY)
@@ -514,18 +1307,96 @@ pub fn copyable_command_box<S: 'static>(
 /// Renders a calm empty-state placeholder panel.
 pub fn empty_state(theme: &BroomieTheme, key: &str, title: &str, hint: &str) -> El {
     let k = &theme.kit;
-    col()
+    let panel = col()
         .key(key.to_string())
         .w_full()
         .min_w(0.0)
         .padding(24.0)
         .gap(6.0)
         .center()
-        .radius(k.radius.lg)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
         .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-        .child(text(hint).font(k.ty.small).color(k.c.text_muted).wrap())
+        .child(text(hint).font(k.ty.small).color(k.c.text_muted).wrap());
+    apply_card_surface(panel, theme, k.radius.lg)
+}
+
+/// Renders a unified Design System 2.0 empty state with a `44x44` continuous-corner tinted icon
+/// badge, clear heading, 1–2 line hint, and optional primary CTA button.
+#[allow(clippy::too_many_arguments)]
+pub fn unified_empty_state(
+    theme: &BroomieTheme,
+    key: &str,
+    icon_glyph: &'static Icon,
+    accent: Option<Color>,
+    title: impl Into<String>,
+    description: impl Into<String>,
+    cta: Option<El>,
+) -> El {
+    let k = &theme.kit;
+    let title = title.into();
+    let description = description.into();
+    let tint = accent.unwrap_or(k.c.bg_accent);
+
+    let icon_bg = if theme.is_high_contrast() {
+        k.c.bg_deep
+    } else {
+        tint.alpha(if theme.dark { 0.14 } else { 0.10 })
+    };
+    let icon_border = if theme.is_high_contrast() {
+        tint
+    } else {
+        tint.alpha(0.30)
+    };
+    let mut icon_badge = el()
+        .key(format!("{key}-icon"))
+        .size(44.0, 44.0)
+        .center()
+        .radius(12.0)
+        .continuous_corners()
+        .fill(icon_bg)
+        .border(1.0, icon_border)
+        .a11y_hidden()
+        .child(icon(icon_glyph, 20.0).color(tint));
+    if theme.allows_glass() {
+        icon_badge = icon_badge.radial_gradient(
+            [0.5, 0.35],
+            28.0,
+            [(0.0, tint.alpha(0.18)), (1.0, tint.alpha(0.0))],
+        );
+    }
+
+    let mut panel = col()
+        .key(key.to_string())
+        .role("status")
+        .label(format!("{title}: {description}"))
+        .w_full()
+        .min_w(0.0)
+        .padding(28.0)
+        .gap(10.0)
+        .center()
+        .child(icon_badge)
+        .child(
+            el().w_full().max_w(440.0).min_w(0.0).center().child(
+                text(title)
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full(),
+            ),
+        )
+        .child(
+            el().w_full().max_w(440.0).min_w(0.0).child(
+                text(description)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            ),
+        );
+
+    if let Some(cta_el) = cta {
+        panel = panel.child(el().pt(4.0).child(cta_el));
+    }
+    apply_card_surface(panel, theme, k.radius.lg)
 }
 
 /// Renders the shared 4-way Deletion Mode selector bar (`Dry-Run`, `Trash`, `Permanent`, `Shred`).
@@ -724,6 +1595,8 @@ mod tests {
     fn hub_tabs_bar_highlights_active_tab_across_all_themes() {
         let themes = [
             (ThemeKind::Adaptive, false),
+            (ThemeKind::StudioLight, false),
+            (ThemeKind::StudioLight, true),
             (ThemeKind::Adaptive, true),
             (ThemeKind::Catppuccin, true),
             (ThemeKind::TokyoNight, true),
@@ -767,6 +1640,7 @@ mod tests {
                     "test-tabs",
                     &tabs,
                     None,
+                    false,
                     |s: &mut (usize, BroomieTheme), _tx, act| {
                         if let GuiAction::Navigate(sec) = act {
                             s.0 = match sec {
@@ -960,7 +1834,7 @@ mod tests {
             );
         }
 
-        // 4. Apps & Security + Optimize tabs
+        // 4. Separate Apps & Startup and Optimize sidebar hubs (no redundant hub-section-tabs)
         {
             let state = build_standalone_preview_state("apps");
             let theme = BroomieTheme::resolve(state.config.theme, true);
@@ -968,6 +1842,7 @@ mod tests {
             rt.frame(0.0);
             rt.frame(0.05);
 
+            assert!(rt.find("hub-section-tabs").is_none());
             assert_tab_bar_highlight(
                 &rt.elements(),
                 "apps-subview-tabs",
@@ -985,9 +1860,9 @@ mod tests {
                 &theme,
             );
 
-            click_key(&mut rt, "hub-section-tabs-tab-1");
+            click_key(&mut rt, "nav-optimize");
             assert_eq!(rt.state.section, GuiSection::Optimize);
-            assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 2, 1, &theme);
+            assert!(rt.find("hub-section-tabs").is_none());
             click_key(&mut rt, "opt-subview-tabs-tab-1");
             assert_eq!(rt.state.optimize_subview, OptimizeSubView::ALL[1]);
             assert_tab_bar_highlight(
@@ -999,7 +1874,7 @@ mod tests {
             );
         }
 
-        // 5. Storage & Recovery tabs
+        // 5. Separate Storage & Recovery sidebar hubs (no redundant hub-section-tabs)
         {
             let state = build_standalone_preview_state("disk");
             let theme = BroomieTheme::resolve(state.config.theme, true);
@@ -1007,6 +1882,7 @@ mod tests {
             rt.frame(0.0);
             rt.frame(0.05);
 
+            assert!(rt.find("hub-section-tabs").is_none());
             click_key(&mut rt, "disk-subview-tabs-tab-1");
             assert_eq!(rt.state.disk_subview, DiskSubView::ALL[1]);
             assert_tab_bar_highlight(
@@ -1017,9 +1893,9 @@ mod tests {
                 &theme,
             );
 
-            click_key(&mut rt, "hub-section-tabs-tab-1");
+            click_key(&mut rt, "nav-recovery");
             assert_eq!(rt.state.section, GuiSection::Recovery);
-            assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 2, 1, &theme);
+            assert!(rt.find("hub-section-tabs").is_none());
             click_key(&mut rt, "recovery-subtab-tabs-tab-1");
             assert_eq!(rt.state.recovery.sub_tab, RecoverySubTab::ALL[1]);
             assert_tab_bar_highlight(
@@ -1029,6 +1905,184 @@ mod tests {
                 1,
                 &theme,
             );
+        }
+    }
+
+    #[test]
+    fn ds2_inspector_primitives_render_and_dispatch_across_themes() {
+        use super::{
+            HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, bento_card_hero,
+            hub_tabs_bar_with_badges, metric_tile_v2, unified_empty_state,
+        };
+        use rune::{Cx, El, col, row, text};
+        use rune_kit::{Button, ButtonVariant, ControlSize, glyphs};
+
+        struct Harness {
+            theme: BroomieTheme,
+            reduced_motion: bool,
+            dispatched: Vec<GuiAction>,
+        }
+
+        fn render_primitives(s: &Harness, _: &mut Cx<Harness>) -> El {
+            let k = &s.theme.kit;
+            let tabs = [
+                HubTabItem::new(
+                    "Outdated",
+                    true,
+                    GuiAction::Navigate(GuiSection::AppsStartup),
+                )
+                .badge("12"),
+                HubTabItem::new("Orphans", false, GuiAction::Navigate(GuiSection::Cleaner))
+                    .badge("4")
+                    .badge_color(k.c.warning.fg),
+            ];
+            let hero = bento_card_hero(
+                &s.theme,
+                "hero-card",
+                "System Health",
+                Some("Ambient hero glow".to_string()),
+                Some(k.c.success.fg),
+                Some(&glyphs::SPARKLE),
+                vec![],
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .child(
+                        metric_tile_v2("kpi-reclaim", "Reclaimable", "14.8 GB")
+                            .detail("42 safe items")
+                            .accent(k.c.success.fg)
+                            .rolling(true)
+                            .reduced_motion(s.reduced_motion)
+                            .delta("+1.2 GB", k.c.success.fg)
+                            .progress(0.68, k.c.success.fg)
+                            .icon(&glyphs::SPARKLE)
+                            .build_clickable(
+                                &s.theme,
+                                GuiAction::Navigate(GuiSection::Cleaner),
+                                |h: &mut Harness, _, act| h.dispatched.push(act),
+                            ),
+                    )
+                    .child(
+                        metric_tile_v2("kpi-compact", "Active Agents", "3")
+                            .size(MetricTileSize::Compact)
+                            .detail("0 anomalies")
+                            .build(&s.theme),
+                    ),
+            );
+            let row_item = InteractiveRow::new(
+                "row-item-0",
+                "target/ — 14.2 GB",
+                text("target/").font(k.ty.ui_medium).color(k.c.text_base),
+            )
+            .selected(true)
+            .hover_action(
+                Button::new("Copy")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .build(k)
+                    .key("row-item-0-copy"),
+            )
+            .build_clickable(
+                &s.theme,
+                GuiAction::Navigate(GuiSection::DevCaches),
+                |h: &mut Harness, _, act| h.dispatched.push(act),
+            );
+            let empty = unified_empty_state(
+                &s.theme,
+                "ds2-empty",
+                &glyphs::SEARCH,
+                Some(k.c.info.fg),
+                "Nothing scanned yet",
+                "Run a quick scan to inspect reclaimable caches.",
+                Some(
+                    Button::new("Scan Now")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(|h: &mut Harness, _| {
+                            h.dispatched.push(GuiAction::SmartCareScan);
+                        })
+                        .build(k)
+                        .key("ds2-empty-cta"),
+                ),
+            );
+            let dock = StickyActionDock::new("ds2-dock")
+                .danger(true)
+                .leading(
+                    text("14 items · 3.84 GB")
+                        .font(s.theme.ty_mono_num)
+                        .color(k.c.text_base),
+                )
+                .trailing(
+                    Button::new("Clean")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .build(k)
+                        .key("ds2-dock-clean"),
+                )
+                .build(&s.theme);
+
+            col()
+                .w_full()
+                .gap(12.0)
+                .padding(16.0)
+                .child(hub_tabs_bar_with_badges(
+                    &s.theme,
+                    "badge-tabs",
+                    &tabs,
+                    None,
+                    s.reduced_motion,
+                    |h: &mut Harness, _, act| h.dispatched.push(act),
+                ))
+                .child(hero)
+                .child(row_item)
+                .child(empty)
+                .child(dock)
+        }
+
+        for (kind, dark, rm) in [
+            (ThemeKind::Adaptive, true, false),
+            (ThemeKind::StudioLight, false, false),
+            (ThemeKind::HighContrast, true, true),
+        ] {
+            let mut rt = Runtime::new(
+                Harness {
+                    theme: BroomieTheme::resolve(kind, dark),
+                    reduced_motion: rm,
+                    dispatched: Vec::new(),
+                },
+                render_primitives,
+                (1080.0, 920.0),
+                Env::new(dark, 1.0),
+            );
+            rt.set_system_reduced_motion(rm);
+            rt.frame(0.0);
+            rt.frame(0.016);
+
+            assert!(rt.find("badge-tabs-indicator").is_some());
+            assert!(rt.find("badge-tabs-tab-0-badge").is_some());
+            assert!(rt.find("badge-tabs-tab-1-badge").is_some());
+            assert!(rt.find("hero-card").is_some());
+            assert!(rt.find("kpi-reclaim").is_some());
+            assert!(rt.find("kpi-reclaim-delta").is_some());
+            assert!(rt.find("kpi-reclaim-progress").is_some());
+            assert!(rt.find("kpi-compact").is_some());
+            assert!(rt.find("row-item-0-accent-bar").is_some());
+            assert!(rt.find("row-item-0-hover-actions").is_some());
+            assert!(rt.find("ds2-empty-icon").is_some());
+            assert!(rt.find("ds2-dock").is_some());
+
+            // Clickable MetricTile dispatches Navigate(Cleaner)
+            click_key(&mut rt, "kpi-reclaim");
+            assert!(matches!(
+                rt.state.dispatched.last(),
+                Some(GuiAction::Navigate(GuiSection::Cleaner))
+            ));
+            // Empty-state CTA dispatches SmartCareScan
+            click_key(&mut rt, "ds2-empty-cta");
+            assert!(matches!(
+                rt.state.dispatched.last(),
+                Some(GuiAction::SmartCareScan)
+            ));
         }
     }
 }

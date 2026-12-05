@@ -17,7 +17,7 @@ use broomie_analyzer::{
     find_app_remnants, find_duplicates, find_empty_and_broken, find_large_old_files,
     is_system_scoped_path, list_startup_entries, matches_bundle_id_dot_boundary,
     official_uninstaller_warning, parse_lsbom_paths, scan_config_references, scan_disk_tree,
-    set_startup_enabled,
+    scan_disk_tree_with_cloud_stats, scan_disk_tree_with_progress, set_startup_enabled,
 };
 use broomie_platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
 use tempfile::tempdir;
@@ -1282,4 +1282,118 @@ fn find_large_old_files_bounded_heap_returns_exact_top_n_with_tie_breaks() {
     assert_eq!(top4[1].path, root.join("tie_b.bin"));
     assert_eq!(top4[2].path, root.join("f_15.bin"));
     assert_eq!(top4[3].path, root.join("f_14.bin"));
+}
+
+fn max_tree_depth(node: &DiskTreeNode, depth: usize) -> usize {
+    node.children
+        .iter()
+        .map(|child| max_tree_depth(child, depth + 1))
+        .max()
+        .unwrap_or(depth)
+}
+
+#[test]
+fn parallel_scan_large_nested_tree_verifies_exact_totals_hardlinks_rollup_and_progress() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    // Build 100 directories across depths 1..=5 totaling 2,500 distinct files (~4096+ ops).
+    let payload = vec![b'x'; 512];
+    let mut expected_files = 0u64;
+    let mut expected_dirs = 0u64;
+    let mut expected_apparent = 0u64;
+
+    for top in 0..10usize {
+        let top_dir = root.join(format!("bucket_{top:02}"));
+        fs::create_dir_all(&top_dir).unwrap();
+        expected_dirs += 1;
+
+        for mid in 0..5usize {
+            let mid_dir = top_dir.join(format!("sub_{mid:02}"));
+            let deep_dir = mid_dir.join("lvl3").join("lvl4").join("lvl5");
+            fs::create_dir_all(&deep_dir).unwrap();
+            // `mid_dir`, `lvl3`, `lvl4`, `lvl5` = 4 directories per mid branch
+            expected_dirs += 4;
+
+            for idx in 0..25usize {
+                let path = mid_dir.join(format!("m_{idx:02}.dat"));
+                fs::write(&path, &payload).unwrap();
+                expected_files += 1;
+                expected_apparent += payload.len() as u64;
+            }
+            for idx in 0..25usize {
+                let path = deep_dir.join(format!("d_{idx:02}.dat"));
+                fs::write(&path, &payload).unwrap();
+                expected_files += 1;
+                expected_apparent += payload.len() as u64;
+            }
+        }
+    }
+
+    // Add a multi-directory hardlink pair across distinct kept subtrees:
+    // both links share the same inode, so physical & apparent size must be counted once.
+    let hl_orig = root.join("bucket_00/sub_00/shared_hl.bin");
+    let hl_alias = root.join("bucket_01/sub_00/lvl3/lvl4/shared_hl_alias.bin");
+    let hl_payload = vec![b'h'; 4096];
+    fs::write(&hl_orig, &hl_payload).unwrap();
+    let _hl_deduped = fs::hard_link(&hl_orig, &hl_alias).is_ok();
+    expected_files += 1;
+    expected_apparent += hl_payload.len() as u64;
+
+    // Symlink loop must be treated safely as a non-directory leaf without infinite recursion.
+    #[cfg(unix)]
+    {
+        let loop_link = root.join("bucket_00/sub_00/loop_back");
+        std::os::unix::fs::symlink(root, &loop_link).unwrap();
+        expected_files += 1;
+        let target_len = fs::symlink_metadata(&loop_link).unwrap().len();
+        expected_apparent += target_len;
+    }
+
+    let cancel = CancellationToken::new();
+    let t_full = std::time::Instant::now();
+    let full = scan_disk_tree(root, None, &cancel).unwrap();
+    let elapsed_full = t_full.elapsed();
+
+    let t_capped = std::time::Instant::now();
+    let capped = scan_disk_tree(root, Some(3), &cancel).unwrap();
+    let elapsed_capped = t_capped.elapsed();
+
+    let progress_calls = std::sync::atomic::AtomicUsize::new(0);
+    let (with_prog, cloud_stats) = scan_disk_tree_with_cloud_stats(root, Some(3), &cancel).unwrap();
+    let (with_cb, _) = scan_disk_tree_with_progress(
+        root,
+        Some(3),
+        &cancel,
+        Some(&|_prog| {
+            progress_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }),
+    )
+    .unwrap();
+
+    eprintln!(
+        "parallel_scan benchmark: files={} dirs={} full_ms={:.2} capped_ms={:.2} prog_events={}",
+        full.file_count,
+        full.dir_count,
+        elapsed_full.as_secs_f64() * 1000.0,
+        elapsed_capped.as_secs_f64() * 1000.0,
+        progress_calls.load(std::sync::atomic::Ordering::Relaxed),
+    );
+
+    assert_eq!(full.file_count, expected_files);
+    assert_eq!(full.dir_count, expected_dirs);
+    assert_eq!(full.apparent_bytes, expected_apparent);
+
+    // Depth-capped tree must roll deeper stats up accurately while bounding node depth.
+    assert_eq!(capped.file_count, full.file_count);
+    assert_eq!(capped.dir_count, full.dir_count);
+    assert_eq!(capped.apparent_bytes, full.apparent_bytes);
+    assert_eq!(capped.size_bytes, full.size_bytes);
+    assert!(max_tree_depth(&capped, 0) <= 3);
+
+    assert_eq!(with_prog.size_bytes, capped.size_bytes);
+    assert_eq!(with_cb.size_bytes, capped.size_bytes);
+    assert_eq!(cloud_stats.placeholder_files, 0);
+    assert!(elapsed_full < Duration::from_secs(10));
+    assert!(elapsed_capped < Duration::from_secs(10));
 }

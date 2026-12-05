@@ -3,19 +3,24 @@ use broomie_core::analyzer::{
     SecretFindingKind, SecretSeverity, UpgradeDecision, official_uninstaller_warning,
 };
 use broomie_core::cleaners::privacy::MetadataFormat;
-use broomie_core::platform::{PrivilegeLevel, TrustStatus};
+use broomie_core::daemon::BackgroundJobState;
+use broomie_core::platform::{OsKind, PrivilegeLevel, TrustStatus};
 use broomie_core::{
     AutoStartMode, BackendMode, Language, OptimizationAction, OptimizationSeverity,
+    parse_semver_triple,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Cell, List, ListItem, Paragraph, Row, Table, Wrap,
 };
 
-use crate::app::{AppSortBy, AppState, FocusPane, SETTINGS_COUNT, ToolsSubView};
+use crate::app::permissions::{PermissionRequirement, PermissionStatus};
+use crate::app::{
+    AppSortBy, AppState, FocusPane, SETTINGS_COUNT, ToolsSubView, UpgradeManagerFilter, clamp_index,
+};
 use crate::components::widgets::{
     display_width, format_app_source_label, format_autostart_backend_label,
     format_autostart_mode_label, format_bytes, format_default_autostart_backend_label,
@@ -51,12 +56,23 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         Language::En => ("Persistence", "Secrets", "Privacy"),
         Language::Vi => ("Tiến trình nền", "Bí mật", "Riêng tư"),
     };
-    let upgrades_lbl = if area.width >= 115 {
+    let upgrades_lbl = if area.width >= 135 {
         tr(state.language, "upgrade.title")
     } else {
         match state.language {
             Language::En => "Upgrades",
             Language::Vi => "Nâng cấp",
+        }
+    };
+    let (lbl_orphans, lbl_ext, lbl_perms) = if area.width >= 135 {
+        match state.language {
+            Language::En => ("Orphans", "Extensions", "Permissions"),
+            Language::Vi => ("Mồ côi", "Tiện ích", "Quyền hạn"),
+        }
+    } else {
+        match state.language {
+            Language::En => ("Orphans", "Ext", "Perms"),
+            Language::Vi => ("Mồ côi", "Tiện ích", "Quyền"),
         }
     };
     let sub_labels = [
@@ -68,6 +84,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         lbl_privacy,
         tr(state.language, "tools.sub_settings"),
         upgrades_lbl,
+        lbl_orphans,
+        lbl_ext,
+        lbl_perms,
     ];
     let active_idx = match state.tools_subview {
         ToolsSubView::Apps => 0,
@@ -78,6 +97,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         ToolsSubView::Privacy => 5,
         ToolsSubView::Settings => 6,
         ToolsSubView::Upgrades => 7,
+        ToolsSubView::Orphans => 8,
+        ToolsSubView::Extensions => 9,
+        ToolsSubView::Permissions => 10,
     };
 
     let right_badge = if state.tools_subview == ToolsSubView::Persistence {
@@ -97,6 +119,61 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 palette.pill_secondary_style()
             },
         ))
+    } else if state.tools_subview == ToolsSubView::Orphans {
+        Some(Span::styled(
+            format!(
+                " [f] {} ",
+                state.orphan_confidence_filter.label(state.language)
+            ),
+            palette.pill_secondary_style(),
+        ))
+    } else if state.tools_subview == ToolsSubView::Extensions {
+        Some(Span::styled(
+            format!(" [f] {} ", state.extension_filter.label(state.language)),
+            palette.pill_secondary_style(),
+        ))
+    } else if state.tools_subview == ToolsSubView::Upgrades {
+        if state.upgrade_dry_run {
+            Some(Span::styled(
+                match state.language {
+                    Language::En => " [D] DRY-RUN ",
+                    Language::Vi => " [D] CHẠY THỬ ",
+                },
+                palette.pill_warning_style(),
+            ))
+        } else {
+            Some(Span::styled(
+                format!(
+                    " [f] {} ",
+                    format_upgrade_filter_label(&state.upgrade_manager_filter, state.language)
+                ),
+                palette.pill_secondary_style(),
+            ))
+        }
+    } else if state.tools_subview == ToolsSubView::Permissions {
+        let missing = state
+            .system_permissions
+            .entries
+            .iter()
+            .filter(|e| e.status == PermissionStatus::ActionRequired)
+            .count();
+        if missing > 0 {
+            Some(Span::styled(
+                match state.language {
+                    Language::En => format!(" {missing} needs action "),
+                    Language::Vi => format!(" {missing} cần cấp "),
+                },
+                palette.pill_warning_style(),
+            ))
+        } else {
+            Some(Span::styled(
+                match state.language {
+                    Language::En => " Permissions OK ",
+                    Language::Vi => " Quyền ổn định ",
+                },
+                palette.pill_success_style(),
+            ))
+        }
     } else if state.config_dirty {
         Some(Span::styled(
             format!(" {} ", tr(state.language, "tools.unsaved_short")),
@@ -127,6 +204,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         ToolsSubView::Privacy => render_privacy(frame, rows[1], state),
         ToolsSubView::Settings => render_settings(frame, rows[1], state),
         ToolsSubView::Upgrades => render_upgrades(frame, rows[1], state),
+        ToolsSubView::Orphans => render_orphans(frame, rows[1], state),
+        ToolsSubView::Extensions => render_extensions(frame, rows[1], state),
+        ToolsSubView::Permissions => render_permissions(frame, rows[1], state),
     }
 }
 
@@ -570,7 +650,7 @@ fn render_remnants_pane(
         }
         lines.push(Line::from(Span::styled(
             format!(
-                "[f] {} · [x] {}",
+                "[f] {} · [x] {} · [u]",
                 tr(state.language, "apps.factory_reset"),
                 tr(state.language, "apps.forced_uninstall"),
             ),
@@ -590,7 +670,7 @@ fn render_remnants_pane(
     )));
     lines.push(Line::from(Span::styled(
         format!(
-            "[b] {}  ·  [D] {}  ·  [X] Del",
+            "[b] {} · [D] {} · [K] · [X]",
             tr(state.language, "install_trace.capture_before"),
             tr(state.language, "install_trace.diff_after"),
         ),
@@ -798,7 +878,7 @@ fn render_remnants_pane(
                 } else {
                     format!("{} -> {}", pkg.current_version, pkg.latest_version)
                 };
-                lines.push(Line::from(vec![
+                let mut pkg_spans = vec![
                     Span::styled("  • ", palette.muted_style()),
                     Span::styled(
                         format!("[{}] ", pkg.manager),
@@ -809,14 +889,25 @@ fn render_remnants_pane(
                         Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(ver_text, Style::default().fg(palette.info)),
-                ]));
+                ];
+                if let Some((badge, color)) =
+                    semver_diff_badge(&pkg.current_version, &pkg.latest_version, &palette)
+                {
+                    pkg_spans.push(Span::raw(" "));
+                    pkg_spans.push(Span::styled(
+                        format!("[{badge}]"),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                lines.push(Line::from(pkg_spans));
             }
             if count > 4 {
                 lines.push(Line::from(Span::styled(
                     format!(
-                        "  +{} {}",
+                        "  +{} {} · {}",
                         count - 4,
-                        tr(state.language, "tools.more_suffix")
+                        tr(state.language, "tools.more_suffix"),
+                        tr(state.language, "upgrade.title")
                     ),
                     palette.muted_style(),
                 )));
@@ -1222,19 +1313,20 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         inner
     };
 
-    let (list_rect, detail_rect) = if list_area.height >= SETTINGS_COUNT as u16 + 4 {
+    let (list_rect, detail_rect) = if list_area.height >= SETTINGS_COUNT as u16 + 6 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(SETTINGS_COUNT as u16),
-                Constraint::Min(4),
+                Constraint::Min(6),
             ])
             .split(list_area);
         (chunks[0], Some(chunks[1]))
-    } else if list_area.height >= 12 {
+    } else if list_area.height >= 14 {
+        let detail_h = (list_area.height / 3).clamp(5, 8);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(8), Constraint::Length(4)])
+            .constraints([Constraint::Min(8), Constraint::Length(detail_h)])
             .split(list_area);
         (chunks[0], Some(chunks[1]))
     } else {
@@ -1383,6 +1475,239 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 )
             },
         ),
+        simple_row(
+            match state.language {
+                Language::En => "Auto-Start Mode",
+                Language::Vi => "Chế độ tự khởi động",
+            },
+            as_mode.to_string(),
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Recovery Vault",
+                Language::Vi => "Kho khôi phục (Vault)",
+            },
+            if state.config.vault_config.enabled {
+                tr(state.language, "tools.on").to_string()
+            } else {
+                tr(state.language, "tools.off").to_string()
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Vault Max Capacity",
+                Language::Vi => "Giới hạn dung lượng Kho",
+            },
+            format!(
+                "{} MiB",
+                state.config.vault_config.max_total_bytes / (1024 * 1024)
+            ),
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Vault Retention",
+                Language::Vi => "Thời gian giữ Kho",
+            },
+            format!("{}d", state.config.vault_config.retention_days),
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Smart Care Schedule",
+                Language::Vi => "Lịch Smart Care",
+            },
+            if state.config.smart_care_schedule.enabled {
+                tr(state.language, "tools.on").to_string()
+            } else {
+                tr(state.language, "tools.off").to_string()
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Smart Care Quiet Hours",
+                Language::Vi => "Giờ yên tĩnh Smart Care",
+            },
+            match (
+                state.config.smart_care_schedule.quiet_hours_start,
+                state.config.smart_care_schedule.quiet_hours_end,
+            ) {
+                (Some(s), Some(e)) => format!("{s:02}:00–{e:02}:00"),
+                _ => match state.language {
+                    Language::En => "Off".to_string(),
+                    Language::Vi => "Tắt".to_string(),
+                },
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Low Disk Alert Free %",
+                Language::Vi => "Cảnh báo ổ đĩa đầy (% trống)",
+            },
+            if state.config.smart_care_schedule.low_disk_alert_free_percent == 0 {
+                tr(state.language, "tools.off").to_string()
+            } else {
+                format!(
+                    "{}%",
+                    state.config.smart_care_schedule.low_disk_alert_free_percent
+                )
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Defer Schedule On Battery",
+                Language::Vi => "Hoãn lịch khi dùng pin",
+            },
+            if state.config.smart_care_schedule.defer_on_battery {
+                tr(state.language, "tools.on").to_string()
+            } else {
+                tr(state.language, "tools.off").to_string()
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Defer When Agents Active",
+                Language::Vi => "Hoãn khi Agent đang chạy",
+            },
+            if state.config.smart_care_schedule.defer_when_agents_active {
+                tr(state.language, "tools.on").to_string()
+            } else {
+                tr(state.language, "tools.off").to_string()
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Upgrade Release Cooldown",
+                Language::Vi => "Chờ phát hành nâng cấp",
+            },
+            format!("{}d", state.config.min_release_age_days),
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Pre-Upgrade Snapshot Hook",
+                Language::Vi => "Snapshot trước nâng cấp",
+            },
+            if state.config.pre_upgrade_snapshot {
+                tr(state.language, "tools.on").to_string()
+            } else {
+                tr(state.language, "tools.off").to_string()
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Packet Bandwidth Probe",
+                Language::Vi => "Đo băng thông theo gói tin",
+            },
+            if state.config.enable_packet_bandwidth_probe {
+                tr(state.language, "tools.on").to_string()
+            } else {
+                tr(state.language, "tools.off").to_string()
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "VirusTotal v3 API Key",
+                Language::Vi => "Khóa API VirusTotal v3",
+            },
+            if state
+                .config
+                .virustotal_api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty())
+            {
+                match state.language {
+                    Language::En => "Configured (masked)".to_string(),
+                    Language::Vi => "Đã cấu hình (được ẩn)".to_string(),
+                }
+            } else {
+                match state.language {
+                    Language::En => "Not set ([Enter] edit)".to_string(),
+                    Language::Vi => "Chưa đặt ([Enter] nhập)".to_string(),
+                }
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Edit Scan Excludes",
+                Language::Vi => "Sửa danh sách loại trừ quét",
+            },
+            match state.language {
+                Language::En => format!(
+                    "{} rule(s) ([Enter] + / CLEAR)",
+                    state.config.excludes.len()
+                ),
+                Language::Vi => format!(
+                    "{} quy tắc ([Enter] + / CLEAR)",
+                    state.config.excludes.len()
+                ),
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Edit Domain Allowlist",
+                Language::Vi => "Sửa tên miền được phép",
+            },
+            match state.language {
+                Language::En => format!(
+                    "{} domain(s) ([Enter] + / CLEAR)",
+                    state.config.whitelist_domains.len()
+                ),
+                Language::Vi => format!(
+                    "{} miền ([Enter] + / CLEAR)",
+                    state.config.whitelist_domains.len()
+                ),
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Embed Sentinel In Daemon",
+                Language::Vi => "Nhúng Sentinel vào Daemon",
+            },
+            if state.config.daemon_embed_sentinel {
+                tr(state.language, "tools.on").to_string()
+            } else {
+                tr(state.language, "tools.off").to_string()
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Minimize To Tray",
+                Language::Vi => "Thu nhỏ xuống khay",
+            },
+            if state.config.minimize_to_tray {
+                tr(state.language, "tools.on").to_string()
+            } else {
+                tr(state.language, "tools.off").to_string()
+            },
+        ),
+        simple_row(
+            tr(state.language, "rules.import_cleanerml"),
+            match state.language {
+                Language::En => "[Enter] Import .xml".to_string(),
+                Language::Vi => "[Enter] Nhập tệp .xml".to_string(),
+            },
+        ),
+        simple_row(
+            tr(state.language, "rules.community_packs"),
+            match state.language {
+                Language::En => "[Enter] Install .toml".to_string(),
+                Language::Vi => "[Enter] Cài gói .toml".to_string(),
+            },
+        ),
+        simple_row(
+            match state.language {
+                Language::En => "Daemon Control & Jobs",
+                Language::Vi => "Điều khiển Daemon & Tác vụ",
+            },
+            match state.language {
+                Language::En => format!(
+                    "{} job(s) · [Enter] Refresh · [x] Cancel · [X] Stop",
+                    state.daemon_background_jobs.len()
+                ),
+                Language::Vi => format!(
+                    "{} tác vụ · [Enter] Làm mới · [x] Hủy · [X] Tắt",
+                    state.daemon_background_jobs.len()
+                ),
+            },
+        ),
     ];
     debug_assert_eq!(items.len(), SETTINGS_COUNT);
 
@@ -1510,6 +1835,51 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                         palette.pill_warning_style(),
                     ),
                     Span::raw(format!(" {}", ml.rejected_entries[0])),
+                ]));
+            }
+        }
+
+        if let Some(status) = &state.daemon_status_info {
+            let sentinel_lbl = if status.sentinel_embedded {
+                "sentinel"
+            } else {
+                "no-sentinel"
+            };
+            detail_lines.push(Line::from(Span::styled(
+                format!(
+                    "Daemon v{} · PID {} · uptime {}s · {} jobs · {sentinel_lbl}",
+                    status.binary_version, status.pid, status.uptime_secs, status.active_jobs
+                ),
+                Style::default().fg(palette.info),
+            )));
+        }
+        if !state.daemon_background_jobs.is_empty() {
+            detail_lines.push(Line::from(Span::styled(
+                match state.language {
+                    Language::En => "Background Jobs ([x] Cancel selected · [X] Shutdown daemon):",
+                    Language::Vi => "Tác vụ nền ([x] Hủy tác vụ chọn · [X] Tắt daemon):",
+                },
+                palette.title_style(),
+            )));
+            let sel = clamp_index(
+                state.daemon_job_selected,
+                state.daemon_background_jobs.len(),
+            );
+            for (idx, job) in state.daemon_background_jobs.iter().take(4).enumerate() {
+                let marker = if idx == sel { "▶ " } else { "  • " };
+                let state_lbl = match job.state {
+                    BackgroundJobState::Running => "RUNNING",
+                    BackgroundJobState::Completed => "OK",
+                    BackgroundJobState::Failed => "FAIL",
+                    BackgroundJobState::Cancelled => "CANCELLED",
+                };
+                detail_lines.push(Line::from(vec![
+                    Span::styled(marker, Style::default().fg(palette.accent)),
+                    Span::styled(
+                        format!("[{state_lbl}] "),
+                        Style::default().fg(palette.warning),
+                    ),
+                    Span::raw(format!("{} ({})", job.label, job.job_id)),
                 ]));
             }
         }
@@ -1731,6 +2101,8 @@ fn render_optimize_inspector(
             tr(state.language, "tools.optimize_no_selection"),
             palette.muted_style(),
         )));
+        lines.push(Line::from(""));
+        append_optimize_extra_sections(&mut lines, state, &palette);
         let max_scroll =
             render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
         state.inspector_max_scroll = Some(max_scroll);
@@ -1907,6 +2279,9 @@ fn render_optimize_inspector(
             )));
         }
     }
+
+    lines.push(Line::from(""));
+    append_optimize_extra_sections(&mut lines, state, &palette);
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
@@ -2759,18 +3134,36 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     } else {
         palette.border_style()
     };
+    let outdated_suffix = state
+        .outdated_report
+        .as_ref()
+        .map(|r| {
+            let unit = if r.packages.len() == 1 {
+                tr(lang, "tools.outdated_update_sg")
+            } else {
+                tr(lang, "tools.outdated_update_pl")
+            };
+            format!(" · {} {unit}", r.packages.len())
+        })
+        .unwrap_or_default();
     let summary_suffix = state
         .universal_upgrade_plan
         .as_ref()
         .map(|p| {
             format!(
-                " ({} {} / {}) ",
+                " ({} {} / {}{outdated_suffix}) ",
                 p.ready_count,
                 tr(lang, "upgrade.status_ready"),
                 p.items.len()
             )
         })
-        .unwrap_or_else(|| " ".to_string());
+        .unwrap_or_else(|| {
+            if outdated_suffix.is_empty() {
+                " ".to_string()
+            } else {
+                format!(" ({}) ", outdated_suffix.trim_start_matches(" · "))
+            }
+        });
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -2815,16 +3208,43 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                 palette.pill_secondary_style(),
             )
         };
+        let dry_badge = if state.upgrade_dry_run {
+            Span::styled(
+                match lang {
+                    Language::En => " [D] DRY-RUN ",
+                    Language::Vi => " [D] CHẠY THỬ ",
+                },
+                palette.pill_warning_style(),
+            )
+        } else {
+            Span::styled(
+                match lang {
+                    Language::En => " [D] LIVE ",
+                    Language::Vi => " [D] CHẠY THẬT ",
+                },
+                palette.pill_secondary_style(),
+            )
+        };
+        let filter_badge = Span::styled(
+            format!(
+                " [f] {} ",
+                format_upgrade_filter_label(&state.upgrade_manager_filter, lang)
+            ),
+            palette.pill_secondary_style(),
+        );
         let hdr_lines = vec![
             Line::from(vec![
                 snap_badge,
                 Span::raw(" "),
+                dry_badge,
+                Span::raw(" "),
+                filter_badge,
+                Span::raw(" "),
                 Span::styled(
-                    format!(
-                        "[Enter] {} · [e] {}",
-                        tr(lang, "upgrade.apply_ready"),
-                        tr(lang, "upgrade.bundle_export")
-                    ),
+                    match lang {
+                        Language::En => "[Enter] Apply · [p] Pin · [e] Bundle · [b] Diff",
+                        Language::Vi => "[Enter] Nâng · [p] Ghim · [e] Gói · [b] So sánh",
+                    },
                     Style::default().fg(palette.info),
                 ),
             ]),
@@ -2895,7 +3315,13 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                     ),
                     Style::default().fg(palette.warning),
                 ),
-                UpgradeDecision::SkippedFiltered => ("Filtered".to_string(), palette.muted_style()),
+                UpgradeDecision::SkippedFiltered => (
+                    match lang {
+                        Language::En => "Filtered".to_string(),
+                        Language::Vi => "Đã lọc".to_string(),
+                    },
+                    palette.muted_style(),
+                ),
                 UpgradeDecision::ManualOnly { .. } => (
                     tr(lang, "upgrade.status_manual").to_string(),
                     Style::default().fg(palette.warning),
@@ -2909,10 +3335,39 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                     item.candidate.current_version, item.candidate.latest_version
                 )
             };
+            let mut ver_spans = vec![Span::raw(ver)];
+            if let Some((semver_lbl, semver_col)) = semver_diff_badge(
+                &item.candidate.current_version,
+                &item.candidate.latest_version,
+                &palette,
+            ) {
+                ver_spans.push(Span::raw(" "));
+                ver_spans.push(Span::styled(
+                    format!("[{semver_lbl}]"),
+                    Style::default().fg(semver_col).add_modifier(Modifier::BOLD),
+                ));
+            }
+            let scoped_key = format!("{}:{}", item.candidate.manager, item.candidate.name);
+            let is_pinned = state.config.pinned_packages.iter().any(|p| {
+                p.eq_ignore_ascii_case(&scoped_key) || p.eq_ignore_ascii_case(&item.candidate.name)
+            });
+            let pkg_cell = if is_pinned {
+                Line::from(vec![
+                    Span::styled(
+                        "[PIN] ",
+                        Style::default()
+                            .fg(palette.info)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(item.candidate.name.clone()),
+                ])
+            } else {
+                Line::from(item.candidate.name.clone())
+            };
             Row::new(vec![
                 Cell::from(item.candidate.manager.clone()),
-                Cell::from(item.candidate.name.clone()),
-                Cell::from(ver),
+                Cell::from(pkg_cell),
+                Cell::from(Line::from(ver_spans)),
                 Cell::from(Span::styled(badge, style)),
             ])
         })
@@ -2928,21 +3383,25 @@ fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     let selected_idx = state.tools_selected.min(row_count - 1);
     let mut table_state = std::mem::take(&mut state.tools_upgrades_table_state);
     table_state.select(Some(selected_idx));
+    let (hdr_mgr, hdr_status) = match lang {
+        Language::En => ("Manager", "Status"),
+        Language::Vi => ("Trình quản lý", "Trạng thái"),
+    };
     let table = Table::new(
         table_rows,
         [
             Constraint::Length(10),
-            Constraint::Min(14),
-            Constraint::Length(18),
-            Constraint::Length(16),
+            Constraint::Min(12),
+            Constraint::Length(24),
+            Constraint::Length(14),
         ],
     )
     .header(
         Row::new(vec![
-            "Manager",
+            hdr_mgr,
             tr(lang, "tools.col_app"),
             tr(lang, "tools.col_version"),
-            "Status",
+            hdr_status,
         ])
         .style(palette.title_style()),
     )
@@ -3001,24 +3460,40 @@ fn render_upgrades_inspector(
             format!("[{}] {}", item.candidate.manager, item.candidate.name),
             palette.title_style(),
         )));
-        lines.push(Line::from(format!(
+        let mut ver_line = vec![Span::raw(format!(
             "{}: {} -> {}",
             tr(lang, "tools.col_version"),
             item.candidate.current_version,
             item.candidate.latest_version
-        )));
+        ))];
+        if let Some((semver_lbl, semver_col)) = semver_diff_badge(
+            &item.candidate.current_version,
+            &item.candidate.latest_version,
+            &palette,
+        ) {
+            ver_line.push(Span::raw(" "));
+            ver_line.push(Span::styled(
+                format!("[{semver_lbl}]"),
+                Style::default().fg(semver_col).add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(ver_line));
+        let (lbl_cmd, lbl_released, lbl_notes, lbl_filtered) = match lang {
+            Language::En => ("Command", "Released", "Notes", "Filtered"),
+            Language::Vi => ("Lệnh", "Phát hành", "Ghi chú", "Đã lọc"),
+        };
         lines.push(Line::from(format!(
-            "Command: {}",
+            "{lbl_cmd}: {}",
             item.candidate.update_command
         )));
         if let Some(released_at) = item.candidate.released_at {
             lines.push(Line::from(format!(
-                "Released: {}",
+                "{lbl_released}: {}",
                 released_at.format("%Y-%m-%d")
             )));
         }
         if let Some(url) = &item.candidate.release_notes_url {
-            lines.push(Line::from(format!("Notes: {url}")));
+            lines.push(Line::from(format!("{lbl_notes}: {url}")));
         }
         match &item.decision {
             UpgradeDecision::Ready => {
@@ -3051,7 +3526,10 @@ fn render_upgrades_inspector(
                 )));
             }
             UpgradeDecision::SkippedFiltered => {
-                lines.push(Line::from(Span::styled("Filtered", palette.muted_style())));
+                lines.push(Line::from(Span::styled(
+                    lbl_filtered,
+                    palette.muted_style(),
+                )));
             }
             UpgradeDecision::ManualOnly { reason } => {
                 lines.push(Line::from(Span::styled(
@@ -3060,6 +3538,10 @@ fn render_upgrades_inspector(
                 )));
             }
         }
+        lines.push(Line::from(match lang {
+            Language::En => "[p] Pin/Unpin · [D] Dry-Run · [f] Filter Mgr · [b] Diff Bundle",
+            Language::Vi => "[p] Ghim/Bỏ ghim · [D] Chạy thử · [f] Lọc · [b] So sánh gói",
+        }));
         lines.push(Line::from(""));
     } else {
         lines.push(Line::from(Span::styled(
@@ -3074,10 +3556,16 @@ fn render_upgrades_inspector(
             tr(lang, "upgrade.apply_ready"),
             palette.title_style(),
         )));
-        lines.push(Line::from(format!(
-            "Attempted: {} · Succeeded: {} · Failed: {} · Skipped: {}",
-            res.attempted, res.succeeded, res.failed, res.skipped
-        )));
+        lines.push(Line::from(match lang {
+            Language::En => format!(
+                "Attempted: {} · Succeeded: {} · Failed: {} · Skipped: {}",
+                res.attempted, res.succeeded, res.failed, res.skipped
+            ),
+            Language::Vi => format!(
+                "Đã thử: {} · Thành công: {} · Lỗi: {} · Bỏ qua: {}",
+                res.attempted, res.succeeded, res.failed, res.skipped
+            ),
+        }));
         if let Some(snap) = &res.snapshot {
             lines.push(Line::from(format!(
                 "{} ({}): {}",
@@ -3111,29 +3599,996 @@ fn render_upgrades_inspector(
             tr(lang, "upgrade.bundle_export"),
             palette.title_style(),
         )));
+        let pkgs_lbl = match lang {
+            Language::En => "pkgs",
+            Language::Vi => "gói",
+        };
+        let mgrs_lbl = match lang {
+            Language::En => "managers",
+            Language::Vi => "trình quản lý",
+        };
         lines.push(Line::from(format!(
-            "{} · {} ({} pkgs, {} managers)",
+            "{} · {} ({} {pkgs_lbl}, {} {mgrs_lbl})",
             bundle.hostname,
             bundle.os,
             bundle.packages.len(),
             bundle.managers.len()
         )));
         if let Some(path) = &state.machine_bundle_saved_path {
-            lines.push(Line::from(format!("Path: {}", path.display())));
+            let path_lbl = match lang {
+                Language::En => "Path",
+                Language::Vi => "Đường dẫn",
+            };
+            lines.push(Line::from(format!("{path_lbl}: {}", path.display())));
         }
     }
     if let Some(diff) = &state.machine_bundle_diff {
+        let unchanged_lbl = match lang {
+            Language::En => "unchanged",
+            Language::Vi => "không đổi",
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}: +{} -{} ~{} (={} {unchanged_lbl})",
+                tr(lang, "upgrade.bundle_diff"),
+                diff.added.len(),
+                diff.removed.len(),
+                diff.changed.len(),
+                diff.unchanged_count
+            ),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for a in diff.added.iter().take(4) {
+            lines.push(Line::from(Span::styled(
+                format!("  + {}:{} ({})", a.manager, a.name, a.version),
+                Style::default().fg(palette.success),
+            )));
+        }
+        for r in diff.removed.iter().take(4) {
+            lines.push(Line::from(Span::styled(
+                format!("  - {}:{} ({})", r.manager, r.name, r.version),
+                Style::default().fg(palette.danger),
+            )));
+        }
+        for c in diff.changed.iter().take(4) {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  ~ {}:{} ({} -> {})",
+                    c.manager, c.name, c.before_version, c.after_version
+                ),
+                Style::default().fg(palette.warning),
+            )));
+        }
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn format_upgrade_filter_label(filter: &UpgradeManagerFilter, lang: Language) -> String {
+    match filter {
+        UpgradeManagerFilter::All => match lang {
+            Language::En => "All".to_string(),
+            Language::Vi => "Tất cả".to_string(),
+        },
+        UpgradeManagerFilter::Os => "OS".to_string(),
+        UpgradeManagerFilter::Dev => "Dev".to_string(),
+        UpgradeManagerFilter::Named(name) => name.clone(),
+    }
+}
+
+fn append_optimize_extra_sections(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &crate::theme::ThemePalette,
+) {
+    let lang = state.language;
+    let profiles = state.hygiene_profiles_list();
+    let active_prof = profiles.get(clamp_index(state.hygiene_profile_selected, profiles.len()));
+
+    lines.push(Line::from(Span::styled(
+        match lang {
+            Language::En => "Auto-Hygiene Profiles & Scheduled Timers",
+            Language::Vi => "Hồ sơ Tự động dọn & Hẹn giờ nền",
+        },
+        palette.title_style(),
+    )));
+    if let Some(prof) = active_prof {
+        let timer = state.hygiene_timer_statuses.get(&prof.name);
+        let timer_lbl = match timer {
+            Some(t) if t.installed => match lang {
+                Language::En => format!("Timer ON ({})", t.backend),
+                Language::Vi => format!("Hẹn giờ BẬT ({})", t.backend),
+            },
+            _ => match lang {
+                Language::En => "Timer OFF".to_string(),
+                Language::Vi => "Hẹn giờ TẮT".to_string(),
+            },
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {} ", prof.name),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("({}h · {timer_lbl})", prof.interval_hours),
+                Style::default().fg(palette.info),
+            ),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        match lang {
+            Language::En => "[g] Cycle Profile · [p] Run Live · [P] Dry-Run · [n] Toggle Timer",
+            Language::Vi => "[g] Đổi hồ sơ · [p] Chạy thật · [P] Chạy thử · [n] Bật/tắt hẹn giờ",
+        },
+        Style::default().fg(palette.info),
+    )));
+    if let Some((prof_name, summary)) = &state.last_hygiene_summary {
+        lines.push(Line::from(Span::styled(
+            match lang {
+                Language::En => format!(
+                    "  Last ({prof_name}): {} item(s) · {}",
+                    summary.succeeded_count,
+                    format_bytes(summary.freed_bytes)
+                ),
+                Language::Vi => format!(
+                    "  Gần nhất ({prof_name}): {} mục · {}",
+                    summary.succeeded_count,
+                    format_bytes(summary.freed_bytes)
+                ),
+            },
+            Style::default().fg(palette.success),
+        )));
+    }
+
+    if matches!(state.profile.os, OsKind::MacOs { .. }) {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            match lang {
+                Language::En => "macOS Touch ID sudo (pam_tid.so)",
+                Language::Vi => "macOS Touch ID cho sudo (pam_tid.so)",
+            },
+            palette.title_style(),
+        )));
+        let tid_line = match &state.touchid_status {
+            Some(st) if st.enabled => match lang {
+                Language::En => "  Enabled in /etc/pam.d/sudo_local",
+                Language::Vi => "  Đã bật trong /etc/pam.d/sudo_local",
+            },
+            Some(_) => match lang {
+                Language::En => "  Disabled (press [u] to enable / [U] dry-run)",
+                Language::Vi => "  Đang tắt (nhấn [u] để bật / [U] chạy thử)",
+            },
+            None => match lang {
+                Language::En => "  Press [u] Toggle Touch ID · [U] Dry-Run",
+                Language::Vi => "  Nhấn [u] Bật/tắt Touch ID · [U] Chạy thử",
+            },
+        };
+        lines.push(Line::from(Span::styled(
+            tid_line,
+            Style::default().fg(palette.info),
+        )));
+        if let Some(detail) = &state.last_touchid_detail {
+            lines.push(Line::from(Span::styled(
+                format!("  {detail}"),
+                palette.muted_style(),
+            )));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            match lang {
+                Language::En => "macOS Universal App Slimmer (arm64-only lipo strip)",
+                Language::Vi => "macOS Thu gọn Universal App (lọc kiến trúc x86_64)",
+            },
+            palette.title_style(),
+        )));
+        lines.push(Line::from(Span::styled(
+            match lang {
+                Language::En => "[z] Scan .app Bundles · [o] Set Root · [Z] Slim Selected",
+                Language::Vi => "[z] Quét gói .app · [o] Đổi thư mục · [Z] Thu gọn",
+            },
+            Style::default().fg(palette.info),
+        )));
+        if !state.slim_candidates.is_empty() {
+            let total_reclaim: u64 = state
+                .slim_candidates
+                .iter()
+                .filter(|c| c.skipped_reason.is_none())
+                .fold(0u64, |acc, c| acc.saturating_add(c.reclaimable_bytes));
+            lines.push(Line::from(Span::styled(
+                match lang {
+                    Language::En => format!(
+                        "  {} candidate(s) · ~{} reclaimable",
+                        state.slim_candidates.len(),
+                        format_bytes(total_reclaim)
+                    ),
+                    Language::Vi => format!(
+                        "  {} ứng dụng · có thể thu hồi ~{}",
+                        state.slim_candidates.len(),
+                        format_bytes(total_reclaim)
+                    ),
+                },
+                Style::default().fg(palette.warning),
+            )));
+            for cand in state.slim_candidates.iter().take(4) {
+                lines.push(Line::from(format!(
+                    "  • {} ({})",
+                    cand.app_name,
+                    format_bytes(cand.reclaimable_bytes)
+                )));
+            }
+        }
+        if !state.last_slim_outcomes.is_empty() {
+            let ok = state
+                .last_slim_outcomes
+                .iter()
+                .filter(|o| o.error.is_none() && !o.rolled_back)
+                .count();
+            let bins: usize = state
+                .last_slim_outcomes
+                .iter()
+                .map(|o| o.binaries_slimmed)
+                .sum();
+            lines.push(Line::from(Span::styled(
+                match lang {
+                    Language::En => format!("  Slimmed {ok} app(s) ({bins} binaries)"),
+                    Language::Vi => format!("  Đã thu gọn {ok} app ({bins} tệp nhị phân)"),
+                },
+                Style::default().fg(palette.success),
+            )));
+        }
+    }
+}
+
+fn render_orphans(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let show_split = state.last_layout_tier.shows_inspector();
+    if !show_split {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_orphans_inspector(frame, area, state, true);
+        } else {
+            render_orphans_master(frame, area, state);
+        }
+        return;
+    }
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(area);
+    render_orphans_master(frame, cols[0], state);
+    render_orphans_inspector(frame, cols[1], state, false);
+}
+
+fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let g = glyphs(state.icon_set);
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.orphaned_app_data.len();
+    let filtered = state.filtered_orphaned_app_data();
+    let row_count = filtered.len();
+    let selected_count = state.selected_orphan_ids.len();
+
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(vec![
+            Span::styled(
+                format!(" {} ({row_count}) ", tr(lang, "tools.orphaned_title")),
+                palette.title_style(),
+            ),
+            Span::styled(
+                format!("[f] {} ", state.orphan_confidence_filter.label(lang)),
+                palette.pill_secondary_style(),
+            ),
+            Span::styled(
+                match lang {
+                    Language::En => format!("· {selected_count} sel · [a] High · [x] Clean "),
+                    Language::Vi => format!("· {selected_count} chọn · [a] Cao · [x] Dọn "),
+                },
+                palette.muted_style(),
+            ),
+        ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let content_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            lang,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        state.tools_orphans_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(match lang {
+                Language::En => "No orphaned app data found. Press [r] to re-scan.",
+                Language::Vi => "Không thấy dữ liệu ứng dụng mồ côi. Nhấn [r] để quét lại.",
+            })
+            .style(palette.muted_style())
+            .wrap(Wrap { trim: false }),
+            content_area,
+        );
+        return;
+    }
+
+    let table_rows: Vec<Row<'_>> = filtered
+        .iter()
+        .map(|entry| {
+            let checked = if state.selected_orphan_ids.contains(&entry.id) {
+                g.checked
+            } else {
+                g.unchecked
+            };
+            let (conf_lbl, conf_style) = match entry.confidence {
+                RemnantConfidence::High => (
+                    tr(lang, "tools.confidence_high"),
+                    Style::default()
+                        .fg(palette.danger)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                RemnantConfidence::Medium => (
+                    tr(lang, "tools.confidence_med"),
+                    Style::default().fg(palette.warning),
+                ),
+                RemnantConfidence::Low => (tr(lang, "tools.confidence_low"), palette.muted_style()),
+            };
+            let kind_lbl = format_remnant_kind_label(entry.kind, lang);
+            Row::new(vec![
+                Cell::from(checked),
+                Cell::from(Span::styled(conf_lbl, conf_style)),
+                Cell::from(entry.app_guess.clone()),
+                Cell::from(kind_lbl),
+                Cell::from(format_bytes(entry.size_bytes)),
+            ])
+        })
+        .collect();
+    drop(filtered);
+
+    state.list_body_area = Rect::new(
+        content_area.x,
+        content_area.y.saturating_add(1),
+        content_area.width,
+        content_area.height.saturating_sub(1),
+    );
+    let selected_idx = clamp_index(state.orphan_selected, row_count);
+    let mut table_state = std::mem::take(&mut state.tools_orphans_table_state);
+    table_state.select(Some(selected_idx));
+    let (hdr_conf, hdr_kind, hdr_size) = match lang {
+        Language::En => ("Conf", "Kind", "Size"),
+        Language::Vi => ("Độ tin cậy", "Loại", "Dung lượng"),
+    };
+    let table = Table::new(
+        table_rows,
+        [
+            Constraint::Length(3),
+            Constraint::Length(8),
+            Constraint::Min(14),
+            Constraint::Length(14),
+            Constraint::Length(10),
+        ],
+    )
+    .header(
+        Row::new(vec![
+            "",
+            hdr_conf,
+            tr(lang, "tools.col_app"),
+            hdr_kind,
+            hdr_size,
+        ])
+        .style(palette.title_style()),
+    )
+    .row_highlight_style(palette.highlight_style())
+    .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, content_area, &mut table_state);
+    state.tools_orphans_table_state = table_state;
+}
+
+fn render_orphans_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "tools.orphaned_title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    let filtered = state.filtered_orphaned_app_data();
+    if let Some(entry) = filtered
+        .get(clamp_index(state.orphan_selected, filtered.len()))
+        .copied()
+    {
+        lines.push(Line::from(Span::styled(
+            entry.app_guess.clone(),
+            palette.title_style(),
+        )));
         lines.push(Line::from(format!(
-            "{}: +{} -{} ~{} (={} unchanged)",
-            tr(lang, "upgrade.bundle_diff"),
-            diff.added.len(),
-            diff.removed.len(),
-            diff.changed.len(),
-            diff.unchanged_count
+            "{}: {}",
+            match lang {
+                Language::En => "Path",
+                Language::Vi => "Đường dẫn",
+            },
+            entry.path.display()
+        )));
+        lines.push(Line::from(format!(
+            "{}: {} · {}: {}",
+            match lang {
+                Language::En => "Kind",
+                Language::Vi => "Loại",
+            },
+            format_remnant_kind_label(entry.kind, lang),
+            match lang {
+                Language::En => "Size",
+                Language::Vi => "Dung lượng",
+            },
+            format_bytes(entry.size_bytes)
+        )));
+        lines.push(Line::from(format!(
+            "{}: {}",
+            match lang {
+                Language::En => "Reason",
+                Language::Vi => "Lý do",
+            },
+            entry.reason
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            match lang {
+                Language::En => "[Space] Toggle · [a] Select High · [Enter]/[x] Clean Selected",
+                Language::Vi => "[Space] Chọn · [a] Chọn độ tin cậy cao · [Enter]/[x] Dọn",
+            },
+            Style::default().fg(palette.info),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            match lang {
+                Language::En => "Select an orphaned folder or preference file to inspect.",
+                Language::Vi => "Chọn thư mục hoặc tệp mồ côi để xem chi tiết.",
+            },
+            palette.muted_style(),
         )));
     }
 
     let max_scroll =
         render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
     state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn render_extensions(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let show_split = state.last_layout_tier.shows_inspector();
+    if !show_split {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_extensions_inspector(frame, area, state, true);
+        } else {
+            render_extensions_master(frame, area, state);
+        }
+        return;
+    }
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(area);
+    render_extensions_master(frame, cols[0], state);
+    render_extensions_inspector(frame, cols[1], state, false);
+}
+
+fn render_extensions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.browser_extensions.len();
+    let filtered = state.filtered_browser_extensions();
+    let row_count = filtered.len();
+
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(vec![
+            Span::styled(
+                format!(" {} ({row_count}) ", tr(lang, "privacy.extensions")),
+                palette.title_style(),
+            ),
+            Span::styled(
+                format!(" [f] {} ", state.extension_filter.label(lang)),
+                palette.pill_secondary_style(),
+            ),
+            Span::raw(" "),
+        ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let content_area = if searching && inner.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            lang,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        state.tools_extensions_table_state.select(None);
+        frame.render_widget(
+            Paragraph::new(match lang {
+                Language::En => "No browser extensions found. Press [r] to scan browsers.",
+                Language::Vi => "Không tìm thấy tiện ích trình duyệt. Nhấn [r] để quét lại.",
+            })
+            .style(palette.muted_style())
+            .wrap(Wrap { trim: false }),
+            content_area,
+        );
+        return;
+    }
+
+    let table_rows: Vec<Row<'_>> = filtered
+        .iter()
+        .map(|ext| {
+            let state_lbl = match ext.enabled {
+                Some(true) => tr(lang, "tools.on"),
+                Some(false) => tr(lang, "tools.off"),
+                None => "—",
+            };
+            let risk_cell = if ext.risk_flags.is_empty() {
+                Span::styled("OK", Style::default().fg(palette.success))
+            } else {
+                Span::styled(
+                    format!("{}!", ext.risk_flags.len()),
+                    Style::default()
+                        .fg(palette.danger)
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
+            Row::new(vec![
+                Cell::from(ext.browser.clone()),
+                Cell::from(ext.name.clone()),
+                Cell::from(ext.version.clone()),
+                Cell::from(format_bytes(ext.size_bytes)),
+                Cell::from(state_lbl),
+                Cell::from(risk_cell),
+            ])
+        })
+        .collect();
+    drop(filtered);
+
+    state.list_body_area = Rect::new(
+        content_area.x,
+        content_area.y.saturating_add(1),
+        content_area.width,
+        content_area.height.saturating_sub(1),
+    );
+    let selected_idx = clamp_index(state.extension_selected, row_count);
+    let mut table_state = std::mem::take(&mut state.tools_extensions_table_state);
+    table_state.select(Some(selected_idx));
+    let (hdr_browser, hdr_name, hdr_size, hdr_risk) = match lang {
+        Language::En => ("Browser", "Extension", "Size", "Risk"),
+        Language::Vi => ("Trình duyệt", "Tiện ích", "Dung lượng", "Rủi ro"),
+    };
+    let table = Table::new(
+        table_rows,
+        [
+            Constraint::Length(10),
+            Constraint::Min(14),
+            Constraint::Length(9),
+            Constraint::Length(9),
+            Constraint::Length(5),
+            Constraint::Length(5),
+        ],
+    )
+    .header(
+        Row::new(vec![
+            hdr_browser,
+            hdr_name,
+            tr(lang, "tools.col_version"),
+            hdr_size,
+            tr(lang, "tools.col_state"),
+            hdr_risk,
+        ])
+        .style(palette.title_style()),
+    )
+    .row_highlight_style(palette.highlight_style())
+    .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, content_area, &mut table_state);
+    state.tools_extensions_table_state = table_state;
+}
+
+fn render_extensions_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "privacy.extensions")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    let filtered = state.filtered_browser_extensions();
+    if let Some(ext) = filtered
+        .get(clamp_index(state.extension_selected, filtered.len()))
+        .copied()
+    {
+        lines.push(Line::from(Span::styled(
+            format!("[{}] {} v{}", ext.browser, ext.name, ext.version),
+            palette.title_style(),
+        )));
+        lines.push(Line::from(format!(
+            "ID: {} · Profile: {}",
+            ext.id, ext.profile
+        )));
+        lines.push(Line::from(format!("Path: {}", ext.path.display())));
+        if let Some(desc) = &ext.description {
+            lines.push(Line::from(desc.clone()));
+        }
+        lines.push(Line::from(""));
+        if !ext.risk_flags.is_empty() {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "privacy.extension_high_risk"),
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for flag in &ext.risk_flags {
+                lines.push(Line::from(Span::styled(
+                    format!("  • {flag}"),
+                    Style::default().fg(palette.danger),
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            match lang {
+                Language::En => format!("Permissions ({}):", ext.permissions.len()),
+                Language::Vi => format!("Quyền API ({}):", ext.permissions.len()),
+            },
+            palette.title_style(),
+        )));
+        for perm in ext.permissions.iter().take(12) {
+            lines.push(Line::from(format!("  • {perm}")));
+        }
+        if !ext.host_permissions.is_empty() {
+            lines.push(Line::from(Span::styled(
+                match lang {
+                    Language::En => format!("Host Origins ({}):", ext.host_permissions.len()),
+                    Language::Vi => format!("Tên miền truy cập ({}):", ext.host_permissions.len()),
+                },
+                palette.title_style(),
+            )));
+            for host in ext.host_permissions.iter().take(10) {
+                lines.push(Line::from(format!("  • {host}")));
+            }
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            match lang {
+                Language::En => "Select an extension to inspect its permissions and host origins.",
+                Language::Vi => "Chọn tiện ích để kiểm tra quyền và tên miền truy cập.",
+            },
+            palette.muted_style(),
+        )));
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn render_permissions(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let show_split = state.last_layout_tier.shows_inspector();
+    if !show_split {
+        if state.focus_pane == FocusPane::Inspector {
+            state.list_body_area = Rect::default();
+            render_permissions_inspector(frame, area, state, true);
+        } else {
+            render_permissions_master(frame, area, state);
+        }
+        return;
+    }
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
+        .split(area);
+    render_permissions_master(frame, cols[0], state);
+    render_permissions_inspector(frame, cols[1], state, false);
+}
+
+fn render_permissions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let entries = &state.system_permissions.entries;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            match lang {
+                Language::En => format!(
+                    " System Permissions ({}) · [r] Probe · [g] Grant ",
+                    entries.len()
+                ),
+                Language::Vi => format!(
+                    " Quyền hệ thống ({}) · [r] Kiểm tra · [g] Cấp quyền ",
+                    entries.len()
+                ),
+            },
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+    if entries.is_empty() {
+        state.list_body_area = Rect::default();
+        state.tools_permissions_list_state.select(None);
+        return;
+    }
+
+    state.list_body_area = inner;
+    let items: Vec<ListItem<'_>> = entries
+        .iter()
+        .map(|entry| {
+            let status_style = match entry.status {
+                PermissionStatus::Granted => Style::default()
+                    .fg(palette.success)
+                    .add_modifier(Modifier::BOLD),
+                PermissionStatus::ActionRequired => Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+                PermissionStatus::PromptOnRequest => Style::default().fg(palette.warning),
+                PermissionStatus::NotRequired => palette.muted_style(),
+            };
+            let req_style = match entry.requirement {
+                PermissionRequirement::Required => Style::default().fg(palette.accent),
+                PermissionRequirement::Recommended => Style::default().fg(palette.info),
+                PermissionRequirement::Optional => palette.muted_style(),
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("[{}] ", entry.status.label(lang)), status_style),
+                Span::styled(format!("[{}] ", entry.requirement.label(lang)), req_style),
+                Span::styled(entry.id.title(lang), Style::default().fg(palette.fg)),
+            ]))
+        })
+        .collect();
+    let sel = clamp_index(state.permissions_selected, items.len());
+    let mut list_state = std::mem::take(&mut state.tools_permissions_list_state);
+    list_state.select(Some(sel));
+    let list = List::new(items)
+        .highlight_style(palette.highlight_style())
+        .highlight_symbol("▶ ");
+    frame.render_stateful_widget(list, inner, &mut list_state);
+    state.tools_permissions_list_state = list_state;
+}
+
+fn render_permissions_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_back_hint: bool,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let border_style = if state.focus_pane == FocusPane::Inspector {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            match lang {
+                Language::En => " Permission Inspector ",
+                Language::Vi => " Chi tiết quyền ",
+            },
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if compact_back_hint {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "cleaner.back_list_hint"),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    let entries = &state.system_permissions.entries;
+    if let Some(entry) = entries.get(clamp_index(state.permissions_selected, entries.len())) {
+        lines.push(Line::from(Span::styled(
+            entry.id.title(lang),
+            palette.title_style(),
+        )));
+        lines.push(Line::from(format!(
+            "{} · {}",
+            entry.status.label(lang),
+            entry.requirement.label(lang)
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(entry.id.description(lang)));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            entry.detail.clone(),
+            Style::default().fg(palette.info),
+        )));
+        if let Some(url) = entry.settings_url {
+            lines.push(Line::from(Span::styled(
+                format!("URL: {url}"),
+                palette.muted_style(),
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            match lang {
+                Language::En => "[g] Grant / Open Settings · [r] Re-probe Status",
+                Language::Vi => "[g] Cấp quyền / Mở Cài đặt · [r] Kiểm tra lại",
+            },
+            Style::default().fg(palette.success),
+        )));
+    }
+    if let Some(note) = &state.system_permissions.last_action_note {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            note.clone(),
+            Style::default().fg(palette.warning),
+        )));
+    }
+
+    let max_scroll =
+        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+    state.inspector_max_scroll = Some(max_scroll);
+}
+
+fn semver_diff_badge(
+    current: &str,
+    latest: &str,
+    palette: &crate::theme::ThemePalette,
+) -> Option<(&'static str, Color)> {
+    let (c_maj, c_min, c_pat) = parse_semver_triple(current)?;
+    let (l_maj, l_min, l_pat) = parse_semver_triple(latest)?;
+    if l_maj > c_maj {
+        Some(("Major", palette.warning))
+    } else if l_maj == c_maj && l_min > c_min {
+        Some(("Minor", palette.info))
+    } else if l_maj == c_maj && l_min == c_min && l_pat > c_pat {
+        Some(("Patch", palette.success))
+    } else {
+        None
+    }
 }

@@ -18,8 +18,11 @@ pub use cloud::{
     detect_cloud_provider_for_path, is_cloud_placeholder, is_cloud_placeholder_metadata,
 };
 pub use cmd::{
-    BoundedCommandError, BoundedCommandOutput, run_command_bounded, run_command_bounded_in_dir,
-    run_command_bounded_os, run_command_bounded_os_in_dir,
+    BoundedCommandError, BoundedCommandOutput, apply_enriched_path,
+    candidate_toolchain_bin_dirs_for_home, enriched_path_os, extra_toolchain_bin_dirs,
+    find_executable_in_dirs, find_executable_in_enriched_path, is_executable_file, merge_path_dirs,
+    run_command_bounded, run_command_bounded_in_dir, run_command_bounded_os,
+    run_command_bounded_os_in_dir,
 };
 pub use detect::{
     DevToolchain, ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile,

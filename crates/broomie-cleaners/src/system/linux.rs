@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use broomie_platform::{
@@ -8,8 +10,11 @@ use broomie_platform::{
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
+#[cfg(unix)]
+use crate::fs_util::current_unix_uid;
 use crate::fs_util::{
-    emit_progress, is_excluded, is_program_in_path, make_item_id, measure_path, run_blocking_scan,
+    MIN_TEMP_ENTRY_AGE, VAR_TMP_MIN_ENTRY_AGE, emit_progress, is_excluded, is_program_in_path,
+    is_protected_cleaner_target, is_real_dir, make_item_id, measure_path, run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -591,6 +596,929 @@ fn measure_ostree_or_flatpak_summary(
     Ok((summary_bytes, entry_count))
 }
 
+/// Minimum age required for `/var/tmp` entries per the Linux Filesystem Hierarchy Standard (7 days).
+pub const LINUX_VAR_TMP_MIN_AGE: Duration = VAR_TMP_MIN_ENTRY_AGE;
+
+const MAX_TEMP_INSPECT_DEPTH: usize = 16;
+const MAX_TEMP_INSPECT_ENTRIES: usize = 16_384;
+
+/// Classification of a Linux temporary root directory governing age and risk policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxTempRootKind {
+    /// Shared `/tmp` root (24h minimum age, strict UID ownership, Tier 1/Tier 2 split).
+    SystemTmp,
+    /// Shared `/var/tmp` root (FHS 7-day minimum age, strict UID ownership, Tier 1/Tier 2 split).
+    VarTmp,
+    /// Private user `$TMPDIR` outside `/tmp` and `/var/tmp` (24h minimum age).
+    UserTempDir,
+}
+
+/// Root directory and policy kind inspected by the Linux `/tmp` & `/var/tmp` cleaner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxTempRootSpec {
+    pub path: PathBuf,
+    pub kind: LinuxTempRootKind,
+}
+
+/// Pure candidate descriptor emitted by Linux temporary directory discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxTempCandidate {
+    pub label: String,
+    pub path: PathBuf,
+    pub allowed_root: PathBuf,
+    pub risk: RiskLevel,
+    pub notes: String,
+}
+
+/// Layer 2: Returns `true` if a top-level entry name in `/tmp`, `/var/tmp`, or Linux `$TMPDIR`
+/// matches a protected dotfile, IPC socket/runtime directory, desktop session state, or lock/PID file.
+#[must_use]
+pub fn is_protected_linux_tmp_entry_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('.') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower == "snap-private-tmp"
+        || lower.starts_with("snap-private-tmp-")
+        || lower == "temporaryitems"
+    {
+        return true;
+    }
+
+    const PROTECTED_PREFIXES: &[&str] = &[
+        "systemd-private-",
+        "ssh-",
+        "wayland-",
+        "dbus-",
+        "orbit-",
+        "pulse-",
+        "pipewire-",
+        "tmux-",
+        "screen-",
+        "gpg-",
+        "nvim",
+        "vim",
+        "emacs",
+        "vscode-",
+        "code-",
+        "sddm-",
+        "gdm-",
+        "xauth",
+        "hypr",
+        "sway",
+        "kde-",
+        "plasma-",
+        "kio",
+        "keyring-",
+        "runtime-",
+        "agentkit-",
+        "com.apple.",
+        "lock.",
+    ];
+    if PROTECTED_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+
+    const PROTECTED_SUFFIXES: &[&str] = &[".sock", ".socket", ".pid", ".lock"];
+    PROTECTED_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+/// Layer 5 (Tier 1): Returns `true` if `name` matches a well-known temporary/cache artifact pattern
+/// eligible for `RiskLevel::Safe` (`selected_by_default: true`) once all safety layers pass.
+#[must_use]
+pub fn is_known_safe_linux_tmp_artifact(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == "node-compile-cache" || lower.starts_with("node-compile-cache-") {
+        return true;
+    }
+
+    const SAFE_PREFIXES: &[&str] = &[
+        "broomie-",
+        "tmp.",
+        "tmp_",
+        "v8-compile-cache-",
+        "ts-node-",
+        "tsx-",
+        "npm-",
+        "yarn-",
+        "pnpm-",
+        "bun-",
+        "pip-",
+        "uv-",
+        "pytest-",
+        "pyright-",
+        "mypy-",
+        "cargo-",
+        "rustc-",
+        "rust-",
+        "go-build",
+        "makepkg",
+        "yay-",
+        "paru-",
+        "cmake-",
+        "ccache-",
+        "playwright",
+        "puppeteer",
+        "chromium",
+        "chrome-",
+        "firefox",
+        "mozilla-",
+        "electron",
+        "hsperfdata_",
+        "jffi",
+        "jna-",
+        "gradle-",
+        "kotlin-",
+        "android-",
+        "mesa_shader_cache",
+        "flatpak-cache-",
+        "appimage-",
+        "config-processed-",
+        "cursor-agent-logs-",
+        "devin-overflows-",
+    ];
+    if SAFE_PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+
+    const SAFE_SUFFIXES: &[&str] = &[".tmp", ".temp", ".bak", ".part", ".crdownload"];
+    SAFE_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
+}
+
+/// Parses a single `/proc/<pid>/maps` line and returns the mapped absolute pathname if present
+/// (stripping any trailing `" (deleted)"` suffix and ignoring anonymous/pseudo mappings).
+pub fn parse_proc_maps_path_bytes(line: &[u8]) -> Option<&[u8]> {
+    let mut rest = trim_ascii_start_bytes(line);
+    for _ in 0..5 {
+        let ws = rest.iter().position(|b| b.is_ascii_whitespace())?;
+        rest = trim_ascii_start_bytes(&rest[ws..]);
+    }
+    rest = trim_ascii_end_bytes(rest);
+    if rest.is_empty() || rest[0] != b'/' {
+        return None;
+    }
+    Some(rest.strip_suffix(b" (deleted)").unwrap_or(rest))
+}
+
+fn trim_ascii_start_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, tail)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = tail;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn trim_ascii_end_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((last, head)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = head;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Builds the default Linux temporary roots from `paths`, deduplicated by canonical path.
+///
+/// Always includes `paths.temp_dir`; when `paths.is_real_home()` is true, also includes
+/// `/tmp` and `/var/tmp` so `TMPDIR` overrides never cause `/tmp` or `/var/tmp` to be missed.
+#[must_use]
+pub fn default_linux_temp_roots(paths: &StandardPaths) -> Vec<LinuxTempRootSpec> {
+    let mut specs = Vec::new();
+    let user_kind = classify_linux_temp_root(&paths.temp_dir);
+    specs.push(LinuxTempRootSpec {
+        path: paths.temp_dir.clone(),
+        kind: user_kind,
+    });
+
+    if paths.is_real_home() {
+        specs.push(LinuxTempRootSpec {
+            path: PathBuf::from("/tmp"),
+            kind: LinuxTempRootKind::SystemTmp,
+        });
+        specs.push(LinuxTempRootSpec {
+            path: PathBuf::from("/var/tmp"),
+            kind: LinuxTempRootKind::VarTmp,
+        });
+    }
+
+    dedup_temp_root_specs(specs)
+}
+
+fn classify_linux_temp_root(path: &Path) -> LinuxTempRootKind {
+    if is_var_tmp_root(path) {
+        return LinuxTempRootKind::VarTmp;
+    }
+    if is_system_tmp_root(path) {
+        return LinuxTempRootKind::SystemTmp;
+    }
+    LinuxTempRootKind::UserTempDir
+}
+
+fn is_var_tmp_root(path: &Path) -> bool {
+    const VAR_TMP_ROOTS: [&str; 2] = ["/var/tmp", "/private/var/tmp"];
+    if VAR_TMP_ROOTS.iter().any(|r| path == Path::new(r)) {
+        return true;
+    }
+    std::fs::canonicalize(path)
+        .ok()
+        .is_some_and(|c| VAR_TMP_ROOTS.iter().any(|r| c == Path::new(r)))
+}
+
+fn is_system_tmp_root(path: &Path) -> bool {
+    const SYS_TMP_ROOTS: [&str; 2] = ["/tmp", "/private/tmp"];
+    if SYS_TMP_ROOTS.iter().any(|r| path == Path::new(r)) {
+        return true;
+    }
+    std::fs::canonicalize(path)
+        .ok()
+        .is_some_and(|c| SYS_TMP_ROOTS.iter().any(|r| c == Path::new(r)))
+}
+
+fn dedup_temp_root_specs(specs: Vec<LinuxTempRootSpec>) -> Vec<LinuxTempRootSpec> {
+    let mut out: Vec<LinuxTempRootSpec> = Vec::new();
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    for spec in specs {
+        let canon = std::fs::canonicalize(&spec.path)
+            .unwrap_or_else(|_| normalize_lexical_path(&spec.path));
+        if seen_canon.insert(canon) {
+            out.push(spec);
+        }
+    }
+    out
+}
+
+/// Performs ONE pure-Rust pass over Linux `/proc/<pid>/{fd,cwd,maps}` to collect open or
+/// memory-mapped paths falling under `roots` (plus `/tmp` and `/var/tmp`).
+///
+/// Unreadable PIDs/entries (`EACCES`, `ENOENT`) are skipped cleanly without spawning `lsof`.
+#[must_use]
+pub fn collect_linux_proc_open_paths(roots: &[PathBuf]) -> HashSet<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        collect_linux_proc_open_paths_inner(roots, &CancellationToken::new()).unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = roots;
+        HashSet::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_proc_open_paths_inner(
+    roots: &[PathBuf],
+    cancel: &CancellationToken,
+) -> Result<HashSet<PathBuf>, CleanerError> {
+    use std::ffi::OsStr;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut tracked_roots: Vec<PathBuf> = Vec::new();
+    for raw in roots
+        .iter()
+        .map(PathBuf::as_path)
+        .chain([Path::new("/tmp"), Path::new("/var/tmp")])
+    {
+        let norm = normalize_lexical_path(raw);
+        if !tracked_roots.contains(&norm) {
+            tracked_roots.push(norm);
+        }
+        if let Ok(canon) = std::fs::canonicalize(raw)
+            && !tracked_roots.contains(&canon)
+        {
+            tracked_roots.push(canon);
+        }
+    }
+
+    let mut open_paths = HashSet::new();
+    let Ok(proc_entries) = std::fs::read_dir("/proc") else {
+        return Ok(open_paths);
+    };
+
+    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+    for pid_entry in proc_entries.flatten() {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        let pid_name = pid_entry.file_name();
+        let Some(pid_str) = pid_name.to_str() else {
+            continue;
+        };
+        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let pid_dir = pid_entry.path();
+
+        if let Ok(cwd) = std::fs::read_link(pid_dir.join("cwd")) {
+            record_proc_path_if_tracked(&cwd, &tracked_roots, &mut open_paths);
+        }
+
+        if let Ok(fd_entries) = std::fs::read_dir(pid_dir.join("fd")) {
+            for fd_entry in fd_entries.flatten() {
+                if let Ok(target) = std::fs::read_link(fd_entry.path()) {
+                    record_proc_path_if_tracked(&target, &tracked_roots, &mut open_paths);
+                }
+            }
+        }
+
+        if let Ok(maps_file) = std::fs::File::open(pid_dir.join("maps")) {
+            let mut reader = BufReader::new(maps_file);
+            loop {
+                line_buf.clear();
+                match reader.read_until(b'\n', &mut line_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Some(raw_bytes) = parse_proc_maps_path_bytes(&line_buf) {
+                            let path = Path::new(OsStr::from_bytes(raw_bytes));
+                            record_proc_path_if_tracked(path, &tracked_roots, &mut open_paths);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(open_paths)
+}
+
+#[cfg(target_os = "linux")]
+fn record_proc_path_if_tracked(
+    raw_path: &Path,
+    tracked_roots: &[PathBuf],
+    out: &mut HashSet<PathBuf>,
+) {
+    let stripped = strip_proc_deleted_suffix(raw_path);
+    if !stripped.is_absolute() {
+        return;
+    }
+    let norm = normalize_lexical_path(&stripped);
+    if tracked_roots.iter().any(|root| norm.starts_with(root)) {
+        out.insert(norm);
+    }
+}
+
+fn strip_proc_deleted_suffix(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        if let Some(trimmed) = bytes.strip_suffix(b" (deleted)") {
+            return PathBuf::from(OsStr::from_bytes(trimmed));
+        }
+        path.to_path_buf()
+    }
+    #[cfg(not(unix))]
+    {
+        let s = path.to_string_lossy();
+        if let Some(trimmed) = s.strip_suffix(" (deleted)") {
+            PathBuf::from(trimmed)
+        } else {
+            path.to_path_buf()
+        }
+    }
+}
+
+struct ActiveOpenIndex {
+    active_paths: HashSet<PathBuf>,
+}
+
+impl ActiveOpenIndex {
+    fn from_paths(open_paths: &HashSet<PathBuf>) -> Self {
+        let mut active_paths = HashSet::new();
+        for raw in open_paths {
+            let stripped = strip_proc_deleted_suffix(raw);
+            let norm = normalize_lexical_path(&stripped);
+            insert_ancestors(&norm, &mut active_paths);
+            let canon = canonicalize_with_existing_prefix(&norm);
+            if canon != norm {
+                insert_ancestors(&canon, &mut active_paths);
+            }
+        }
+        Self { active_paths }
+    }
+
+    fn is_open(&self, path: &Path) -> bool {
+        if self.active_paths.is_empty() {
+            return false;
+        }
+        let norm = normalize_lexical_path(path);
+        if self.active_paths.contains(&norm) {
+            return true;
+        }
+        let canon = canonicalize_with_existing_prefix(&norm);
+        canon != norm && self.active_paths.contains(&canon)
+    }
+}
+
+fn insert_ancestors(path: &Path, set: &mut HashSet<PathBuf>) {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+            break;
+        }
+        set.insert(ancestor.to_path_buf());
+    }
+}
+
+/// Collects safe Linux `/tmp`, `/var/tmp`, and `$TMPDIR` candidates for [`StandardPaths`].
+#[must_use]
+pub fn collect_linux_tmp_candidates(paths: &StandardPaths) -> Vec<LinuxTempCandidate> {
+    let roots = default_linux_temp_roots(paths);
+    collect_linux_tmp_candidates_with_roots(paths, &roots, None)
+}
+
+/// Collects safe Linux temporary directory candidates across explicit `roots` and an optional
+/// injected set of open/mapped paths (enabling deterministic cross-platform `/proc` simulation).
+#[must_use]
+pub fn collect_linux_tmp_candidates_with_roots(
+    paths: &StandardPaths,
+    roots: &[LinuxTempRootSpec],
+    open_paths_override: Option<&HashSet<PathBuf>>,
+) -> Vec<LinuxTempCandidate> {
+    collect_linux_tmp_candidates_with_roots_and_cancel(
+        paths,
+        roots,
+        open_paths_override,
+        &CancellationToken::new(),
+    )
+    .unwrap_or_default()
+}
+
+/// Cancellation-aware implementation of [`collect_linux_tmp_candidates_with_roots`].
+pub(crate) fn collect_linux_tmp_candidates_with_roots_and_cancel(
+    paths: &StandardPaths,
+    roots: &[LinuxTempRootSpec],
+    open_paths_override: Option<&HashSet<PathBuf>>,
+    cancel: &CancellationToken,
+) -> Result<Vec<LinuxTempCandidate>, CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+
+    let dedup_roots = dedup_temp_root_specs(roots.to_vec());
+    if dedup_roots.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let owned_open_paths;
+    let open_paths_ref = if let Some(injected) = open_paths_override {
+        injected
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            let root_paths: Vec<PathBuf> = dedup_roots.iter().map(|r| r.path.clone()).collect();
+            owned_open_paths = collect_linux_proc_open_paths_inner(&root_paths, cancel)?;
+            &owned_open_paths
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            owned_open_paths = HashSet::new();
+            &owned_open_paths
+        }
+    };
+    let active_open = ActiveOpenIndex::from_paths(open_paths_ref);
+
+    #[cfg(unix)]
+    let current_uid = current_unix_uid();
+
+    let self_protected_paths = collect_self_protected_paths(paths);
+    let now = SystemTime::now();
+    let mut candidates = Vec::new();
+    let mut seen_entries: HashSet<PathBuf> = HashSet::new();
+
+    for root in &dedup_roots {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        if !is_real_dir(&root.path) {
+            continue;
+        }
+        let Ok(root_meta) = std::fs::symlink_metadata(&root.path) else {
+            continue;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            continue;
+        }
+
+        #[cfg(unix)]
+        let uid_filter = if matches!(
+            root.kind,
+            LinuxTempRootKind::SystemTmp | LinuxTempRootKind::VarTmp
+        ) {
+            let Some(uid) = current_uid else {
+                // Fail closed on shared /tmp or /var/tmp if current UID cannot be resolved.
+                continue;
+            };
+            Some(uid)
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        let root_dev = {
+            use std::os::unix::fs::MetadataExt;
+            root_meta.dev()
+        };
+
+        let min_age = match root.kind {
+            LinuxTempRootKind::VarTmp => LINUX_VAR_TMP_MIN_AGE,
+            LinuxTempRootKind::SystemTmp | LinuxTempRootKind::UserTempDir => MIN_TEMP_ENTRY_AGE,
+        };
+
+        let Ok(entries) = std::fs::read_dir(&root.path) else {
+            continue;
+        };
+
+        let root_canon = canonicalize_with_existing_prefix(&root.path);
+        let mut root_candidates = Vec::new();
+
+        for entry in entries.flatten() {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let name_os = entry.file_name();
+            let name = name_os.to_string_lossy();
+            if is_protected_linux_tmp_entry_name(&name) {
+                continue;
+            }
+
+            let entry_path = entry.path();
+            if is_protected_cleaner_target(&entry_path)
+                || conflicts_with_self_paths(&entry_path, &root_canon, &self_protected_paths)
+                || active_open.is_open(&entry_path)
+            {
+                continue;
+            }
+
+            let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if !is_top_level_entry_type_safe(
+                &meta,
+                #[cfg(unix)]
+                root_dev,
+                #[cfg(unix)]
+                uid_filter,
+            ) {
+                continue;
+            }
+
+            if !inspect_entry_safe_and_aged(
+                &entry_path,
+                &meta,
+                min_age,
+                now,
+                &active_open,
+                &self_protected_paths,
+                #[cfg(unix)]
+                root_dev,
+                #[cfg(unix)]
+                uid_filter,
+                cancel,
+            )? {
+                continue;
+            }
+
+            let canon_entry = canonicalize_with_existing_prefix(&entry_path);
+            if !seen_entries.insert(canon_entry) {
+                continue;
+            }
+
+            let (label, risk, notes) = classify_linux_temp_candidate(root.kind, &name);
+            root_candidates.push(LinuxTempCandidate {
+                label,
+                path: entry_path,
+                allowed_root: root.path.clone(),
+                risk,
+                notes,
+            });
+        }
+
+        root_candidates.sort_by(|a, b| a.path.cmp(&b.path));
+        candidates.extend(root_candidates);
+    }
+
+    Ok(candidates)
+}
+
+fn is_top_level_entry_type_safe(
+    meta: &std::fs::Metadata,
+    #[cfg(unix)] root_dev: u64,
+    #[cfg(unix)] uid_filter: Option<u32>,
+) -> bool {
+    let ft = meta.file_type();
+    if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if ft.is_socket() || ft.is_fifo() || ft.is_block_device() || ft.is_char_device() {
+            return false;
+        }
+        if meta.dev() != root_dev {
+            return false;
+        }
+        if let Some(uid) = uid_filter
+            && meta.uid() != uid
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_entry_safe_and_aged(
+    entry_path: &Path,
+    meta: &std::fs::Metadata,
+    min_age: Duration,
+    now: SystemTime,
+    active_open: &ActiveOpenIndex,
+    self_protected_paths: &[PathBuf],
+    #[cfg(unix)] root_dev: u64,
+    #[cfg(unix)] uid_filter: Option<u32>,
+    cancel: &CancellationToken,
+) -> Result<bool, CleanerError> {
+    if !is_metadata_aged_at_least(meta, min_age, now) {
+        return Ok(false);
+    }
+    if !meta.is_dir() {
+        return Ok(true);
+    }
+
+    let mut stack = vec![(entry_path.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            return Ok(false);
+        };
+        for child_res in read_dir {
+            let Ok(child) = child_res else {
+                return Ok(false);
+            };
+            visited += 1;
+            if visited > MAX_TEMP_INSPECT_ENTRIES {
+                return Ok(false);
+            }
+
+            let child_path = child.path();
+            let Ok(cmeta) = std::fs::symlink_metadata(&child_path) else {
+                return Ok(false);
+            };
+            let cft = cmeta.file_type();
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                if cft.is_socket() || cft.is_fifo() || cft.is_block_device() || cft.is_char_device()
+                {
+                    return Ok(false);
+                }
+                if !cft.is_symlink() && !cft.is_file() && !cft.is_dir() {
+                    return Ok(false);
+                }
+                if cmeta.dev() != root_dev {
+                    return Ok(false);
+                }
+                if let Some(uid) = uid_filter
+                    && cmeta.uid() != uid
+                {
+                    return Ok(false);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if !cft.is_symlink() && !cft.is_file() && !cft.is_dir() {
+                    return Ok(false);
+                }
+            }
+
+            let cname = child.file_name();
+            let cname_str = cname.to_string_lossy();
+            if is_protected_descendant_component(&cname_str, &child_path)
+                || is_protected_cleaner_target(&child_path)
+                || active_open.is_open(&child_path)
+            {
+                return Ok(false);
+            }
+
+            if !is_metadata_aged_at_least(&cmeta, min_age, now) {
+                return Ok(false);
+            }
+
+            if cft.is_symlink() {
+                if symlink_points_to_protected_target(&child_path, self_protected_paths) {
+                    return Ok(false);
+                }
+                continue;
+            }
+
+            if cft.is_dir() {
+                if depth + 1 >= MAX_TEMP_INSPECT_DEPTH {
+                    return Ok(false);
+                }
+                stack.push((child_path, depth + 1));
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+fn is_metadata_aged_at_least(meta: &std::fs::Metadata, min_age: Duration, now: SystemTime) -> bool {
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    let Ok(age) = now.duration_since(mtime) else {
+        return false;
+    };
+    age >= min_age
+}
+
+fn is_protected_descendant_component(name: &str, full_path: &Path) -> bool {
+    if name.eq_ignore_ascii_case(".ssh")
+        || name.eq_ignore_ascii_case(".gnupg")
+        || name.eq_ignore_ascii_case(".aws")
+        || name.eq_ignore_ascii_case(".env")
+        || (name.len() >= 5
+            && name
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env.")))
+    {
+        return true;
+    }
+    if name.eq_ignore_ascii_case(".git") {
+        let norm = full_path.to_string_lossy().replace('\\', "/");
+        let is_cache_git = norm.contains("/node_modules/")
+            || norm.contains("/.cargo/git/checkouts/")
+            || norm.contains("/.cargo/git/db/");
+        if !is_cache_git {
+            return true;
+        }
+    }
+    false
+}
+
+fn symlink_points_to_protected_target(
+    symlink_path: &Path,
+    self_protected_paths: &[PathBuf],
+) -> bool {
+    const PROTECTED_OS_ROOTS: &[&str] = &[
+        "/bin", "/sbin", "/usr", "/etc", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys",
+        "/System",
+    ];
+    let Ok(resolved) = std::fs::canonicalize(symlink_path) else {
+        return std::fs::read_link(symlink_path).ok().is_some_and(|raw| {
+            raw == Path::new("/") || PROTECTED_OS_ROOTS.iter().any(|p| raw.starts_with(p))
+        });
+    };
+    resolved == Path::new("/")
+        || PROTECTED_OS_ROOTS.iter().any(|p| resolved.starts_with(p))
+        || self_protected_paths.iter().any(|p| resolved.starts_with(p))
+}
+
+fn classify_linux_temp_candidate(
+    kind: LinuxTempRootKind,
+    name: &str,
+) -> (String, RiskLevel, String) {
+    match kind {
+        LinuxTempRootKind::SystemTmp => {
+            if is_known_safe_linux_tmp_artifact(name) {
+                (
+                    format!("Linux /tmp Temporary Files — {name}"),
+                    RiskLevel::Safe,
+                    "User-owned temporary cache/artifact in /tmp (aged >=24h, verified not open in /proc)".to_string(),
+                )
+            } else {
+                (
+                    format!("Linux /tmp Stale Entry — {name}"),
+                    RiskLevel::Moderate,
+                    "User-owned stale entry in /tmp (aged >=24h, verified not open in /proc, non-IPC/runtime); review before selecting".to_string(),
+                )
+            }
+        }
+        LinuxTempRootKind::VarTmp => {
+            if is_known_safe_linux_tmp_artifact(name) {
+                (
+                    format!("Linux /var/tmp Temporary Files — {name}"),
+                    RiskLevel::Safe,
+                    "User-owned temporary cache/artifact in /var/tmp (FHS aged >=7d, verified not open in /proc)".to_string(),
+                )
+            } else {
+                (
+                    format!("Linux /var/tmp Stale Entry — {name}"),
+                    RiskLevel::Moderate,
+                    "User-owned stale entry in /var/tmp (FHS aged >=7d, verified not open in /proc, non-IPC/runtime); review before selecting".to_string(),
+                )
+            }
+        }
+        LinuxTempRootKind::UserTempDir => (
+            format!("User Temporary Files — {name}"),
+            RiskLevel::Safe,
+            "User-owned temporary entry in $TMPDIR (aged >=24h, verified not open in /proc)"
+                .to_string(),
+        ),
+    }
+}
+
+fn collect_self_protected_paths(paths: &StandardPaths) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for p in [
+        &paths.home,
+        &paths.config_dir,
+        &paths.data_dir,
+        &paths.cache_dir,
+        &paths.state_dir,
+        &paths.temp_dir,
+    ] {
+        let norm = normalize_lexical_path(p);
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+        let canon = canonicalize_with_existing_prefix(p);
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+fn conflicts_with_self_paths(
+    entry_path: &Path,
+    current_root_canon: &Path,
+    self_protected_paths: &[PathBuf],
+) -> bool {
+    let entry_canon = canonicalize_with_existing_prefix(entry_path);
+    self_protected_paths
+        .iter()
+        .any(|sp| sp != current_root_canon && (entry_canon == *sp || sp.starts_with(&entry_canon)))
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn canonicalize_with_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let lex = normalize_lexical_path(path);
+    if let Ok(canon) = std::fs::canonicalize(&lex) {
+        return canon;
+    }
+    let mut cur = lex.as_path();
+    let mut tail = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return normalize_lexical_path(&out);
+        }
+        cur = parent;
+    }
+    lex
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,5 +1538,155 @@ mod tests {
         let (bytes, count) = measure_ostree_or_flatpak_summary(&root, &cancel).unwrap();
         assert_eq!(bytes, 512, "must not walk repo/objects");
         assert!(count >= 2);
+    }
+
+    #[test]
+    fn parse_proc_maps_extracts_mapped_paths_and_deleted_suffix() {
+        let line1 = b"7f1234000000-7f1234010000 r-xp 00000000 00:2b 12345  /tmp/node-compile-cache/mod.so\n";
+        assert_eq!(
+            parse_proc_maps_path_bytes(line1),
+            Some(b"/tmp/node-compile-cache/mod.so".as_slice())
+        );
+
+        let line2 = b"7f1234000000-7f1234010000 r--p 00000000 00:2b 12346  /var/tmp/my dir/data.bin (deleted)\n";
+        assert_eq!(
+            parse_proc_maps_path_bytes(line2),
+            Some(b"/var/tmp/my dir/data.bin".as_slice())
+        );
+
+        let anon = b"7f1234000000-7f1234010000 rw-p 00000000 00:00 0 \n";
+        assert_eq!(parse_proc_maps_path_bytes(anon), None);
+
+        let vdso =
+            b"7ffe00000000-7ffe00002000 r-xp 00000000 00:00 0                          [vdso]\n";
+        assert_eq!(parse_proc_maps_path_bytes(vdso), None);
+    }
+
+    #[test]
+    fn linux_tmp_denylist_and_tier1_patterns_behave_as_expected() {
+        for protected in [
+            ".X11-unix",
+            ".ICE-unix",
+            ".XIM-unix",
+            ".font-unix",
+            ".orca-daemon-1000",
+            "systemd-private-abc",
+            "snap-private-tmp",
+            "ssh-XXXXXX",
+            "wayland-0",
+            "dbus-123",
+            "orbit-user",
+            "pulse-abc",
+            "pipewire-0",
+            "tmux-1000",
+            "screen-S-user",
+            "gpg-abc",
+            "nvim.user",
+            "viminfo",
+            "emacs1000",
+            "vscode-ts",
+            "code-ipc",
+            "sddm-auth-1",
+            "gdm-auth-1",
+            "xauth-1000",
+            "hyprland-1",
+            "sway-ipc",
+            "kde-user",
+            "plasma-1",
+            "kio_1",
+            "keyring-1",
+            "runtime-user",
+            "agentkit-session-v2",
+            "TemporaryItems",
+            "com.apple.launchd",
+            "app.sock",
+            "daemon.socket",
+            "service.pid",
+            "uv-9af1.lock",
+            "lock.1234",
+        ] {
+            assert!(
+                is_protected_linux_tmp_entry_name(protected),
+                "expected `{protected}` to be protected"
+            );
+        }
+
+        for safe in [
+            "broomie-123",
+            "tmp.abcd",
+            "tmp_work",
+            "dump.tmp",
+            "scratch.temp",
+            "old.bak",
+            "download.part",
+            "video.crdownload",
+            "node-compile-cache",
+            "v8-compile-cache-1000",
+            "ts-node-1",
+            "tsx-1000",
+            "npm-123",
+            "yarn-123",
+            "pnpm-123",
+            "bun-123",
+            "pip-build-1",
+            "uv-cache-1",
+            "pytest-of-user",
+            "pyright-1",
+            "mypy-1",
+            "cargo-install1",
+            "rustc-1",
+            "rust-analyzer-1",
+            "go-build3284055242",
+            "makepkg-build",
+            "yay-1000",
+            "paru-1000",
+            "cmake-build",
+            "ccache-tmp",
+            "playwright-artifacts",
+            "puppeteer_dev",
+            "chromium-prof",
+            "chrome-123",
+            "firefox-tmp",
+            "mozilla-123",
+            "electron-123",
+            "hsperfdata_user",
+            "jffi123.so",
+            "jna-1000",
+            "gradle-123",
+            "kotlin-daemon",
+            "android-ndk",
+            "mesa_shader_cache_db",
+            "flatpak-cache-1",
+            "appimage-extract",
+            "config-processed-123.yaml",
+            "cursor-agent-logs-1000",
+            "devin-overflows-1000",
+        ] {
+            assert!(
+                !is_protected_linux_tmp_entry_name(safe),
+                "`{safe}` must not be blocked by denylist"
+            );
+            assert!(
+                is_known_safe_linux_tmp_artifact(safe),
+                "expected `{safe}` to match Tier 1 Safe artifact"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_open_paths_detects_live_open_fd_in_temp_dir() {
+        let tmp = TempDir::new().expect("tempdir");
+        let open_file = tmp.path().join("open_in_proc.tmp");
+        std::fs::write(&open_file, b"held-open").expect("write");
+        let _handle = std::fs::File::open(&open_file).expect("keep fd open");
+
+        let open_set = collect_linux_proc_open_paths(&[tmp.path().to_path_buf()]);
+        let canon = std::fs::canonicalize(&open_file).unwrap_or_else(|_| open_file.clone());
+        assert!(
+            open_set.contains(&open_file) || open_set.contains(&canon),
+            "expected open fd {} in /proc open set: {open_set:?}",
+            open_file.display()
+        );
     }
 }

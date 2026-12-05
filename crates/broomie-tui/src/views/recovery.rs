@@ -1,8 +1,10 @@
 use broomie_core::Language;
+use broomie_core::platform::OsKind;
 use broomie_core::recovery::{
-    DdrescuePhase, DestinationCheck, EncryptionStatus, HeatmapBin, LostPartitionStatus,
-    PartitionConfidence, PartitionDiscoverySource, PartitionScheme, PreviewKind, Recoverability,
-    ScanMode, SnapshotProvider, ValidationLevel, supported_carving_format_count,
+    ConflictPolicy, DdrescuePhase, DestinationCheck, DrivePermissionNotice, EncryptionStatus,
+    HeatmapBin, LostPartitionStatus, MediaCategory, PartitionConfidence, PartitionDiscoverySource,
+    PartitionScheme, PreviewKind, Recoverability, ScanCategories, ScanMode, SnapshotProvider,
+    ValidationLevel, supported_carving_format_count,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -90,12 +92,22 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 ScanMode::FullRaw => tr(state.language, "recovery.scan.mode_full"),
             };
             let fmt_count = supported_carving_format_count();
+            let dry_tag = if state.recovery_dry_run {
+                " │ [N] DRY-RUN"
+            } else {
+                ""
+            };
             Some(Span::styled(
                 format!(
-                    " {fmt_count} {} · [m] {mode_lbl} ",
-                    tr(state.language, "recovery.carver.formats_badge")
+                    " {fmt_count} {} · [m] {mode_lbl} · [f] {}{dry_tag} ",
+                    tr(state.language, "recovery.carver.formats_badge"),
+                    state.recovery_recoverability_filter.label(state.language),
                 ),
-                palette.pill_accent_style(),
+                if state.recovery_dry_run {
+                    palette.pill_warning_style()
+                } else {
+                    palette.pill_accent_style()
+                },
             ))
         }
         RecoverySubView::Vault => {
@@ -106,7 +118,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .count();
             Some(Span::styled(
                 format!(
-                    " {} ({} {}) ",
+                    " {} ({} {}) · [p] Protect · [o] Dest ",
                     state.vault_entries.len(),
                     cow_count,
                     tr(state.language, "vault.cow_badge")
@@ -118,6 +130,15 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     };
 
     let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
+    let (ladder_area, body_area) = if rows[1].height >= 5 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(rows[1]);
+        (Some(split[0]), split[1])
+    } else {
+        (None, rows[1])
+    };
     render_subview_strip(
         frame,
         rows[0],
@@ -129,13 +150,181 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     );
     state.subview_bar_areas = subview_areas;
 
+    if let Some(ladder_rect) = ladder_area {
+        render_safety_ladder_strip(frame, ladder_rect, state, &palette);
+    }
+
     match state.recovery_subview {
-        RecoverySubView::TrashUndo => render_trash_undo(frame, rows[1], state),
-        RecoverySubView::Snapshots => render_snapshots(frame, rows[1], state),
-        RecoverySubView::DeepScan => render_deep_scan(frame, rows[1], state),
-        RecoverySubView::SessionsImaging => render_sessions_imaging(frame, rows[1], state),
-        RecoverySubView::Partitions => render_lost_partitions(frame, rows[1], state),
-        RecoverySubView::Vault => render_vault(frame, rows[1], state),
+        RecoverySubView::TrashUndo => render_trash_undo(frame, body_area, state),
+        RecoverySubView::Snapshots => render_snapshots(frame, body_area, state),
+        RecoverySubView::DeepScan => render_deep_scan(frame, body_area, state),
+        RecoverySubView::SessionsImaging => render_sessions_imaging(frame, body_area, state),
+        RecoverySubView::Partitions => render_lost_partitions(frame, body_area, state),
+        RecoverySubView::Vault => render_vault(frame, body_area, state),
+    }
+}
+
+fn render_safety_ladder_strip(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    if area.width < 12 || area.height == 0 {
+        return;
+    }
+    let active_tier = match state.recovery_subview {
+        RecoverySubView::TrashUndo => 0usize,
+        RecoverySubView::Vault => 1usize,
+        RecoverySubView::Snapshots => 2usize,
+        RecoverySubView::DeepScan
+        | RecoverySubView::SessionsImaging
+        | RecoverySubView::Partitions => 3usize,
+    };
+    let narrow = area.width < 76;
+    let (prefix, tiers): (&str, [&str; 4]) = match state.language {
+        Language::En => (
+            if narrow { "Ladder: " } else { " Safety: " },
+            if narrow {
+                ["1 Trash", "2 Vault", "3 Snap", "4 Scan"]
+            } else {
+                ["1 Trash", "2 Vault", "3 Snapshots", "4 Deep Scan"]
+            },
+        ),
+        Language::Vi => (
+            if narrow { "Bậc: " } else { " An toàn: " },
+            if narrow {
+                ["1 Rác", "2 Kho", "3 Ảnh", "4 Quét"]
+            } else {
+                ["1 Thùng rác", "2 Kho bảo vệ", "3 Ảnh chụp", "4 Quét sâu"]
+            },
+        ),
+    };
+    let mut spans = vec![Span::styled(prefix, palette.muted_style())];
+    for (idx, lbl) in tiers.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(" -> ", palette.subtle_border_style()));
+        }
+        let style = if idx == active_tier {
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD)
+        } else if idx < active_tier {
+            Style::default().fg(palette.success)
+        } else {
+            palette.muted_style()
+        };
+        spans.push(Span::styled(*lbl, style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn active_drive_permission_notice(state: &AppState) -> Option<&DrivePermissionNotice> {
+    let insp = state.recovery_inspection.as_ref()?;
+    let notice = insp.permission_notice.as_ref()?;
+    if let Some(drv) = state.recovery_drives.get(
+        state
+            .recovery_drive_selected
+            .min(state.recovery_drives.len().saturating_sub(1)),
+    ) && insp.drive.device_path != drv.device_path
+        && notice.path != drv.device_path
+    {
+        return None;
+    }
+    Some(notice)
+}
+
+fn append_drive_permission_notice_lines(
+    lines: &mut Vec<Line<'static>>,
+    notice: &DrivePermissionNotice,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    let is_macos = matches!(state.profile.os, OsKind::MacOs { .. });
+    let title = match lang {
+        Language::En => "Raw Drive Permission Required",
+        Language::Vi => "Cần quyền truy cập ổ đĩa thô",
+    };
+    let detail = if is_macos {
+        tr(lang, "recovery.drive.permission_macos_detail")
+    } else {
+        tr(lang, "recovery.drive.permission_generic_detail")
+    };
+    lines.push(Line::from(vec![
+        Span::styled(format!(" {title} "), palette.pill_warning_style()),
+        Span::raw(" "),
+        Span::styled(
+            notice.path.display().to_string(),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        detail.to_string(),
+        Style::default().fg(palette.warning),
+    )));
+    if !notice.hint.trim().is_empty() && is_macos {
+        lines.push(Line::from(Span::styled(
+            notice.hint.clone(),
+            palette.muted_style(),
+        )));
+    }
+    if let Some(reason) = &notice.access_denied_reason {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}: {reason}",
+                tr(lang, "recovery.drive.permission_reason_prefix")
+            ),
+            palette.muted_style(),
+        )));
+    }
+    lines.push(Line::from(""));
+}
+
+fn append_safe_dest_guard_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    match &state.recovery_dest_check {
+        Some((_, dst, DestinationCheck::SameDrive { reason })) => {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{}: {} ({reason})",
+                    tr(state.language, "recovery.warn.same_drive_blocked"),
+                    dst.display()
+                ),
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        Some((_, dst, DestinationCheck::Separate)) => {
+            let safe_lbl = match state.language {
+                Language::En => "Safe Destination Guard ✓",
+                Language::Vi => "Đích an toàn (khác ổ nguồn) ✓",
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{safe_lbl}: "),
+                    Style::default().fg(palette.success),
+                ),
+                Span::styled(dst.display().to_string(), palette.muted_style()),
+            ]));
+        }
+        Some((_, dst, DestinationCheck::Unknown { reason })) => {
+            let warn_lbl = match state.language {
+                Language::En => "Destination check unverified",
+                Language::Vi => "Chưa xác minh ổ đích",
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{warn_lbl}: {} ({reason})", dst.display()),
+                Style::default().fg(palette.warning),
+            )));
+        }
+        None => {}
     }
 }
 
@@ -384,8 +573,12 @@ fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                     .unwrap_or_else(|| "—".to_string()),
             ),
         ]));
+        let trash_lbl = match state.language {
+            Language::En => "Trash: ",
+            Language::Vi => "Thùng rác: ",
+        };
         lines.push(Line::from(vec![
-            Span::styled("Trash: ", palette.muted_style()),
+            Span::styled(trash_lbl, palette.muted_style()),
             Span::raw(item.trash_path.display().to_string()),
         ]));
         if let Some(dt) = item.deleted_at {
@@ -626,8 +819,17 @@ fn render_snapshot_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    let (lbl_restore_dest, lbl_provider, lbl_root, lbl_note) = match state.language {
+        Language::En => ("Restore Dest: ", "Provider: ", "Root: ", "Note: "),
+        Language::Vi => (
+            "Đích khôi phục: ",
+            "Nhà cung cấp: ",
+            "Thư mục gốc: ",
+            "Ghi chú: ",
+        ),
+    };
     let mut lines = vec![Line::from(vec![
-        Span::styled("Restore Dest: ", palette.muted_style()),
+        Span::styled(lbl_restore_dest, palette.muted_style()),
         Span::raw(state.recovery_restore_dest.display().to_string()),
     ])];
 
@@ -642,16 +844,16 @@ fn render_snapshot_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
             Span::raw(snap.id.clone()),
         ]));
         lines.push(Line::from(vec![
-            Span::styled("Provider: ", palette.muted_style()),
+            Span::styled(lbl_provider, palette.muted_style()),
             Span::raw(format_snapshot_provider(snap.provider)),
         ]));
         lines.push(Line::from(vec![
-            Span::styled("Root: ", palette.muted_style()),
+            Span::styled(lbl_root, palette.muted_style()),
             Span::raw(snap.root_path.display().to_string()),
         ]));
         if let Some(desc) = &snap.description {
             lines.push(Line::from(vec![
-                Span::styled("Note: ", palette.muted_style()),
+                Span::styled(lbl_note, palette.muted_style()),
                 Span::raw(desc.clone()),
             ]));
         }
@@ -683,23 +885,31 @@ fn render_deep_scan(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 }
 
-fn format_encryption_label(status: EncryptionStatus) -> &'static str {
-    match status {
-        EncryptionStatus::Unencrypted => "Unencrypted",
-        EncryptionStatus::Luks { .. } => "LUKS Locked",
-        EncryptionStatus::BitLocker => "BitLocker Locked",
-        EncryptionStatus::FileVault => "FileVault Locked",
-        EncryptionStatus::DmCrypt => "Unlocked dm-crypt",
-        EncryptionStatus::Unknown => "Unknown",
+fn format_encryption_label(status: EncryptionStatus, lang: Language) -> &'static str {
+    match (status, lang) {
+        (EncryptionStatus::Unencrypted, Language::En) => "Unencrypted",
+        (EncryptionStatus::Unencrypted, Language::Vi) => "Không mã hóa",
+        (EncryptionStatus::Luks { .. }, Language::En) => "LUKS Locked",
+        (EncryptionStatus::Luks { .. }, Language::Vi) => "LUKS đang khóa",
+        (EncryptionStatus::BitLocker, Language::En) => "BitLocker Locked",
+        (EncryptionStatus::BitLocker, Language::Vi) => "BitLocker đang khóa",
+        (EncryptionStatus::FileVault, Language::En) => "FileVault Locked",
+        (EncryptionStatus::FileVault, Language::Vi) => "FileVault đang khóa",
+        (EncryptionStatus::DmCrypt, Language::En) => "Unlocked dm-crypt",
+        (EncryptionStatus::DmCrypt, Language::Vi) => "dm-crypt đã mở khóa",
+        (EncryptionStatus::Unknown, Language::En) => "Unknown",
+        (EncryptionStatus::Unknown, Language::Vi) => "Không rõ",
     }
 }
 
-fn format_scheme_label(scheme: PartitionScheme) -> &'static str {
-    match scheme {
-        PartitionScheme::Gpt => "GPT",
-        PartitionScheme::Mbr => "MBR",
-        PartitionScheme::Superfloppy => "Raw Volume",
-        PartitionScheme::Unknown => "Unknown",
+fn format_scheme_label(scheme: PartitionScheme, lang: Language) -> &'static str {
+    match (scheme, lang) {
+        (PartitionScheme::Gpt, _) => "GPT",
+        (PartitionScheme::Mbr, _) => "MBR",
+        (PartitionScheme::Superfloppy, Language::En) => "Raw Volume",
+        (PartitionScheme::Superfloppy, Language::Vi) => "Ổ đĩa thô",
+        (PartitionScheme::Unknown, Language::En) => "Unknown",
+        (PartitionScheme::Unknown, Language::Vi) => "Không rõ",
     }
 }
 
@@ -768,6 +978,28 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
 
     // Source / Drive list with SSD TRIM / Locked Encryption / System Volume warnings
     let mut drive_lines = Vec::new();
+    let cat_lbl = if state.recovery_categories == ScanCategories::all() {
+        match state.language {
+            Language::En => "All Types",
+            Language::Vi => "Mọi loại",
+        }
+    } else if state.recovery_categories.contains(MediaCategory::Image) {
+        "Images"
+    } else if state.recovery_categories.contains(MediaCategory::Video) {
+        "Videos"
+    } else if state.recovery_categories.contains(MediaCategory::Audio) {
+        "Audio"
+    } else if state.recovery_categories.contains(MediaCategory::Document) {
+        "Docs"
+    } else {
+        "Archives"
+    };
+    let policy_lbl = match (state.recovery_conflict_policy, state.language) {
+        (ConflictPolicy::Rename, Language::En) => "Rename",
+        (ConflictPolicy::Rename, Language::Vi) => "Đổi tên",
+        (ConflictPolicy::Skip, Language::En) => "Skip",
+        (ConflictPolicy::Skip, Language::Vi) => "Bỏ qua",
+    };
     let mut header_spans = vec![
         Span::styled(
             format!("{}: ", tr(state.language, "recovery.scan.source_label")),
@@ -782,13 +1014,20 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         Span::raw(" "),
         Span::styled(
             format!(
-                " {} {} ",
+                " {} {} · [g] {cat_lbl} · [C] {policy_lbl} · [o] Src ",
                 supported_carving_format_count(),
-                tr(state.language, "recovery.carver.formats_badge")
+                tr(state.language, "recovery.carver.formats_badge"),
             ),
             palette.pill_secondary_style(),
         ),
     ];
+    if let Some(src) = &state.recovery_scan_source_path {
+        header_spans.push(Span::raw(" "));
+        header_spans.push(Span::styled(
+            format!("({})", src.display()),
+            palette.muted_style(),
+        ));
+    }
     if state.recovery_allow_failing_drive {
         header_spans.push(Span::raw(" "));
         header_spans.push(Span::styled(
@@ -867,6 +1106,14 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                 tr(state.language, "smart.image_first_cta"),
                 tr(state.language, "smart.override_failing"),
             )
+        } else if let Some(notice) = active_drive_permission_notice(state) {
+            let is_macos = matches!(state.profile.os, OsKind::MacOs { .. });
+            let detail = if is_macos {
+                tr(state.language, "recovery.drive.permission_macos_detail")
+            } else {
+                tr(state.language, "recovery.drive.permission_generic_detail")
+            };
+            format!("{}\n{detail}", notice.path.display())
         } else if let Some(prog) = &state.recovery_scan_progress {
             format!(
                 "{} — {} ({} / {})",
@@ -874,6 +1121,15 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                 prog.phase,
                 format_bytes(prog.bytes_scanned),
                 format_bytes(prog.total_bytes)
+            )
+        } else if let Some((_, dst, DestinationCheck::SameDrive { reason })) =
+            &state.recovery_dest_check
+        {
+            format!(
+                "{}: {} ({reason})\n\n{}",
+                tr(state.language, "recovery.warn.same_drive_blocked"),
+                dst.display(),
+                tr(state.language, "recovery.scan.empty")
             )
         } else {
             tr(state.language, "recovery.scan.empty").to_string()
@@ -921,7 +1177,11 @@ fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
     state.recovery_table_state.select(Some(selected));
     state.list_body_area = chunks[2];
 
-    let header = Row::new(vec!["", "Name", "Type", "Size", "Score"]).style(
+    let (col_name, col_type, col_size, col_score) = match state.language {
+        Language::En => ("Name", "Type", "Size", "Score"),
+        Language::Vi => ("Tên", "Loại", "Kích thước", "Độ tin cậy"),
+    };
+    let header = Row::new(vec!["", col_name, col_type, col_size, col_score]).style(
         Style::default()
             .fg(palette.accent)
             .add_modifier(Modifier::BOLD),
@@ -1019,16 +1279,26 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
         lines.push(Line::from(""));
     }
 
-    if let Some((_, _, DestinationCheck::SameDrive { reason })) = &state.recovery_dest_check {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} ({reason})",
-                tr(state.language, "recovery.warn.same_drive_blocked")
-            ),
-            Style::default().fg(palette.danger),
-        )));
+    if let Some(notice) = active_drive_permission_notice(state) {
+        append_drive_permission_notice_lines(&mut lines, notice, state, &palette);
     }
 
+    append_safe_dest_guard_lines(&mut lines, state, &palette);
+
+    let (lbl_cand, lbl_rec, lbl_dest, lbl_unsupp) = match state.language {
+        Language::En => (
+            "Candidate #",
+            "Recoverability: ",
+            "Export Dest: ",
+            "Unsupported",
+        ),
+        Language::Vi => (
+            "Ứng viên #",
+            "Khả năng phục hồi: ",
+            "Đích xuất tệp: ",
+            "Không hỗ trợ",
+        ),
+    };
     let filtered = state.filtered_recovery_candidates();
     if let Some(cand) = filtered.get(
         state
@@ -1038,7 +1308,7 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
         let (badge_txt, badge_color) =
             recoverability_badge(cand.recoverability, state.language, &palette);
         lines.push(Line::from(vec![
-            Span::styled("Candidate #", palette.muted_style()),
+            Span::styled(lbl_cand, palette.muted_style()),
             Span::raw(format!(
                 "{} · {} ({})",
                 cand.id,
@@ -1047,7 +1317,7 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
             )),
         ]));
         lines.push(Line::from(vec![
-            Span::styled("Recoverability: ", palette.muted_style()),
+            Span::styled(lbl_rec, palette.muted_style()),
             Span::styled(badge_txt, Style::default().fg(badge_color)),
         ]));
         if cand.validation == ValidationLevel::Unverified {
@@ -1057,7 +1327,7 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
             )));
         }
         lines.push(Line::from(vec![
-            Span::styled("Export Dest: ", palette.muted_style()),
+            Span::styled(lbl_dest, palette.muted_style()),
             Span::raw(state.recovery_export_dest.display().to_string()),
         ]));
         if let Some(preview) = &state.recovery_preview
@@ -1067,16 +1337,36 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
             match preview.kind {
                 PreviewKind::ImageThumbnailPng => {
                     lines.push(Line::from(Span::styled(
-                        format!(
-                            "PNG Thumbnail: {}x{} ({} bytes)",
-                            preview.width.unwrap_or(0),
-                            preview.height.unwrap_or(0),
-                            preview.data.len()
-                        ),
+                        match state.language {
+                            Language::En => format!(
+                                "PNG Thumbnail: {}x{} ({} bytes)",
+                                preview.width.unwrap_or(0),
+                                preview.height.unwrap_or(0),
+                                preview.data.len()
+                            ),
+                            Language::Vi => format!(
+                                "Ảnh thu nhỏ PNG: {}x{} ({} byte)",
+                                preview.width.unwrap_or(0),
+                                preview.height.unwrap_or(0),
+                                preview.data.len()
+                            ),
+                        },
                         Style::default().fg(palette.info),
                     )));
                 }
                 PreviewKind::TextSnippet | PreviewKind::HexDump => {
+                    let kind_lbl = match (preview.kind, state.language) {
+                        (PreviewKind::HexDump, Language::En) => "Hex Preview:",
+                        (PreviewKind::HexDump, Language::Vi) => "Xem trước Hex:",
+                        (_, Language::En) => "Text Preview:",
+                        (_, Language::Vi) => "Xem trước văn bản:",
+                    };
+                    lines.push(Line::from(Span::styled(
+                        kind_lbl,
+                        Style::default()
+                            .fg(palette.info)
+                            .add_modifier(Modifier::BOLD),
+                    )));
                     if let Some(text) = &preview.text {
                         for line in text.lines().take(24) {
                             lines.push(Line::from(line.to_string()));
@@ -1088,7 +1378,7 @@ fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut App
                         preview
                             .note
                             .clone()
-                            .unwrap_or_else(|| "Unsupported".to_string()),
+                            .unwrap_or_else(|| lbl_unsupp.to_string()),
                         palette.muted_style(),
                     )));
                 }
@@ -1156,16 +1446,24 @@ fn render_sessions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     if state.recovery_sessions.is_empty() {
         state.list_body_area = Rect::default();
         state.recovery_list_state.select(None);
-        let mut msg_lines = vec![Line::from(Span::styled(
+        let mut msg_lines = Vec::new();
+        if let Some(notice) = active_drive_permission_notice(state) {
+            append_drive_permission_notice_lines(&mut msg_lines, notice, state, &palette);
+        }
+        msg_lines.push(Line::from(Span::styled(
             tr(state.language, "recovery.sessions.empty"),
             palette.muted_style(),
-        ))];
+        )));
         msg_lines.push(Line::from(""));
         append_ddrescue_lines(&mut msg_lines, state, &palette, inner.width as usize);
         frame.render_widget(Paragraph::new(msg_lines).wrap(Wrap { trim: false }), inner);
         return;
     }
 
+    let items_unit = match state.language {
+        Language::En => "items",
+        Language::Vi => "mục",
+    };
     let items: Vec<ListItem<'_>> = state
         .recovery_sessions
         .iter()
@@ -1178,7 +1476,7 @@ fn render_sessions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(
-                    "{} · {} ({} items)",
+                    "{} · {} ({} {items_unit})",
                     s.id, s.source_path, s.candidate_count
                 )),
             ]))
@@ -1217,25 +1515,41 @@ fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
     frame.render_widget(block, area);
 
     let mut lines = Vec::new();
+    if let Some(notice) = active_drive_permission_notice(state) {
+        append_drive_permission_notice_lines(&mut lines, notice, state, &palette);
+    }
+    append_safe_dest_guard_lines(&mut lines, state, &palette);
     if let Some(prog) = &state.recovery_image_progress {
         lines.push(Line::from(Span::styled(
             tr(state.language, "recovery.status.imaging"),
             Style::default().fg(palette.info),
         )));
-        lines.push(Line::from(format!(
-            "Progress: {} / {} (unreadable: {})",
-            format_bytes(prog.bytes_done),
-            format_bytes(prog.total_bytes),
-            format_bytes(prog.bytes_unreadable)
-        )));
+        lines.push(Line::from(match state.language {
+            Language::En => format!(
+                "Progress: {} / {} (unreadable: {})",
+                format_bytes(prog.bytes_done),
+                format_bytes(prog.total_bytes),
+                format_bytes(prog.bytes_unreadable)
+            ),
+            Language::Vi => format!(
+                "Tiến độ: {} / {} (không đọc được: {})",
+                format_bytes(prog.bytes_done),
+                format_bytes(prog.total_bytes),
+                format_bytes(prog.bytes_unreadable)
+            ),
+        }));
     } else if let Some(summary) = &state.recovery_image_summary {
+        let (lbl_img, lbl_written) = match state.language {
+            Language::En => ("Image", "Written"),
+            Language::Vi => ("Ảnh đĩa", "Đã ghi"),
+        };
         lines.push(Line::from(format!(
-            "Image: {} -> {}",
+            "{lbl_img}: {} -> {}",
             summary.source_path.display(),
             summary.image_path.display()
         )));
         lines.push(Line::from(format!(
-            "Written: {} · {}: {}",
+            "{lbl_written}: {} · {}: {}",
             format_bytes(summary.bytes_written),
             tr(state.language, "recovery.imaging.bad_sectors"),
             summary.bad_ranges.len()
@@ -1256,25 +1570,103 @@ fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
 
     if let Some(insp) = &state.recovery_inspection {
         lines.push(Line::from(""));
+        let (lbl_enc, lbl_layout) = match state.language {
+            Language::En => ("Encryption", "Layout"),
+            Language::Vi => ("Mã hóa", "Cấu trúc"),
+        };
         lines.push(Line::from(format!(
-            "Encryption: {} · Layout: {}",
-            format_encryption_label(insp.drive.encryption),
-            format_scheme_label(insp.drive.scheme)
+            "{lbl_enc}: {} · {lbl_layout}: {}",
+            format_encryption_label(insp.drive.encryption, state.language),
+            format_scheme_label(insp.drive.scheme, state.language)
         )));
         lines.push(Line::from(format!(
             "{}: {}",
             tr(state.language, "recovery.imaging.partitions"),
             insp.partitions.len()
         )));
-        if let Some(hex) = &insp.header_hex {
+        if let Some((path, offset, bytes)) = &state.recovery_source_hex {
+            lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                tr(state.language, "recovery.imaging.hex_viewer"),
+                format!(
+                    "{} — {} @ 0x{offset:08x} ([<]/[>] 512B · [H] Seek)",
+                    tr(state.language, "recovery.imaging.hex_viewer"),
+                    path.display(),
+                ),
+                Style::default()
+                    .fg(palette.accent_secondary)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for (row_idx, chunk) in bytes.chunks(16).take(12).enumerate() {
+                let row_addr = offset + (row_idx as u64) * 16;
+                let hex_part: String = chunk
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let ascii_part: String = chunk
+                    .iter()
+                    .map(|&b| {
+                        if b.is_ascii_graphic() || b == b' ' {
+                            b as char
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect();
+                lines.push(Line::from(format!(
+                    "{row_addr:08x}: {hex_part:<47} |{ascii_part}|"
+                )));
+            }
+        } else if let Some(hex) = &insp.header_hex {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{} ([<]/[>] Sector · [H] Seek)",
+                    tr(state.language, "recovery.imaging.hex_viewer")
+                ),
                 Style::default().fg(palette.accent_secondary),
             )));
             for line in hex.lines().take(6) {
                 lines.push(Line::from(line.to_string()));
             }
         }
+    } else if let Some((path, offset, bytes)) = &state.recovery_source_hex {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} — {} @ 0x{offset:08x} ([<]/[>] 512B · [H] Seek)",
+                tr(state.language, "recovery.imaging.hex_viewer"),
+                path.display(),
+            ),
+            Style::default()
+                .fg(palette.accent_secondary)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for (row_idx, chunk) in bytes.chunks(16).take(12).enumerate() {
+            let row_addr = offset + (row_idx as u64) * 16;
+            let hex_part: String = chunk
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let ascii_part: String = chunk
+                .iter()
+                .map(|&b| {
+                    if b.is_ascii_graphic() || b == b' ' {
+                        b as char
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            lines.push(Line::from(format!(
+                "{row_addr:08x}: {hex_part:<47} |{ascii_part}|"
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "[<]/[>] / [H] Hex Inspector",
+            palette.muted_style(),
+        )));
     }
 
     append_mp4_repair_lines(&mut lines, state, &palette);
@@ -1449,7 +1841,11 @@ fn append_ddrescue_lines(
     } else {
         lines.push(ddrescue_phase_strip(None, &[], lang, palette));
         lines.push(Line::from(Span::styled(
-            format!("[D] {}", tr(lang, "recovery.ddrescue.title")),
+            format!(
+                "[D] {} · [K] Retries: {} · [O] Mapfile",
+                tr(lang, "recovery.ddrescue.title"),
+                state.ddrescue_max_retries
+            ),
             palette.muted_style(),
         )));
     }
@@ -1474,20 +1870,25 @@ fn render_lost_partitions(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     }
 }
 
-fn format_partition_source(src: PartitionDiscoverySource) -> &'static str {
-    match src {
-        PartitionDiscoverySource::PrimaryGpt => "Primary GPT",
-        PartitionDiscoverySource::BackupGpt => "Backup GPT",
-        PartitionDiscoverySource::Mbr => "MBR",
-        PartitionDiscoverySource::FilesystemSignatureScan => "FS Signature",
+fn format_partition_source(src: PartitionDiscoverySource, lang: Language) -> &'static str {
+    match (src, lang) {
+        (PartitionDiscoverySource::PrimaryGpt, Language::En) => "Primary GPT",
+        (PartitionDiscoverySource::PrimaryGpt, Language::Vi) => "GPT chính",
+        (PartitionDiscoverySource::BackupGpt, _) => "Backup GPT",
+        (PartitionDiscoverySource::Mbr, _) => "MBR",
+        (PartitionDiscoverySource::FilesystemSignatureScan, Language::En) => "FS Signature",
+        (PartitionDiscoverySource::FilesystemSignatureScan, Language::Vi) => "Chữ ký FS",
     }
 }
 
-fn format_partition_confidence(conf: PartitionConfidence) -> &'static str {
-    match conf {
-        PartitionConfidence::High => "High",
-        PartitionConfidence::Medium => "Med",
-        PartitionConfidence::Low => "Low",
+fn format_partition_confidence(conf: PartitionConfidence, lang: Language) -> &'static str {
+    match (conf, lang) {
+        (PartitionConfidence::High, Language::En) => "High",
+        (PartitionConfidence::High, Language::Vi) => "Cao",
+        (PartitionConfidence::Medium, Language::En) => "Med",
+        (PartitionConfidence::Medium, Language::Vi) => "TB",
+        (PartitionConfidence::Low, Language::En) => "Low",
+        (PartitionConfidence::Low, Language::Vi) => "Thấp",
     }
 }
 
@@ -1607,7 +2008,7 @@ fn render_partitions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
                         .fg(status_color)
                         .add_modifier(Modifier::BOLD),
                 )),
-                Cell::from(format_partition_confidence(part.confidence)),
+                Cell::from(format_partition_confidence(part.confidence, lang)),
             ])
         })
         .collect();
@@ -1624,6 +2025,10 @@ fn render_partitions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
         chunks[2].height.saturating_sub(1),
     );
 
+    let (col_off, col_sz, col_lbl, col_status, col_conf) = match lang {
+        Language::En => ("Offset", "Size", "Label", "Status", "Conf"),
+        Language::Vi => ("Vị trí", "Cỡ", "Nhãn", "Trạng thái", "Tin cậy"),
+    };
     let table = Table::new(
         rows,
         [
@@ -1633,12 +2038,14 @@ fn render_partitions_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
             Constraint::Length(8),
             Constraint::Min(10),
             Constraint::Length(15),
-            Constraint::Length(6),
+            Constraint::Length(7),
         ],
     )
     .header(
-        Row::new(vec!["#", "Offset", "Size", "FS", "Label", "Status", "Conf"])
-            .style(palette.title_style()),
+        Row::new(vec![
+            "#", col_off, col_sz, "FS", col_lbl, col_status, col_conf,
+        ])
+        .style(palette.title_style()),
     )
     .row_highlight_style(palette.highlight_style())
     .highlight_symbol("▶ ");
@@ -1676,18 +2083,52 @@ fn render_partitions_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
         Line::from(""),
     ];
     if let Some(report) = &state.lost_partitions {
+        let (
+            lbl_src,
+            lbl_scheme,
+            lbl_valid,
+            lbl_invalid,
+            lbl_sector,
+            lbl_part,
+            lbl_off,
+            lbl_disc,
+            lbl_label,
+        ) = match lang {
+            Language::En => (
+                "Source",
+                "Scheme",
+                "Valid",
+                "None/Invalid",
+                "Sector",
+                "Partition",
+                "Offset",
+                "Discovery",
+                "Label",
+            ),
+            Language::Vi => (
+                "Nguồn",
+                "Cấu trúc",
+                "Hợp lệ",
+                "Không có/Lỗi",
+                "Sector",
+                "Phân vùng",
+                "Vị trí",
+                "Phát hiện",
+                "Nhãn",
+            ),
+        };
         lines.push(Line::from(format!(
-            "Source: {} ({})",
+            "{lbl_src}: {} ({})",
             report.source_path.display(),
             format_bytes(report.total_bytes)
         )));
         lines.push(Line::from(format!(
-            "Scheme: {} · Backup GPT: {} · Sector: {}B",
-            format_scheme_label(report.primary_scheme),
+            "{lbl_scheme}: {} · Backup GPT: {} · {lbl_sector}: {}B",
+            format_scheme_label(report.primary_scheme, lang),
             if report.backup_gpt_valid {
-                "Valid"
+                lbl_valid
             } else {
-                "None/Invalid"
+                lbl_invalid
             },
             report.sector_size
         )));
@@ -1704,7 +2145,7 @@ fn render_partitions_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
         {
             lines.push(Line::from(Span::styled(
                 format!(
-                    "Partition #{} — {} ({})",
+                    "{lbl_part} #{} — {} ({})",
                     part.index,
                     part.filesystem,
                     format_bytes(part.size_bytes)
@@ -1712,13 +2153,13 @@ fn render_partitions_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
                 palette.title_style(),
             )));
             lines.push(Line::from(format!(
-                "Offset: {} (0x{:X}) · Discovery: {}",
+                "{lbl_off}: {} (0x{:X}) · {lbl_disc}: {}",
                 part.start_offset,
                 part.start_offset,
-                format_partition_source(part.scheme_source)
+                format_partition_source(part.scheme_source, lang)
             )));
             if let Some(lbl) = &part.label {
-                lines.push(Line::from(format!("Label: {lbl}")));
+                lines.push(Line::from(format!("{lbl_label}: {lbl}")));
             }
             for note in &part.notes {
                 lines.push(Line::from(Span::styled(
@@ -1761,7 +2202,15 @@ fn append_mp4_repair_lines(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("[M] {}", tr(lang, "recovery.mp4_repair.run")),
+            format!(
+                "[M] {} · [G] Custom · [N] {}",
+                tr(lang, "recovery.mp4_repair.run"),
+                if state.mp4_repair_dry_run {
+                    "DRY-RUN"
+                } else {
+                    "LIVE"
+                }
+            ),
             Style::default().fg(palette.info),
         ),
     ]));
@@ -1863,12 +2312,20 @@ fn render_vault_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
             palette.muted_style(),
         )),
         Line::from(Span::styled(
-            format!(
-                "[Enter/c] {}  ·  [x] {}  ·  {}",
-                tr(lang, "vault.restore"),
-                tr(lang, "vault.prune_expired"),
-                tr(lang, "vault.protect_file"),
-            ),
+            match lang {
+                Language::En => format!(
+                    "[Enter/c] {} · [x] {} · [p] {} · [o] Dest",
+                    tr(lang, "vault.restore"),
+                    tr(lang, "vault.prune_expired"),
+                    tr(lang, "vault.protect_file"),
+                ),
+                Language::Vi => format!(
+                    "[Enter/c] {} · [x] {} · [p] {} · [o] Đích khôi phục",
+                    tr(lang, "vault.restore"),
+                    tr(lang, "vault.prune_expired"),
+                    tr(lang, "vault.protect_file"),
+                ),
+            },
             Style::default().fg(palette.info),
         )),
     ];
@@ -1997,11 +2454,29 @@ fn render_vault_inspector(
             Span::raw(" "),
             Span::styled(entry.id.clone(), palette.title_style()),
         ]));
-        lines.push(Line::from(format!("Original: {}", entry.original_path)));
-        lines.push(Line::from(format!("Vault: {}", entry.vault_path)));
-        lines.push(Line::from(format!("Watched Root: {}", entry.watched_root)));
+        let (lbl_orig, lbl_vault, lbl_root, lbl_sz, lbl_created, lbl_exp) = match lang {
+            Language::En => (
+                "Original",
+                "Vault",
+                "Watched Root",
+                "Size",
+                "Created",
+                "Expires",
+            ),
+            Language::Vi => (
+                "Đường dẫn gốc",
+                "Kho bảo vệ",
+                "Thư mục theo dõi",
+                "Kích thước",
+                "Ngày tạo",
+                "Hết hạn",
+            ),
+        };
+        lines.push(Line::from(format!("{lbl_orig}: {}", entry.original_path)));
+        lines.push(Line::from(format!("{lbl_vault}: {}", entry.vault_path)));
+        lines.push(Line::from(format!("{lbl_root}: {}", entry.watched_root)));
         lines.push(Line::from(format!(
-            "Size: {}",
+            "{lbl_sz}: {}",
             format_bytes(entry.size_bytes)
         )));
         lines.push(Line::from(format!(
@@ -2009,23 +2484,45 @@ fn render_vault_inspector(
             entry.blake3_hex.chars().take(16).collect::<String>()
         )));
         lines.push(Line::from(format!(
-            "Created: {}  ·  Expires: {}",
+            "{lbl_created}: {}  ·  {lbl_exp}: {}",
             entry.created_at.format("%Y-%m-%d %H:%M"),
             entry.expires_at.format("%Y-%m-%d %H:%M")
         )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            format!(
-                "[Enter/c] {}  ·  [x] {}",
-                tr(lang, "vault.restore"),
-                tr(lang, "vault.prune_expired")
-            ),
+            match lang {
+                Language::En => format!(
+                    "[Enter/c] {} · [x] {} · [p] Protect · [o] Dest ({})",
+                    tr(lang, "vault.restore"),
+                    tr(lang, "vault.prune_expired"),
+                    state.recovery_restore_dest.display()
+                ),
+                Language::Vi => format!(
+                    "[Enter/c] {} · [x] {} · [p] Bảo vệ · [o] Đích ({})",
+                    tr(lang, "vault.restore"),
+                    tr(lang, "vault.prune_expired"),
+                    state.recovery_restore_dest.display()
+                ),
+            },
             Style::default().fg(palette.info),
         )));
     } else {
         lines.push(Line::from(Span::styled(
             tr(lang, "vault.empty"),
             palette.muted_style(),
+        )));
+    }
+
+    if let Some(protect) = &state.last_vault_protect {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}: {} -> {}",
+                tr(lang, "vault.protect_file"),
+                protect.entry.original_path.display(),
+                protect.entry.vault_path.display()
+            ),
+            Style::default().fg(palette.success),
         )));
     }
 
@@ -2043,9 +2540,13 @@ fn render_vault_inspector(
         )));
     }
     if let Some(prune) = &state.last_vault_prune {
+        let removed_lbl = match lang {
+            Language::En => "removed",
+            Language::Vi => "đã xóa",
+        };
         lines.push(Line::from(Span::styled(
             format!(
-                "{}: {} removed ({})",
+                "{}: {} {removed_lbl} ({})",
                 tr(lang, "vault.prune_expired"),
                 prune.removed_count,
                 format_bytes(prune.freed_bytes)

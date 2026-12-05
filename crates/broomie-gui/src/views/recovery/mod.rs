@@ -12,13 +12,16 @@ mod trash_undo;
 use broomie_core::Language;
 use broomie_core::platform::OsKind;
 use broomie_core::recovery::{
-    ConflictPolicy, DrivePermissionNotice, Recoverability, supported_carving_format_count,
+    ConflictPolicy, DestinationCheck, DrivePermissionNotice, Recoverability,
+    supported_carving_format_count,
 };
 use broomie_i18n::tr;
-use rune::{Cx, El, Tx, col, row, text};
+use rune::{Cx, El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize};
 
-use crate::components::inspector::{callout_banner, hub_tabs_bar, neutral_badge, status_pill};
+use crate::components::inspector::{
+    HubTabItem, callout_banner, hub_tabs_bar_with_badges, neutral_badge, status_pill,
+};
 use crate::state::{FilePickTarget, GuiAction, GuiState, RecoverySubTab};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -28,22 +31,34 @@ pub fn render<S: GuiHost>(
     host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
-    _cx: &mut Cx<S>,
+    cx: &mut Cx<S>,
     _layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
     let rec = &state.recovery;
+    let reduced_motion = cx.is_reduced_motion();
 
-    let tab_specs: Vec<(&str, bool, GuiAction)> = RecoverySubTab::ALL
+    let tab_items: Vec<HubTabItem<'_>> = RecoverySubTab::ALL
         .iter()
         .map(|&tab| {
-            (
+            let count = match tab {
+                RecoverySubTab::TrashUndo => rec.trash_items.len(),
+                RecoverySubTab::Vault => rec.vault_entries.len(),
+                RecoverySubTab::Snapshots => rec.snapshots.len(),
+                RecoverySubTab::DeepScan => rec.candidates.len(),
+                RecoverySubTab::Imaging => rec.sessions.len(),
+            };
+            let mut item = HubTabItem::new(
                 tr(lang, tab.i18n_key()),
                 rec.sub_tab == tab,
                 GuiAction::SetRecoverySubTab(tab),
-            )
+            );
+            if count > 0 {
+                item = item.badge(count.to_string());
+            }
+            item
         })
         .collect();
 
@@ -117,13 +132,16 @@ pub fn render<S: GuiHost>(
         .key("recovery-top-bar")
         .w_full()
         .min_w(0.0)
-        .child(hub_tabs_bar(
+        .child(hub_tabs_bar_with_badges(
             theme,
             "recovery-subtab-tabs",
-            &tab_specs,
+            &tab_items,
             Some(trailing),
+            reduced_motion,
             dispatch,
         ));
+
+    let safety_ladder = render_safety_ladder(theme, lang, rec.sub_tab, dispatch);
 
     let body = match rec.sub_tab {
         RecoverySubTab::TrashUndo => {
@@ -138,6 +156,7 @@ pub fn render<S: GuiHost>(
     col()
         .key("view-recovery")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(
@@ -154,8 +173,265 @@ pub fn render<S: GuiHost>(
                         .color(k.c.text_muted),
                 ),
         )
+        .child(safety_ladder)
         .child(top_bar)
         .child(body)
+}
+
+fn render_safety_ladder<S: GuiHost>(
+    theme: &BroomieTheme,
+    lang: Language,
+    active_tab: RecoverySubTab,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let tiers: [(&str, &str, &str, RecoverySubTab, bool); 4] = [
+        (
+            "1",
+            match lang {
+                Language::En => "Trash & Undo",
+                Language::Vi => "Thùng rác & Hoàn tác",
+            },
+            match lang {
+                Language::En => "Fastest · 1-Click lossless",
+                Language::Vi => "Nhanh nhất · Hoàn tác 1 chạm",
+            },
+            RecoverySubTab::TrashUndo,
+            active_tab == RecoverySubTab::TrashUndo,
+        ),
+        (
+            "2",
+            match lang {
+                Language::En => "CoW Vault",
+                Language::Vi => "Kho CoW",
+            },
+            match lang {
+                Language::En => "Instant zero-copy restore",
+                Language::Vi => "Khôi phục tức thì zero-copy",
+            },
+            RecoverySubTab::Vault,
+            active_tab == RecoverySubTab::Vault,
+        ),
+        (
+            "3",
+            match lang {
+                Language::En => "OS Snapshots",
+                Language::Vi => "Ảnh chụp hệ thống",
+            },
+            match lang {
+                Language::En => "Read-only APFS / Btrfs / VSS",
+                Language::Vi => "Chỉ đọc APFS / Btrfs / VSS",
+            },
+            RecoverySubTab::Snapshots,
+            active_tab == RecoverySubTab::Snapshots,
+        ),
+        (
+            "4",
+            match lang {
+                Language::En => "Deep Scan & Imaging",
+                Language::Vi => "Quét sâu & Sao ảnh đĩa",
+            },
+            match lang {
+                Language::En => "Raw carving & ddrescue",
+                Language::Vi => "Khôi phục thô & ddrescue",
+            },
+            RecoverySubTab::DeepScan,
+            matches!(
+                active_tab,
+                RecoverySubTab::DeepScan | RecoverySubTab::Imaging
+            ),
+        ),
+    ];
+
+    let mut strip = row()
+        .key("recovery-safety-ladder")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap();
+
+    for (num, title, rationale, target_tab, active) in tiers {
+        let role = if num == "1" || num == "2" {
+            k.c.success
+        } else if num == "3" {
+            k.c.info
+        } else {
+            k.c.warning
+        };
+        let fill = if active {
+            if theme.is_high_contrast() {
+                k.c.layer_02
+            } else {
+                role.bg
+            }
+        } else {
+            k.c.layer_01
+        };
+        let border = if active { role.border } else { k.c.border_weak };
+        let step_badge = el()
+            .size(22.0, 22.0)
+            .shrink()
+            .center()
+            .radius(999.0)
+            .fill(if active { role.fg } else { k.c.layer_02 })
+            .border(1.0, if active { role.fg } else { k.c.border_muted })
+            .child(text(num).font(k.ty.small_medium).color(if active {
+                k.c.bg_deep
+            } else {
+                k.c.text_muted
+            }));
+
+        let mut card = row()
+            .key(format!("recovery-ladder-tier-{num}"))
+            .role("button")
+            .label(format!("Tier {num}: {title} — {rationale}"))
+            .focusable(true)
+            .grow(1.0)
+            .shrink()
+            .min_w(148.0)
+            .px(10.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.md)
+            .continuous_corners()
+            .fill(fill)
+            .border(if active { 1.5 } else { 1.0 }, border)
+            .hover_fill(k.c.layer_02)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetRecoverySubTab(target_tab));
+            })
+            .child(step_badge)
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(title)
+                            .font(if active {
+                                k.ty.ui_medium
+                            } else {
+                                k.ty.small_medium
+                            })
+                            .color(if active { role.fg } else { k.c.text_base })
+                            .truncate(),
+                    )
+                    .child(
+                        text(rationale)
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    ),
+            );
+        if active {
+            card = card.child(status_pill(
+                theme,
+                match lang {
+                    Language::En => "Active",
+                    Language::Vi => "Đang mở",
+                },
+                role.fg,
+                role.bg,
+                role.border,
+            ));
+        }
+        strip = strip.child(card);
+    }
+
+    strip
+}
+
+pub(super) fn safe_destination_flow_strip(
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    source_label: &str,
+    dest_label: &str,
+    check: Option<&DestinationCheck>,
+) -> El {
+    let k = &theme.kit;
+    let (badge_label, role, arrow_sym) = match check {
+        Some(DestinationCheck::Separate) => (
+            match lang {
+                Language::En => "✓ Separate Safe Volume",
+                Language::Vi => "✓ Khác ổ đĩa an toàn",
+            },
+            k.c.success,
+            "──✓──▶",
+        ),
+        Some(DestinationCheck::SameDrive { .. }) => (
+            match lang {
+                Language::En => "✕ Same Drive Blocked",
+                Language::Vi => "✕ Chặn cùng ổ đĩa",
+            },
+            k.c.danger,
+            "──✕──▶",
+        ),
+        Some(DestinationCheck::Unknown { .. }) => (
+            match lang {
+                Language::En => "? Unknown Volume (Confirm)",
+                Language::Vi => "? Chưa rõ ổ đĩa (Xác nhận)",
+            },
+            k.c.warning,
+            "──?──▶",
+        ),
+        None => (
+            match lang {
+                Language::En => "Safe Destination Guard",
+                Language::Vi => "Bảo vệ đích khôi phục",
+            },
+            k.c.info,
+            "─────▶",
+        ),
+    };
+
+    row()
+        .key(key.to_string())
+        .role("status")
+        .label(format!("{source_label} -> {dest_label} ({badge_label})"))
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .radius(k.radius.sm)
+        .fill(
+            if matches!(check, Some(DestinationCheck::SameDrive { .. })) {
+                k.c.danger.bg
+            } else {
+                k.c.layer_02
+            },
+        )
+        .border(
+            1.0,
+            if matches!(check, Some(DestinationCheck::SameDrive { .. })) {
+                k.c.danger.border
+            } else {
+                k.c.border_weak
+            },
+        )
+        .child(neutral_badge(theme, source_label))
+        .child(text(arrow_sym).font(theme.ty_mono_num).color(role.fg))
+        .child(
+            text(dest_label)
+                .font(theme.ty_mono_path)
+                .color(k.c.text_base)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(status_pill(
+            theme,
+            badge_label,
+            role.fg,
+            role.bg,
+            role.border,
+        ))
 }
 
 pub(super) fn drive_permission_banner<S: GuiHost>(
@@ -226,13 +502,23 @@ pub(super) fn safety_banner(
         .role("status")
         .label(text_msg.clone())
         .w_full()
+        .min_w(0.0)
         .padding(8.0)
         .gap(8.0)
         .center_y()
         .radius(k.radius.sm)
         .fill(role.bg)
         .border(1.0, role.border)
-        .child(text(text_msg).font(k.ty.small_medium).color(role.fg).wrap())
+        .child(
+            text(text_msg)
+                .font(k.ty.small_medium)
+                .color(role.fg)
+                .wrap()
+                .w_full()
+                .min_w(0.0)
+                .grow(1.0)
+                .shrink(),
+        )
 }
 
 pub(super) fn recoverability_badge(
@@ -274,4 +560,251 @@ pub(super) fn recoverability_badge(
         ),
     };
     status_pill(theme, label, fg, bg, border)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use broomie_core::recovery::{
+        DestinationCheck, Extent, MediaCategory, Recoverability, RecoveryCandidate, RecoveryTier,
+        RecoveryTimestamps, ValidationLevel,
+    };
+    use broomie_core::{CoreBackend, Language, MockCoreBackend, ThemeKind};
+    use rune::{Env, Runtime};
+
+    use crate::GuiAdapter;
+    use crate::app::view_gui;
+    use crate::preview::audit_runtime_layout;
+    use crate::state::{GuiSection, RecoveryInspectorTarget, RecoverySubTab, RecoveryViewMode};
+
+    async fn build_recovery_mock_state() -> crate::GuiState {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let mut state = adapter.initial_state();
+        adapter
+            .refresh_section(&mut state, GuiSection::Recovery)
+            .await
+            .expect("refresh recovery");
+        state.section = GuiSection::Recovery;
+        state
+    }
+
+    fn assert_clean_recovery_audit(
+        label: &str,
+        state: crate::GuiState,
+        viewport: (f32, f32),
+        env: Env,
+        reduced_motion: bool,
+    ) {
+        let mut rt = Runtime::new(state, view_gui, viewport, env);
+        rt.set_system_reduced_motion(reduced_motion);
+        rt.frame(0.0);
+        rt.frame(0.05);
+        let report = audit_runtime_layout(&rt, viewport);
+        assert_eq!(report.toolbar_count, 1, "[{label}] toolbar_count");
+        assert_eq!(report.empty_toolbars, 0, "[{label}] empty_toolbars");
+        assert!(
+            report.overflow_elements.is_empty(),
+            "[{label}] overflows: {:#?}",
+            report.overflow_elements
+        );
+        assert!(
+            report.debug_leak_texts.is_empty(),
+            "[{label}] debug leaks: {:#?}",
+            report.debug_leak_texts
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_safety_ladder_inspector_and_destination_guard_work_across_viewports() {
+        let base = build_recovery_mock_state().await;
+
+        // 1. 4-tier Safety Ladder Strip + tier navigation + Trash destination flow
+        let mut rt = Runtime::new(base.clone(), view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("recovery-safety-ladder").is_some());
+        for tier in 1..=4 {
+            assert!(rt.find(&format!("recovery-ladder-tier-{tier}")).is_some());
+        }
+        assert!(rt.find("recovery-trash-dest-flow").is_some());
+
+        // Clicking Tier 2 switches to Vault subtab with restore destination bar & inspector wiring
+        let (t2x, t2y) = rt
+            .find("recovery-ladder-tier-2")
+            .expect("recovery-ladder-tier-2");
+        rt.pointer_down(t2x, t2y);
+        rt.pointer_up(t2x, t2y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.recovery.sub_tab, RecoverySubTab::Vault);
+        assert!(rt.find("recovery-vault-dest-bar").is_some());
+        assert!(rt.find("recovery-vault-dest-flow").is_some());
+        assert!(rt.find("recovery-vault-dest-pick-btn").is_some());
+        if !rt.state.recovery.vault_entries.is_empty() {
+            let expected_id = rt.state.recovery.vault_entries[0].id.clone();
+            let (vx, vy) = rt
+                .find("recovery-vault-row-0")
+                .expect("recovery-vault-row-0");
+            rt.pointer_down(vx, vy);
+            rt.pointer_up(vx, vy);
+            rt.frame(0.0);
+            assert_eq!(
+                rt.state.selected_recovery_inspector_target,
+                Some(RecoveryInspectorTarget::VaultEntry(expected_id))
+            );
+            assert!(rt.state.widgets.inspector_pane.is_open());
+        }
+
+        // Clicking Tier 3 switches to Snapshots and opens Right Inspector on item click
+        let (t3x, t3y) = rt
+            .find("recovery-ladder-tier-3")
+            .expect("recovery-ladder-tier-3");
+        rt.pointer_down(t3x, t3y);
+        rt.pointer_up(t3x, t3y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.recovery.sub_tab, RecoverySubTab::Snapshots);
+        if !rt.state.recovery.snapshots.is_empty() {
+            let snap_id = rt.state.recovery.snapshots[0].id.clone();
+            let (sx, sy) = rt
+                .find("recovery-snapshot-item-0")
+                .expect("recovery-snapshot-item-0");
+            rt.pointer_down(sx, sy);
+            rt.pointer_up(sx, sy);
+            rt.frame(0.0);
+            assert_eq!(
+                rt.state.selected_recovery_inspector_target,
+                Some(RecoveryInspectorTarget::Snapshot(snap_id))
+            );
+        }
+
+        // 4. Deep Scan row click -> Right Inspector + Safe Destination Guard SameDrive warning
+        let mut ds_state = base.clone();
+        ds_state.recovery.sub_tab = RecoverySubTab::DeepScan;
+        ds_state.recovery.view_mode = RecoveryViewMode::TypeList;
+        ds_state.recovery.export_dest_dir = Some(PathBuf::from("/same-drive-restore"));
+        ds_state.recovery.dest_check = Some((
+            PathBuf::from("/dev/nvme0n1p2"),
+            PathBuf::from("/same-drive-restore"),
+            DestinationCheck::SameDrive {
+                reason: "Same physical volume as source".to_string(),
+            },
+        ));
+        ds_state.recovery.candidates.push(RecoveryCandidate {
+            id: 9001,
+            tier: RecoveryTier::RawCarving,
+            kind: "PNG".to_string(),
+            category: MediaCategory::Image,
+            extension: "png".to_string(),
+            original_name: Some("recover_me.png".to_string()),
+            virtual_path: Some("<Carved>/recover_me.png".to_string()),
+            offset: 4096,
+            extents: vec![Extent {
+                offset: 4096,
+                length: 2048,
+            }],
+            size_bytes: 2048,
+            validation: ValidationLevel::Validated,
+            recoverability: Recoverability::High,
+            timestamps: RecoveryTimestamps {
+                modified: None,
+                created: None,
+                accessed: None,
+                mft_changed: None,
+            },
+            resident_data: None,
+        });
+        let cand_idx = ds_state.recovery.candidates.len() - 1;
+        ds_state.recovery.candidate_index.insert(9001, cand_idx);
+        ds_state.recovery.selected_candidate_ids.insert(9001);
+        let mut ds_rt = Runtime::new(
+            ds_state.clone(),
+            view_gui,
+            (1280.0, 820.0),
+            Env::new(true, 1.0),
+        );
+        ds_rt.frame(0.0);
+        assert!(ds_rt.find("recovery-dest-flow-strip").is_some());
+        assert!(
+            ds_rt
+                .elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Same Drive"))),
+            "expected SameDrive red warning copy inside flow strip"
+        );
+        let (cx, cy) = ds_rt
+            .find("recovery-cand-row-9001")
+            .expect("recovery-cand-row-9001");
+        ds_rt.pointer_down(cx, cy);
+        ds_rt.pointer_up(cx, cy);
+        ds_rt.frame(0.0);
+        assert_eq!(
+            ds_rt.state.selected_recovery_inspector_target,
+            Some(RecoveryInspectorTarget::DeepScanCandidate(9001))
+        );
+        assert!(ds_rt.state.widgets.inspector_pane.is_open());
+
+        // 5. Imaging tab surfaces Safe Destination flow + ddrescue options preset
+        let mut img_state = base.clone();
+        img_state.recovery.sub_tab = RecoverySubTab::Imaging;
+        img_state.recovery.selected_source_path = Some(PathBuf::from("/dev/sdb"));
+        img_state.recovery.image_dest_path = Some(PathBuf::from("/tmp/disk.img"));
+        let mut img_rt = Runtime::new(
+            img_state.clone(),
+            view_gui,
+            (1280.0, 820.0),
+            Env::new(true, 1.0),
+        );
+        img_rt.frame(0.0);
+        assert!(img_rt.find("recovery-image-dest-flow-strip").is_some());
+        assert!(img_rt.find("recovery-ddrescue-controls").is_some());
+        assert!(
+            img_rt.elements().iter().any(|e| {
+                e.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("64 KiB block"))
+            }),
+            "expected ddrescue 64 KiB block/skip preset badge"
+        );
+
+        // Zero overflows across 960x620, 1280x820, 1728x1117@2x + Dark/StudioLight/HighContrast + VI + reduced_motion
+        for (label, theme_kind, lang, vp, env, rm) in [
+            (
+                "rec-960-dark",
+                ThemeKind::Adaptive,
+                Language::En,
+                (960.0, 620.0),
+                Env::new(true, 1.0),
+                false,
+            ),
+            (
+                "rec-1280-studiolight-vi",
+                ThemeKind::StudioLight,
+                Language::Vi,
+                (1280.0, 820.0),
+                Env::new(false, 1.0),
+                true,
+            ),
+            (
+                "rec-1728-hc-2x",
+                ThemeKind::HighContrast,
+                Language::En,
+                (1728.0, 1117.0),
+                Env::new(true, 2.0),
+                false,
+            ),
+        ] {
+            for (sub_name, mut st) in [
+                ("trash", base.clone()),
+                ("deepscan", ds_state.clone()),
+                ("imaging", img_state.clone()),
+            ] {
+                st.config.theme = theme_kind;
+                st.settings_draft.theme = theme_kind;
+                st.config.lang = lang;
+                st.settings_draft.lang = lang;
+                assert_clean_recovery_audit(&format!("{label}-{sub_name}"), st, vp, env, rm);
+            }
+        }
+    }
 }

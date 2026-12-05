@@ -230,6 +230,8 @@ async fn populated_state_with(backend: Arc<dyn CoreBackend>) -> (Arc<dyn CoreBac
             root: backend.paths().home,
             max_files: 1000,
         },
+        CoreCommand::ScanCloudStorage,
+        CoreCommand::InspectBrowserDomainStorage,
     ];
     for cmd in cmds {
         dispatch_into_state(&backend, &mut state, cmd)
@@ -347,6 +349,8 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             DiskSubView::Tree,
                             DiskSubView::LargeOld,
                             DiskSubView::Duplicates,
+                            DiskSubView::Basket,
+                            DiskSubView::Insights,
                         ] {
                             empty_state.disk_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
@@ -373,7 +377,13 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                         }
                     }
                     TabId::Cleaner => {
-                        for sub in [CleanerSubView::Items, CleanerSubView::OsTraces] {
+                        for sub in [
+                            CleanerSubView::Items,
+                            CleanerSubView::OsTraces,
+                            CleanerSubView::DomainPrivacy,
+                            CleanerSubView::CloudStorage,
+                            CleanerSubView::External,
+                        ] {
                             empty_state.cleaner_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
                             assert_chrome_geometry(&empty_state, w);
@@ -410,6 +420,9 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             ToolsSubView::Privacy,
                             ToolsSubView::Settings,
                             ToolsSubView::Upgrades,
+                            ToolsSubView::Orphans,
+                            ToolsSubView::Extensions,
+                            ToolsSubView::Permissions,
                         ] {
                             empty_state.tools_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
@@ -460,6 +473,8 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             DiskSubView::Tree,
                             DiskSubView::LargeOld,
                             DiskSubView::Duplicates,
+                            DiskSubView::Basket,
+                            DiskSubView::Insights,
                         ] {
                             pop_state.disk_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
@@ -506,7 +521,13 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                         }
                     }
                     TabId::Cleaner => {
-                        for sub in [CleanerSubView::Items, CleanerSubView::OsTraces] {
+                        for sub in [
+                            CleanerSubView::Items,
+                            CleanerSubView::OsTraces,
+                            CleanerSubView::DomainPrivacy,
+                            CleanerSubView::CloudStorage,
+                            CleanerSubView::External,
+                        ] {
                             pop_state.cleaner_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
                             assert_chrome_geometry(&pop_state, w);
@@ -543,6 +564,9 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             ToolsSubView::Privacy,
                             ToolsSubView::Settings,
                             ToolsSubView::Upgrades,
+                            ToolsSubView::Orphans,
+                            ToolsSubView::Extensions,
+                            ToolsSubView::Permissions,
                         ] {
                             pop_state.tools_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
@@ -684,6 +708,7 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
 fn phase_d_wcag_luminance_contrast_audit_all_seven_themes() {
     let themes = [
         ThemeKind::Adaptive,
+        ThemeKind::StudioLight,
         ThemeKind::Catppuccin,
         ThemeKind::TokyoNight,
         ThemeKind::Gruvbox,
@@ -1160,6 +1185,165 @@ async fn v0_6_0_visual_matrix_zero_debug_leaks_and_overflow() {
                 let (_buf, txt) = draw_to_string(&mut state, w, h);
                 assert_chrome_geometry(&state, w);
                 assert_no_debug_leaks(&txt, &format!("v0.6 {tab:?} {lang:?} {w}x{h}"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch3_and_ui2_visual_matrix_studio_light_and_new_subviews() {
+    let (_backend, mut state) = populated_state_with(Arc::new(MockCoreBackend::new())).await;
+    state.theme_kind = ThemeKind::StudioLight;
+
+    // Seed DiskTree + Basket + Permission Notice so every new Batch 3 / UI 2.0 path renders
+    let staged = state.paths.home.join("target");
+    state.collector_basket.add(&staged, 4096, true);
+
+    for lang in [Language::En, Language::Vi] {
+        state.language = lang;
+        for &(w, h) in &VIEWPORTS {
+            for (tab, sub_cln, sub_dev, sub_disk, sub_tools, sub_rec) in [
+                (TabId::Dashboard, None, None, None, None, None),
+                (
+                    TabId::Cleaner,
+                    Some(CleanerSubView::Items),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                (
+                    TabId::Cleaner,
+                    Some(CleanerSubView::DomainPrivacy),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                (
+                    TabId::Cleaner,
+                    Some(CleanerSubView::CloudStorage),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                (
+                    TabId::Cleaner,
+                    Some(CleanerSubView::External),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                (
+                    TabId::DevCaches,
+                    None,
+                    Some(DevSubView::Caches),
+                    None,
+                    None,
+                    None,
+                ),
+                (
+                    TabId::DevCaches,
+                    None,
+                    Some(DevSubView::GitHygiene),
+                    None,
+                    None,
+                    None,
+                ),
+                (TabId::Disk, None, None, Some(DiskSubView::Tree), None, None),
+                (
+                    TabId::Disk,
+                    None,
+                    None,
+                    Some(DiskSubView::LargeOld),
+                    None,
+                    None,
+                ),
+                (
+                    TabId::Disk,
+                    None,
+                    None,
+                    Some(DiskSubView::Basket),
+                    None,
+                    None,
+                ),
+                (
+                    TabId::Disk,
+                    None,
+                    None,
+                    Some(DiskSubView::Insights),
+                    None,
+                    None,
+                ),
+                (TabId::Logs, None, None, None, None, None),
+                (
+                    TabId::Tools,
+                    None,
+                    None,
+                    None,
+                    Some(ToolsSubView::Upgrades),
+                    None,
+                ),
+                (
+                    TabId::Tools,
+                    None,
+                    None,
+                    None,
+                    Some(ToolsSubView::Orphans),
+                    None,
+                ),
+                (
+                    TabId::Tools,
+                    None,
+                    None,
+                    None,
+                    Some(ToolsSubView::Extensions),
+                    None,
+                ),
+                (
+                    TabId::Tools,
+                    None,
+                    None,
+                    None,
+                    Some(ToolsSubView::Permissions),
+                    None,
+                ),
+                (
+                    TabId::Recovery,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(RecoverySubView::DeepScan),
+                ),
+                (TabId::Agents, None, None, None, None, None),
+                (TabId::Monitor, None, None, None, None, None),
+            ] {
+                state.active_tab = tab;
+                state.focus_pane = FocusPane::Master;
+                if let Some(c) = sub_cln {
+                    state.cleaner_subview = c;
+                }
+                if let Some(d) = sub_dev {
+                    state.dev_subview = d;
+                }
+                if let Some(k) = sub_disk {
+                    state.disk_subview = k;
+                }
+                if let Some(t) = sub_tools {
+                    state.tools_subview = t;
+                }
+                if let Some(r) = sub_rec {
+                    state.recovery_subview = r;
+                }
+                let (_buf, txt) = draw_to_string(&mut state, w, h);
+                assert_chrome_geometry(&state, w);
+                assert_no_debug_leaks(
+                    &txt,
+                    &format!("StudioLight batch3 {tab:?} {lang:?} {w}x{h}"),
+                );
             }
         }
     }

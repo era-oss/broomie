@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use broomie_core::cleaners::CleanItem;
 use broomie_core::platform::ElevationPlan;
 use broomie_core::{
-    BroomieError, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, Language,
-    UpdatePackage, global_diagnostics,
+    BroomieError, CleanupPlan, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, Language,
+    UpdatePackage, global_diagnostics, verify_cleanup_plan,
 };
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event as CrosstermEvent};
@@ -182,6 +182,7 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
 
     let modal_open = state.show_help
         || state.command_palette.is_some()
+        || state.prompt_modal.is_some()
         || state.elevation_modal.is_some()
         || state.confirm_modal.is_some();
     if !modal_open {
@@ -672,7 +673,9 @@ impl TaskKind {
             CoreCommand::ScanUniversalApps { .. } => Self::UniversalAppsScan,
             CoreCommand::SlimUniversalApps { .. } => Self::UniversalAppsSlim,
             CoreCommand::ListAuditLogs { .. } => Self::AuditLogs,
-            CoreCommand::ListDiagnosticLogs { .. } => Self::DiagnosticLogs,
+            CoreCommand::ListDiagnosticLogs { .. } | CoreCommand::ClearDiagnosticLogs { .. } => {
+                Self::DiagnosticLogs
+            }
             CoreCommand::ListStartup => Self::ToolsStartup,
             CoreCommand::UninstallApp { .. } => Self::Uninstall,
             CoreCommand::SetStartupEnabled { .. } => Self::StartupToggle,
@@ -852,7 +855,10 @@ impl TaskKind {
             Self::AgentsScan => Some(BusyOp::AgentsScan),
             Self::Snapshot => Some(BusyOp::Snapshot),
             Self::JunkReport => Some(BusyOp::JunkReport),
-            Self::RadarTimer => Some(BusyOp::RadarTimer),
+            Self::RadarTimer | Self::RadarTimerStatus => Some(BusyOp::RadarTimer),
+            Self::HygieneTimerStatus | Self::HygieneTimerSet => Some(BusyOp::HygieneTimer),
+            Self::TouchIdStatus | Self::TouchIdSet => Some(BusyOp::TouchId),
+            Self::UniversalAppsScan | Self::UniversalAppsSlim => Some(BusyOp::UniversalApps),
             Self::AuditLogs => Some(BusyOp::AuditLogs),
             Self::DiagnosticLogs => Some(BusyOp::DiagnosticLogs),
             Self::ToolsApps => Some(BusyOp::ToolsApps),
@@ -941,14 +947,7 @@ impl TaskKind {
             | Self::PredictiveSmart
             | Self::ProbeVolumeSanitization
             | Self::ElevatedAudit
-            | Self::RadarTimerStatus
-            | Self::HygieneTimerStatus
-            | Self::HygieneTimerSet
             | Self::SentinelAcknowledge
-            | Self::TouchIdStatus
-            | Self::TouchIdSet
-            | Self::UniversalAppsScan
-            | Self::UniversalAppsSlim
             | Self::StartupToggle
             | Self::SaveConfig
             | Self::RecoverySourceHex
@@ -1371,7 +1370,8 @@ pub async fn run_tui(
         backend.paths(),
         initial_tab,
     )
-    .with_runtime_info(backend.runtime_info());
+    .with_runtime_info(backend.runtime_info())
+    .with_read_only(backend.is_read_only());
 
     let (core_tx, mut core_rx) = mpsc::channel::<TaggedCoreMsg>(128);
     let (input_tx, mut input_rx) = mpsc::channel::<CrosstermEvent>(128);
@@ -1442,6 +1442,9 @@ pub async fn run_tui(
                 if apply_tagged_core_msg(msg, &mut tracker, &mut state) {
                     needs_redraw = true;
                 }
+                for cmd in crate::app::take_post_event_commands(&mut state) {
+                    tracker.spawn(backend.clone(), cmd, core_tx.clone());
+                }
             }
             term_opt = input_rx.recv() => {
                 let Some(term_evt) = term_opt else {
@@ -1471,6 +1474,241 @@ pub async fn run_tui(
                         }
                         TuiEffect::CopyClipboard(cmd_str) => {
                             clipboard_worker.copy_async(cmd_str);
+                        }
+                        TuiEffect::ImportCleanerMlFile(path) => {
+                            match std::fs::read_to_string(&path) {
+                                Ok(xml) => {
+                                    let source_label = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("cleanerml.xml")
+                                        .to_string();
+                                    state.start_busy(BusyOp::CleanerMlImport, None);
+                                    tracker.spawn(
+                                        backend.clone(),
+                                        CoreCommand::ImportCleanerMlXml { source_label, xml },
+                                        core_tx.clone(),
+                                    );
+                                }
+                                Err(err) => {
+                                    state.set_banner(
+                                        StatusLevel::Error,
+                                        format!("Failed to read {}: {err}", path.display()),
+                                    );
+                                }
+                            }
+                        }
+                        TuiEffect::InstallRulePackFile { path, dry_run } => {
+                            match std::fs::read_to_string(&path) {
+                                Ok(raw_toml) => {
+                                    let filename = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("rule_pack.toml")
+                                        .to_string();
+                                    state.start_busy(BusyOp::CommunityRuleInstall, None);
+                                    tracker.spawn(
+                                        backend.clone(),
+                                        CoreCommand::InstallCommunityRulePack {
+                                            filename,
+                                            raw_toml,
+                                            dry_run,
+                                        },
+                                        core_tx.clone(),
+                                    );
+                                }
+                                Err(err) => {
+                                    state.set_banner(
+                                        StatusLevel::Error,
+                                        format!("Failed to read {}: {err}", path.display()),
+                                    );
+                                }
+                            }
+                        }
+                        TuiEffect::ExportCleanReportMarkdown(path) => {
+                            let report = render_clean_report_markdown(&state);
+                            match std::fs::write(&path, report) {
+                                Ok(()) => {
+                                    state.last_clean_report_path = Some(path.clone());
+                                    let msg = match state.language {
+                                        Language::En => {
+                                            format!("Exported clean report to {}", path.display())
+                                        }
+                                        Language::Vi => {
+                                            format!("Đã xuất báo cáo dọn dẹp tới {}", path.display())
+                                        }
+                                    };
+                                    state.set_banner(StatusLevel::Success, msg);
+                                }
+                                Err(err) => {
+                                    state.set_banner(
+                                        StatusLevel::Error,
+                                        format!("Export failed: {err}"),
+                                    );
+                                }
+                            }
+                        }
+                        TuiEffect::ExportCleanupPlanJson(path) => {
+                            if let Some(plan) = &state.last_cleanup_plan {
+                                match serde_json::to_string_pretty(plan) {
+                                    Ok(json) => match std::fs::write(&path, json) {
+                                        Ok(()) => {
+                                            state.last_cleanup_plan_path = Some(path.clone());
+                                            let msg = format!(
+                                                "Saved Cleanup Plan JSON to {}",
+                                                path.display()
+                                            );
+                                            state.set_banner(StatusLevel::Success, msg);
+                                        }
+                                        Err(err) => state.set_banner(
+                                            StatusLevel::Error,
+                                            format!("Write failed: {err}"),
+                                        ),
+                                    },
+                                    Err(err) => state.set_banner(
+                                        StatusLevel::Error,
+                                        format!("Serialize failed: {err}"),
+                                    ),
+                                }
+                            }
+                        }
+                        TuiEffect::VerifyCleanupPlanJson(path) => {
+                            match std::fs::read_to_string(&path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|raw| {
+                                    serde_json::from_str::<CleanupPlan>(&raw)
+                                        .map_err(|e| e.to_string())
+                                }) {
+                                Ok(plan) => {
+                                    let (level, msg) = match verify_cleanup_plan(&plan, None) {
+                                        Ok(()) => (
+                                            StatusLevel::Success,
+                                            format!(
+                                                "Verified CleanupPlan ({}, {} items)",
+                                                plan.plan_sha256,
+                                                plan.items.len()
+                                            ),
+                                        ),
+                                        Err(err) => (
+                                            StatusLevel::Warning,
+                                            format!("Plan verification failed: {err}"),
+                                        ),
+                                    };
+                                    state.last_plan_verification = Some(msg.clone());
+                                    state.last_cleanup_plan = Some(plan);
+                                    state.set_banner(level, msg);
+                                }
+                                Err(err) => {
+                                    state.set_banner(
+                                        StatusLevel::Error,
+                                        format!("Invalid plan JSON: {err}"),
+                                    );
+                                }
+                            }
+                        }
+                        TuiEffect::RefreshDaemonJobs => {
+                            if let Some(dc) = backend.daemon_control() {
+                                state.start_busy(BusyOp::DaemonControl, None);
+                                let status_res = dc.daemon_status().await;
+                                let jobs_res = dc.list_background_jobs().await;
+                                state.finish_busy(BusyOp::DaemonControl);
+                                if let Ok(info) = status_res {
+                                    state.daemon_status_info = Some(info);
+                                }
+                                match jobs_res {
+                                    Ok(jobs) => {
+                                        state.daemon_background_jobs = jobs;
+                                        state.mark_dirty_and_clamp_selections();
+                                        let msg = match state.language {
+                                            Language::En => format!(
+                                                "Daemon jobs refreshed ({} total)",
+                                                state.daemon_background_jobs.len()
+                                            ),
+                                            Language::Vi => format!(
+                                                "Đã làm mới tác vụ daemon ({} tác vụ)",
+                                                state.daemon_background_jobs.len()
+                                            ),
+                                        };
+                                        state.set_banner(StatusLevel::Info, msg);
+                                    }
+                                    Err(err) => {
+                                        state.set_banner(StatusLevel::Error, err.to_string());
+                                    }
+                                }
+                            } else {
+                                let msg = match state.language {
+                                    Language::En => {
+                                        "Standalone backend active (no background daemon socket connected)."
+                                            .to_string()
+                                    }
+                                    Language::Vi => {
+                                        "Đang chạy chế độ độc lập (chưa kết nối daemon nền)."
+                                            .to_string()
+                                    }
+                                };
+                                state.set_banner(StatusLevel::Info, msg);
+                            }
+                        }
+                        TuiEffect::CancelDaemonJob(job_id) => {
+                            if let Some(dc) = backend.daemon_control() {
+                                match dc.cancel_background_job(job_id.clone()).await {
+                                    Ok(cancelled) => {
+                                        if let Ok(jobs) = dc.list_background_jobs().await {
+                                            state.daemon_background_jobs = jobs;
+                                        }
+                                        let msg = if cancelled {
+                                            format!("Cancelled daemon job {job_id}")
+                                        } else {
+                                            format!("Job {job_id} already finished or missing")
+                                        };
+                                        state.set_banner(StatusLevel::Info, msg);
+                                    }
+                                    Err(err) => {
+                                        state.set_banner(StatusLevel::Error, err.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        TuiEffect::ShutdownDaemon { graceful } => {
+                            if let Some(dc) = backend.daemon_control() {
+                                match dc.request_shutdown(graceful, !graceful).await {
+                                    Ok((_ack, detail)) => {
+                                        state.daemon_status_info = None;
+                                        state.daemon_background_jobs.clear();
+                                        state.set_banner(StatusLevel::Success, detail);
+                                    }
+                                    Err(err) => {
+                                        state.set_banner(StatusLevel::Error, err.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        TuiEffect::ProbeSystemPermissions { probe_user_folders } => {
+                            let snap = super::permissions::probe_system_permissions(
+                                &state.profile,
+                                &state.paths,
+                                backend.has_passwordless_elevation(),
+                                probe_user_folders,
+                                state.touchid_status.as_ref(),
+                                state.language,
+                            );
+                            state.system_permissions = snap;
+                            state.mark_dirty_and_clamp_selections();
+                        }
+                        TuiEffect::GrantSystemPermission(perm_id) => {
+                            let snap = super::permissions::grant_single_permission(
+                                &state.profile,
+                                &state.paths,
+                                backend.has_passwordless_elevation(),
+                                perm_id,
+                                state.touchid_status.as_ref(),
+                                state.language,
+                            );
+                            if let Some(note) = &snap.last_action_note {
+                                state.set_banner(StatusLevel::Info, note.clone());
+                            }
+                            state.system_permissions = snap;
+                            state.mark_dirty_and_clamp_selections();
                         }
                         TuiEffect::RunElevated { item, plan } => {
                             // Stop & join stdin reader before entering cooked mode for sudo/elevation
@@ -1644,4 +1882,42 @@ pub async fn run_tui(
     guard.restore();
     drop(clipboard_worker);
     Ok(())
+}
+
+fn render_clean_report_markdown(state: &AppState) -> String {
+    let mut lines = vec![
+        "# Broomie Clean Summary Report".to_string(),
+        String::new(),
+        format!("- Generated: {}", chrono::Utc::now().to_rfc3339()),
+        format!("- Deletion mode: {:?}", state.cleaner_deletion_mode),
+    ];
+    if let Some(summary) = &state.last_clean_summary {
+        lines.push(format!("- Session: `{}`", summary.session_id));
+        lines.push(format!("- Freed bytes: `{}`", summary.freed_bytes));
+        lines.push(format!(
+            "- Outcomes: {} succeeded, {} failed, {} skipped",
+            summary.succeeded_count, summary.failed_count, summary.skipped_count
+        ));
+        lines.push(String::new());
+        lines.push("## Outcomes".to_string());
+        for o in summary.outcomes.iter().take(200) {
+            lines.push(format!(
+                "- [{}] `{}` ({} B){}",
+                o.outcome,
+                o.path.display(),
+                o.size_bytes,
+                o.error
+                    .as_deref()
+                    .map(|e| format!(" — {e}"))
+                    .unwrap_or_default()
+            ));
+        }
+    } else if let Some(scan) = &state.scan_summary {
+        lines.push(format!("- Pending scan items: {}", scan.items.len()));
+        lines.push(format!("- Total reclaimable bytes: {}", scan.total_bytes));
+    } else {
+        lines.push("- No scan or clean batch recorded yet.".to_string());
+    }
+    lines.push(String::new());
+    lines.join("\n")
 }

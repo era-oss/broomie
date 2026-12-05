@@ -528,7 +528,12 @@ fn run_bounded_command_captured(
         });
     }
 
-    let mut cmd = Command::new(program);
+    let resolved_program = broomie_platform::find_executable_in_enriched_path(program);
+    let mut cmd = match resolved_program.as_deref() {
+        Some(exe) => Command::new(exe),
+        None => Command::new(program),
+    };
+    broomie_platform::apply_enriched_path(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

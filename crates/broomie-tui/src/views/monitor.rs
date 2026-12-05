@@ -65,7 +65,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     BandwidthCaptureMode::LinuxPacketCapNetRaw => {
                         tr(state.language, "telemetry.bandwidth.cap_net_raw")
                     }
-                    BandwidthCaptureMode::Unavailable => "Unavailable",
+                    BandwidthCaptureMode::Unavailable => match state.language {
+                        Language::En => "Unavailable",
+                        Language::Vi => "Không khả dụng",
+                    },
                 };
                 Span::styled(format!(" {mode_lbl} "), palette.pill_secondary_style())
             }),
@@ -164,36 +167,75 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(mid_area);
 
-    let net_label = state
+    let net_rx_label = state
         .resources
         .as_ref()
         .map(|r| {
-            if mid_cols[0].width < 46 {
-                format!(
-                    "↓{} ↑{}",
-                    format_rate(r.net_rx_bytes_per_sec),
-                    format_rate(r.net_tx_bytes_per_sec),
-                )
-            } else {
-                format!(
-                    "↓ {} ({}) | ↑ {} ({})",
-                    format_rate(r.net_rx_bytes_per_sec),
-                    format_compact_bytes(r.net_total_rx_bytes),
-                    format_rate(r.net_tx_bytes_per_sec),
-                    format_compact_bytes(r.net_total_tx_bytes),
-                )
-            }
+            format!(
+                "↓ {} ({})",
+                format_rate(r.net_rx_bytes_per_sec),
+                format_compact_bytes(r.net_total_rx_bytes),
+            )
         })
         .unwrap_or_else(|| tr(state.language, "dash.sampling").to_string());
-    render_sparkline_card(
-        frame,
-        mid_cols[0],
-        tr(state.language, "monitor.network"),
-        &net_label,
-        &state.net_rx_history,
-        palette.accent_secondary,
-        &palette,
-    );
+    let net_tx_label = state
+        .resources
+        .as_ref()
+        .map(|r| {
+            format!(
+                "↑ {} ({})",
+                format_rate(r.net_tx_bytes_per_sec),
+                format_compact_bytes(r.net_total_tx_bytes),
+            )
+        })
+        .unwrap_or_else(|| tr(state.language, "dash.sampling").to_string());
+    if mid_cols[0].height >= 6 {
+        let net_split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(mid_cols[0]);
+        render_sparkline_card(
+            frame,
+            net_split[0],
+            &format!("{} RX ↓", tr(state.language, "monitor.network")),
+            &net_rx_label,
+            &state.net_rx_history,
+            palette.accent_secondary,
+            &palette,
+        );
+        render_sparkline_card(
+            frame,
+            net_split[1],
+            &format!("{} TX ↑", tr(state.language, "monitor.network")),
+            &net_tx_label,
+            &state.net_tx_history,
+            palette.info,
+            &palette,
+        );
+    } else {
+        let net_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(mid_cols[0]);
+        render_sparkline_card(
+            frame,
+            net_cols[0],
+            "RX ↓",
+            &net_rx_label,
+            &state.net_rx_history,
+            palette.accent_secondary,
+            &palette,
+        );
+        render_sparkline_card(
+            frame,
+            net_cols[1],
+            "TX ↑",
+            &net_tx_label,
+            &state.net_tx_history,
+            palette.info,
+            &palette,
+        );
+    }
 
     render_disk_io_panel(frame, mid_cols[1], state);
 
@@ -228,6 +270,14 @@ fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
     let palette = state.palette();
     let mut spans = Vec::new();
+    if state.resources.is_some() {
+        let live_lbl = match state.language {
+            Language::En => " ● LIVE ",
+            Language::Vi => " ● TRỰC TIẾP ",
+        };
+        spans.push(Span::styled(live_lbl, palette.pill_success_style()));
+        spans.push(Span::raw(" "));
+    }
     if let Some(health) = state.system_health_score() {
         let grade_lbl = format_health_grade_label(health.grade, state.language);
         let h_style = health_grade_style(health.grade, &palette);
@@ -250,7 +300,7 @@ fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             let avail = (area.width as usize).saturating_sub(used_w + 1);
             let alert = truncate_display(
                 &format!(
-                    "{} {}: {} — {}",
+                    "{} {}: {} — [G] {}",
                     g.warn,
                     failing.device_id,
                     tr(state.language, "smart.failing"),
@@ -303,12 +353,16 @@ fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
 fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let palette = state.palette();
+    let cores_unit = match state.language {
+        Language::En => "cores",
+        Language::Vi => "nhân",
+    };
     let title = state
         .resources
         .as_ref()
         .map(|r| {
             format!(
-                " {} — {:.1}% ({} cores) ",
+                " {} — {:.1}% ({} {cores_unit}) ",
                 tr(state.language, "monitor.cpu_cores"),
                 r.cpu_total_percent,
                 r.cpu_per_core.len()
@@ -1474,7 +1528,10 @@ fn render_bandwidth_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             BandwidthCaptureMode::LinuxPacketCapNetRaw => {
                 tr(lang, "telemetry.bandwidth.cap_net_raw")
             }
-            BandwidthCaptureMode::Unavailable => "Unavailable",
+            BandwidthCaptureMode::Unavailable => match lang {
+                Language::En => "Unavailable",
+                Language::Vi => "Không khả dụng",
+            },
         })
         .unwrap_or("—");
     let total_str = state

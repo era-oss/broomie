@@ -16,8 +16,10 @@ impl CleanerModule for OtherLangsDevCleaner {
     fn meta(&self) -> CleanerMeta {
         CleanerMeta {
             id: "dev.other_langs".to_string(),
-            name: ".NET, PHP, Ruby, C/C++ & Bazel Caches".to_string(),
-            description: "NuGet, Composer, Bundler, ccache, and Bazel global caches".to_string(),
+            name: "Ruby, Dart, Zig, .NET, PHP, C/C++, Terraform & Bazel".to_string(),
+            description:
+                "RubyGems, Bundler, Pub, Zig, NuGet, Composer, ccache, Terraform & Bazel caches"
+                    .to_string(),
             category: CleanerCategory::DevGlobal,
             risk: RiskLevel::Safe,
         }
@@ -64,15 +66,63 @@ impl CleanerModule for OtherLangsDevCleaner {
                 notes: None,
             },
             DevTargetSpec {
+                label: "RubyGems Cache",
+                env_overrides: &[("GEM_HOME", "cache")],
+                templates: &[
+                    "~/.gem/cache",
+                    "~/.local/share/gem/cache",
+                    "$XDG_CACHE_HOME/gem",
+                    "~/.cache/gem",
+                ],
+                risk: RiskLevel::Safe,
+                notes: Some("Downloaded .gem package archives (installed gems are untouched)"),
+            },
+            DevTargetSpec {
+                label: "Dart / Flutter Pub Cache",
+                env_overrides: &[("PUB_CACHE", "")],
+                templates: &[
+                    "~/.pub-cache",
+                    "$XDG_CACHE_HOME/dart",
+                    "~/.cache/dart",
+                    "%LOCALAPPDATA%/Pub/Cache",
+                ],
+                risk: RiskLevel::Safe,
+                notes: Some("Dart and Flutter downloaded pub packages"),
+            },
+            DevTargetSpec {
+                label: "Zig Global Cache",
+                env_overrides: &[("ZIG_GLOBAL_CACHE_DIR", "")],
+                templates: &[
+                    "$XDG_CACHE_HOME/zig",
+                    "~/.cache/zig",
+                    "~/Library/Caches/zig",
+                    "%LOCALAPPDATA%/zig",
+                ],
+                risk: RiskLevel::Safe,
+                notes: None,
+            },
+            DevTargetSpec {
                 label: "C/C++ ccache",
                 env_overrides: &[("CCACHE_DIR", "")],
                 templates: &[
                     "$XDG_CACHE_HOME/ccache",
+                    "~/.cache/ccache",
                     "~/.ccache",
                     "~/Library/Caches/ccache",
                 ],
                 risk: RiskLevel::Safe,
                 notes: None,
+            },
+            DevTargetSpec {
+                label: "Terraform Plugin Cache",
+                env_overrides: &[("TF_PLUGIN_CACHE_DIR", "")],
+                templates: &[
+                    "~/.terraform.d/plugin-cache",
+                    "$XDG_CACHE_HOME/terraform",
+                    "~/.cache/terraform",
+                ],
+                risk: RiskLevel::Safe,
+                notes: Some("Cached Terraform provider binaries (re-downloaded by terraform init)"),
             },
             DevTargetSpec {
                 label: "Bazel Output Cache",
@@ -117,7 +167,12 @@ impl CleanerModule for OtherLangsDevCleaner {
                 "dotnet",
                 "composer",
                 "bundle",
+                "gem",
+                "dart",
+                "flutter",
+                "zig",
                 "ccache",
+                "terraform",
                 "bazel",
                 "gh",
                 "nix",

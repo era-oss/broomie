@@ -24,6 +24,7 @@ use broomie_recovery::{
     SnapshotInfo, TrashItem, TrashPermissionNotice, VirtualTreeNode,
 };
 use broomie_storage::{AuditRecord, DiskSnapshotSummary, SentinelEventRecord};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -196,6 +197,10 @@ pub enum CoreCommand {
     },
     ListDiagnosticLogs {
         limit: usize,
+    },
+    ClearDiagnosticLogs {
+        #[serde(default)]
+        cleared_after: Option<DateTime<Utc>>,
     },
     ListStartup,
     SetStartupEnabled {
@@ -619,6 +624,10 @@ impl CoreCommand {
             Self::ListDiagnosticLogs { .. } => (
                 "broomie_core::diagnostics",
                 "Error Logs -> ListDiagnosticLogs",
+            ),
+            Self::ClearDiagnosticLogs { .. } => (
+                "broomie_core::diagnostics",
+                "Error Logs -> ClearDiagnosticLogs",
             ),
             Self::ListStartup => ("broomie_analyzer::startup", "Apps & Startup -> ListStartup"),
             Self::SetStartupEnabled { .. } => (
@@ -1274,6 +1283,11 @@ pub trait CoreBackend: Send + Sync {
 
     /// Returns `true` if `sudo` can run non-interactively (cached credential or `NOPASSWD`).
     fn has_passwordless_elevation(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when this backend rejects mutating operations (read-only safety mode).
+    fn is_read_only(&self) -> bool {
         false
     }
 

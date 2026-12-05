@@ -1,3 +1,4 @@
+use broomie_core::Language;
 use broomie_core::cleaners::CleanerCategory;
 use broomie_core::monitor::{HealthGrade, SmartCareDeferReason};
 use ratatui::Frame;
@@ -66,13 +67,22 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     Span::raw(" "),
                     Span::styled(
                         truncate_display(
-                            &format!(
-                                "{} ({:.1}% free <= {}%, {} free){extra}",
-                                alert.mount_point,
-                                alert.free_percent,
-                                alert.threshold_percent,
-                                format_compact_bytes(alert.available_bytes)
-                            ),
+                            &match state.language {
+                                Language::En => format!(
+                                    "{} ({:.1}% free <= {}%, {} free){extra}",
+                                    alert.mount_point,
+                                    alert.free_percent,
+                                    alert.threshold_percent,
+                                    format_compact_bytes(alert.available_bytes)
+                                ),
+                                Language::Vi => format!(
+                                    "{} ({:.1}% trống <= {}%, còn {}){extra}",
+                                    alert.mount_point,
+                                    alert.free_percent,
+                                    alert.threshold_percent,
+                                    format_compact_bytes(alert.available_bytes)
+                                ),
+                            },
                             area.width.saturating_sub(26) as usize,
                         ),
                         Style::default()
@@ -325,14 +335,18 @@ fn render_disk_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             let mount = disk.mount_point.display().to_string();
             let mount_w = if inner.width >= 44 { 10 } else { 6 };
             let mount_trim = truncate_display(&mount, mount_w);
+            let free_word = match state.language {
+                Language::En => "free",
+                Language::Vi => "trống",
+            };
             let size_info = if inner.width >= 48 {
                 format!(
-                    "{} free / {}",
+                    "{} {free_word} / {}",
                     format_compact_bytes(disk.available_bytes),
                     format_compact_bytes(disk.total_bytes)
                 )
             } else {
-                format!("{} free", format_compact_bytes(disk.available_bytes))
+                format!("{} {free_word}", format_compact_bytes(disk.available_bytes))
             };
 
             lines.push(Line::from(vec![
@@ -603,7 +617,13 @@ fn render_ram_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 format_bytes(res.mem_total_bytes),
             )
         };
-        let s = format!("Swap: {}", format_compact_bytes(res.swap_used_bytes));
+        let s = match state.language {
+            Language::En => format!("Swap: {}", format_compact_bytes(res.swap_used_bytes)),
+            Language::Vi => format!(
+                "Bộ nhớ đệm Swap: {}",
+                format_compact_bytes(res.swap_used_bytes)
+            ),
+        };
         (t, r, s)
     } else {
         (
@@ -1031,6 +1051,22 @@ fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
             Paragraph::new(Line::from(Span::styled(
                 truncate_display(&result_line, inner.width as usize),
                 line_style,
+            ))),
+            row_rect,
+        );
+        next_y = next_y.saturating_add(1);
+    }
+
+    if next_y < inner.bottom() {
+        let safe_fix_hint = match state.language {
+            Language::En => "[F] Run Safe Fixes (instant safe cache & log clean)",
+            Language::Vi => "[F] Dọn mục an toàn (dọn nhanh bộ nhớ đệm & nhật ký)",
+        };
+        let row_rect = Rect::new(inner.x, next_y, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_display(safe_fix_hint, inner.width as usize),
+                Style::default().fg(palette.success),
             ))),
             row_rect,
         );

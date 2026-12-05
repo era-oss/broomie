@@ -1,58 +1,132 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#1E293B"/>
-      <stop offset="55%" stop-color="#0F2942"/>
-      <stop offset="100%" stop-color="#0D3B4C"/>
+    <!-- Deep Midnight Obsidian-Sapphire Squircle Substrate -->
+    <linearGradient id="sqBg" x1="14%" y1="4%" x2="86%" y2="96%">
+      <stop offset="0%" stop-color="#15233E"/>
+      <stop offset="46%" stop-color="#0B1426"/>
+      <stop offset="100%" stop-color="#060F1D"/>
     </linearGradient>
-    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
-      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.25"/>
+
+    <!-- Ambient Top Glass Sheen & Luminous Core Atmosphere -->
+    <radialGradient id="topSheen" cx="50%" cy="6%" r="62%">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#0B1426" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="coreAura" cx="52%" cy="52%" r="48%">
+      <stop offset="0%" stop-color="#0EA5E9" stop-opacity="0.40"/>
+      <stop offset="56%" stop-color="#14B8A6" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0B1426" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 360-Degree Machined Glass Squircle Rim -->
+    <linearGradient id="sqRim" x1="12%" y1="0%" x2="88%" y2="100%">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.64"/>
+      <stop offset="30%" stop-color="#38BDF8" stop-opacity="0.28"/>
+      <stop offset="68%" stop-color="#60A5FA" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.52"/>
     </linearGradient>
-    <linearGradient id="handleGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#FDE68A"/>
-      <stop offset="100%" stop-color="#D97706"/>
+
+    <!-- Sculpted Optical Lens Sphere (Space Lens & System Monitor) -->
+    <radialGradient id="orbBase" cx="32%" cy="28%" r="74%">
+      <stop offset="0%" stop-color="#21406E"/>
+      <stop offset="50%" stop-color="#0F203D"/>
+      <stop offset="100%" stop-color="#071022"/>
+    </radialGradient>
+    <radialGradient id="orbDepth" cx="38%" cy="34%" r="66%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.09"/>
+      <stop offset="58%" stop-color="#040A16" stop-opacity="0"/>
+      <stop offset="86%" stop-color="#040A16" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#020611" stop-opacity="0.44"/>
+    </radialGradient>
+    <linearGradient id="orbRim" x1="14%" y1="8%" x2="86%" y2="92%">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.74"/>
+      <stop offset="38%" stop-color="#38BDF8" stop-opacity="0.34"/>
+      <stop offset="72%" stop-color="#2DD4BF" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.68"/>
     </linearGradient>
-    <linearGradient id="collarGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#5EEAD4"/>
-      <stop offset="100%" stop-color="#0284C7"/>
+
+    <!-- Tri-Pillar Kinetic Sweep Bands -->
+    <!-- Band 1: Cleanup & Developer Caches (Cobalt -> Electric Sky -> Ice White) -->
+    <linearGradient id="sweepLead" x1="6%" y1="90%" x2="94%" y2="10%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="40%" stop-color="#38BDF8"/>
+      <stop offset="80%" stop-color="#BAE6FD"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
     </linearGradient>
-    <linearGradient id="bristleGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#FCD34D"/>
-      <stop offset="60%" stop-color="#F59E0B"/>
-      <stop offset="100%" stop-color="#D97706"/>
+    <!-- Band 2: Space Lens & Recovery (Ocean -> Vibrant Aqua -> Luminous Mint) -->
+    <linearGradient id="sweepCore" x1="6%" y1="90%" x2="94%" y2="10%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="38%" stop-color="#06B6D4"/>
+      <stop offset="74%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#A7F3D0"/>
     </linearGradient>
-    <linearGradient id="sparkleGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#A5F3FC"/>
-      <stop offset="100%" stop-color="#2DD4BF"/>
+    <!-- Band 3: Live Monitor, AI Agents & Optimize (Electric Indigo -> Royal Blue -> Sky) -->
+    <linearGradient id="sweepBase" x1="8%" y1="92%" x2="92%" y2="12%">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="46%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
     </linearGradient>
+
+    <!-- Smart Care 4-Point Diagnostic Spark -->
+    <linearGradient id="sparkFill" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#6EE7B7"/>
+    </linearGradient>
+    <radialGradient id="sparkHalo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.54"/>
+      <stop offset="45%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+
+    <clipPath id="sqClip">
+      <path d="M960.0 512.0C960.0 581.8 958.7 673.7 956.0 721.5C953.3 769.2 949.3 776.7 943.8 798.6C938.3 820.5 931.6 837.1 923.1 852.8C914.7 868.6 905.0 881.6 893.3 893.3C881.6 905.0 868.6 914.7 852.8 923.1C837.1 931.6 820.5 938.3 798.6 943.8C776.7 949.3 769.2 953.3 721.5 956.0C673.7 958.7 581.8 960.0 512.0 960.0C442.2 960.0 350.3 958.7 302.5 956.0C254.8 953.3 247.3 949.3 225.4 943.8C203.5 938.3 186.9 931.6 171.2 923.1C155.4 914.7 142.4 905.0 130.7 893.3C119.0 881.6 109.3 868.6 100.9 852.8C92.4 837.1 85.7 820.5 80.2 798.6C74.7 776.7 70.7 769.2 68.0 721.5C65.3 673.7 64.0 581.8 64.0 512.0C64.0 442.2 65.3 350.3 68.0 302.5C70.7 254.8 74.7 247.3 80.2 225.4C85.7 203.5 92.4 186.9 100.9 171.2C109.3 155.4 119.0 142.4 130.7 130.7C142.4 119.0 155.4 109.3 171.2 100.9C186.9 92.4 203.5 85.7 225.4 80.2C247.3 74.7 254.8 70.7 302.5 68.0C350.3 65.3 442.2 64.0 512.0 64.0C581.8 64.0 673.7 65.3 721.5 68.0C769.2 70.7 776.7 74.7 798.6 80.2C820.5 85.7 837.1 92.4 852.8 100.9C868.6 109.3 881.6 119.0 893.3 130.7C905.0 142.4 914.7 155.4 923.1 171.2C931.6 186.9 938.3 203.5 943.8 225.4C949.3 247.3 953.3 254.8 956.0 302.5C958.7 350.3 960.0 442.2 960.0 512.0Z"/>
+    </clipPath>
+    <clipPath id="orbClip">
+      <circle cx="512" cy="512" r="336"/>
+    </clipPath>
   </defs>
 
-  <!-- Rounded squircle base -->
-  <rect x="24" y="24" width="464" height="464" rx="108" ry="108" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="8"/>
+  <!-- Continuous Apple-Proportion Squircle Canvas -->
+  <path d="M960.0 512.0C960.0 581.8 958.7 673.7 956.0 721.5C953.3 769.2 949.3 776.7 943.8 798.6C938.3 820.5 931.6 837.1 923.1 852.8C914.7 868.6 905.0 881.6 893.3 893.3C881.6 905.0 868.6 914.7 852.8 923.1C837.1 931.6 820.5 938.3 798.6 943.8C776.7 949.3 769.2 953.3 721.5 956.0C673.7 958.7 581.8 960.0 512.0 960.0C442.2 960.0 350.3 958.7 302.5 956.0C254.8 953.3 247.3 949.3 225.4 943.8C203.5 938.3 186.9 931.6 171.2 923.1C155.4 914.7 142.4 905.0 130.7 893.3C119.0 881.6 109.3 868.6 100.9 852.8C92.4 837.1 85.7 820.5 80.2 798.6C74.7 776.7 70.7 769.2 68.0 721.5C65.3 673.7 64.0 581.8 64.0 512.0C64.0 442.2 65.3 350.3 68.0 302.5C70.7 254.8 74.7 247.3 80.2 225.4C85.7 203.5 92.4 186.9 100.9 171.2C109.3 155.4 119.0 142.4 130.7 130.7C142.4 119.0 155.4 109.3 171.2 100.9C186.9 92.4 203.5 85.7 225.4 80.2C247.3 74.7 254.8 70.7 302.5 68.0C350.3 65.3 442.2 64.0 512.0 64.0C581.8 64.0 673.7 65.3 721.5 68.0C769.2 70.7 776.7 74.7 798.6 80.2C820.5 85.7 837.1 92.4 852.8 100.9C868.6 109.3 881.6 119.0 893.3 130.7C905.0 142.4 914.7 155.4 923.1 171.2C931.6 186.9 938.3 203.5 943.8 225.4C949.3 247.3 953.3 254.8 956.0 302.5C958.7 350.3 960.0 442.2 960.0 512.0Z" fill="url(#sqBg)"/>
+  <g clip-path="url(#sqClip)">
+    <rect x="0" y="0" width="1024" height="1024" fill="url(#topSheen)"/>
+    <rect x="0" y="0" width="1024" height="1024" fill="url(#coreAura)"/>
 
-  <!-- Subtle sweep arc accent -->
-  <path d="M 102 390 C 175 428, 286 426, 368 386" fill="none" stroke="#38BDF8" stroke-opacity="0.28" stroke-width="14" stroke-linecap="round"/>
+    <!-- Subtle Precision Outer Calibration Track -->
+    <circle cx="512" cy="512" r="386" fill="none" stroke="#93C5FD" stroke-opacity="0.10" stroke-width="2.5"/>
 
-  <!-- Broom handle (diagonal top-right to center) -->
-  <path d="M 382 104 C 392 114, 392 130, 382 140 L 266 256 L 234 224 L 346 104 C 356 94, 372 94, 382 104 Z" fill="url(#handleGrad)"/>
+    <!-- Sculpted Optical Lens Sphere -->
+    <circle cx="512" cy="512" r="336" fill="url(#orbBase)"/>
 
-  <!-- Collar / ferrule binding bristles -->
-  <path d="M 224 214 L 276 266 L 252 290 L 200 238 Z" fill="url(#collarGrad)"/>
+    <g clip-path="url(#orbClip)">
+      <!-- Band 1: Leading Kinetic Sweep -->
+      <circle cx="216" cy="216" r="458" fill="none" stroke="url(#sweepLead)" stroke-width="86"/>
+      <circle cx="216" cy="216" r="416" fill="none" stroke="#FFFFFF" stroke-opacity="0.66" stroke-width="4.5"/>
 
-  <!-- Flared broom bristles -->
-  <path d="M 200 242 L 250 292 C 232 332, 206 368, 174 396 C 154 396, 138 388, 124 374 C 110 360, 102 342, 104 322 C 132 290, 164 262, 200 242 Z" fill="url(#bristleGrad)"/>
+      <!-- Band 2: Core Multi-Layer Sweep -->
+      <circle cx="216" cy="216" r="574" fill="none" stroke="url(#sweepCore)" stroke-width="86"/>
+      <circle cx="216" cy="216" r="532" fill="none" stroke="#FFFFFF" stroke-opacity="0.52" stroke-width="4"/>
 
-  <!-- Crisp bristle separation grooves for 16px legibility -->
-  <path d="M 208 272 L 136 356" fill="none" stroke="#0F2942" stroke-width="10" stroke-linecap="round"/>
-  <path d="M 226 288 L 160 378" fill="none" stroke="#0F2942" stroke-width="10" stroke-linecap="round"/>
+      <!-- Band 3: Foundation Deep Sweep -->
+      <circle cx="216" cy="216" r="700" fill="none" stroke="url(#sweepBase)" stroke-width="112"/>
+      <circle cx="216" cy="216" r="645" fill="none" stroke="#BAE6FD" stroke-opacity="0.40" stroke-width="3.5"/>
 
-  <!-- Primary 4-point sparkle (top-left) -->
-  <path d="M 142 112 L 154 146 L 188 158 L 154 170 L 142 204 L 130 170 L 96 158 L 130 146 Z" fill="url(#sparkleGrad)"/>
+      <!-- 3D Spherical Volume Depth -->
+      <circle cx="512" cy="512" r="336" fill="url(#orbDepth)"/>
 
-  <!-- Secondary 4-point sparkle (bottom-right) -->
-  <path d="M 372 284 L 380 308 L 404 316 L 380 324 L 372 348 L 364 324 L 340 316 L 364 308 Z" fill="#FEF08A"/>
+      <!-- Luminous Aura in Cleared Spotless Quadrant -->
+      <circle cx="384" cy="380" r="176" fill="url(#sparkHalo)"/>
+    </g>
 
-  <!-- Small dot accent -->
-  <circle cx="212" cy="128" r="10" fill="#67E8F9" fill-opacity="0.85"/>
+    <!-- Machined Glass Lens Bezel -->
+    <circle cx="512" cy="512" r="336" fill="none" stroke="url(#orbRim)" stroke-width="8"/>
+
+    <!-- 4-Point Diagnostic Spark -->
+    <path d="M384.0 256.0C403.2 360.8 403.2 360.8 508.0 380.0C403.2 399.2 403.2 399.2 384.0 504.0C364.8 399.2 364.8 399.2 260.0 380.0C364.8 360.8 364.8 360.8 384.0 256.0Z" fill="url(#sparkFill)"/>
+  </g>
+
+  <!-- Crisp 360-Degree Specular Squircle Rim -->
+  <path d="M955.0 512.0C955.0 581.0 953.7 671.9 951.0 719.1C948.4 766.4 944.4 773.7 939.0 795.4C933.6 817.0 926.9 833.4 918.6 849.0C910.2 864.6 900.6 877.5 889.0 889.0C877.5 900.6 864.6 910.2 849.0 918.6C833.4 926.9 817.0 933.6 795.4 939.0C773.7 944.4 766.4 948.4 719.1 951.0C671.9 953.7 581.0 955.0 512.0 955.0C443.0 955.0 352.1 953.7 304.9 951.0C257.6 948.4 250.3 944.4 228.6 939.0C207.0 933.6 190.6 926.9 175.0 918.6C159.4 910.2 146.5 900.6 135.0 889.0C123.4 877.5 113.8 864.6 105.4 849.0C97.1 833.4 90.4 817.0 85.0 795.4C79.6 773.7 75.6 766.4 73.0 719.1C70.3 671.9 69.0 581.0 69.0 512.0C69.0 443.0 70.3 352.1 73.0 304.9C75.6 257.6 79.6 250.3 85.0 228.6C90.4 207.0 97.1 190.6 105.4 175.0C113.8 159.4 123.4 146.5 135.0 135.0C146.5 123.4 159.4 113.8 175.0 105.4C190.6 97.1 207.0 90.4 228.6 85.0C250.3 79.6 257.6 75.6 304.9 73.0C352.1 70.3 443.0 69.0 512.0 69.0C581.0 69.0 671.9 70.3 719.1 73.0C766.4 75.6 773.7 79.6 795.4 85.0C817.0 90.4 833.4 97.1 849.0 105.4C864.6 113.8 877.5 123.4 889.0 135.0C900.6 146.5 910.2 159.4 918.6 175.0C926.9 190.6 933.6 207.0 939.0 228.6C944.4 250.3 948.4 257.6 951.0 304.9C953.7 352.1 955.0 443.0 955.0 512.0Z" fill="none" stroke="url(#sqRim)" stroke-width="6.5"/>
 </svg>

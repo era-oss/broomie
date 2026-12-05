@@ -49,7 +49,7 @@ pub const PREVIEW_SCENES: &[PreviewSceneMeta] = &[
     },
     PreviewSceneMeta {
         id: "dev-caches",
-        title: "Cleanup / Dev & AI Caches",
+        title: "Cleanup / Developer Cleanup",
         viewport: (1280.0, 820.0),
         dark: true,
     },
@@ -61,7 +61,7 @@ pub const PREVIEW_SCENES: &[PreviewSceneMeta] = &[
     },
     PreviewSceneMeta {
         id: "recovery",
-        title: "Storage / Recovery & CoW Vault",
+        title: "Recovery & CoW Vault",
         viewport: (1280.0, 820.0),
         dark: true,
     },
@@ -85,7 +85,7 @@ pub const PREVIEW_SCENES: &[PreviewSceneMeta] = &[
     },
     PreviewSceneMeta {
         id: "optimize",
-        title: "Security & Optimize",
+        title: "Optimize & Utilities",
         viewport: (1280.0, 820.0),
         dark: true,
     },

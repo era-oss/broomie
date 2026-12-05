@@ -12,12 +12,14 @@
 use broomie_core::platform::OsKind;
 use broomie_core::{AutoStartMode, BackendMode, Language, ScanProfile, ThemeKind};
 use broomie_i18n::tr;
-use rune::{Color, Cx, El, Tx, col, el, row, text};
+use rune::{Cx, El, Transition, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl, Switch, TextInput, glyphs};
 
 use crate::components::inspector::{
-    bento_card, grouped_section, hub_tabs_bar, kv_row, neutral_badge, setting_row, status_pill,
+    HubTabItem, StickyActionDock, bento_card, grouped_section, h_divider, hub_tabs_bar_with_badges,
+    kv_row, neutral_badge, setting_row, status_pill,
 };
+use crate::components::sidebar::ICON_BRAND;
 use crate::state::{
     FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionEntry, PermissionRequirement,
     PermissionStatus, SettingsTab, format_autostart_backend, format_autostart_mode,
@@ -28,8 +30,9 @@ use crate::theme::BroomieTheme;
 use crate::views::update;
 use crate::widgets::GuiHost;
 
-const ALL_THEMES: [ThemeKind; 7] = [
+const ALL_THEMES: [ThemeKind; 8] = [
     ThemeKind::Adaptive,
+    ThemeKind::StudioLight,
     ThemeKind::Catppuccin,
     ThemeKind::TokyoNight,
     ThemeKind::Gruvbox,
@@ -39,74 +42,6 @@ const ALL_THEMES: [ThemeKind; 7] = [
 ];
 
 const ALL_PROFILES: [ScanProfile; 3] = [ScanProfile::Quick, ScanProfile::Dev, ScanProfile::Deep];
-
-struct ThemeSwatch {
-    bg: Color,
-    fg: Color,
-    accent: Color,
-    border: Color,
-}
-
-fn swatch_rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: rune::theme::srgb_decode(r as f32 / 255.0),
-        g: rune::theme::srgb_decode(g as f32 / 255.0),
-        b: rune::theme::srgb_decode(b as f32 / 255.0),
-        a: 1.0,
-    }
-}
-
-/// Lightweight static swatch colors matching [`BroomieTheme::resolve`] without allocating a [`Kit`].
-fn theme_swatch(kind: ThemeKind, system_dark: bool) -> ThemeSwatch {
-    let (bg, fg, accent) = match kind {
-        ThemeKind::Adaptive if !system_dark => (
-            swatch_rgb(246, 247, 249),
-            swatch_rgb(23, 27, 34),
-            swatch_rgb(14, 116, 144),
-        ),
-        ThemeKind::Adaptive => (
-            swatch_rgb(17, 20, 26),
-            swatch_rgb(233, 237, 243),
-            swatch_rgb(56, 189, 248),
-        ),
-        ThemeKind::Catppuccin => (
-            swatch_rgb(30, 30, 46),
-            swatch_rgb(205, 214, 244),
-            swatch_rgb(137, 180, 250),
-        ),
-        ThemeKind::TokyoNight => (
-            swatch_rgb(26, 27, 38),
-            swatch_rgb(192, 202, 245),
-            swatch_rgb(122, 162, 247),
-        ),
-        ThemeKind::Gruvbox => (
-            swatch_rgb(40, 40, 40),
-            swatch_rgb(235, 219, 178),
-            swatch_rgb(250, 189, 47),
-        ),
-        ThemeKind::Dracula => (
-            swatch_rgb(40, 42, 54),
-            swatch_rgb(248, 248, 242),
-            swatch_rgb(189, 147, 249),
-        ),
-        ThemeKind::Nord => (
-            swatch_rgb(46, 52, 64),
-            swatch_rgb(236, 239, 244),
-            swatch_rgb(136, 192, 208),
-        ),
-        ThemeKind::HighContrast => (
-            swatch_rgb(0, 0, 0),
-            swatch_rgb(255, 255, 255),
-            swatch_rgb(0, 229, 255),
-        ),
-    };
-    ThemeSwatch {
-        bg,
-        fg,
-        accent,
-        border: bg.mix(fg, 0.25),
-    }
-}
 
 pub fn render<S: GuiHost>(
     host: &S,
@@ -118,25 +53,28 @@ pub fn render<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
+    let reduced_motion = cx.is_reduced_motion();
 
-    let tab_specs: Vec<(&str, bool, GuiAction)> = SettingsTab::ALL
+    let tab_items: Vec<HubTabItem<'_>> = SettingsTab::ALL
         .iter()
         .map(|&tab| {
-            (
+            let mut item = HubTabItem::new(
                 tab.label(lang),
                 state.settings_tab == tab,
                 GuiAction::SetSettingsTab(tab),
-            )
+            );
+            if tab == SettingsTab::Permissions {
+                let missing = state.permissions_snapshot.missing_required_count();
+                if missing > 0 {
+                    item = item.badge(missing.to_string()).badge_color(k.c.warning.fg);
+                }
+            }
+            item
         })
         .collect();
 
-    let mut save_controls = row()
-        .key("settings-header-bar")
-        .gap(8.0)
-        .center_y()
-        .flex_wrap();
-    if state.settings_dirty {
-        save_controls = save_controls.child(
+    let header_controls = if state.settings_dirty {
+        row().key("settings-header-bar").gap(6.0).center_y().child(
             status_pill(
                 theme,
                 tr(lang, "settings.unsaved"),
@@ -144,43 +82,51 @@ pub fn render<S: GuiHost>(
                 k.c.warning.bg,
                 k.c.warning.border,
             )
-            .key("settings-unsaved-badge"),
-        );
-    }
-    save_controls = save_controls
-        .child(
-            Button::new(tr(lang, "settings.reset"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .disabled(!state.settings_dirty)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ResetSettingsDraft);
-                })
-                .build(k)
-                .key("settings-reset-btn"),
+            .key("settings-header-dirty-dot"),
         )
-        .child(
-            Button::new(tr(lang, "settings.save"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .disabled(!state.settings_dirty)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SaveSettings);
-                })
-                .build(k)
-                .key("settings-save-btn"),
-        );
+    } else {
+        row()
+            .key("settings-header-bar")
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                Button::new(tr(lang, "settings.reset"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(true)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ResetSettingsDraft);
+                    })
+                    .build(k)
+                    .key("settings-reset-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "settings.save"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(true)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SaveSettings);
+                    })
+                    .build(k)
+                    .key("settings-save-btn"),
+            )
+    };
 
-    let top_bar = hub_tabs_bar(
+    let top_bar = hub_tabs_bar_with_badges(
         theme,
         "settings-tabs",
-        &tab_specs,
-        Some(save_controls),
+        &tab_items,
+        Some(header_controls),
+        reduced_motion,
         dispatch,
     );
 
     let active_body = match state.settings_tab {
-        SettingsTab::Appearance => render_appearance_tab(state, theme, cx.system_dark(), dispatch),
+        SettingsTab::Appearance => {
+            render_appearance_tab(state, theme, cx.system_dark(), reduced_motion, dispatch)
+        }
         SettingsTab::CleaningVault => render_cleaning_vault_tab(state, theme, dispatch),
         SettingsTab::SmartCareRules => render_smart_care_rules_tab(state, theme, dispatch),
         SettingsTab::DaemonStartup => render_daemon_startup_tab(state, theme, dispatch),
@@ -190,20 +136,206 @@ pub fn render<S: GuiHost>(
         }
     };
 
-    col()
+    let mut root = col()
         .key("view-settings")
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
         .gap(16.0)
         .child(top_bar)
-        .child(active_body)
+        .child(active_body);
+
+    if state.settings_dirty {
+        let mut dock = StickyActionDock::new("settings-sticky-save-dock")
+            .leading(
+                status_pill(
+                    theme,
+                    tr(lang, "settings.unsaved"),
+                    k.c.warning.fg,
+                    k.c.warning.bg,
+                    k.c.warning.border,
+                )
+                .key("settings-unsaved-badge"),
+            )
+            .center(
+                text(match lang {
+                    Language::En => "Review changes or save to apply across Broomie.",
+                    Language::Vi => "Xem lại thay đổi hoặc nhấn Lưu để áp dụng.",
+                })
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+            )
+            .trailing_items(vec![
+                Button::new(tr(lang, "settings.reset"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ResetSettingsDraft);
+                    })
+                    .build(k)
+                    .key("settings-reset-btn"),
+                Button::new(tr(lang, "settings.save"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SaveSettings);
+                    })
+                    .build(k)
+                    .key("settings-save-btn"),
+            ])
+            .build(theme)
+            .role("region");
+
+        if !reduced_motion && theme.allows_glass() {
+            dock = dock.transition(Transition::offset(0.0, 24.0).combined(Transition::opacity()));
+        }
+        root = root.child(dock);
+    }
+
+    root
+}
+
+fn render_theme_mini_window(
+    preview: &BroomieTheme,
+    parent_theme: &BroomieTheme,
+    tk: ThemeKind,
+    active: bool,
+    label: &str,
+) -> El {
+    let pk = &preview.kit;
+    let k = &parent_theme.kit;
+
+    let sidebar = col()
+        .w(32.0)
+        .h_full()
+        .px(5.0)
+        .py(6.0)
+        .gap(4.0)
+        .fill(pk.c.bg_deep)
+        .a11y_hidden()
+        .child(
+            row()
+                .gap(2.5)
+                .child(el().size(3.5, 3.5).radius(2.0).fill(pk.c.danger.fg))
+                .child(el().size(3.5, 3.5).radius(2.0).fill(pk.c.warning.fg))
+                .child(el().size(3.5, 3.5).radius(2.0).fill(pk.c.success.fg)),
+        )
+        .child(el().w_full().h(4.0).radius(2.0).fill(pk.c.bg_accent))
+        .child(
+            el().w(16.0)
+                .h(3.0)
+                .radius(1.5)
+                .fill(pk.c.text_muted.alpha(0.35)),
+        )
+        .child(
+            el().w(18.0)
+                .h(3.0)
+                .radius(1.5)
+                .fill(pk.c.text_muted.alpha(0.25)),
+        );
+
+    let canvas = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .padding(6.0)
+        .gap(5.0)
+        .fill(pk.c.bg_base)
+        .a11y_hidden()
+        .child(
+            row()
+                .w_full()
+                .h(24.0)
+                .px(6.0)
+                .gap(4.0)
+                .center_y()
+                .radius(4.0)
+                .fill(pk.c.layer_01)
+                .border(1.0, pk.c.border_weak)
+                .child(
+                    el().w(34.0)
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(pk.c.text_base.alpha(0.75)),
+                )
+                .child(spacer())
+                .child(el().w(20.0).h(8.0).radius(3.0).fill(pk.c.bg_accent)),
+        )
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .px(6.0)
+                .py(5.0)
+                .gap(4.0)
+                .radius(4.0)
+                .fill(pk.c.layer_01)
+                .border(1.0, pk.c.border_weak)
+                .child(el().w_frac(0.75).h(4.0).radius(2.0).fill(pk.c.layer_02))
+                .child(
+                    el().w_frac(0.55)
+                        .h(3.5)
+                        .radius(2.0)
+                        .fill(pk.c.text_muted.alpha(0.35)),
+                ),
+        );
+
+    let mini_window = row()
+        .w_full()
+        .h(74.0)
+        .padding(2.0)
+        .gap(2.0)
+        .radius(6.0)
+        .continuous_corners()
+        .fill(pk.c.bg_base)
+        .border(1.0, pk.c.border_weak)
+        .child(sidebar.radius(4.0))
+        .child(canvas.radius(4.0));
+
+    let mut footer = row().w_full().min_w(0.0).gap(6.0).center_y().child(
+        text(label)
+            .font(if active {
+                k.ty.small_medium
+            } else {
+                k.ty.small
+            })
+            .color(if active {
+                k.c.text_base
+            } else {
+                k.c.text_muted
+            })
+            .truncate()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+    );
+
+    if active {
+        footer = footer.child(
+            el().key(format!("settings-theme-active-{tk:?}"))
+                .size(16.0, 16.0)
+                .shrink()
+                .center()
+                .radius(999.0)
+                .fill(k.c.bg_accent)
+                .a11y_hidden()
+                .child(icon(&glyphs::CHECK, 10.0).color(k.c.bg_deep)),
+        );
+    }
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(mini_window)
+        .child(footer)
 }
 
 fn render_appearance_tab<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     system_dark: bool,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -215,51 +347,53 @@ fn render_appearance_tab<S: GuiHost>(
         .key("settings-theme-cards")
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
+        .gap(10.0)
         .flex_wrap();
     for tk in ALL_THEMES {
-        let swatch = theme_swatch(tk, system_dark);
+        let preview = BroomieTheme::resolve(tk, system_dark);
         let active = draft.theme == tk;
         let label = tr(lang, theme_i18n_key(tk));
-        theme_cards_row = theme_cards_row.child(
-            row()
-                .key(format!("settings-theme-{tk:?}"))
-                .role("button")
-                .label(label)
-                .px(10.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.md)
-                .fill(if active { k.c.layer_02 } else { swatch.bg })
-                .border(
-                    if active { 2.0 } else { 1.0 },
-                    if active {
-                        k.c.border_focus
-                    } else {
-                        k.c.border_weak
-                    },
-                )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        let mut card = el()
+            .key(format!("settings-theme-{tk:?}"))
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .focus_selected(active)
+            .w(152.0)
+            .shrink()
+            .min_w(136.0)
+            .padding(8.0)
+            .radius(k.radius.lg)
+            .continuous_corners()
+            .fill(if active { k.c.layer_02 } else { k.c.layer_01 })
+            .border(
+                if active { 2.0 } else { 1.0 },
+                if active {
+                    k.c.border_focus
+                } else {
+                    k.c.border_weak
+                },
+            )
+            .hover_fill(k.c.layer_02)
+            .hover_border(k.c.border_base)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                if !reduced_motion {
                     tx.color_motion(color_motion);
-                    dispatch(s, tx, GuiAction::SetThemePreview(tk));
-                })
-                .child(
-                    el().size(12.0, 12.0)
-                        .radius(6.0)
-                        .fill(swatch.accent)
-                        .border(1.0, swatch.border),
-                )
-                .child(
-                    text(label)
-                        .font(if active {
-                            k.ty.ui_medium
-                        } else {
-                            k.ty.small_medium
-                        })
-                        .color(if active { k.c.text_base } else { swatch.fg }),
-                ),
-        );
+                }
+                dispatch(s, tx, GuiAction::SetThemePreview(tk));
+            })
+            .child(render_theme_mini_window(&preview, theme, tk, active, label));
+        if active && theme.allows_glass() {
+            card = card.radial_gradient(
+                [0.5, 0.2],
+                120.0,
+                [
+                    (0.0, theme.accent_glow),
+                    (1.0, theme.accent_glow.alpha(0.0)),
+                ],
+            );
+        }
+        theme_cards_row = theme_cards_row.child(card);
     }
 
     let theme_card = bento_card(
@@ -269,7 +403,13 @@ fn render_appearance_tab<S: GuiHost>(
         Some(tr(lang, "settings.theme_desc").to_string()),
         None,
         None,
-        vec![],
+        vec![neutral_badge(
+            theme,
+            match lang {
+                Language::En => "8 Themes",
+                Language::Vi => "8 Giao diện",
+            },
+        )],
         theme_cards_row,
     );
 
@@ -283,8 +423,8 @@ fn render_appearance_tab<S: GuiHost>(
         theme,
         "settings-appearance-prefs",
         match lang {
-            Language::En => "Language & Window Material",
-            Language::Vi => "Ngôn ngữ & Chất liệu cửa sổ",
+            Language::En => "Language, Window Material & Setup",
+            Language::Vi => "Ngôn ngữ, Chất liệu cửa sổ & Thiết lập",
         },
         vec![
             setting_row(
@@ -313,12 +453,13 @@ fn render_appearance_tab<S: GuiHost>(
                 },
                 Some(
                     match lang {
-                        Language::En => "Apply translucent OS sidebar material (macOS vibrancy / Windows Mica) behind navigation.",
-                        Language::Vi => "Áp dụng nền kính mờ hệ thống (macOS Vibrancy / Windows Mica) cho thanh điều hướng.",
+                        Language::En => "Session-only toggle applying translucent OS sidebar material (macOS vibrancy / Windows Mica) when glass effects are enabled (disabled in High Contrast).",
+                        Language::Vi => "Tùy chọn theo phiên làm việc: áp dụng nền kính mờ hệ thống (macOS Vibrancy / Windows Mica) khi bật hiệu ứng kính (tắt ở chế độ Tương phản cao).",
                     }
                     .to_string(),
                 ),
-                Switch::new(state.sidebar_vibrancy)
+                Switch::new(state.sidebar_vibrancy && theme.allows_glass())
+                    .disabled(theme.is_high_contrast())
                     .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleSidebarVibrancy);
                     })
@@ -328,6 +469,32 @@ fn render_appearance_tab<S: GuiHost>(
                         Language::Vi => "Hiệu ứng trong mờ thanh bên",
                     })
                     .key("settings-sidebar-vibrancy-switch"),
+            ),
+            setting_row(
+                theme,
+                "settings-row-onboarding",
+                match lang {
+                    Language::En => "First-Run Setup Wizard",
+                    Language::Vi => "Trình hướng dẫn thiết lập ban đầu",
+                },
+                Some(
+                    match lang {
+                        Language::En => "Walk through safety defaults, OS permissions readiness, and run a guided quick scan.",
+                        Language::Vi => "Xem lại chế độ an toàn mặc định, quyền hệ thống và chạy quét nhanh.",
+                    }
+                    .to_string(),
+                ),
+                Button::new(match lang {
+                    Language::En => "Re-open Setup Wizard",
+                    Language::Vi => "Mở lại Hướng dẫn thiết lập",
+                })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::OpenOnboarding);
+                })
+                .build(k)
+                .key("settings-open-onboarding-btn"),
             ),
         ],
     );
@@ -1777,6 +1944,17 @@ fn render_permissions_tab<S: GuiHost>(
         }),
         Some(&glyphs::LOCK),
         vec![
+            Button::new(match lang {
+                Language::En => "Setup Wizard",
+                Language::Vi => "Hướng dẫn thiết lập",
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::OpenOnboarding);
+            })
+            .build(k)
+            .key("settings-permissions-onboarding-btn"),
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -2010,18 +2188,65 @@ fn render_updates_about_tab<S: GuiHost>(
             )),
     );
 
+    let k = &theme.kit;
+    let about_tagline = match lang {
+        Language::En => "Cross-platform developer & system utility suite",
+        Language::Vi => "Bộ công cụ hệ thống & developer đa nền tảng",
+    };
+    let about_brand_hero = row()
+        .key("settings-about-brand")
+        .w_full()
+        .min_w(0.0)
+        .pb(6.0)
+        .gap(14.0)
+        .center_y()
+        .child(
+            el().key("settings-about-brand-mark")
+                .size(52.0, 52.0)
+                .shrink()
+                .center()
+                .child(icon(&ICON_BRAND, 52.0)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(text("Broomie").font(theme.ty_section).color(k.c.text_base))
+                        .child(neutral_badge(
+                            theme,
+                            format!("v{}", env!("CARGO_PKG_VERSION")),
+                        )),
+                )
+                .child(
+                    text(about_tagline)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
+
     let about_card = bento_card(
         theme,
         "settings-about",
         tr(lang, "settings.sec_about"),
         None,
         None,
-        Some(&glyphs::SPARKLE),
+        None,
         vec![],
         col()
             .w_full()
             .min_w(0.0)
-            .gap(6.0)
+            .gap(8.0)
+            .child(about_brand_hero)
+            .child(h_divider(theme))
             .child(kv_row(
                 theme,
                 tr(lang, "update.current_version"),
@@ -2055,4 +2280,143 @@ fn render_updates_about_tab<S: GuiHost>(
         .child(update_el)
         .child(env_card)
         .child(about_card)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use broomie_core::{CoreBackend, Language, MockCoreBackend, ThemeKind};
+    use rune::{Env, Runtime};
+
+    use super::ALL_THEMES;
+    use crate::GuiAdapter;
+    use crate::app::view_gui;
+    use crate::preview::audit_runtime_layout;
+    use crate::state::{GuiSection, SettingsTab};
+
+    async fn build_settings_mock_state() -> crate::GuiState {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let mut state = adapter.initial_state();
+        adapter
+            .refresh_section(&mut state, GuiSection::Settings)
+            .await
+            .expect("refresh settings");
+        state.section = GuiSection::Settings;
+        state.settings_tab = SettingsTab::Appearance;
+        state
+    }
+
+    #[tokio::test]
+    async fn settings_theme_swatches_onboarding_and_sticky_save_dock_work_across_viewports() {
+        let base = build_settings_mock_state().await;
+
+        let mut rt = Runtime::new(base.clone(), view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.05);
+
+        // All 8 mini-window preview swatch cards (including StudioLight) are rendered
+        for tk in ALL_THEMES {
+            assert!(
+                rt.find(&format!("settings-theme-{tk:?}")).is_some(),
+                "missing theme swatch for {tk:?}"
+            );
+        }
+        assert!(rt.find("settings-theme-active-Adaptive").is_some());
+        assert!(rt.find("settings-save-btn").is_some());
+        assert!(rt.find("settings-open-onboarding-btn").is_some());
+        assert!(rt.find("settings-sticky-save-dock").is_none());
+
+        // Clicking StudioLight theme swatch sets draft dirty & shows StickyActionDock
+        let (sx, sy) = rt
+            .find("settings-theme-StudioLight")
+            .expect("StudioLight swatch");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        rt.frame(0.05);
+
+        assert_eq!(rt.state.settings_draft.theme, ThemeKind::StudioLight);
+        assert!(rt.state.settings_dirty);
+        assert!(rt.find("settings-sticky-save-dock").is_some());
+        assert!(rt.find("settings-unsaved-badge").is_some());
+        assert!(rt.find("settings-save-btn").is_some());
+        assert!(rt.find("settings-reset-btn").is_some());
+
+        // Re-open First-Run Setup Wizard button dispatches GuiAction::OpenOnboarding
+        let (ox, oy) = rt
+            .find("settings-open-onboarding-btn")
+            .expect("settings-open-onboarding-btn");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.0);
+        assert!(rt.state.onboarding_open);
+
+        // Permissions tab also exposes Re-open Setup Wizard button
+        let mut perm_state = base.clone();
+        perm_state.settings_tab = SettingsTab::Permissions;
+        let mut perm_rt = Runtime::new(perm_state, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+        perm_rt.frame(0.0);
+        assert!(
+            perm_rt
+                .find("settings-permissions-onboarding-btn")
+                .is_some()
+        );
+
+        // Zero overflows, 1 toolbar, zero debug leaks across viewports, themes, languages & reduced motion
+        for (label, theme_kind, lang, vp, env, rm, dirty) in [
+            (
+                "settings-960-dark-dirty",
+                ThemeKind::Adaptive,
+                Language::En,
+                (960.0, 620.0),
+                Env::new(true, 1.0),
+                false,
+                true,
+            ),
+            (
+                "settings-1280-studiolight-vi-clean",
+                ThemeKind::StudioLight,
+                Language::Vi,
+                (1280.0, 820.0),
+                Env::new(false, 1.0),
+                true,
+                false,
+            ),
+            (
+                "settings-1728-hc-2x-dirty",
+                ThemeKind::HighContrast,
+                Language::En,
+                (1728.0, 1117.0),
+                Env::new(true, 2.0),
+                false,
+                true,
+            ),
+        ] {
+            let mut st = base.clone();
+            st.config.theme = theme_kind;
+            st.settings_draft.theme = theme_kind;
+            st.config.lang = lang;
+            st.settings_draft.lang = lang;
+            st.settings_dirty = dirty;
+            let mut audit_rt = Runtime::new(st, view_gui, vp, env);
+            audit_rt.set_system_reduced_motion(rm);
+            audit_rt.frame(0.0);
+            audit_rt.frame(0.05);
+            let report = audit_runtime_layout(&audit_rt, vp);
+            assert_eq!(report.toolbar_count, 1, "[{label}] toolbar_count");
+            assert_eq!(report.empty_toolbars, 0, "[{label}] empty_toolbars");
+            assert!(
+                report.overflow_elements.is_empty(),
+                "[{label}] overflows: {:#?}",
+                report.overflow_elements
+            );
+            assert!(
+                report.debug_leak_texts.is_empty(),
+                "[{label}] debug leaks: {:#?}",
+                report.debug_leak_texts
+            );
+        }
+    }
 }

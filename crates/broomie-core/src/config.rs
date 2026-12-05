@@ -89,6 +89,8 @@ pub enum DeletionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeKind {
     Adaptive,
+    #[serde(alias = "Light", alias = "light", alias = "studio_light")]
+    StudioLight,
     Catppuccin,
     TokyoNight,
     Gruvbox,
@@ -166,6 +168,9 @@ pub struct BroomieConfig {
     /// Context-aware scheduled Smart Care policy (disabled by default).
     #[serde(default)]
     pub smart_care_schedule: broomie_monitor::SmartCareSchedulePolicy,
+    /// Whether the user has completed or skipped the GUI first-run onboarding wizard.
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl std::fmt::Debug for BroomieConfig {
@@ -202,6 +207,7 @@ impl std::fmt::Debug for BroomieConfig {
             )
             .field("vault_config", &self.vault_config)
             .field("smart_care_schedule", &self.smart_care_schedule)
+            .field("onboarding_completed", &self.onboarding_completed)
             .finish()
     }
 }
@@ -232,6 +238,7 @@ impl Default for BroomieConfig {
             enable_packet_bandwidth_probe: false,
             vault_config: broomie_recovery::VaultConfig::default(),
             smart_care_schedule: broomie_monitor::SmartCareSchedulePolicy::default(),
+            onboarding_completed: false,
         }
     }
 }

@@ -2,14 +2,14 @@
 //! progress -> SHA-256 verify -> atomic install -> Restart Now), 12-hour cached GitHub
 //! Releases check, install-method detection, and release notes.
 
-use broomie_core::{UpdateCheckResult, UpdateStage};
+use broomie_core::{Language, UpdateCheckResult, UpdateStage};
 use broomie_i18n::tr;
 use chrono::Utc;
 use rune::{Cx, El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, glyphs};
 
 use crate::components::inspector::{
-    copyable_command_box, empty_state, kv_row, metric_tile, neutral_badge, section_card,
+    copyable_command_box_localized, empty_state, kv_row, metric_tile, neutral_badge, section_card,
     status_pill,
 };
 use crate::components::markdown::render_markdown;
@@ -40,7 +40,7 @@ pub fn render<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let lang = state.config.lang;
+    let lang = state.active_lang();
 
     let update_known = state
         .update_check
@@ -496,11 +496,15 @@ pub fn render<S: GuiHost>(
             ));
 
         if !upd.release_url.is_empty() {
-            pkg_col = pkg_col.child(copyable_command_box(
+            pkg_col = pkg_col.child(copyable_command_box_localized(
                 theme,
+                lang,
                 "update-release-url",
                 &upd.release_url,
-                "Release URL copied",
+                match lang {
+                    Language::En => "Release URL copied",
+                    Language::Vi => "Đã sao chép liên kết phát hành",
+                },
                 dispatch,
             ));
         }

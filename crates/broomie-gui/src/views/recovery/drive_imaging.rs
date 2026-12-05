@@ -3,17 +3,58 @@ use std::path::PathBuf;
 use broomie_core::Language;
 use broomie_core::monitor::SmartHealthGrade;
 use broomie_core::recovery::{
-    DdrescuePhase, DestinationCheck, LostPartitionStatus, PartitionConfidence, PartitionEntry,
+    DdrescuePhase, DestinationCheck, LostPartitionStatus, PartitionConfidence,
+    PartitionDiscoverySource, PartitionEntry,
 };
 use broomie_i18n::tr;
 use rune::{El, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Progress, Switch, TextInput};
 
-use super::{drive_permission_banner, safety_banner};
+use super::{drive_permission_banner, safe_destination_flow_strip, safety_banner};
 use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
-use crate::state::{FilePickTarget, GuiAction, GuiState, format_bytes, format_sector_hex_dump};
+use crate::state::{
+    DDRESCUE_SIZE_PRESETS, FilePickTarget, GuiAction, GuiState, format_bytes,
+    format_ddrescue_size_label, format_encryption_status, format_partition_scheme,
+    format_sector_hex_dump,
+};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
+
+fn format_partition_discovery_source(
+    src: PartitionDiscoverySource,
+    lang: Language,
+) -> &'static str {
+    match (src, lang) {
+        (PartitionDiscoverySource::PrimaryGpt, Language::En) => "Primary GPT",
+        (PartitionDiscoverySource::PrimaryGpt, Language::Vi) => "GPT chính",
+        (PartitionDiscoverySource::BackupGpt, Language::En) => "Backup GPT",
+        (PartitionDiscoverySource::BackupGpt, Language::Vi) => "GPT dự phòng",
+        (PartitionDiscoverySource::Mbr, Language::En) => "MBR Table",
+        (PartitionDiscoverySource::Mbr, Language::Vi) => "Bảng MBR",
+        (PartitionDiscoverySource::FilesystemSignatureScan, Language::En) => "Signature Scan",
+        (PartitionDiscoverySource::FilesystemSignatureScan, Language::Vi) => "Quét chữ ký FS",
+    }
+}
+
+fn parse_hex_or_dec_offset(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        let clean: String = hex.chars().filter(|c| *c != '_').collect();
+        if clean.is_empty() {
+            return None;
+        }
+        u64::from_str_radix(&clean, 16).ok()
+    } else {
+        let clean: String = trimmed.chars().filter(|c| *c != '_').collect();
+        clean.parse::<u64>().ok()
+    }
+}
 
 pub(super) fn render_imaging<S: GuiHost>(
     state: &GuiState,
@@ -35,8 +76,14 @@ pub(super) fn render_imaging<S: GuiHost>(
             .w_full()
             .gap(8.0)
             .flex_wrap()
-            .child(neutral_badge(theme, format!("{:?}", insp.drive.scheme)))
-            .child(neutral_badge(theme, format!("{:?}", insp.drive.encryption)))
+            .child(neutral_badge(
+                theme,
+                format_partition_scheme(insp.drive.scheme),
+            ))
+            .child(neutral_badge(
+                theme,
+                format_encryption_status(insp.drive.encryption, lang),
+            ))
             .child(neutral_badge(
                 theme,
                 if insp.drive.is_ssd == Some(true) {
@@ -187,6 +234,21 @@ pub(super) fn render_imaging<S: GuiHost>(
                     .placeholder(tr(lang, "recovery.imaging.dest_placeholder"))
                     .width(Some(300.0))
                     .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_image_dest_edit)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let raw = s
+                            .gui()
+                            .widgets
+                            .recovery_image_dest_edit
+                            .text
+                            .trim()
+                            .to_string();
+                        if raw.is_empty() {
+                            s.gui_mut().recovery.image_dest_path = None;
+                            s.gui_mut().recovery.image_dest_check = None;
+                        } else {
+                            dispatch(s, tx, GuiAction::SetRecoveryImageDest(PathBuf::from(raw)));
+                        }
+                    })
                     .on_submit(move |s: &mut S, tx: &mut Tx| {
                         let raw = s
                             .gui()
@@ -251,6 +313,31 @@ pub(super) fn render_imaging<S: GuiHost>(
                 ),
         );
     }
+
+    let src_flow = rec
+        .selected_source_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| match lang {
+            Language::En => "Source Drive".to_string(),
+            Language::Vi => "Ổ nguồn".to_string(),
+        });
+    let img_flow = rec
+        .image_dest_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| match lang {
+            Language::En => "Separate Image Output (.img)".to_string(),
+            Language::Vi => "Ảnh đĩa đích riêng (.img)".to_string(),
+        });
+    img_col = img_col.child(safe_destination_flow_strip(
+        theme,
+        lang,
+        "recovery-image-dest-flow-strip",
+        &src_flow,
+        &img_flow,
+        rec.current_image_dest_check(),
+    ));
 
     if let Some(chk) = rec.current_image_dest_check() {
         match chk {
@@ -419,18 +506,81 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .key(format!("recovery-ddrescue-retries-{retries}")),
         );
     }
-    retries_row = retries_row.child(
-        Button::new(tr(lang, "recovery.ddrescue.title"))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .disabled(!rec.can_start_imaging())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::StartDdrescueImage);
-            })
-            .build(k)
-            .key("recovery-start-ddrescue-btn"),
-    );
-    img_col = img_col.child(retries_row);
+    let blk_lbl = format_ddrescue_size_label(rec.ddrescue_block_size.as_deref());
+    let skip_lbl = format_ddrescue_size_label(rec.ddrescue_skip_size.as_deref());
+    let force_suffix = if rec.ddrescue_force {
+        match lang {
+            Language::En => " · Force",
+            Language::Vi => " · Ép ghi",
+        }
+    } else {
+        ""
+    };
+    retries_row = retries_row
+        .child(neutral_badge(
+            theme,
+            match lang {
+                Language::En => format!(
+                    "{blk_lbl} block · {skip_lbl} skip · {}x retries{force_suffix}",
+                    rec.ddrescue_retries
+                ),
+                Language::Vi => format!(
+                    "Khối {blk_lbl} · Nhảy {skip_lbl} · Thử lại {}x{force_suffix}",
+                    rec.ddrescue_retries
+                ),
+            },
+        ))
+        .child(
+            Button::new(tr(lang, "recovery.ddrescue.title"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(!rec.can_start_ddrescue())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::StartDdrescueImage);
+                })
+                .build(k)
+                .key("recovery-start-ddrescue-btn"),
+        );
+    img_col = img_col
+        .child(retries_row)
+        .child(ddrescue_size_preset_row(
+            theme,
+            "recovery-ddrescue-block-presets",
+            "recovery-ddrescue-block",
+            match lang {
+                Language::En => "Block size:",
+                Language::Vi => "Kích thước khối:",
+            },
+            lang,
+            rec.ddrescue_block_size.as_deref(),
+            GuiAction::SetDdrescueBlockSize,
+            dispatch,
+        ))
+        .child(ddrescue_size_preset_row(
+            theme,
+            "recovery-ddrescue-skip-presets",
+            "recovery-ddrescue-skip",
+            match lang {
+                Language::En => "Skip size:",
+                Language::Vi => "Bước nhảy:",
+            },
+            lang,
+            rec.ddrescue_skip_size.as_deref(),
+            GuiAction::SetDdrescueSkipSize,
+            dispatch,
+        ))
+        .child(
+            Checkbox::new(rec.ddrescue_force)
+                .label(match lang {
+                    Language::En => "Force ddrescue on unverified destination (`--force`)",
+                    Language::Vi => "Ép chạy ddrescue với đích chưa xác minh (`--force`)",
+                })
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleDdrescueForce);
+                })
+                .build(k)
+                .key("recovery-ddrescue-force-toggle"),
+        );
 
     let active_phase = rec.ddrescue_progress.as_ref().map(|p| p.phase);
     let completed_phases: &[DdrescuePhase] = rec
@@ -695,18 +845,12 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .center_y()
                 .child(
                     TextInput::new(&state.widgets.recovery_hex_offset_edit)
-                        .placeholder("Offset bytes (e.g. 0, 512)...")
-                        .width(Some(180.0))
+                        .placeholder("Offset bytes (e.g. 0, 512, 0x200)...")
+                        .width(Some(190.0))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_hex_offset_edit)
                         .on_submit(move |s: &mut S, tx: &mut Tx| {
-                            if let Ok(off) = s
-                                .gui()
-                                .widgets
-                                .recovery_hex_offset_edit
-                                .text
-                                .trim()
-                                .parse::<u64>()
-                            {
+                            let raw = &s.gui().widgets.recovery_hex_offset_edit.text;
+                            if let Some(off) = parse_hex_or_dec_offset(raw) {
                                 dispatch(s, tx, GuiAction::SetRecoveryHexOffset(off));
                             }
                         })
@@ -819,7 +963,10 @@ fn render_lost_partitions_card<S: GuiHost>(
                 .w_full()
                 .gap(8.0)
                 .flex_wrap()
-                .child(neutral_badge(theme, format!("{:?}", rep.primary_scheme)))
+                .child(neutral_badge(
+                    theme,
+                    format_partition_scheme(rep.primary_scheme),
+                ))
                 .child(neutral_badge(theme, format!("{}B sector", rep.sector_size)))
                 .child(status_pill(
                     theme,
@@ -921,10 +1068,10 @@ fn render_lost_partitions_card<S: GuiHost>(
                                 )
                                 .child(
                                     text(format!(
-                                        "offset 0x{:x} • {} • {:?}",
+                                        "offset 0x{:x} • {} • {}",
                                         part.start_offset,
                                         format_bytes(part.size_bytes),
-                                        part.scheme_source
+                                        format_partition_discovery_source(part.scheme_source, lang)
                                     ))
                                     .font(k.ty.mono)
                                     .color(k.c.text_muted),
@@ -1014,4 +1161,70 @@ fn render_partition_row(theme: &BroomieTheme, p: &PartitionEntry) -> El {
                 .font(k.ty.mono)
                 .color(k.c.text_muted),
         )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ddrescue_size_preset_row<S: GuiHost>(
+    theme: &BroomieTheme,
+    row_key: &str,
+    btn_prefix: &str,
+    title: &str,
+    lang: Language,
+    current: Option<&str>,
+    make_action: fn(Option<String>) -> GuiAction,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let mut r = row()
+        .key(row_key.to_string())
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(text(title).font(k.ty.small_medium).color(k.c.text_muted));
+    for preset in DDRESCUE_SIZE_PRESETS {
+        let active = match (current, preset) {
+            (None, None) => true,
+            (Some(c), Some(p)) => c.eq_ignore_ascii_case(p),
+            _ => false,
+        };
+        let label = match (preset, lang) {
+            (None, Language::En) => "Default",
+            (None, Language::Vi) => "Mặc định",
+            (Some(p), _) => p,
+        };
+        let slug = preset.unwrap_or("default");
+        let val = preset.map(str::to_string);
+        r = r.child(
+            Button::new(label)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, make_action(val.clone()));
+                })
+                .build(k)
+                .key(format!("{btn_prefix}-{slug}")),
+        );
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hex_or_dec_offset;
+
+    #[test]
+    fn hex_offset_parser_accepts_hex_and_decimal() {
+        assert_eq!(parse_hex_or_dec_offset("0"), Some(0));
+        assert_eq!(parse_hex_or_dec_offset("512"), Some(512));
+        assert_eq!(parse_hex_or_dec_offset("0x200"), Some(512));
+        assert_eq!(parse_hex_or_dec_offset("0X10_00"), Some(0x1000));
+        assert_eq!(parse_hex_or_dec_offset("0x"), None);
+        assert_eq!(parse_hex_or_dec_offset("abc"), None);
+    }
 }

@@ -3,29 +3,32 @@ use std::path::PathBuf;
 use broomie_core::analyzer::{DedupeAction, DiskColorMode};
 use broomie_core::cleaners::RiskLevel;
 use broomie_core::monitor::ReapAction;
+use broomie_core::platform::CloudProvider;
 use broomie_core::recovery::{ConflictPolicy, MediaCategory, ScanMode};
 use broomie_core::{
     AutoStartMode, DeletionMode, Language, OptimizationCategory, OptimizationSeverity, ScanProfile,
     ThemeKind,
 };
 
-use super::cleaner::{CargoSweepOption, CleanerCategoryFilter, DevCachesSubView, RiskFilter};
+use super::cleaner::{
+    CargoSweepOption, CleanerCategoryFilter, CleanerSubView, DevCachesSubView, DevEcosystem,
+    DomainFilterMode, DomainSortBy, RiskFilter,
+};
 use super::disk::{AgeThresholdFilter, DiskSubView, DupesMode};
-use super::logs::GuiLogFilter;
+use super::logs::{GuiLogFilter, GuiLogSessionFilter};
 use super::modals::CommandPaletteAction;
 use super::monitor::ProcessSort;
 use super::permissions::PermissionId;
 use super::radar::{RadarSubView, RadarWindow};
-use super::recovery::{RecoverySubTab, RecoveryViewMode};
+use super::recovery::{RecoveryInspectorTarget, RecoverySubTab, RecoveryViewMode};
 use super::tools::{AppSortBy, AppsSubView, OptimizeSubView, RemnantConfidenceFilter};
-use super::{GuiListKind, GuiNavGroup, GuiSection, MonitorSubView, SettingsTab, TaskSlot};
+use super::{GuiListKind, GuiSection, MonitorChartKind, MonitorSubView, SettingsTab, TaskSlot};
 
 /// Unified action enum dispatched by all 13 views, global overlays, keyboard shortcuts, and tray.
 #[derive(Debug, Clone)]
 pub enum GuiAction {
     // Navigation & Shell
     Navigate(GuiSection),
-    ToggleNavGroup(GuiNavGroup),
     RefreshActiveSection,
     CancelActiveSlot,
     SetSearchQuery(String),
@@ -55,6 +58,12 @@ pub enum GuiAction {
     // Toasts
     DismissToast(u64),
     OpenLogsFromToast(u64),
+    ToastStackPointerOver,
+    ToastStackPointerLeft,
+    ToastStackUndo {
+        toast_id: u64,
+        session_id: String,
+    },
 
     // Clipboard & Native File Pickers
     CopyText {
@@ -79,7 +88,7 @@ pub enum GuiAction {
     ToggleCleanerAdminOnly,
     ToggleCleanItem(String),
     SelectSafeCleanerItems,
-    SelectAllCleanerItems,
+    RequestCleanSafeItems,
     ToggleSelectAllCleanerItems,
     ClearCleanerSelection,
     RequestCleanCleaner,
@@ -90,8 +99,9 @@ pub enum GuiAction {
     ToggleSelectAllExternalItems,
     RequestCleanExternalVolume,
 
-    // Dev Caches
+    // Developer Cleanup
     SetDevCachesSubView(DevCachesSubView),
+    SetDevEcosystemFilter(DevEcosystem),
     SetDevIdleDays(u64),
     ToggleDevIncludeRecent,
     SetDevSweepOption(CargoSweepOption),
@@ -99,7 +109,10 @@ pub enum GuiAction {
     SelectSafeStaleDevItems,
     ToggleSelectAllDevCacheItems,
     ClearDevCacheSelection,
+    RequestDryRunDevCaches,
     RequestCleanDevCaches,
+    DismissDevCleanReport,
+    ToggleDevCleanReportDetails,
     ScanAiModels,
     DedupeAiClusterReflink {
         keep: PathBuf,
@@ -111,7 +124,9 @@ pub enum GuiAction {
     ToggleSelectAllAgentStorage,
     RequestCleanAgentStorage,
     ScanGitHygiene,
-    RequestCleanOrphanedWorktrees,
+    ToggleWorktreeSelection(String),
+    ToggleSelectAllWorktrees,
+    RequestCleanSelectedWorktrees,
     ScanDevInfra,
 
     // Disk & Space Lens
@@ -151,6 +166,10 @@ pub enum GuiAction {
     DiffDiskSnapshotVsLive {
         before_id: String,
     },
+    DiffDiskSnapshots {
+        before_id: String,
+        after_id: Option<String>,
+    },
     ExportDiskSnapshotNcdu {
         snapshot_id: Option<String>,
         out_path: Option<PathBuf>,
@@ -158,13 +177,15 @@ pub enum GuiAction {
     RequestDeleteDiskSnapshot(String),
     InspectVolumeSpaceBreakdown,
     SetDiskColorMode(DiskColorMode),
-    AddToCollectorBasket {
+    ToggleCollectorBasketItem {
         path: PathBuf,
         size_bytes: u64,
         is_dir: bool,
     },
     RemoveFromCollectorBasket(PathBuf),
     ClearCollectorBasket,
+    ToggleBasketPanelExpanded,
+    DismissBasketCleanSummary,
     RequestCleanCollectorBasket,
     RequestCleanHiddenSpaceInsight(usize),
     ReviewHiddenSpaceInsight(usize),
@@ -172,8 +193,27 @@ pub enum GuiAction {
 
     // Cloud Storage, Browser Privacy & v0.4.0 Privacy/Plan (F02 / F14 / F15 / F22a)
     ScanCloudStorage,
+    ScanCloudCleanItems,
+    SetCloudSearchQuery(String),
+    SetCloudProviderFilter(Option<CloudProvider>),
+    ToggleSelectAllCloudItems,
+    RequestCleanCloudItems,
+    SelectCleanerItem(Option<String>),
     InspectBrowserDomainStorage,
     ToggleDomainAllowlist(String),
+    SetDomainSearchQuery(String),
+    SetDomainFilterMode(DomainFilterMode),
+    SetDomainBrowserFilter(Option<String>),
+    SetDomainSortBy(DomainSortBy),
+    ToggleDomainSelection(String),
+    ToggleSelectAllDomains,
+    ClearDomainSelection,
+    BatchSetDomainAllowlist {
+        domains: Vec<String>,
+        protect: bool,
+    },
+    SelectBrowserDomain(Option<String>),
+    RequestCleanBrowserPrivacy,
     ListBrowserExtensions,
     GenerateCleanupPlan,
     DryRunCleanupPlan,
@@ -245,6 +285,10 @@ pub enum GuiAction {
     ToggleOrphanEntry(String),
     RequestCleanOrphans,
     SetOutdatedManagerFilter(Option<String>),
+    TogglePackagePin {
+        manager: String,
+        name: String,
+    },
     PlanUniversalUpgrade,
     RequestApplyUniversalUpgrade {
         dry_run: bool,
@@ -342,7 +386,9 @@ pub enum GuiAction {
 
     // Error Logs
     SetLogFilter(GuiLogFilter),
+    SetLogSessionFilter(GuiLogSessionFilter),
     SelectLog(u64),
+    ToggleLogRawDetail(u64),
     CloseLogDetailModal,
     ClearLogs,
     ReloadFileLogs,
@@ -392,6 +438,9 @@ pub enum GuiAction {
     ToggleRecoveryImageAllowUnknownDest,
     ToggleDdrescueMode,
     SetDdrescueRetries(u32),
+    SetDdrescueBlockSize(Option<String>),
+    SetDdrescueSkipSize(Option<String>),
+    ToggleDdrescueForce,
     StartDdrescueImage,
     SearchLostPartitions,
     ScanLostPartition {
@@ -478,6 +527,40 @@ pub enum GuiAction {
     SetMonitorSubView(MonitorSubView),
     ToggleSidebarVibrancy,
     ToggleInspector,
+
+    // UI 2.0 Wave A & Wave B Shared Contracts
+    SetCleanerSubView(CleanerSubView),
+    InspectCleanerItem(String),
+    InspectDevItem(String),
+    InspectRecoveryItem(RecoveryInspectorTarget),
+    ToggleDevSettingsPopover,
+    CloseDevSettingsPopover,
+    SetDashboardChartHover(Option<usize>),
+    SetLargeFilesSizeBucket(Option<usize>),
+    SetMonitorChartHover {
+        chart: MonitorChartKind,
+        idx: Option<usize>,
+    },
+    DismissPostCleanImpact,
+    ToggleAgentsCatalogExpanded,
+    SetAgentsCatalogFilter(String),
+    ToggleShortcutsModal,
+    CloseShortcutsModal,
+    OpenOnboarding,
+    SetOnboardingStep(u8),
+    CompleteOnboarding,
+    SkipOnboarding,
+    SetOnboardingDeletionMode(DeletionMode),
+    DropFiles(Vec<PathBuf>),
+    SetDragDropHover(bool),
+    CopyPathToClipboard(PathBuf),
+    RevealPath(PathBuf),
+    KeyboardNavMove(i32),
+    KeyboardNavToggle,
+    KeyboardNavActivate,
+    KeyboardNavBack,
+    CommandPaletteMove(i32),
+    CommandPaletteActivate,
 }
 
 /// Target slot for a native folder-picker dialog.

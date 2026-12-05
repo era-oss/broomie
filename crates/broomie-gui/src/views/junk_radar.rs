@@ -1,9 +1,11 @@
-//! Junk Radar & Sentinel view:
-//! - Writers & Dir Growth (window selector, Take Snapshot, Radar Background Timer, proportional peak bars, Inspector)
-//! - Sentinel Trash-Watcher (read-only safety banner, Watch Paths, status, Acknowledge, Inspect in Apps)
-//! - Audit History (Mode/Outcome filter pills, clickable audit rows, Detail Inspector)
+//! Junk Radar & Sentinel 2.0 view:
+//! - Writers & Dir Growth (window selector, Take Snapshot, Radar Background Timer, horizontal
+//!   `BroomieBarChart` for Top Disk Writers & Growth, `InteractiveRow` details — no internal SplitPane)
+//! - Sentinel Trash-Watcher (read-only safety banner, Watch Paths, status, `InteractiveRow` events)
+//! - Audit History (Mode/Outcome filter pills, full-width virtualized Table + clean Detail Bento Card)
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 use broomie_core::Language;
 use broomie_core::monitor::JunkReport;
@@ -11,12 +13,15 @@ use broomie_core::storage::{AuditRecord, SentinelEventRecord};
 use broomie_i18n::tr;
 use rune::{Align, Cx, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Cell, ControlSize, Progress, SegmentedControl, SplitPane, Table,
-    TableColumn, TableStyle, glyphs,
+    Button, ButtonVariant, Cell, ControlSize, SegmentedControl, Table, TableColumn, TableStyle,
+    glyphs,
 };
 
+use crate::components::charts::BroomieBarChart;
 use crate::components::inspector::{
-    copyable_command_box, empty_state, hub_tabs_bar, kv_row, section_card, status_pill,
+    HubTabItem, InteractiveRow, MetricTile, MetricTileSize, apply_card_surface, bento_card,
+    copyable_command_box_localized, hub_tabs_bar_with_badges, kv_row, neutral_badge, status_pill,
+    unified_empty_state,
 };
 use crate::state::{
     GuiAction, GuiState, RadarSubView, RadarWindow, format_bytes, format_rate, format_signed_bytes,
@@ -29,12 +34,13 @@ pub fn render<S: GuiHost>(
     host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
-    _cx: &mut Cx<S>,
+    cx: &mut Cx<S>,
     _layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    let lang = state.config.lang;
-    let top_bar = render_top_bar(state, theme, lang, dispatch);
+    let lang = state.active_lang();
+    let reduced_motion = cx.is_reduced_motion();
+    let top_bar = render_top_bar(state, theme, lang, reduced_motion, dispatch);
     let content = match state.radar_subview {
         RadarSubView::WritersGrowth => render_writers_growth(state, theme, lang, dispatch),
         RadarSubView::Sentinel => render_sentinel(state, theme, lang, dispatch),
@@ -44,6 +50,7 @@ pub fn render<S: GuiHost>(
     col()
         .key("view-junk-radar")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(top_bar)
@@ -54,17 +61,37 @@ fn render_top_bar<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let tab_specs: Vec<(&str, bool, GuiAction)> = RadarSubView::ALL
+    let unack_sentinel = state
+        .sentinel_events
+        .iter()
+        .filter(|e| !e.acknowledged)
+        .count();
+    let audit_count = state.audit_logs.len();
+
+    let tab_specs: Vec<HubTabItem<'_>> = RadarSubView::ALL
         .iter()
         .map(|&s| {
-            (
+            let mut item = HubTabItem::new(
                 tr(lang, s.i18n_key()),
                 state.radar_subview == s,
                 GuiAction::SetRadarSubView(s),
-            )
+            );
+            match s {
+                RadarSubView::Sentinel if unack_sentinel > 0 => {
+                    item = item
+                        .badge(unack_sentinel.to_string())
+                        .badge_color(k.c.warning.fg);
+                }
+                RadarSubView::Audit if audit_count > 0 => {
+                    item = item.badge(audit_count.to_string());
+                }
+                _ => {}
+            }
+            item
         })
         .collect();
 
@@ -75,11 +102,12 @@ fn render_top_bar<S: GuiHost>(
         .gap(10.0)
         .flex_wrap()
         .center_y()
-        .child(hub_tabs_bar(
+        .child(hub_tabs_bar_with_badges(
             theme,
             "radar-subview-tabs",
             &tab_specs,
             None,
+            reduced_motion,
             dispatch,
         ));
 
@@ -165,27 +193,35 @@ fn render_writers_growth<S: GuiHost>(
     let timer_card = render_timer_card(state, theme, lang, dispatch);
 
     let Some(report) = &state.junk_report else {
+        let cta = Button::new(tr(lang, "gui.radar.take_snapshot"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .icon(&glyphs::SPARKLE)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::TakeJunkSnapshot);
+            })
+            .build(k);
         return col()
             .w_full()
+            .min_w(0.0)
             .min_h(0.0)
             .gap(12.0)
             .child(timer_card)
-            .child(empty_state(
+            .child(unified_empty_state(
                 theme,
                 "radar-empty",
+                &glyphs::SPARKLE,
+                Some(theme.chart_palette[0]),
                 tr(lang, "nav.section.radar"),
                 tr(lang, "gui.radar.empty_report"),
+                Some(cta),
             ));
     };
 
-    let max_peak = report
-        .top_writers
-        .iter()
-        .map(|w| w.peak_rate_bytes_per_sec)
-        .fold(0.0_f64, f64::max)
-        .max(1.0);
+    let summary_strip = render_radar_summary_strip(theme, lang, report);
 
-    let mut writers_col = col().w_full().gap(6.0);
+    // Top Disk Writers: Horizontal Phase 1 BroomieBarChart + crisp InteractiveRows.
+    let mut writers_col = col().w_full().min_w(0.0).gap(8.0);
     if report.top_writers.is_empty() {
         writers_col = writers_col.child(
             text(tr(lang, "gui.radar.no_writers"))
@@ -193,77 +229,146 @@ fn render_writers_growth<S: GuiHost>(
                 .color(k.c.text_muted),
         );
     } else {
+        let chart_bars: Vec<(String, f32)> = report
+            .top_writers
+            .iter()
+            .take(8)
+            .map(|w| {
+                let mib = (w.total_written_bytes as f64 / (1024.0 * 1024.0)) as f32;
+                (w.process_name.clone(), mib.max(0.01))
+            })
+            .collect();
+        let writers_chart = BroomieBarChart::new("radar-writers-bar-chart")
+            .label(tr(lang, "radar.writers"))
+            .bars(chart_bars)
+            .horizontal()
+            .color(theme.chart_palette[0])
+            .format(|mib| format_bytes((mib.max(0.0) as f64 * 1024.0 * 1024.0) as u64))
+            .build(theme);
+        writers_col = writers_col.child(
+            el().w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .radius(k.radius.md)
+                .continuous_corners()
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_weak)
+                .child(writers_chart),
+        );
+
+        let max_written = report
+            .top_writers
+            .iter()
+            .map(|w| w.total_written_bytes)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+
         for (i, w) in report.top_writers.iter().enumerate() {
-            let peak_frac = (w.peak_rate_bytes_per_sec / max_peak).clamp(0.0, 1.0) as f32;
-            writers_col = writers_col.child(
-                col()
-                    .key(format!("writer-{i}"))
-                    .role("group")
-                    .label(format!(
-                        "{} ({}) — {} • {} {}",
-                        w.process_name,
-                        w.app_group,
-                        format_bytes(w.total_written_bytes),
-                        tr(lang, "gui.radar.peak_label"),
-                        format_rate(w.peak_rate_bytes_per_sec)
-                    ))
-                    .w_full()
-                    .padding(8.0)
-                    .gap(4.0)
-                    .radius(k.radius.sm)
-                    .fill(k.c.layer_02)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(&w.process_name)
-                                    .font(k.ty.ui_medium)
-                                    .color(k.c.text_base),
-                            )
-                            .child(
-                                text(format!("[{}]", w.app_group))
-                                    .font(k.ty.mono)
-                                    .color(k.c.text_faint),
-                            )
-                            .child(spacer())
-                            .child(
-                                text(format!(
-                                    "{} • {} {}",
-                                    format_bytes(w.total_written_bytes),
-                                    tr(lang, "gui.radar.peak_label"),
-                                    format_rate(w.peak_rate_bytes_per_sec)
-                                ))
-                                .font(k.ty.mono)
-                                .color(k.c.text_accent),
-                            ),
-                    )
-                    .child(
-                        Progress::new(Some(peak_frac))
-                            .label(format!(
+            let share = (w.total_written_bytes as f32 / max_written as f32).clamp(0.02, 1.0);
+            let a11y_label = format!(
+                "{} ({}) — {} • {} {}",
+                w.process_name,
+                w.app_group,
+                format_bytes(w.total_written_bytes),
+                tr(lang, "gui.radar.peak_label"),
+                format_rate(w.peak_rate_bytes_per_sec)
+            );
+            let body = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(
+                            text(&w.process_name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
+                        .child(neutral_badge(theme, &w.app_group))
+                        .child(
+                            text(format!(
                                 "{} {}",
                                 w.sample_count,
                                 tr(lang, "gui.radar.samples_label")
                             ))
-                            .build(k),
-                    ),
+                            .font(k.ty.small)
+                            .color(k.c.text_faint),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .h(4.0)
+                        .radius(2.0)
+                        .continuous_corners()
+                        .fill(k.c.layer_03)
+                        .a11y_hidden()
+                        .child(
+                            el().grow(share)
+                                .min_w(0.0)
+                                .h_full()
+                                .radius(2.0)
+                                .fill(theme.chart_palette[0]),
+                        )
+                        .child(el().grow((1.0 - share).max(0.0)).min_w(0.0).h_full()),
+                );
+
+            let trailing = col()
+                .gap(2.0)
+                .child(
+                    text(format_bytes(w.total_written_bytes))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_accent),
+                )
+                .child(
+                    text(format!(
+                        "{} {}",
+                        tr(lang, "gui.radar.peak_label"),
+                        format_rate(w.peak_rate_bytes_per_sec)
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+                );
+
+            writers_col = writers_col.child(
+                InteractiveRow::new(format!("writer-{i}"), a11y_label, body)
+                    .accent(theme.chart_palette[0])
+                    .trailing(trailing)
+                    .build(theme),
             );
         }
     }
 
-    let writers_card = section_card(
+    let writers_card = bento_card(
         theme,
         "radar-writers-card",
         tr(lang, "radar.writers"),
-        None,
+        Some(match lang {
+            Language::En => format!(
+                "{} active writer process(es) tracked in current window",
+                report.top_writers.len()
+            ),
+            Language::Vi => format!(
+                "Đang theo dõi {} tiến trình ghi đĩa trong khung thời gian hiện tại",
+                report.top_writers.len()
+            ),
+        }),
         Some(theme.chart_palette[0]),
         None,
         vec![],
         writers_col,
     );
 
-    let mut growth_col = col().w_full().gap(6.0);
+    // Fastest Growing Directories: Horizontal BarChart + InteractiveRows with hover Reveal/Copy.
+    let mut growth_col = col().w_full().min_w(0.0).gap(8.0);
     if report.dir_growth.is_empty() {
         growth_col = growth_col.child(
             text(tr(lang, "gui.radar.empty_growth"))
@@ -271,6 +376,45 @@ fn render_writers_growth<S: GuiHost>(
                 .color(k.c.text_muted),
         );
     } else {
+        let growing_bars: Vec<(String, f32)> = report
+            .dir_growth
+            .iter()
+            .filter(|g| g.delta_bytes > 0)
+            .take(6)
+            .map(|g| {
+                let short_name = PathBuf::from(&g.dir_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| g.dir_path.clone());
+                let mib = (g.delta_bytes as f64 / (1024.0 * 1024.0)) as f32;
+                (short_name, mib.max(0.01))
+            })
+            .collect();
+        if !growing_bars.is_empty() {
+            let growth_chart = BroomieBarChart::new("radar-growth-bar-chart")
+                .label(tr(lang, "radar.growth"))
+                .bars(growing_bars)
+                .horizontal()
+                .color(k.c.warning.fg)
+                .format(|mib| {
+                    format!(
+                        "+{}",
+                        format_bytes((mib.max(0.0) as f64 * 1024.0 * 1024.0) as u64)
+                    )
+                })
+                .build(theme);
+            growth_col = growth_col.child(
+                el().w_full()
+                    .min_w(0.0)
+                    .padding(10.0)
+                    .radius(k.radius.md)
+                    .continuous_corners()
+                    .fill(k.c.bg_base)
+                    .border(1.0, k.c.border_weak)
+                    .child(growth_chart),
+            );
+        }
+
         for (i, g) in report.dir_growth.iter().enumerate() {
             let delta_color = if g.delta_bytes > 0 {
                 k.c.warning.fg
@@ -279,53 +423,78 @@ fn render_writers_growth<S: GuiHost>(
             } else {
                 k.c.text_muted
             };
+            let p_copy = PathBuf::from(&g.dir_path);
+            let p_reveal = PathBuf::from(&g.dir_path);
+            let body = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(&g.dir_path)
+                        .font(theme.ty_mono_path)
+                        .color(k.c.text_base)
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(neutral_badge(theme, &g.category))
+                        .child(
+                            text(format!(
+                                "{} → {}",
+                                format_bytes(g.baseline_bytes),
+                                format_bytes(g.current_bytes)
+                            ))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_muted),
+                        ),
+                );
+
+            let copy_btn = Button::new(match lang {
+                Language::En => "Copy",
+                Language::Vi => "Sao chép",
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::CopyPathToClipboard(p_copy.clone()));
+            })
+            .build(k);
+            let reveal_btn = Button::new(match lang {
+                Language::En => "Reveal",
+                Language::Vi => "Mở thư mục",
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RevealPath(p_reveal.clone()));
+            })
+            .build(k);
+
             growth_col = growth_col.child(
-                row()
-                    .key(format!("growth-dir-{i}"))
-                    .role("group")
-                    .label(format!(
-                        "{} — {}",
-                        g.dir_path,
-                        format_signed_bytes(g.delta_bytes)
-                    ))
-                    .w_full()
-                    .padding(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .fill(k.c.layer_02)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .gap(2.0)
-                            .child(
-                                text(&g.dir_path)
-                                    .font(k.ty.mono)
-                                    .color(k.c.text_base)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(format!(
-                                    "{} • {} -> {}",
-                                    g.category,
-                                    format_bytes(g.baseline_bytes),
-                                    format_bytes(g.current_bytes)
-                                ))
-                                .font(k.ty.small)
-                                .color(k.c.text_muted),
-                            ),
-                    )
-                    .child(
-                        text(format_signed_bytes(g.delta_bytes))
-                            .font(k.ty.mono)
-                            .color(delta_color),
-                    ),
+                InteractiveRow::new(
+                    format!("growth-dir-{i}"),
+                    format!("{} — {}", g.dir_path, format_signed_bytes(g.delta_bytes)),
+                    body,
+                )
+                .accent(delta_color)
+                .hover_action(copy_btn)
+                .hover_action(reveal_btn)
+                .trailing(
+                    text(format_signed_bytes(g.delta_bytes))
+                        .font(theme.ty_mono_num)
+                        .color(delta_color),
+                )
+                .build(theme),
             );
         }
     }
 
-    let growth_card = section_card(
+    let growth_card = bento_card(
         theme,
         "radar-growth-card",
         tr(lang, "radar.growth"),
@@ -336,28 +505,100 @@ fn render_writers_growth<S: GuiHost>(
         growth_col,
     );
 
-    let left_col = col()
-        .w_full()
-        .min_h(0.0)
-        .gap(12.0)
-        .child(writers_card)
-        .child(growth_card);
-    let inspector_col = render_radar_inspector(theme, lang, report);
+    let inspector_card = render_radar_inspector(theme, lang, report);
 
-    let split = SplitPane::horizontal(state.widgets.split_radar_ratio, left_col, inspector_col)
-        .key("radar-writers-split")
-        .min_sizes(320.0, 260.0)
-        .on_change(|s: &mut S, r: f32| {
-            s.gui_mut().widgets.split_radar_ratio = r;
-        })
-        .build(k);
-
+    // Clean full-width shell flow (no redundant internal SplitPane).
     col()
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(timer_card)
-        .child(split)
+        .child(summary_strip)
+        .child(writers_card)
+        .child(growth_card)
+        .child(inspector_card)
+}
+
+fn render_radar_summary_strip(theme: &BroomieTheme, lang: Language, report: &JunkReport) -> El {
+    let k = &theme.kit;
+    let delta_color = if report.total_growth_bytes > 0 {
+        k.c.warning.fg
+    } else if report.total_growth_bytes < 0 {
+        k.c.success.fg
+    } else {
+        k.c.text_muted
+    };
+    let top_writer_val = report
+        .top_writers
+        .first()
+        .map(|w| w.process_name.clone())
+        .unwrap_or_else(|| "—".to_string());
+    let top_writer_detail = report
+        .top_writers
+        .first()
+        .map(|w| {
+            format!(
+                "{} • {}",
+                format_bytes(w.total_written_bytes),
+                format_rate(w.peak_rate_bytes_per_sec)
+            )
+        })
+        .unwrap_or_default();
+    let fastest_val = report
+        .dir_growth
+        .first()
+        .map(|d| format_signed_bytes(d.delta_bytes))
+        .unwrap_or_else(|| "—".to_string());
+    let fastest_detail = report
+        .dir_growth
+        .first()
+        .map(|d| d.dir_path.clone())
+        .unwrap_or_default();
+
+    row()
+        .key("radar-kpi-strip")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .flex_wrap()
+        .child(
+            MetricTile::new(
+                "radar-kpi-delta",
+                tr(lang, "radar.col_delta"),
+                format_signed_bytes(report.total_growth_bytes),
+            )
+            .size(MetricTileSize::Compact)
+            .accent(delta_color)
+            .detail(format!(
+                "{} → {}",
+                report.since.format("%m-%d %H:%M"),
+                report.generated_at.format("%m-%d %H:%M")
+            ))
+            .build(theme),
+        )
+        .child(
+            MetricTile::new(
+                "radar-kpi-top-writer",
+                tr(lang, "gui.radar.top_writer"),
+                top_writer_val,
+            )
+            .size(MetricTileSize::Compact)
+            .accent(theme.chart_palette[0])
+            .detail(top_writer_detail)
+            .build(theme),
+        )
+        .child(
+            MetricTile::new(
+                "radar-kpi-fastest-dir",
+                tr(lang, "gui.radar.fastest_dir"),
+                fastest_val,
+            )
+            .size(MetricTileSize::Compact)
+            .accent(k.c.warning.fg)
+            .detail(fastest_detail)
+            .build(theme),
+        )
 }
 
 fn render_timer_card<S: GuiHost>(
@@ -441,7 +682,7 @@ fn render_timer_card<S: GuiHost>(
         ));
     }
 
-    section_card(
+    bento_card(
         theme,
         "radar-timer-card",
         tr(lang, "gui.radar.timer_card"),
@@ -515,7 +756,7 @@ fn render_radar_inspector(theme: &BroomieTheme, lang: Language, report: &JunkRep
             ));
     }
 
-    section_card(
+    bento_card(
         theme,
         "radar-detail-inspector",
         tr(lang, "radar.inspector_title"),
@@ -652,7 +893,7 @@ fn render_sentinel<S: GuiHost>(
 
     status_box = status_box.child(events_col);
 
-    section_card(
+    bento_card(
         theme,
         "sentinel-watcher",
         tr(lang, "gui.radar.sentinel_title"),
@@ -727,56 +968,56 @@ fn render_sentinel_event_row<S: GuiHost>(
             .key(format!("sentinel-open-apps-{idx}")),
     );
 
-    row()
-        .key(format!("sentinel-event-{idx}"))
-        .role("group")
-        .label(format!(
+    let body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(text(&ev.app_name).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(neutral_badge(theme, &ev.event_kind))
+                .child(
+                    text(ev.captured_at.format("%Y-%m-%d %H:%M").to_string())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_faint),
+                ),
+        )
+        .child(
+            text(format!(
+                "{} • {} {} • {}",
+                ev.trigger_path,
+                ev.remnant_count,
+                tr(lang, "gui.radar.remnants_unit"),
+                format_bytes(ev.remnant_bytes)
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .truncate(),
+        );
+
+    InteractiveRow::new(
+        format!("sentinel-event-{idx}"),
+        format!(
             "{} • {} {} • {}",
             ev.app_name,
             ev.remnant_count,
             tr(lang, "gui.radar.remnants_unit"),
             format_bytes(ev.remnant_bytes)
-        ))
-        .w_full()
-        .padding(8.0)
-        .gap(8.0)
-        .center_y()
-        .radius(k.radius.sm)
-        .fill(k.c.layer_02)
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .gap(2.0)
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(text(&ev.app_name).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(
-                            text(format!(
-                                "[{}] {}",
-                                ev.event_kind,
-                                ev.captured_at.format("%Y-%m-%d %H:%M")
-                            ))
-                            .font(k.ty.small)
-                            .color(k.c.text_faint),
-                        ),
-                )
-                .child(
-                    text(format!(
-                        "{} • {} {} • {}",
-                        ev.trigger_path,
-                        ev.remnant_count,
-                        tr(lang, "gui.radar.remnants_unit"),
-                        format_bytes(ev.remnant_bytes)
-                    ))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .truncate(),
-                ),
-        )
-        .child(actions)
+        ),
+        body,
+    )
+    .accent(if ev.acknowledged {
+        k.c.success.fg
+    } else {
+        k.c.warning.fg
+    })
+    .trailing(actions)
+    .build(theme)
 }
 
 fn render_audit<S: GuiHost>(
@@ -856,18 +1097,31 @@ fn render_audit<S: GuiHost>(
         );
     }
 
+    let filter_card = apply_card_surface(filter_bar.padding(10.0), theme, k.radius.md);
+
     let records = state.filtered_audit_logs();
     if records.is_empty() {
+        let cta = Button::new(tr(lang, "gui.monitor.refresh_now"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshAuditLogs);
+            })
+            .build(k);
         return col()
             .w_full()
+            .min_w(0.0)
             .min_h(0.0)
             .gap(10.0)
-            .child(filter_bar)
-            .child(empty_state(
+            .child(filter_card)
+            .child(unified_empty_state(
                 theme,
                 "audit-empty",
+                &glyphs::SPARKLE,
+                Some(k.c.info.fg),
                 tr(lang, "radar.audit"),
                 tr(lang, "gui.radar.audit_empty"),
+                Some(cta),
             ));
     }
 
@@ -875,6 +1129,18 @@ fn render_audit<S: GuiHost>(
         .selected_audit_id
         .and_then(|id| records.iter().copied().find(|r| r.id == Some(id)))
         .or_else(|| records.first().copied());
+
+    let col_time = match lang {
+        Language::En => "Time",
+        Language::Vi => "Thời gian",
+    };
+    let col_cleaner = tr(lang, "radar.col_cleaner");
+    let col_path = match lang {
+        Language::En => "Path",
+        Language::Vi => "Đường dẫn",
+    };
+    let col_outcome = tr(lang, "gui.radar.audit_filter_outcome");
+    let col_size = tr(lang, "radar.col_size");
 
     let theme_cell = theme.clone();
     let table = Table::new(
@@ -889,20 +1155,20 @@ fn render_audit<S: GuiHost>(
                 .unwrap_or(Cow::Borrowed(""))
         },
     )
-    .column(TableColumn::new("time", "Time").width(128.0).min(104.0))
+    .column(TableColumn::new("time", col_time).width(128.0).min(104.0))
     .column(
-        TableColumn::new("cleaner", "Cleaner")
+        TableColumn::new("cleaner", col_cleaner)
             .width(126.0)
             .min(96.0),
     )
-    .column(TableColumn::new("path", "Path").flex(2.0).min(150.0))
+    .column(TableColumn::new("path", col_path).flex(2.0).min(150.0))
     .column(
-        TableColumn::new("outcome", "Outcome")
+        TableColumn::new("outcome", col_outcome)
             .width(128.0)
             .min(96.0),
     )
     .column(
-        TableColumn::new("size", "Size")
+        TableColumn::new("size", col_size)
             .width(92.0)
             .min(72.0)
             .align(Align::End),
@@ -956,43 +1222,39 @@ fn render_audit<S: GuiHost>(
     .build(host, k);
 
     let table_h = (records.len() as f32 * 36.0 + 38.0).clamp(180.0, 420.0);
-    let list = el()
-        .key("radar-audit-list")
-        .w_full()
-        .h(table_h)
-        .min_h(0.0)
-        .radius(k.radius.md)
-        .border(1.0, k.c.border_weak)
-        .child(table.h_full());
+    let list = apply_card_surface(
+        el().key("radar-audit-list")
+            .w_full()
+            .min_w(0.0)
+            .h(table_h)
+            .min_h(0.0)
+            .child(table.h_full()),
+        theme,
+        k.radius.lg,
+    );
 
     let detail_panel = match selected {
         Some(rec) => render_audit_inspector(theme, lang, rec, dispatch),
-        None => empty_state(
+        None => unified_empty_state(
             theme,
             "audit-inspector-empty",
+            &glyphs::SPARKLE,
+            Some(k.c.text_muted),
             tr(lang, "radar.inspector_title"),
             tr(lang, "gui.radar.audit_select_hint"),
+            None,
         ),
     };
 
-    let split = SplitPane::horizontal(
-        state.widgets.split_radar_ratio,
-        list,
-        col().w_full().min_h(0.0).child(detail_panel),
-    )
-    .key("radar-audit-split")
-    .min_sizes(320.0, 260.0)
-    .on_change(|s: &mut S, r: f32| {
-        s.gui_mut().widgets.split_radar_ratio = r;
-    })
-    .build(k);
-
+    // Clean full-width flow (no redundant internal SplitPane).
     col()
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
-        .gap(10.0)
-        .child(filter_bar)
-        .child(split)
+        .gap(12.0)
+        .child(filter_card)
+        .child(list)
+        .child(detail_panel)
 }
 
 fn render_audit_inspector<S: GuiHost>(
@@ -1053,8 +1315,9 @@ fn render_audit_inspector<S: GuiHost>(
                 .font(k.ty.small_medium)
                 .color(k.c.text_muted),
         )
-        .child(copyable_command_box(
+        .child(copyable_command_box_localized(
             theme,
+            lang,
             "audit-full-path-copy",
             &rec.path,
             tr(lang, "gui.radar.path_copied"),
@@ -1065,7 +1328,7 @@ fn render_audit_inspector<S: GuiHost>(
         body = body.child(kv_row(theme, tr(lang, "radar.field_error"), err, false));
     }
 
-    section_card(
+    bento_card(
         theme,
         "audit-detail-inspector",
         tr(lang, "radar.inspector_title"),

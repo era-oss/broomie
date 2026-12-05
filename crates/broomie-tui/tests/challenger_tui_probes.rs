@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use broomie_core::{CoreBackend, CoreCommand, Language, MockCoreBackend, ScanProfile};
 use broomie_tui::{
-    Action, AppState, ConfirmAction, ConfirmModal, DiskSubView, ElevationModal, RadarSubView,
-    RecoverySubView, StatusLevel, TabId, TerminalGuard, TerminalOps, ToolsSubView, TuiError,
-    map_key_event, map_mouse_event, render_app, suspend_for_elevation_with_runner,
+    Action, AppState, CleanerSubView, ConfirmAction, ConfirmModal, DiskSubView, ElevationModal,
+    RadarSubView, RecoverySubView, StatusLevel, TabId, TerminalGuard, TerminalOps, ToolsSubView,
+    TuiError, map_key_event, map_mouse_event, render_app, suspend_for_elevation_with_runner,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
@@ -95,8 +95,22 @@ fn render_every_tab_subview_and_modal(state: &mut AppState, sizes: &[(u16, u16)]
                         DiskSubView::Tree,
                         DiskSubView::LargeOld,
                         DiskSubView::Duplicates,
+                        DiskSubView::Basket,
+                        DiskSubView::Insights,
                     ] {
                         state.disk_subview = sub;
+                        draw_at_size(state, w, h);
+                    }
+                }
+                TabId::Cleaner => {
+                    for sub in [
+                        CleanerSubView::Items,
+                        CleanerSubView::OsTraces,
+                        CleanerSubView::DomainPrivacy,
+                        CleanerSubView::CloudStorage,
+                        CleanerSubView::External,
+                    ] {
+                        state.cleaner_subview = sub;
                         draw_at_size(state, w, h);
                     }
                 }
@@ -120,6 +134,9 @@ fn render_every_tab_subview_and_modal(state: &mut AppState, sizes: &[(u16, u16)]
                         ToolsSubView::Privacy,
                         ToolsSubView::Settings,
                         ToolsSubView::Upgrades,
+                        ToolsSubView::Orphans,
+                        ToolsSubView::Extensions,
+                        ToolsSubView::Permissions,
                     ] {
                         state.tools_subview = sub;
                         draw_at_size(state, w, h);

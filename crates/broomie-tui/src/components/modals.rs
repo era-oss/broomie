@@ -1,10 +1,11 @@
+use broomie_core::Language;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
-use crate::app::{AppState, ConfirmAction, TabId};
+use crate::app::{AppState, ConfirmAction, TabId, clamp_index};
 use crate::components::widgets::{
     format_bytes, format_elevation_tool_label, glyphs, wrapped_line_count,
 };
@@ -19,6 +20,10 @@ pub fn render_active_overlays(frame: &mut Frame<'_>, area: Rect, state: &mut App
     }
     if state.command_palette.is_some() {
         render_command_palette(frame, area, state);
+        return;
+    }
+    if state.prompt_modal.is_some() {
+        render_prompt_modal(frame, area, state);
         return;
     }
     if state.elevation_modal.is_some() {
@@ -65,6 +70,87 @@ fn adaptive_modal_rect(area: Rect, percent_x: u16, percent_y: u16, min_w: u16, m
     Rect::new(x, y, width, height)
 }
 
+fn render_prompt_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let Some(prompt) = &state.prompt_modal else {
+        return;
+    };
+    let palette = state.palette();
+    apply_backdrop_scrim(frame, area, &palette);
+
+    let popup = adaptive_modal_rect(area, 70, 34, 52, 9);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.focused_border_style())
+        .style(palette.elevated_surface_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", prompt.title),
+            palette.title_style(),
+        )));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(2),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(prompt.hint.clone())
+            .wrap(Wrap { trim: false })
+            .style(palette.muted_style()),
+        chunks[0],
+    );
+
+    let raw = prompt.input.value();
+    let display = if prompt.masked {
+        "•".repeat(raw.chars().count())
+    } else {
+        raw.to_string()
+    };
+    let cursor = prompt.input.visual_cursor();
+    let input_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(palette.focused_border_style())
+        .style(palette.elevated_surface_style());
+    frame.render_widget(
+        Paragraph::new(display)
+            .block(input_block)
+            .style(Style::default().fg(palette.fg)),
+        chunks[1],
+    );
+    if chunks[1].width > 2 && chunks[1].height >= 3 {
+        let max_cx = chunks[1].width.saturating_sub(3) as usize;
+        let cx = chunks[1].x + 1 + (cursor.min(max_cx)) as u16;
+        let cy = chunks[1].y + 1;
+        frame.set_cursor_position((cx, cy));
+    }
+
+    let (ok_lbl, cancel_lbl) = match state.language {
+        Language::En => ("[Enter] Submit", "[Esc] Cancel"),
+        Language::Vi => ("[Enter] Xác nhận", "[Esc] Hủy"),
+    };
+    let footer = Line::from(vec![
+        Span::styled(format!(" {ok_lbl} "), palette.pill_success_style()),
+        Span::raw("  "),
+        Span::styled(format!(" {cancel_lbl} "), palette.pill_secondary_style()),
+    ]);
+    frame.render_widget(
+        Paragraph::new(footer).style(palette.elevated_surface_style()),
+        chunks[2],
+    );
+}
+
 fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let Some(modal) = &state.confirm_modal else {
         return;
@@ -72,7 +158,10 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let palette = state.palette();
     apply_backdrop_scrim(frame, area, &palette);
 
-    let popup = if matches!(
+    let has_uninstall_review = state.uninstall_review.is_some();
+    let popup = if has_uninstall_review {
+        adaptive_modal_rect(area, 78, 72, 60, 16)
+    } else if matches!(
         modal.action,
         ConfirmAction::ApplyOptimization(_) | ConfirmAction::ApplyUpdate
     ) {
@@ -97,6 +186,162 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(block, popup);
 
     if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if let Some(review) = &state.uninstall_review {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(4),
+                Constraint::Min(4),
+                Constraint::Length(2),
+            ])
+            .split(inner);
+
+        let mut header_lines = vec![Line::from(Span::styled(
+            modal.message.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ))];
+        if review.is_system_app {
+            let warn_lbl = match state.language {
+                Language::En => "SYSTEM APP PROTECTED GUARD",
+                Language::Vi => "CẢNH BÁO ỨNG DỤNG HỆ THỐNG",
+            };
+            let reason = review.system_app_reason.as_deref().unwrap_or("");
+            header_lines.push(Line::from(Span::styled(
+                format!("! {warn_lbl}: {reason}"),
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(off) = &review.official_warning {
+            header_lines.push(Line::from(Span::styled(
+                format!("! {off}"),
+                Style::default().fg(palette.warning),
+            )));
+        }
+        let (sel_cnt, sel_bytes) = review.selected_leftover_totals();
+        let rem_mode = if review.is_system_app {
+            match state.language {
+                Language::En => "Remnants Only (locked — system app)",
+                Language::Vi => "Chỉ dữ liệu thừa (đã khóa — hệ thống)",
+            }
+        } else if state.uninstall_remnants_only {
+            match state.language {
+                Language::En => "Remnants Only (keep binary)",
+                Language::Vi => "Chỉ dữ liệu thừa (giữ tệp chạy)",
+            }
+        } else {
+            match state.language {
+                Language::En => "Full Uninstall + Leftovers",
+                Language::Vi => "Gỡ cài đặt + Dữ liệu thừa",
+            }
+        };
+        let keep_mode = match (state.language, state.uninstall_keep_data) {
+            (Language::En, true) => "Keep Personal Data: ON",
+            (Language::En, false) => "Keep Personal Data: OFF",
+            (Language::Vi, true) => "Giữ dữ liệu cá nhân: BẬT",
+            (Language::Vi, false) => "Giữ dữ liệu cá nhân: TẮT",
+        };
+        let rem_pill = if review.is_system_app {
+            rem_mode.to_string()
+        } else {
+            format!("[r] {rem_mode}")
+        };
+        header_lines.push(Line::from(vec![
+            Span::styled(rem_pill, palette.pill_secondary_style()),
+            Span::raw(" "),
+            Span::styled(format!("[d] {keep_mode}"), palette.pill_secondary_style()),
+            Span::raw(" "),
+            Span::styled(
+                format!(
+                    "{sel_cnt}/{} ({})",
+                    review.leftovers.len(),
+                    format_bytes(sel_bytes)
+                ),
+                Style::default().fg(palette.accent),
+            ),
+        ]));
+        frame.render_widget(
+            Paragraph::new(header_lines)
+                .wrap(Wrap { trim: false })
+                .style(palette.elevated_surface_style()),
+            chunks[0],
+        );
+
+        if review.scanning && review.leftovers.is_empty() {
+            frame.render_widget(
+                Paragraph::new(tr(state.language, "status.scanning")).style(palette.muted_style()),
+                chunks[1],
+            );
+        } else if review.leftovers.is_empty() {
+            frame.render_widget(
+                Paragraph::new(tr(state.language, "tools.no_matching_remnants"))
+                    .style(palette.muted_style()),
+                chunks[1],
+            );
+        } else {
+            let focused = clamp_index(review.selected_idx, review.leftovers.len());
+            let items: Vec<ListItem<'_>> = review
+                .leftovers
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let mark = if c.selected { "[x]" } else { "[ ]" };
+                    let tag = if c.is_personal_data {
+                        match state.language {
+                            Language::En => " [DATA]",
+                            Language::Vi => " [DỮ LIỆU]",
+                        }
+                    } else {
+                        ""
+                    };
+                    let row_style = if i == focused {
+                        palette.highlight_style()
+                    } else {
+                        palette.elevated_surface_style()
+                    };
+                    ListItem::new(format!(
+                        "{mark} {}{} — {} ({})",
+                        c.remnant.app_name,
+                        tag,
+                        c.remnant.path.display(),
+                        format_bytes(c.remnant.size_bytes)
+                    ))
+                    .style(row_style)
+                })
+                .collect();
+            frame.render_widget(
+                List::new(items).style(palette.elevated_surface_style()),
+                chunks[1],
+            );
+        }
+
+        let toggle_hint = match state.language {
+            Language::En => " [Space] Toggle  [a] All ",
+            Language::Vi => " [Space] Chọn/Bỏ  [a] Tất cả ",
+        };
+        let footer_line = Line::from(vec![
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.btn_confirm")),
+                palette.pill_success_style(),
+            ),
+            Span::raw(" "),
+            Span::styled(toggle_hint, palette.pill_secondary_style()),
+            Span::raw(" "),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                palette.pill_secondary_style(),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(footer_line)
+                .wrap(Wrap { trim: false })
+                .style(palette.elevated_surface_style()),
+            chunks[2],
+        );
         return;
     }
 
@@ -584,14 +829,42 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     let active_tab_name = tr(state.language, state.active_tab.i18n_key());
     let active_tab_line = match state.active_tab {
         TabId::Dashboard => tr(state.language, "help.tab_dashboard"),
-        TabId::Cleaner => tr(state.language, "help.tab_cleaner"),
-        TabId::DevCaches => tr(state.language, "help.tab_dev"),
-        TabId::Disk => tr(state.language, "help.tab_disk"),
+        TabId::Cleaner => match state.language {
+            broomie_core::Language::En => {
+                "  [f] Category/Domain filter  [Space/a] Select/Safe  [F] Clean Safe Items  [u] Protect domain  [p/m] Plan/Shred"
+            }
+            broomie_core::Language::Vi => {
+                "  [f] Lọc nhóm/Tên miền  [Space/a] Chọn/An toàn  [F] Dọn mục an toàn  [u] Bảo vệ tên miền  [p/m] Kế hoạch/Hủy"
+            }
+        },
+        TabId::DevCaches => match state.language {
+            broomie_core::Language::En => {
+                "  [f] Ecosystem filter  [Space/a] Select/Safe  [c] Clean/Remove Worktrees  [h/l] Subview"
+            }
+            broomie_core::Language::Vi => {
+                "  [f] Lọc hệ sinh thái  [Space/a] Chọn/An toàn  [c] Dọn/Xóa Worktree  [h/l] Mục con"
+            }
+        },
+        TabId::Disk => match state.language {
+            broomie_core::Language::En => {
+                "  [Enter/Bksp] Drill  [a/B/X] Basket stage/clean/clear  [b/c] Bars/Color  [h/l] Subview (Tree/Large/Dupes/Basket/Insights)"
+            }
+            broomie_core::Language::Vi => {
+                "  [Enter/Bksp] Mở thư mục  [a/B/X] Thêm/Dọn/Xóa Giỏ  [b/c] Thanh/Màu  [h/l] Mục con"
+            }
+        },
         TabId::Monitor => tr(state.language, "help.tab_monitor"),
         TabId::Agents => tr(state.language, "help.tab_agents"),
         TabId::JunkRadar => tr(state.language, "help.tab_radar"),
         TabId::Tools => tr(state.language, "help.tab_tools"),
-        TabId::Logs => tr(state.language, "help.tab_logs"),
+        TabId::Logs => match state.language {
+            broomie_core::Language::En => {
+                "  [f] Severity filter  [o] Origin filter (All/Current/History)  [y] Copy report  [x] Clear logs"
+            }
+            broomie_core::Language::Vi => {
+                "  [f] Lọc mức độ  [o] Lọc nguồn phiên (Tất cả/Hiện tại/Lịch sử)  [y] Chép báo cáo  [x] Xóa log"
+            }
+        },
         TabId::Update => tr(state.language, "help.tab_update"),
         TabId::Recovery => match state.language {
             broomie_core::Language::En => {

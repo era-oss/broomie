@@ -151,10 +151,50 @@ pub fn build_persistence_report(
     }
 }
 
+/// Options controlling OS persistence audit behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PersistenceAuditOptions {
+    /// Whether to omit [`TrustStatus::VerifiedOs`] entries from the returned `entries` list.
+    pub hide_verified_os: bool,
+    /// macOS-only opt-in: whether to query `sfltool dumpbtm` for Background Task Management
+    /// entries.
+    ///
+    /// Defaults to `false` because macOS Sequoia/27.x repeatedly displays an interactive
+    /// "Allow" prompt for `sfltool` even after prior user approval, whereas LaunchAgents,
+    /// LaunchDaemons, and SystemExtensions are already audited directly from disk without prompts.
+    pub include_macos_btm: bool,
+}
+
+impl PersistenceAuditOptions {
+    /// Returns whether macOS `sfltool dumpbtm` inspection should be invoked.
+    #[must_use]
+    pub const fn should_query_macos_btm(&self) -> bool {
+        self.include_macos_btm
+    }
+}
+
 /// Audits OS persistence mechanisms for the current platform using `paths` for user-scoped
 /// directories (supporting synthetic test homes via [`StandardPaths::for_home`]).
+///
+/// Uses default [`PersistenceAuditOptions`] (`include_macos_btm: false`), so routine macOS
+/// scans never spawn `sfltool dumpbtm`.
 #[must_use]
 pub fn audit_persistence(paths: &StandardPaths, hide_verified_os: bool) -> PersistenceAuditReport {
+    audit_persistence_with_options(
+        paths,
+        PersistenceAuditOptions {
+            hide_verified_os,
+            ..PersistenceAuditOptions::default()
+        },
+    )
+}
+
+/// Audits OS persistence mechanisms using explicit [`PersistenceAuditOptions`].
+#[must_use]
+pub fn audit_persistence_with_options(
+    paths: &StandardPaths,
+    options: PersistenceAuditOptions,
+) -> PersistenceAuditReport {
     let mut entries = Vec::new();
 
     #[cfg(target_os = "linux")]
@@ -163,7 +203,7 @@ pub fn audit_persistence(paths: &StandardPaths, hide_verified_os: bool) -> Persi
     }
     #[cfg(target_os = "macos")]
     {
-        collect_macos_persistence(paths, &mut entries);
+        collect_macos_persistence(paths, options, &mut entries);
     }
     #[cfg(target_os = "windows")]
     {
@@ -176,7 +216,7 @@ pub fn audit_persistence(paths: &StandardPaths, hide_verified_os: bool) -> Persi
 
     collect_agent_hook_persistence(paths, &mut entries);
 
-    build_persistence_report(entries, hide_verified_os)
+    build_persistence_report(entries, options.hide_verified_os)
 }
 
 /// Evaluates suspicious indicators for a persistence entry and returns human-readable risk notes.
@@ -891,7 +931,11 @@ pub fn parse_cron_entries(
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-fn collect_macos_persistence(paths: &StandardPaths, out: &mut Vec<PersistenceEntry>) {
+fn collect_macos_persistence(
+    paths: &StandardPaths,
+    options: PersistenceAuditOptions,
+    out: &mut Vec<PersistenceEntry>,
+) {
     let real_home = is_real_home(&paths.home);
     let mut plist_dirs = vec![(
         paths.home.join("Library").join("LaunchAgents"),
@@ -936,22 +980,33 @@ fn collect_macos_persistence(paths: &StandardPaths, out: &mut Vec<PersistenceEnt
     }
 
     if real_home {
-        if let Ok(output) = broomie_platform::run_command_bounded(
-            "sfltool",
-            &["dumpbtm"],
-            &[],
-            std::time::Duration::from_secs(3),
-            4 * 1024 * 1024,
-        ) && output.status.success()
-        {
-            let text = String::from_utf8_lossy(&output.stdout);
-            out.extend(parse_sfltool_dumpbtm(&text));
+        // Do NOT spawn `sfltool dumpbtm` during routine/default persistence scans:
+        // macOS Sequoia/27.x repeatedly prompts the user to "Allow" `sfltool` even
+        // after prior approvals, while LaunchAgents/LaunchDaemons/SystemExtensions
+        // are already read directly from disk without prompting.
+        if options.should_query_macos_btm() {
+            collect_macos_btm_entries(out);
         }
 
         let sys_ext_path = Path::new("/Library/SystemExtensions/db.plist");
         if let Some(content) = read_plist_as_xml_text(sys_ext_path) {
             out.extend(parse_macos_system_extensions_plist(&content, sys_ext_path));
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_btm_entries(out: &mut Vec<PersistenceEntry>) {
+    if let Ok(output) = broomie_platform::run_command_bounded(
+        "sfltool",
+        &["dumpbtm"],
+        &[],
+        std::time::Duration::from_secs(3),
+        4 * 1024 * 1024,
+    ) && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        out.extend(parse_sfltool_dumpbtm(&text));
     }
 }
 
@@ -2149,5 +2204,51 @@ fn collect_flat_hook_array(
             Some(cmd.to_string()),
             None,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_persistence_options_never_query_macos_btm() {
+        let defaults = PersistenceAuditOptions::default();
+        assert!(!defaults.hide_verified_os);
+        assert!(!defaults.include_macos_btm);
+        assert!(!defaults.should_query_macos_btm());
+
+        let opt_in = PersistenceAuditOptions {
+            include_macos_btm: true,
+            ..PersistenceAuditOptions::default()
+        };
+        assert!(opt_in.should_query_macos_btm());
+    }
+
+    #[test]
+    fn parse_sfltool_dumpbtm_preserves_parser_behavior() {
+        let sample = "\
+ #1:
+                 Name: Sample Agent
+                 Type: agent (0x8)
+          Disposition: [enabled, allowed]
+           Identifier: com.example.agent
+      Executable Path: /tmp/sample-agent
+";
+        let entries = parse_sfltool_dumpbtm(sample);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "com.example.agent");
+        assert_eq!(entries[0].category, PersistenceCategory::LaunchAgent);
+        assert!(entries[0].enabled);
+    }
+
+    #[test]
+    fn audit_persistence_uses_default_non_btm_options() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(temp.path().to_path_buf());
+        let report_default = audit_persistence(&paths, false);
+        let report_explicit =
+            audit_persistence_with_options(&paths, PersistenceAuditOptions::default());
+        assert_eq!(report_default, report_explicit);
     }
 }

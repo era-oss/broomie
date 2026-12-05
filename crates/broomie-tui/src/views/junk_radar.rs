@@ -1,3 +1,4 @@
+use broomie_core::Language;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -706,7 +707,12 @@ fn render_audit_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
-            format!(" {} ({row_count}) ", tr(state.language, "radar.audit")),
+            format!(
+                " {} ({row_count}) · [f] {} · [o] {} ",
+                tr(state.language, "radar.audit"),
+                state.audit_mode_filter.label(state.language),
+                state.audit_outcome_filter.label(state.language)
+            ),
             palette.title_style(),
         )));
     let inner = block.inner(area);
@@ -944,11 +950,15 @@ fn render_sentinel_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     let rows: Vec<Row<'_>> = events
         .iter()
         .map(|ev| {
+            let (ack_lbl, new_lbl) = match state.language {
+                Language::En => ("Ack", "New"),
+                Language::Vi => ("Đã xem", "Mới"),
+            };
             let status_cell = if ev.acknowledged {
-                Cell::from(Span::styled("Ack", palette.muted_style()))
+                Cell::from(Span::styled(ack_lbl, palette.muted_style()))
             } else {
                 Cell::from(Span::styled(
-                    "New",
+                    new_lbl,
                     Style::default()
                         .fg(palette.warning)
                         .add_modifier(Modifier::BOLD),

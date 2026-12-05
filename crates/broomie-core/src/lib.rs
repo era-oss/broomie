@@ -58,8 +58,9 @@ pub use daemon::{
 };
 pub use diagnostics::{
     DEFAULT_DIAGNOSTIC_CAPACITY, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
-    DiagnosticLogStore, TracingDiagnosticLayer, format_bug_report, global_diagnostics,
-    read_recent_log_file, record_diagnostic,
+    DiagnosticLogStore, DiagnosticOrigin, TracingDiagnosticLayer, clear_persisted_logs,
+    diagnostics_state_path, format_bug_report, global_diagnostics, load_logs_cleared_after,
+    read_recent_log_file, read_recent_log_file_after, record_diagnostic, save_logs_cleared_after,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::MockCoreBackend;

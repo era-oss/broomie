@@ -69,6 +69,12 @@ fn protected_paths_block_os_home_credentials_git_and_env() {
 
     for p in [
         "/",
+        "/tmp",
+        "/var",
+        "/var/tmp",
+        "/private/tmp",
+        "/private/var",
+        "/private/var/tmp",
         "/bin",
         "/bin/sh",
         "/sbin",
@@ -2058,5 +2064,263 @@ fn dev_cache_ephemeral_git_checkouts_allowed_while_user_repos_and_env_remain_pro
             );
             assert!(user_repo_git.join("HEAD").exists());
         }
+    }
+}
+
+#[test]
+fn safety_guard_cleans_agent_storage_and_selected_git_worktrees_without_touching_primary() {
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
+    use broomie_core::cleaners::{
+        agent_storage_to_clean_items_with_inspector, git_worktrees_to_selected_clean_items,
+        scan_agent_storage_with_inspector, scan_git_hygiene,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = home.join("Projects/wt-e2e");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .status()
+            .expect("git cmd");
+        assert!(st.success(), "git {args:?} failed in {}", cwd.display());
+    };
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "test@example.com"]);
+    run_git(&repo, &["config", "user.name", "Tester"]);
+    std::fs::write(repo.join("README.md"), b"main\n").expect("write readme");
+    std::fs::write(repo.join("payload.bin"), vec![1u8; 2048]).expect("write payload");
+    run_git(&repo, &["add", "README.md", "payload.bin"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let wt_clean = home.join(".worktrees/clean-wt");
+    let wt_dirty = home.join(".worktrees/dirty-wt");
+    let wt_orphan = home.join(".worktrees/orphan-wt");
+    std::fs::create_dir_all(wt_clean.parent().expect("parent")).expect("mkdir wt parent");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/clean",
+            wt_clean.to_str().expect("utf8"),
+        ],
+    );
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/dirty",
+            wt_dirty.to_str().expect("utf8"),
+        ],
+    );
+    std::fs::write(wt_dirty.join("uncommitted.txt"), b"dirty\n").expect("write dirty");
+
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/orphan",
+            wt_orphan.to_str().expect("utf8"),
+        ],
+    );
+    std::fs::remove_dir_all(&wt_orphan).expect("remove orphan checkout to simulate orphaned wt");
+
+    // Also create stale Codex log in Agent Storage
+    let codex_log = home.join(".codex/log/old-session.log");
+    std::fs::create_dir_all(codex_log.parent().expect("parent")).expect("mkdir codex");
+    std::fs::write(&codex_log, vec![9u8; 1024]).expect("write codex");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let cancel = CancellationToken::new();
+
+    let git_report = scan_git_hygiene(std::slice::from_ref(&repo), &cancel);
+    let clean_info = git_report
+        .worktrees
+        .iter()
+        .find(|w| w.worktree_path == wt_clean)
+        .expect("clean wt scanned");
+    assert!(!clean_info.is_dirty);
+    assert!(!clean_info.is_primary_worktree());
+
+    let dirty_info = git_report
+        .worktrees
+        .iter()
+        .find(|w| w.worktree_path == wt_dirty)
+        .expect("dirty wt scanned");
+    assert!(dirty_info.is_dirty);
+    assert!(!dirty_info.is_safe_for_select_all());
+
+    let orphan_info = git_report
+        .worktrees
+        .iter()
+        .find(|w| w.worktree_name == "orphan-wt")
+        .expect("orphan wt scanned");
+    assert!(orphan_info.is_orphaned);
+    assert!(orphan_info.is_prunable);
+
+    let mut selected_wt_ids = BTreeSet::new();
+    selected_wt_ids.insert(clean_info.clean_item_id());
+    selected_wt_ids.insert(orphan_info.clean_item_id());
+    let wt_items = git_worktrees_to_selected_clean_items(&git_report, &selected_wt_ids);
+    assert_eq!(wt_items.len(), 2);
+
+    let wt_summary = guard
+        .execute_clean(
+            &wt_items,
+            DeletionMode::Trash,
+            false,
+            &inspector,
+            None,
+            &cancel,
+        )
+        .expect("git worktree remove/prune batch");
+    assert_eq!(wt_summary.succeeded_count, 2);
+    assert!(wt_summary.freed_bytes >= 2048);
+    assert!(!wt_clean.exists());
+    assert!(!orphan_info.gitdir_admin_path.exists());
+    // Primary repo & unselected dirty worktree remain untouched
+    assert!(repo.join("README.md").exists());
+    assert!(wt_dirty.exists());
+
+    // Now test explicit forced removal of dirty worktree
+    let mut dirty_sel = BTreeSet::new();
+    dirty_sel.insert(dirty_info.clean_item_id());
+    let dirty_items = git_worktrees_to_selected_clean_items(&git_report, &dirty_sel);
+    assert_eq!(dirty_items.len(), 1);
+    let dirty_summary = guard
+        .execute_clean(
+            &dirty_items,
+            DeletionMode::Trash,
+            false,
+            &inspector,
+            None,
+            &cancel,
+        )
+        .expect("forced dirty worktree remove");
+    assert_eq!(dirty_summary.succeeded_count, 1);
+    assert!(!wt_dirty.exists());
+
+    // Test AgentStorage real cleanup in Permanent mode
+    let ag_report = scan_agent_storage_with_inspector(&paths, &inspector, &cancel);
+    let ag_items = agent_storage_to_clean_items_with_inspector(&ag_report, &inspector);
+    assert!(!ag_items.is_empty());
+    let ag_summary = guard
+        .execute_clean(
+            &ag_items,
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &cancel,
+        )
+        .expect("agent storage clean");
+    assert!(ag_summary.succeeded_count >= 1);
+    assert!(!codex_log.exists());
+}
+
+#[test]
+fn safety_guard_rejects_tmp_roots_and_permits_validated_children() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    for root in ["/tmp", "/var", "/var/tmp"] {
+        let root_path = Path::new(root);
+        assert!(
+            guard.is_protected_path(root_path),
+            "{root} itself must be marked protected"
+        );
+        let err_no_root = guard
+            .validate_path(root_path, None)
+            .expect_err("root must be rejected without allowed_root");
+        assert!(matches!(err_no_root, SafetyError::ProtectedPath { .. }));
+
+        let err_self_root = guard
+            .validate_path(root_path, Some(root_path))
+            .expect_err("root must be rejected even when allowed_root == root");
+        assert!(matches!(err_self_root, SafetyError::ProtectedPath { .. }));
+    }
+
+    // Validating and cleaning a child inside `/tmp` with `allowed_root = Some("/tmp")` succeeds.
+    if Path::new("/tmp").is_dir()
+        && let Ok(sys_td) = TempDir::new_in("/tmp")
+    {
+        let child_dir = sys_td.path().join("broomie-safety-child");
+        std::fs::create_dir_all(&child_dir).expect("mkdir child");
+        let child_file = child_dir.join("stale.tmp");
+        std::fs::write(&child_file, b"tmp-bytes").expect("write child file");
+
+        guard
+            .validate_path(&child_dir, Some(Path::new("/tmp")))
+            .expect("child inside /tmp with allowed_root=/tmp must validate");
+
+        let cross_err = guard
+            .validate_path(&child_dir, Some(Path::new("/var/tmp")))
+            .expect_err("child inside /tmp with allowed_root=/var/tmp must be rejected");
+        assert!(matches!(cross_err, SafetyError::SymlinkEscape { .. }));
+
+        let item = make_file_item(
+            "tmp-child",
+            child_dir.clone(),
+            Some(PathBuf::from("/tmp")),
+            9,
+        );
+        let sum = guard
+            .execute_clean(
+                &[item],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect("clean child inside /tmp");
+        assert_eq!(sum.succeeded_count, 1);
+        assert!(!child_dir.exists());
+    }
+
+    if Path::new("/var/tmp").is_dir()
+        && let Ok(var_td) = TempDir::new_in("/var/tmp")
+    {
+        let child_file = var_td.path().join("broomie-var-tmp-child.tmp");
+        std::fs::write(&child_file, b"var-tmp-bytes").expect("write var/tmp child");
+        guard
+            .validate_path(&child_file, Some(Path::new("/var/tmp")))
+            .expect("child inside /var/tmp with allowed_root=/var/tmp must validate");
+
+        let item = make_file_item(
+            "var-tmp-child",
+            child_file.clone(),
+            Some(PathBuf::from("/var/tmp")),
+            13,
+        );
+        let sum = guard
+            .execute_clean(
+                &[item],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect("clean child inside /var/tmp");
+        assert_eq!(sum.succeeded_count, 1);
+        assert!(!child_file.exists());
     }
 }

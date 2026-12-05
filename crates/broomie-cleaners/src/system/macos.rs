@@ -63,6 +63,12 @@ const MACOS_SKIPPED_CACHE_NAMES: &[&str] = &[
     "pypoetry",
     "composer",
     "ccache",
+    "ruff",
+    "mypy",
+    "pre-commit",
+    "turbo",
+    "deno",
+    "zig",
     "opencode",
     // CoreML compiled bundle cache
     "com.apple.e5rt.e5bundlecache",

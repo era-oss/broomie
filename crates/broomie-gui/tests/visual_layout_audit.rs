@@ -874,3 +874,515 @@ async fn self_update_progress_applied_and_confirm_states_have_zero_overflows_en_
         }
     }
 }
+
+#[tokio::test]
+async fn sidebar_storage_recovery_split_has_zero_overflows_and_fits_960x620() {
+    use broomie_core::Language;
+    use broomie_gui::GuiHub;
+
+    let base = build_rich_mock_state().await;
+
+    for (case_name, viewport, scale) in [
+        ("narrow-960", (960.0_f32, 620.0_f32), 1.0_f32),
+        ("desktop-1280", (1280.0, 820.0), 1.0),
+        ("wide-1728-2x", (1728.0, 1117.0), 2.0),
+    ] {
+        for lang in [Language::En, Language::Vi] {
+            for (scene_id, section) in [
+                ("disk", GuiSection::Disk),
+                ("recovery", GuiSection::Recovery),
+                ("apps", GuiSection::AppsStartup),
+                ("optimize", GuiSection::Optimize),
+            ] {
+                for sidebar_open in [true, false] {
+                    let mut st = base.clone();
+                    apply_scene_preset(&mut st, scene_id);
+                    st.config.lang = lang;
+                    st.settings_draft.lang = lang;
+                    st.section = section;
+                    st.widgets.sidebar_pane.set_open(sidebar_open);
+
+                    let mut rt = Runtime::new(
+                        st,
+                        view_gui,
+                        viewport,
+                        Env {
+                            system_dark: true,
+                            scale,
+                        },
+                    );
+                    rt.frame(0.0);
+                    rt.frame(0.05);
+                    rt.settle_all();
+                    rt.frame(0.0);
+
+                    let tag = format!(
+                        "{case_name}-{lang:?}-{scene_id}-sidebar_{}",
+                        if sidebar_open { "open" } else { "collapsed" }
+                    );
+                    let report = audit_runtime_layout(&rt, viewport);
+                    assert_eq!(report.toolbar_count, 1, "[{tag}] expected 1 toolbar");
+                    assert_eq!(
+                        report.empty_toolbars, 0,
+                        "[{tag}] expected 0 empty toolbars"
+                    );
+                    assert!(
+                        report.overflow_elements.is_empty(),
+                        "[{tag}] horizontal overflow detected: {:#?}",
+                        report.overflow_elements
+                    );
+                    assert!(
+                        report.debug_leak_texts.is_empty(),
+                        "[{tag}] debug leak texts: {:#?}",
+                        report.debug_leak_texts
+                    );
+                    assert!(
+                        rt.find("hub-section-tabs").is_none(),
+                        "[{tag}] redundant hub-section-tabs must not render on {scene_id}"
+                    );
+
+                    if sidebar_open {
+                        let els = rt.elements();
+                        let scroll_rect = els
+                            .iter()
+                            .find(|e| e.key.as_deref() == Some("sidebar-scroll"))
+                            .expect("sidebar-scroll")
+                            .rect;
+                        for hub in GuiHub::ALL {
+                            let key = hub.nav_key();
+                            let row = els
+                                .iter()
+                                .find(|e| e.key.as_deref() == Some(key))
+                                .unwrap_or_else(|| panic!("[{tag}] missing {key}"));
+                            assert!(
+                                row.rect[1] >= scroll_rect[1] - 1.0
+                                    && row.rect[1] + row.rect[3]
+                                        <= scroll_rect[1] + scroll_rect[3] + 1.0,
+                                "[{tag}] sidebar row {key} ({:?}) clipped or overflows sidebar-scroll ({:?})",
+                                row.rect,
+                                scroll_rect
+                            );
+                        }
+                        for footer_key in ["sidebar-status-footer", "nav-logs", "runtime-mode-pill"]
+                        {
+                            let el = els
+                                .iter()
+                                .find(|e| e.key.as_deref() == Some(footer_key))
+                                .unwrap_or_else(|| panic!("[{tag}] missing {footer_key}"));
+                            assert!(
+                                el.rect[1] >= 0.0 && el.rect[1] + el.rect[3] <= viewport.1 + 1.0,
+                                "[{tag}] pinned footer {footer_key} ({:?}) clipped at viewport {:?}",
+                                el.rect,
+                                viewport
+                            );
+                            assert!(
+                                el.rect[1] >= scroll_rect[1] + scroll_rect[3] - 1.0,
+                                "[{tag}] pinned footer {footer_key} ({:?}) overlaps sidebar-scroll ({:?})",
+                                el.rect,
+                                scroll_rect
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn space_lens_staging_and_collector_basket_render_visibly_with_zero_overflows() {
+    use broomie_core::{Language, ThemeKind};
+    use broomie_gui::state::GuiHub;
+
+    let base = build_rich_mock_state().await;
+    let viewports = [
+        ("narrow-960", (960.0_f32, 620.0_f32), 1.0_f32),
+        ("desktop-1280", (1280.0, 820.0), 1.0),
+        ("macos-mbp16-2x", (1728.0, 1117.0), 2.0),
+    ];
+
+    for (vp_name, viewport, scale) in viewports {
+        for lang in [Language::En, Language::Vi] {
+            for dark in [true, false] {
+                for populated in [false, true] {
+                    for subview in [DiskSubView::SpaceLens, DiskSubView::Basket] {
+                        let mut st = base.clone();
+                        apply_scene_preset(&mut st, "disk");
+                        st.section = GuiSection::Disk;
+                        st.disk_subview = subview;
+                        st.config.lang = lang;
+                        st.settings_draft.lang = lang;
+                        st.config.theme = ThemeKind::Adaptive;
+                        st.settings_draft.theme = ThemeKind::Adaptive;
+                        if populated {
+                            st.add_to_collector_basket(
+                                std::path::PathBuf::from("/Users/test/Projects/HeavyBuild"),
+                                2_400_000_000,
+                                true,
+                            );
+                            st.add_to_collector_basket(
+                                std::path::PathBuf::from("/Users/test/Downloads/archive.tar.gz"),
+                                850_000_000,
+                                false,
+                            );
+                        }
+
+                        let mut rt = Runtime::new(
+                            st,
+                            view_gui,
+                            viewport,
+                            Env {
+                                system_dark: dark,
+                                scale,
+                            },
+                        );
+                        rt.frame(0.0);
+                        rt.frame(0.05);
+                        rt.settle_all();
+                        rt.frame(0.0);
+
+                        let tag =
+                            format!("{vp_name}-{lang:?}-dark_{dark}-pop_{populated}-{subview:?}");
+                        let report = audit_runtime_layout(&rt, viewport);
+                        assert_eq!(report.toolbar_count, 1, "[{tag}] expected 1 toolbar");
+                        assert!(
+                            report.overflow_elements.is_empty(),
+                            "[{tag}] horizontal overflow detected: {:#?}",
+                            report.overflow_elements
+                        );
+                        assert!(
+                            report.debug_leak_texts.is_empty(),
+                            "[{tag}] debug leak texts: {:#?}",
+                            report.debug_leak_texts
+                        );
+                        assert!(
+                            rt.find("disk-collector-basket-card").is_some(),
+                            "[{tag}] Collector Basket card must always render visibly"
+                        );
+                        let card_rect = rt
+                            .elements()
+                            .into_iter()
+                            .find(|e| e.key.as_deref() == Some("disk-collector-basket-card"))
+                            .expect("disk-collector-basket-card")
+                            .rect;
+                        assert!(
+                            card_rect[2] > 100.0 && card_rect[3] >= 36.0,
+                            "[{tag}] Collector Basket card collapsed: {card_rect:?}"
+                        );
+
+                        if subview == DiskSubView::Basket {
+                            if populated {
+                                assert!(rt.find("disk-basket-tab-item-0").is_some());
+                                assert!(rt.find("disk-basket-tab-item-1").is_some());
+                            } else {
+                                assert!(rt.find("disk-basket-tab-empty").is_some());
+                                assert!(rt.find("disk-basket-goto-lens-btn").is_some());
+                            }
+                        } else if populated {
+                            assert!(rt.find("disk-basket-item-0").is_some());
+                            assert!(rt.find("disk-basket-item-1").is_some());
+                        } else {
+                            assert!(rt.find("disk-basket-empty").is_some());
+                        }
+                        let _ = GuiHub::Storage;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn element_rect(rt: &Runtime<broomie_gui::GuiState>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("expected element with key '{key}'"))
+        .rect
+}
+
+#[tokio::test]
+async fn dashboard_fills_available_width_across_viewports_themes_langs_and_sidebar_states() {
+    use broomie_core::{Language, ThemeKind};
+
+    let mut base = build_rich_mock_state().await;
+    // Also populate SmartCareReport so scanned hero state is tested too.
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    drop(adapter.run_smart_care_scan(&mut base).await);
+
+    let viewports = [
+        ("narrow-960", (960.0_f32, 620.0_f32), 1.0_f32),
+        ("desktop-1280", (1280.0, 820.0), 1.0),
+        ("laptop-1440-2x", (1440.0, 900.0), 2.0),
+        ("macos-mbp16-2x", (1728.0, 1117.0), 2.0),
+        ("wide-1920-2x", (1920.0, 1080.0), 2.0),
+    ];
+
+    for (vp_name, viewport, scale) in viewports {
+        for lang in [Language::En, Language::Vi] {
+            for dark in [true, false] {
+                for sidebar_open in [true, false] {
+                    let mut st = base.clone();
+                    apply_scene_preset(&mut st, "dashboard-dark");
+                    st.config.lang = lang;
+                    st.settings_draft.lang = lang;
+                    st.config.theme = ThemeKind::Adaptive;
+                    st.settings_draft.theme = ThemeKind::Adaptive;
+                    st.widgets.sidebar_pane.set_open(sidebar_open);
+
+                    let mut rt = Runtime::new(
+                        st,
+                        view_gui,
+                        viewport,
+                        Env {
+                            system_dark: dark,
+                            scale,
+                        },
+                    );
+                    rt.frame(0.0);
+                    rt.frame(0.05);
+                    rt.settle_all();
+                    rt.frame(0.0);
+
+                    let tag = format!(
+                        "{vp_name}-{lang:?}-dark_{dark}-sb_{}",
+                        if sidebar_open { "open" } else { "collapsed" }
+                    );
+                    let report = audit_runtime_layout(&rt, viewport);
+                    assert_eq!(report.toolbar_count, 1, "[{tag}] expected 1 toolbar");
+                    assert_eq!(
+                        report.empty_toolbars, 0,
+                        "[{tag}] expected 0 empty toolbars"
+                    );
+                    assert!(
+                        report.overflow_elements.is_empty(),
+                        "[{tag}] horizontal overflow detected: {:#?}",
+                        report.overflow_elements
+                    );
+                    assert!(
+                        report.debug_leak_texts.is_empty(),
+                        "[{tag}] debug text leak detected: {:#?}",
+                        report.debug_leak_texts
+                    );
+                    assert!(
+                        rt.find("right-inspector-pane").is_none(),
+                        "[{tag}] dashboard must not reserve an inspector pane"
+                    );
+
+                    let scroll_w = element_width(&rt, "main-scroll");
+                    let expected_w = (scroll_w - 40.0).max(0.0);
+                    let dash_w = element_width(&rt, "view-dashboard");
+                    assert!(
+                        (dash_w - expected_w).abs() <= 2.0,
+                        "[{tag}] view-dashboard ({dash_w:.1}pt) should fill 100% of available content width ({expected_w:.1}pt, main-scroll={scroll_w:.1}pt)"
+                    );
+
+                    for row_key in [
+                        "dashboard-hero-row",
+                        "dashboard-metrics",
+                        "dashboard-overview-row",
+                        "dashboard-bottom-row",
+                    ] {
+                        let rw = element_width(&rt, row_key);
+                        assert!(
+                            (rw - expected_w).abs() <= 2.0,
+                            "[{tag}] {row_key} ({rw:.1}pt) should fill {expected_w:.1}pt"
+                        );
+                    }
+
+                    if expected_w >= 760.0 {
+                        for (left_k, right_k) in [
+                            ("dashboard-health-card", "dashboard-smart-care-card"),
+                            ("dashboard-storage-card", "dashboard-actions-card"),
+                            ("dashboard-analytics-card", "dashboard-live-sparkline"),
+                        ] {
+                            let lr = element_rect(&rt, left_k);
+                            let rr = element_rect(&rt, right_k);
+                            assert!(
+                                (lr[2] - rr[2]).abs() <= 2.0 && lr[2] >= expected_w * 0.45,
+                                "[{tag}] {left_k} ({:.1}pt) and {right_k} ({:.1}pt) should split {expected_w:.1}pt evenly",
+                                lr[2],
+                                rr[2]
+                            );
+                            assert!(
+                                (lr[3] - rr[3]).abs() <= 2.0,
+                                "[{tag}] {left_k} (h={:.1}pt) and {right_k} (h={:.1}pt) should align heights",
+                                lr[3],
+                                rr[3]
+                            );
+                        }
+
+                        let kpi_widths: Vec<f32> = [
+                            "metric-reclaimable",
+                            "metric-health",
+                            "metric-agents",
+                            "metric-cpu-ram",
+                        ]
+                        .into_iter()
+                        .map(|k| element_width(&rt, k))
+                        .collect();
+                        let min_w = kpi_widths.iter().copied().fold(f32::INFINITY, f32::min);
+                        let max_w = kpi_widths.iter().copied().fold(0.0_f32, f32::max);
+                        assert!(
+                            max_w - min_w <= 2.0,
+                            "[{tag}] 4 KPI cards should have equal widths, got {kpi_widths:?}"
+                        );
+                    } else {
+                        // Narrow 960x620 with sidebar open: hero cards stack cleanly full-width and KPIs form a 2x2 grid.
+                        for card_key in [
+                            "dashboard-health-card",
+                            "dashboard-smart-care-card",
+                            "dashboard-storage-card",
+                            "dashboard-actions-card",
+                        ] {
+                            let cw = element_width(&rt, card_key);
+                            assert!(
+                                (cw - expected_w).abs() <= 2.0,
+                                "[{tag}] stacked {card_key} ({cw:.1}pt) should fill {expected_w:.1}pt"
+                            );
+                        }
+                        let kpi_rects: Vec<[f32; 4]> = [
+                            "metric-reclaimable",
+                            "metric-health",
+                            "metric-agents",
+                            "metric-cpu-ram",
+                        ]
+                        .into_iter()
+                        .map(|k| element_rect(&rt, k))
+                        .collect();
+                        assert!(
+                            (kpi_rects[0][2] - kpi_rects[1][2]).abs() <= 2.0
+                                && (kpi_rects[2][2] - kpi_rects[3][2]).abs() <= 2.0
+                                && (kpi_rects[0][1] - kpi_rects[1][1]).abs() <= 1.0
+                                && (kpi_rects[2][1] - kpi_rects[3][1]).abs() <= 1.0,
+                            "[{tag}] narrow KPI tiles should form a balanced 2x2 grid: {kpi_rects:?}"
+                        );
+                    }
+
+                    for btn_key in [
+                        "dashboard-smart-care-apply-btn",
+                        "dashboard-smart-care-scan-btn",
+                        "dashboard-smart-care-preview-btn",
+                        "dashboard-clean-safe-btn",
+                        "dashboard-quick-jump-cleaner",
+                        "dashboard-quick-jump-dev",
+                        "dashboard-quick-jump-disk",
+                        "dashboard-quick-jump-monitor",
+                        "dashboard-quick-jump-agents",
+                        "dashboard-quick-jump-optimize",
+                    ] {
+                        assert!(rt.find(btn_key).is_some(), "[{tag}] missing {btn_key}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify exact width parity between view-dashboard, view-settings, and view-cleaner on wide macOS / desktop screens.
+    for wide_vp in [(1728.0_f32, 1117.0_f32), (1920.0_f32, 1080.0_f32)] {
+        let mut dash_st = base.clone();
+        apply_scene_preset(&mut dash_st, "dashboard-dark");
+        let mut dash_rt = Runtime::new(dash_st, view_gui, wide_vp, Env::new(true, 2.0));
+        dash_rt.frame(0.0);
+        dash_rt.frame(0.05);
+        let dash_w = element_width(&dash_rt, "view-dashboard");
+
+        let mut settings_st = base.clone();
+        apply_scene_preset(&mut settings_st, "settings");
+        let mut settings_rt = Runtime::new(settings_st, view_gui, wide_vp, Env::new(true, 2.0));
+        settings_rt.frame(0.0);
+        settings_rt.frame(0.05);
+        let settings_w = element_width(&settings_rt, "view-settings");
+
+        let mut cleaner_st = base.clone();
+        apply_scene_preset(&mut cleaner_st, "cleaner");
+        let mut cleaner_rt = Runtime::new(cleaner_st, view_gui, wide_vp, Env::new(true, 2.0));
+        cleaner_rt.frame(0.0);
+        cleaner_rt.frame(0.05);
+        let cleaner_w = element_width(&cleaner_rt, "view-cleaner");
+
+        assert!(
+            dash_w > 1200.0
+                && (dash_w - settings_w).abs() <= 2.0
+                && (dash_w - cleaner_w).abs() <= 2.0,
+            "wide viewport {wide_vp:?} view-dashboard ({dash_w:.1}pt) must match view-settings ({settings_w:.1}pt) and view-cleaner ({cleaner_w:.1}pt)"
+        );
+    }
+
+    // Verify clicking a Quick Jump tile navigates directly to its target section.
+    let mut nav_st = base;
+    apply_scene_preset(&mut nav_st, "dashboard-dark");
+    let mut nav_rt = Runtime::new(nav_st, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+    nav_rt.frame(0.0);
+    nav_rt.frame(0.05);
+    let (jx, jy) = nav_rt
+        .find("dashboard-quick-jump-disk")
+        .expect("dashboard-quick-jump-disk");
+    nav_rt.pointer_down(jx, jy);
+    nav_rt.pointer_up(jx, jy);
+    nav_rt.frame(0.0);
+    assert_eq!(nav_rt.state.section, GuiSection::Disk);
+}
+
+#[tokio::test]
+async fn wave_c_global_drop_overlay_and_unified_empty_state_zero_overflow_at_960x620() {
+    use broomie_core::Language;
+    use broomie_gui::state::CleanerSubView;
+
+    let base = build_rich_mock_state().await;
+    let vp = (960.0_f32, 620.0_f32);
+
+    // 1. Global drag-drop overlay (`drag_drop_hover == true`) must cover 0..960 without overflowing right.
+    for (tag, lang, dark) in [
+        ("drop-hover-960-dark-en", Language::En, true),
+        ("drop-hover-960-light-vi", Language::Vi, false),
+    ] {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "apps");
+        st.config.lang = lang;
+        st.settings_draft.lang = lang;
+        st.drag_drop_hover = true;
+
+        let mut rt = Runtime::new(st, view_gui, vp, Env::new(dark, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.05);
+
+        let report = audit_runtime_layout(&rt, vp);
+        assert_eq!(report.toolbar_count, 1, "[{tag}] toolbar_count");
+        assert!(
+            report.overflow_elements.is_empty(),
+            "[{tag}] horizontal overflow detected: {:#?}",
+            report.overflow_elements
+        );
+        assert!(
+            report.debug_leak_texts.is_empty(),
+            "[{tag}] debug leak detected: {:#?}",
+            report.debug_leak_texts
+        );
+        let overlay = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("global-drop-overlay"))
+            .unwrap_or_else(|| panic!("[{tag}] missing global-drop-overlay"));
+        assert!(
+            overlay.rect[0].abs() <= 1.0 && (overlay.rect[2] - vp.0).abs() <= 2.0,
+            "[{tag}] expected overlay at x=0 w={}, got rect={:?}",
+            vp.0,
+            overlay.rect
+        );
+    }
+
+    // 2. Unified empty state with long `privacy_domains.empty_hint` must wrap with zero overflow at 960x620.
+    for (tag, lang, dark) in [
+        ("empty-state-960-en", Language::En, true),
+        ("empty-state-960-vi", Language::Vi, false),
+    ] {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "cleaner");
+        st.cleaner_subview = CleanerSubView::DomainPrivacy;
+        st.browser_domains.clear();
+        st.config.lang = lang;
+        st.settings_draft.lang = lang;
+        assert_clean_layout(tag, st, vp, dark);
+    }
+}

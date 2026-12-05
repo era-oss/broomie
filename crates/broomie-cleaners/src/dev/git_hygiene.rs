@@ -24,7 +24,7 @@ const BLOAT_LFS_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
 const BLOAT_LOOSE_OBJECTS_THRESHOLD: u64 = 256;
 
 /// Metadata for a linked Git worktree registered under `<repo_root>/.git/worktrees/*`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitWorktreeInfo {
     pub repo_root: PathBuf,
     pub worktree_name: String,
@@ -36,6 +36,79 @@ pub struct GitWorktreeInfo {
     pub is_stale_agent_worktree: bool,
     pub size_bytes: u64,
     pub branch: Option<String>,
+    #[serde(default)]
+    pub is_primary: bool,
+    #[serde(default)]
+    pub is_locked: bool,
+    #[serde(default)]
+    pub is_dirty: bool,
+    #[serde(default)]
+    pub dirty_count: usize,
+    #[serde(default)]
+    pub untracked_count: usize,
+    #[serde(default)]
+    pub is_unmerged: bool,
+}
+
+impl GitWorktreeInfo {
+    /// Deterministic item ID matching [`CleanItem::id`] for selection and outcome tracking.
+    pub fn clean_item_id(&self) -> String {
+        if self.is_orphaned {
+            make_item_id("dev.git_hygiene", &self.gitdir_admin_path.to_string_lossy())
+        } else if self.is_stale_agent_worktree {
+            make_item_id(
+                "dev.git_hygiene",
+                &format!("stale:{}", self.worktree_path.to_string_lossy()),
+            )
+        } else {
+            make_item_id(
+                "dev.git_hygiene",
+                &format!("wt:{}", self.worktree_path.to_string_lossy()),
+            )
+        }
+    }
+
+    /// Returns `true` if this entry points to the main/primary repository checkout, which must
+    /// never be selected or deleted as a linked worktree.
+    pub fn is_primary_worktree(&self) -> bool {
+        self.is_primary || same_worktree_path(&self.worktree_path, &self.repo_root)
+    }
+
+    /// Returns `true` if this worktree is eligible for explicit user selection and removal.
+    ///
+    /// Primary repository checkouts, locked worktrees, active-CWD worktrees, and protected paths
+    /// are strictly excluded.
+    pub fn is_removable(&self) -> bool {
+        !self.is_primary_worktree()
+            && !self.is_locked
+            && !is_active_cwd(&self.worktree_path)
+            && !is_protected_cleaner_target(&self.worktree_path)
+            && !(self.is_orphaned && is_protected_cleaner_target(&self.gitdir_admin_path))
+    }
+
+    /// Returns `true` if this worktree is safe for bulk "Select All" (never selects primary,
+    /// locked, dirty, or non-orphaned unmerged worktrees).
+    pub fn is_safe_for_select_all(&self) -> bool {
+        self.is_removable() && !self.is_dirty && (self.is_orphaned || !self.is_unmerged)
+    }
+
+    /// Returns `true` if this worktree should be auto-selected on scan completion (orphaned &
+    /// prunable admin metadata entries only).
+    pub fn is_default_selected(&self) -> bool {
+        self.is_removable() && self.is_orphaned && self.is_prunable
+    }
+}
+
+fn same_worktree_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_canon = std::fs::canonicalize(a).ok();
+    let b_canon = std::fs::canonicalize(b).ok();
+    match (a_canon, b_canon) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => normalize_lexical(a).is_some_and(|la| normalize_lexical(b) == Some(la)),
+    }
 }
 
 /// Disk bloat and working-tree status summary for a Git repository.
@@ -192,83 +265,149 @@ pub fn scan_git_hygiene(roots: &[PathBuf], cancel: &CancellationToken) -> GitHyg
 pub fn git_worktrees_to_clean_items(report: &GitHygieneReport) -> Vec<CleanItem> {
     let mut items = Vec::new();
     for wt in &report.worktrees {
-        if wt.is_orphaned && wt.is_prunable && !is_protected_cleaner_target(&wt.gitdir_admin_path) {
-            let branch_info = wt
-                .branch
-                .as_deref()
-                .map(|b| format!(" (branch: {b})"))
-                .unwrap_or_default();
-            items.push(CleanItem {
-                id: make_item_id("dev.git_hygiene", &wt.gitdir_admin_path.to_string_lossy()),
-                cleaner_id: "dev.git_hygiene".to_string(),
-                label: format!("Orphaned Git Worktree: {}{}", wt.worktree_name, branch_info),
-                path: wt.gitdir_admin_path.clone(),
-                allowed_root: wt.gitdir_admin_path.parent().map(Path::to_path_buf),
-                size_bytes: wt.size_bytes,
-                file_count: 1,
-                category: CleanerCategory::DevProject,
-                risk: RiskLevel::Safe,
-                method: CleanMethod::FileDelete,
-                selected_by_default: true,
-                requires_elevation: None,
-                active_pids: Vec::new(),
-                activity: None,
-                notes: Some(format!(
-                    "Orphaned worktree admin metadata; target path missing: {}",
-                    wt.worktree_path.display()
-                )),
-            });
-            continue;
-        }
-
-        if !wt.is_orphaned
-            && wt.is_stale_agent_worktree
-            && !is_active_cwd(&wt.worktree_path)
-            && !is_protected_cleaner_target(&wt.worktree_path)
+        if ((wt.is_orphaned && wt.is_prunable) || (!wt.is_orphaned && wt.is_stale_agent_worktree))
+            && let Some(item) = git_worktree_to_clean_item(wt, false)
         {
-            let branch_info = wt
-                .branch
-                .as_deref()
-                .map(|b| format!(" (branch: {b})"))
-                .unwrap_or_default();
-            items.push(CleanItem {
-                id: make_item_id(
-                    "dev.git_hygiene",
-                    &format!("stale:{}", wt.worktree_path.to_string_lossy()),
-                ),
-                cleaner_id: "dev.git_hygiene".to_string(),
-                label: format!(
-                    "Stale Merged Agent Worktree: {}{}",
-                    wt.worktree_name, branch_info
-                ),
-                path: wt.worktree_path.clone(),
-                allowed_root: None,
-                size_bytes: wt.size_bytes,
-                file_count: 1,
-                category: CleanerCategory::DevProject,
-                risk: RiskLevel::Moderate,
-                method: CleanMethod::CliCommand {
-                    program: "git".to_string(),
-                    args: vec![
-                        "-C".to_string(),
-                        wt.repo_root.to_string_lossy().into_owned(),
-                        "worktree".to_string(),
-                        "remove".to_string(),
-                        wt.worktree_path.to_string_lossy().into_owned(),
-                    ],
-                },
-                selected_by_default: false,
-                requires_elevation: None,
-                active_pids: Vec::new(),
-                activity: None,
-                notes: Some(
-                    "Clean & merged intact coding-agent worktree; review before running `git worktree remove`"
-                        .to_string(),
-                ),
-            });
+            items.push(item);
         }
     }
     items
+}
+
+/// Converts any user-selected removable [`GitWorktreeInfo`] entries from `report` into validated
+/// [`CleanItem`]s for confirmation & execution via `git worktree remove` / `git worktree prune`.
+///
+/// Primary/main repository checkouts, locked worktrees, active-CWD checkouts, and protected
+/// paths are strictly refused even if their ID appears in `selected_ids`.
+pub fn git_worktrees_to_selected_clean_items(
+    report: &GitHygieneReport,
+    selected_ids: &std::collections::BTreeSet<String>,
+) -> Vec<CleanItem> {
+    report
+        .worktrees
+        .iter()
+        .filter(|wt| selected_ids.contains(&wt.clean_item_id()))
+        .filter_map(|wt| git_worktree_to_clean_item(wt, wt.is_dirty))
+        .collect()
+}
+
+/// Converts a single removable [`GitWorktreeInfo`] into a [`CleanItem`] if and only if it passes
+/// all safety checks (never primary repo, never locked, never active CWD, never protected).
+pub fn git_worktree_to_clean_item(wt: &GitWorktreeInfo, force_dirty: bool) -> Option<CleanItem> {
+    if !wt.is_removable() {
+        return None;
+    }
+
+    let branch_info = wt
+        .branch
+        .as_deref()
+        .map(|b| format!(" (branch: {b})"))
+        .unwrap_or_default();
+    let repo_arg = wt.repo_root.to_string_lossy().into_owned();
+    let wt_arg = wt.worktree_path.to_string_lossy().into_owned();
+
+    if wt.is_orphaned {
+        if !wt.is_prunable || is_protected_cleaner_target(&wt.gitdir_admin_path) {
+            return None;
+        }
+        return Some(CleanItem {
+            id: wt.clean_item_id(),
+            cleaner_id: "dev.git_hygiene".to_string(),
+            label: format!("Orphaned Git Worktree: {}{}", wt.worktree_name, branch_info),
+            path: wt.gitdir_admin_path.clone(),
+            allowed_root: None,
+            size_bytes: wt.size_bytes,
+            file_count: 1,
+            category: CleanerCategory::DevProject,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::CliCommand {
+                program: "git".to_string(),
+                args: vec![
+                    "-C".to_string(),
+                    repo_arg,
+                    "worktree".to_string(),
+                    "prune".to_string(),
+                ],
+            },
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: Some(format!(
+                "Runs `git worktree prune` to clean orphaned metadata; missing target: {}",
+                wt.worktree_path.display()
+            )),
+        });
+    }
+
+    if wt.is_dirty && !force_dirty {
+        return None;
+    }
+
+    let mut args = vec![
+        "-C".to_string(),
+        repo_arg,
+        "worktree".to_string(),
+        "remove".to_string(),
+    ];
+    if wt.is_dirty {
+        args.push("--force".to_string());
+    }
+    args.push(wt_arg);
+
+    let (label, risk, notes) = if wt.is_dirty {
+        (
+            format!("Dirty Git Worktree: {}{}", wt.worktree_name, branch_info),
+            RiskLevel::Caution,
+            format!(
+                "Dirty worktree ({} uncommitted change(s)); runs `git worktree remove --force`",
+                wt.dirty_count.max(1)
+            ),
+        )
+    } else if wt.is_stale_agent_worktree {
+        (
+            format!(
+                "Stale Merged Agent Worktree: {}{}",
+                wt.worktree_name, branch_info
+            ),
+            RiskLevel::Moderate,
+            "Clean & merged intact coding-agent worktree; runs `git worktree remove`".to_string(),
+        )
+    } else if wt.is_unmerged {
+        (
+            format!("Unmerged Git Worktree: {}{}", wt.worktree_name, branch_info),
+            RiskLevel::Caution,
+            "Branch contains commits not merged into HEAD/main; runs `git worktree remove`"
+                .to_string(),
+        )
+    } else {
+        (
+            format!("Git Worktree: {}{}", wt.worktree_name, branch_info),
+            RiskLevel::Moderate,
+            "Linked Git worktree; runs `git worktree remove`".to_string(),
+        )
+    };
+
+    Some(CleanItem {
+        id: wt.clean_item_id(),
+        cleaner_id: "dev.git_hygiene".to_string(),
+        label,
+        path: wt.worktree_path.clone(),
+        allowed_root: None,
+        size_bytes: wt.size_bytes,
+        file_count: 1,
+        category: CleanerCategory::DevProject,
+        risk,
+        method: CleanMethod::CliCommand {
+            program: "git".to_string(),
+            args,
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: Some(notes),
+    })
 }
 
 /// Checks whether `project_dir` belongs to a Git repository inside `scan_root` and inspects its
@@ -404,11 +543,12 @@ fn inspect_worktrees(
         let is_orphaned = !target_exists;
         let is_locked = std::fs::symlink_metadata(admin_dir.join("locked")).is_ok();
         let is_prunable = is_orphaned && !is_locked;
+        let is_primary = !is_orphaned && same_worktree_path(&worktree_path, repo_root);
 
         let admin_bytes = measure_path(&admin_dir, cancel)
             .map(|(b, _)| b)
             .unwrap_or(0);
-        let checkout_bytes = if !is_orphaned && worktree_path != *repo_root {
+        let checkout_bytes = if !is_orphaned && !is_primary {
             measure_path(&worktree_path, cancel)
                 .map(|(b, _)| b)
                 .unwrap_or(0)
@@ -417,12 +557,37 @@ fn inspect_worktrees(
         };
         let size_bytes = admin_bytes.saturating_add(checkout_bytes);
         let branch = read_head_branch(&admin_dir);
+
+        let (is_dirty, dirty_count, untracked_count, is_unmerged) = if !is_orphaned && !is_primary {
+            let wt_dirty = inspect_git_dirty_state(&worktree_path, &admin_dir);
+            let unmerged =
+                match run_git_readonly_stdout(&worktree_path, &["rev-parse", "--verify", "HEAD"]) {
+                    Some(raw_head) => {
+                        let wt_head = raw_head.trim();
+                        !wt_head.is_empty() && !is_head_ancestor_of_main(repo_root, wt_head)
+                    }
+                    None => false,
+                };
+            (
+                wt_dirty.is_dirty,
+                wt_dirty.dirty_count,
+                wt_dirty.untracked_count,
+                unmerged,
+            )
+        } else {
+            (false, 0, 0, false)
+        };
+
         let is_stale_agent_worktree = !is_orphaned
             && !is_locked
-            && worktree_path != *repo_root
+            && !is_primary
             && is_agent_worktree_path(&worktree_path)
             && !is_active_cwd(&worktree_path)
-            && is_clean_and_merged_worktree(repo_root, &worktree_path);
+            && !is_dirty
+            && !is_unmerged
+            && run_git_status_readonly(&worktree_path).is_some()
+            && run_git_readonly_stdout(&worktree_path, &["rev-parse", "--verify", "HEAD"])
+                .is_some();
 
         out.push(GitWorktreeInfo {
             repo_root: repo_root.to_path_buf(),
@@ -434,6 +599,12 @@ fn inspect_worktrees(
             is_stale_agent_worktree,
             size_bytes,
             branch,
+            is_primary,
+            is_locked,
+            is_dirty,
+            dirty_count,
+            untracked_count,
+            is_unmerged,
         });
     }
 
@@ -598,7 +769,11 @@ fn run_git_status_readonly(repo_root: &Path) -> Option<String> {
 }
 
 fn run_git_readonly_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = match broomie_platform::find_executable_in_enriched_path("git") {
+        Some(exe) => Command::new(exe),
+        None => Command::new("git"),
+    };
+    broomie_platform::apply_enriched_path(&mut cmd);
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(repo_root)
@@ -679,29 +854,7 @@ fn is_active_cwd(worktree_path: &Path) -> bool {
     cwd_canon.starts_with(&wt_canon)
 }
 
-fn is_clean_and_merged_worktree(repo_root: &Path, worktree_path: &Path) -> bool {
-    // 1. Fail-closed clean check on the worktree checkout.
-    let Some(status_out) = run_git_status_readonly(worktree_path) else {
-        return false;
-    };
-    let has_dirty_lines = status_out
-        .lines()
-        .any(|line| !line.starts_with("## ") && !line.trim().is_empty());
-    if has_dirty_lines {
-        return false;
-    }
-
-    // 2. Verify worktree HEAD commit is an ancestor of main repo HEAD / main / master.
-    let Some(wt_head_raw) =
-        run_git_readonly_stdout(worktree_path, &["rev-parse", "--verify", "HEAD"])
-    else {
-        return false;
-    };
-    let wt_head = wt_head_raw.trim();
-    if wt_head.is_empty() {
-        return false;
-    }
-
+fn is_head_ancestor_of_main(repo_root: &Path, wt_head: &str) -> bool {
     for target_ref in ["HEAD", "refs/heads/main", "refs/heads/master"] {
         if run_git_readonly_stdout(
             repo_root,
@@ -713,4 +866,101 @@ fn is_clean_and_merged_worktree(repo_root: &Path, worktree_path: &Path) -> bool 
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktree_selection_and_primary_protection_guards() {
+        let repo_root = PathBuf::from("/tmp/repo-main");
+        let primary_wt = GitWorktreeInfo {
+            repo_root: repo_root.clone(),
+            worktree_name: "main".to_string(),
+            worktree_path: repo_root.clone(),
+            gitdir_admin_path: repo_root.join(".git/worktrees/main"),
+            is_primary: true,
+            ..Default::default()
+        };
+        assert!(primary_wt.is_primary_worktree());
+        assert!(!primary_wt.is_removable());
+        assert!(!primary_wt.is_safe_for_select_all());
+        assert!(git_worktree_to_clean_item(&primary_wt, true).is_none());
+
+        let dirty_wt = GitWorktreeInfo {
+            repo_root: repo_root.clone(),
+            worktree_name: "feat-dirty".to_string(),
+            worktree_path: PathBuf::from("/tmp/wt-dirty"),
+            gitdir_admin_path: repo_root.join(".git/worktrees/feat-dirty"),
+            is_dirty: true,
+            dirty_count: 2,
+            size_bytes: 2048,
+            ..Default::default()
+        };
+        assert!(dirty_wt.is_removable());
+        assert!(!dirty_wt.is_safe_for_select_all());
+        assert!(git_worktree_to_clean_item(&dirty_wt, false).is_none());
+        let forced = git_worktree_to_clean_item(&dirty_wt, true).expect("explicit dirty clean");
+        assert!(matches!(
+            forced.method,
+            CleanMethod::CliCommand { ref program, ref args }
+                if program == "git" && args.contains(&"--force".to_string())
+        ));
+
+        let locked_wt = GitWorktreeInfo {
+            repo_root: repo_root.clone(),
+            worktree_name: "feat-locked".to_string(),
+            worktree_path: PathBuf::from("/tmp/wt-locked"),
+            gitdir_admin_path: repo_root.join(".git/worktrees/feat-locked"),
+            is_locked: true,
+            ..Default::default()
+        };
+        assert!(!locked_wt.is_removable());
+        assert!(git_worktree_to_clean_item(&locked_wt, true).is_none());
+
+        let orphan_wt = GitWorktreeInfo {
+            repo_root: repo_root.clone(),
+            worktree_name: "feat-orphan".to_string(),
+            worktree_path: PathBuf::from("/tmp/wt-missing"),
+            gitdir_admin_path: repo_root.join(".git/worktrees/feat-orphan"),
+            is_orphaned: true,
+            is_prunable: true,
+            size_bytes: 512,
+            ..Default::default()
+        };
+        assert!(orphan_wt.is_safe_for_select_all());
+        let clean_wt = GitWorktreeInfo {
+            repo_root: repo_root.clone(),
+            worktree_name: "feat-clean".to_string(),
+            worktree_path: PathBuf::from("/tmp/wt-clean"),
+            gitdir_admin_path: repo_root.join(".git/worktrees/feat-clean"),
+            size_bytes: 4096,
+            ..Default::default()
+        };
+        assert!(clean_wt.is_safe_for_select_all());
+
+        let report = GitHygieneReport {
+            repos: Vec::new(),
+            worktrees: vec![
+                primary_wt.clone(),
+                dirty_wt.clone(),
+                locked_wt.clone(),
+                orphan_wt.clone(),
+                clean_wt.clone(),
+            ],
+            total_orphaned_worktree_bytes: 512,
+            total_bloated_git_bytes: 0,
+        };
+        let mut selected = std::collections::BTreeSet::new();
+        selected.insert(primary_wt.clean_item_id());
+        selected.insert(locked_wt.clean_item_id());
+        selected.insert(orphan_wt.clean_item_id());
+        selected.insert(clean_wt.clean_item_id());
+
+        let items = git_worktrees_to_selected_clean_items(&report, &selected);
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().any(|i| i.path == orphan_wt.gitdir_admin_path));
+        assert!(items.iter().any(|i| i.path == clean_wt.worktree_path));
+    }
 }

@@ -5,7 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, Wrap};
 
-use crate::app::{AppState, FocusPane, LogFilter};
+use crate::app::{AppState, FocusPane, LogFilter, LogSessionFilter};
 use crate::components::widgets::{
     format_os_label, format_privilege_label, glyphs, render_inline_search_bar,
     render_scrollable_paragraph, render_subview_strip,
@@ -54,7 +54,26 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "broomie.log".to_string());
-    let right_badge = Some(Span::styled(format!(" {log_name} "), palette.muted_style()));
+    let (live_count, history_count) = state.diagnostic_origin_counts();
+    let session_key = match state.log_session_filter {
+        LogSessionFilter::All => "gui.logs.session_all",
+        LogSessionFilter::CurrentSession => "gui.logs.session_live",
+        LogSessionFilter::History => "gui.logs.session_history",
+    };
+    let badge_text = if area.width >= 100 {
+        format!(
+            " [o] {} ({live_count} {} / {history_count} {}) · {log_name} ",
+            tr(state.language, session_key),
+            tr(state.language, "gui.logs.summary_live"),
+            tr(state.language, "gui.logs.summary_history"),
+        )
+    } else {
+        format!(
+            " [o] {} ({live_count}/{history_count}) ",
+            tr(state.language, session_key),
+        )
+    };
+    let right_badge = Some(Span::styled(badge_text, palette.pill_secondary_style()));
 
     let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
     render_subview_strip(
@@ -131,10 +150,24 @@ fn render_master_pane(
                     (format!("{} INF", g.info), Style::default().fg(palette.info))
                 }
             };
+            let (origin_badge, origin_style) = if entry.is_persisted_history() {
+                (
+                    tr(state.language, "gui.logs.badge_history"),
+                    palette.muted_style(),
+                )
+            } else {
+                (
+                    tr(state.language, "gui.logs.badge_live"),
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
             let ts = entry.timestamp.format("%H:%M:%S").to_string();
             let one_line_msg = entry.message.replace(['\n', '\r'], " ");
             Row::new(vec![
                 Cell::from(Span::styled(lvl_badge, lvl_style)),
+                Cell::from(Span::styled(origin_badge, origin_style)),
                 Cell::from(Span::styled(ts, palette.muted_style())),
                 Cell::from(entry.source.clone()),
                 Cell::from(one_line_msg),
@@ -211,13 +244,15 @@ fn render_master_pane(
         [
             Constraint::Length(7),
             Constraint::Length(9),
-            Constraint::Length(22),
-            Constraint::Min(14),
+            Constraint::Length(9),
+            Constraint::Length(19),
+            Constraint::Min(12),
         ],
     )
     .header(
         Row::new(vec![
             tr(state.language, "logs.col_level"),
+            tr(state.language, "gui.logs.origin_label"),
             tr(state.language, "logs.col_time"),
             tr(state.language, "logs.col_source"),
             tr(state.language, "logs.col_message"),
@@ -296,6 +331,25 @@ fn render_detail_pane(
                     palette.muted_style(),
                 ),
                 Span::styled(entry.level.as_str(), lvl_style),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "gui.logs.origin_label")),
+                    palette.muted_style(),
+                ),
+                if entry.is_persisted_history() {
+                    Span::styled(
+                        tr(state.language, "gui.logs.origin_history_detail"),
+                        palette.muted_style(),
+                    )
+                } else {
+                    Span::styled(
+                        tr(state.language, "gui.logs.origin_live_detail"),
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                },
             ]),
             Line::from(vec![
                 Span::styled(

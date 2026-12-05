@@ -977,8 +977,20 @@ fn v0_3_0_zero_loss_dedupe_cloud_domains_snapshots_apps_sentinel_ui() {
     let mut rt = new_headless_runtime(state, (1280.0, 2000.0));
     rt.frame(0.0);
     assert!(rt.find("cleaner-dehydrate-badge-0").is_some());
+
+    // Cloud Storage is now a peer subview tab (CleanerSubView::CloudStorage)
+    rt.update(|s, _tx| {
+        s.cleaner_subview = crate::state::CleanerSubView::CloudStorage;
+    });
+    rt.frame(0.0);
     assert!(rt.find("cloud-storage-card").is_some());
     assert!(rt.find("cloud-provider-row-0").is_some());
+
+    // Domain Privacy is now a peer subview tab (CleanerSubView::DomainPrivacy)
+    rt.update(|s, _tx| {
+        s.cleaner_subview = crate::state::CleanerSubView::DomainPrivacy;
+    });
+    rt.frame(0.0);
     assert!(rt.find("cleaner-browser-domains-card").is_some());
     assert!(rt.find("browser-domain-row-0").is_some());
 
@@ -991,10 +1003,10 @@ fn v0_3_0_zero_loss_dedupe_cloud_domains_snapshots_apps_sentinel_ui() {
     assert!(rt.state.is_domain_allowlisted("tracker.example.com"));
     assert!(rt.state.browser_domains[0].is_allowlisted);
 
-    // 2. Disk: Snapshots & Diff panel + Zero-Loss Reflink / Hardlink modal
+    // 2. Disk: Snapshots & Diff panel (under DiskSubView::Insights) + Zero-Loss Reflink / Hardlink modal
     rt.update(|s, _tx| {
         s.section = GuiSection::Disk;
-        s.disk_subview = DiskSubView::SpaceLens;
+        s.disk_subview = DiskSubView::Insights;
         s.apply_event(CoreEvent::DiskSnapshotSaved(DiskSnapshotSummary {
             id: "snap-1".to_string(),
             root_path: "/tmp".to_string(),
@@ -1358,6 +1370,7 @@ fn v0_4_0_dev_caches_subviews_render_and_dispatch() {
                 is_stale_agent_worktree: true,
                 size_bytes: 10_000_000,
                 branch: Some("feat/wt".to_string()),
+                ..Default::default()
             }],
             total_orphaned_worktree_bytes: 10_000_000,
             total_bloated_git_bytes: 300_000_000,
@@ -1693,14 +1706,17 @@ fn v0_4_0_cleaner_privacy_nist_plan_and_settings_redaction() {
     assert!(rt.find("plan-sha256-copy").is_some());
     assert!(rt.find("plan-dry-run-btn").is_some());
 
-    // Open Privacy & Hygiene drawer via toolbar toggle button
+    // Open Privacy & Hygiene peer tab via tier-1 subview tab bar
     let (dx, dy) = rt
-        .find("cleaner-privacy-drawer-btn")
-        .expect("privacy drawer btn");
+        .find("cleaner-subview-tabs-tab-5")
+        .expect("privacy hygiene subview tab");
     rt.pointer_down(dx, dy);
     rt.pointer_up(dx, dy);
     rt.frame(0.0);
-    assert!(rt.state.privacy_hygiene_drawer_open);
+    assert_eq!(
+        rt.state.cleaner_subview,
+        crate::state::CleanerSubView::PrivacyHygiene
+    );
     assert!(rt.find("privacy-os-traces-card").is_some());
     assert!(rt.find("privacy-secret-hygiene-card").is_some());
     assert!(rt.find("privacy-permissions-card").is_some());
@@ -1973,9 +1989,21 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
 
     let mut rt = new_headless_runtime(state, (1280.0, 2600.0));
     rt.frame(0.0);
-    assert!(rt.find("disk-volume-breakdown-card").is_some());
     assert!(rt.find("disk-collector-basket-card").is_some());
     assert!(rt.find("disk-color-mode-age").is_some());
+
+    // Volume Breakdown now lives under DiskSubView::Insights
+    rt.update(|s, _tx| {
+        s.disk_subview = DiskSubView::Insights;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("disk-volume-breakdown-card").is_some());
+
+    // Switch back to SpaceLens for color mode & Collector Basket staging
+    rt.update(|s, _tx| {
+        s.disk_subview = DiskSubView::SpaceLens;
+    });
+    rt.frame(0.0);
 
     // Switch color mode to Age and stage Downloads in Collector Basket
     let (cx, cy) = rt.find("disk-color-mode-age").expect("color mode age");
@@ -2643,7 +2671,7 @@ fn v0_6_0_f22b_settings_rules_vault_policy_and_disk_pkg_lens_render() {
 
     rt.update(|s, _tx| {
         s.section = GuiSection::Disk;
-        s.disk_subview = crate::state::DiskSubView::SpaceLens;
+        s.disk_subview = crate::state::DiskSubView::Insights;
         s.apply_event(CoreEvent::PackageOwnershipReady(Box::new(
             PackageOwnershipReport {
                 root: PathBuf::from("/usr"),
@@ -2808,7 +2836,7 @@ fn v0_6_0_coding_agent_expansion_renders_everywhere() {
 
     rt.update(|s, _tx| {
         s.section = GuiSection::Cleaner;
-        s.privacy_hygiene_drawer_open = true;
+        s.cleaner_subview = crate::state::CleanerSubView::PrivacyHygiene;
         s.apply_event(CoreEvent::SecretHygieneReady(Box::new(
             SecretHygieneReport {
                 findings: vec![
@@ -2902,7 +2930,7 @@ fn reconcile_live_update_event_catches_daemon_client_version_skew() {
 
 #[test]
 fn headless_error_logs_single_selection_with_persisted_and_identical_entries() {
-    use broomie_core::{DiagnosticEntry, DiagnosticLevel};
+    use broomie_core::{DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin};
     use chrono::{Duration as ChronoDuration, Utc};
 
     let backend = MockCoreBackend::new();
@@ -2921,6 +2949,7 @@ fn headless_error_logs_single_selection_with_persisted_and_identical_entries() {
             source: "broomie_core::safety".to_string(),
             message: "persisted error alpha".to_string(),
             detail: Some("detail-alpha".to_string()),
+            origin: DiagnosticOrigin::PersistedFile,
         },
         DiagnosticEntry {
             id: 0,
@@ -2929,6 +2958,7 @@ fn headless_error_logs_single_selection_with_persisted_and_identical_entries() {
             source: "broomie_gui".to_string(),
             message: "persisted warn beta".to_string(),
             detail: Some("detail-warn-beta".to_string()),
+            origin: DiagnosticOrigin::PersistedFile,
         },
         DiagnosticEntry {
             id: 0,
@@ -2937,6 +2967,7 @@ fn headless_error_logs_single_selection_with_persisted_and_identical_entries() {
             source: "broomie_gui".to_string(),
             message: "persisted warn gamma".to_string(),
             detail: Some("detail-warn-gamma".to_string()),
+            origin: DiagnosticOrigin::PersistedFile,
         },
     ]));
     // Also push an older occurrence with the exact same (level, source, message) as alpha
@@ -2949,6 +2980,7 @@ fn headless_error_logs_single_selection_with_persisted_and_identical_entries() {
             source: "broomie_core::safety".to_string(),
             message: "persisted error alpha".to_string(),
             detail: Some("detail-alpha-older".to_string()),
+            origin: DiagnosticOrigin::PersistedFile,
         },
         false,
     );
@@ -3074,6 +3106,7 @@ fn headless_error_logs_single_selection_with_persisted_and_identical_entries() {
                 source: "broomie_daemon".to_string(),
                 message: "live arriving error".to_string(),
                 detail: None,
+                origin: DiagnosticOrigin::Live,
             },
             false,
         );
@@ -3572,4 +3605,2630 @@ fn universal_upgrade_gui_filters_dev_and_os_managers_cleanly() {
         }
         other => panic!("unexpected confirm modal action: {other:?}"),
     }
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn headless_error_logs_origin_badges_session_filter_and_zero_overflow_en_vi() {
+    use broomie_core::{DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin, Language};
+    use chrono::{Duration as ChronoDuration, Utc};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::new(backend.profile(), backend.config());
+    state.section = GuiSection::Logs;
+
+    let ts = Utc::now();
+    state.merge_diagnostic_logs(vec![DiagnosticEntry {
+        id: 0,
+        timestamp: ts - ChronoDuration::hours(12),
+        level: DiagnosticLevel::Error,
+        source: "broomie_core::legacy".to_string(),
+        message: "old v0.5.0 persisted failure that must be clearly labeled as history".to_string(),
+        detail: Some("legacy=true".to_string()),
+        origin: DiagnosticOrigin::PersistedFile,
+    }]);
+    state.push_diagnostic(
+        DiagnosticEntry {
+            id: 101,
+            timestamp: ts,
+            level: DiagnosticLevel::Warn,
+            source: "broomie_gui::live".to_string(),
+            message: "current session live warning".to_string(),
+            detail: Some("live=true".to_string()),
+            origin: DiagnosticOrigin::Live,
+        },
+        false,
+    );
+
+    for (lang, viewport, expected_history_badge, expected_live_badge) in [
+        (Language::En, (960.0, 620.0), "History", "Current"),
+        (Language::En, (1440.0, 900.0), "History", "Current"),
+        (Language::Vi, (960.0, 620.0), "Lịch sử", "Hiện tại"),
+        (Language::Vi, (1440.0, 900.0), "Lịch sử", "Hiện tại"),
+    ] {
+        let mut s = state.clone();
+        s.config.lang = lang;
+        s.settings_draft.lang = lang;
+        let mut rt = new_headless_runtime(s, viewport);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let audit = crate::preview::audit_runtime_layout(&rt, viewport);
+        assert!(
+            audit.overflow_elements.is_empty(),
+            "unexpected overflow in logs ({lang:?} @ {viewport:?}): {:?}",
+            audit.overflow_elements
+        );
+        assert!(
+            audit.debug_leak_texts.is_empty(),
+            "debug leak in logs ({lang:?} @ {viewport:?}): {:?}",
+            audit.debug_leak_texts
+        );
+
+        let all_texts: String = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_texts.contains(expected_history_badge));
+        assert!(all_texts.contains(expected_live_badge));
+
+        // Clicking History session filter hides live entry; clicking Current Session hides history entry.
+        let (hx, hy) = rt.find("log-session-history").expect("log-session-history");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.filtered_diagnostics().len(), 1);
+        assert!(rt.state.filtered_diagnostics()[0].is_persisted_history());
+
+        // Open detail modal on persisted history entry and verify zero overflows + clear origin report.
+        let (r0x, r0y) = rt.find("log-entry-0").expect("history row 0");
+        rt.pointer_down(r0x, r0y);
+        rt.pointer_up(r0x, r0y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.state.log_detail_modal_open);
+        let modal_audit = crate::preview::audit_runtime_layout(&rt, viewport);
+        assert!(
+            modal_audit.overflow_elements.is_empty(),
+            "unexpected modal overflow ({lang:?} @ {viewport:?}): {:?}",
+            modal_audit.overflow_elements
+        );
+        let modal_texts: String = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(modal_texts.contains("Persisted broomie.log (previous session)"));
+        assert!(modal_texts.contains("entry loaded from persisted broomie.log"));
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn live_clear_logs_persists_watermark_across_reload_and_restart() {
+    use std::time::{Duration, Instant};
+
+    use broomie_core::platform::StandardPaths;
+    use broomie_core::{
+        BroomieConfig, RealCoreBackend, load_logs_cleared_after, read_recent_log_file_after,
+    };
+    use rune::{Env, Runtime};
+    use tempfile::TempDir;
+
+    use super::dispatch::dispatch_live;
+    use super::tray_poll::RuneAppState;
+    use crate::state::GuiAction;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let log_file = paths.broomie_log_file();
+    std::fs::create_dir_all(log_file.parent().expect("log parent")).expect("mkdir");
+    std::fs::write(
+        &log_file,
+        "2026-12-04T14:17:00Z ERROR broomie_old: ancient v0.5.0 error\n\
+         2026-12-04T14:21:00Z  WARN broomie_old: ancient v0.6.0 warning\n",
+    )
+    .expect("seed old broomie.log");
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(
+        RealCoreBackend::with_context(
+            MockCoreBackend::new().profile(),
+            paths.clone(),
+            BroomieConfig::default(),
+            None,
+        )
+        .expect("real backend"),
+    );
+
+    let mut gui = GuiState::from_backend(backend.as_ref());
+    gui.section = GuiSection::Logs;
+
+    // Seed initial file logs before Clear.
+    let initial_entries = read_recent_log_file_after(&log_file, 200, gui.logs_cleared_after)
+        .into_iter()
+        .map(|mut e| {
+            e.id = 0;
+            e
+        })
+        .collect::<Vec<_>>();
+    gui.merge_diagnostic_logs(initial_entries);
+    assert_eq!(gui.diagnostic_logs.len(), 2);
+
+    let spec = AppSpec::new(
+        "test-logs-clear",
+        (1280.0, 800.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: paths.home.clone(),
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        app_handle,
+    };
+
+    let mut rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+
+    // Click Clear Logs: clears UI + persists watermark + best-effort truncates broomie.log.
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::ClearLogs);
+    });
+    let cleared_deadline = Instant::now() + Duration::from_secs(3);
+    while load_logs_cleared_after(&paths).is_none() && Instant::now() < cleared_deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(rt.state.gui.diagnostic_logs.is_empty());
+    let persisted_cutoff = load_logs_cleared_after(&paths).expect("watermark persisted");
+    assert_eq!(
+        std::fs::read_to_string(&log_file).expect("read truncated log"),
+        ""
+    );
+
+    // Simulate an OS/Windows open handle lock that prevented truncation, PLUS a fresh line
+    // written after `persisted_cutoff`.
+    let fresh_ts = (persisted_cutoff + chrono::Duration::seconds(5)).to_rfc3339();
+    std::fs::write(
+        &log_file,
+        format!(
+            "2026-12-04T14:17:00Z ERROR broomie_old: ancient v0.5.0 error\n\
+             {fresh_ts} ERROR broomie_new: brand new error after clear\n"
+        ),
+    )
+    .expect("write locked + new lines");
+
+    // ReloadFileLogs path suppresses ancient lines and loads only the fresh post-clear line.
+    let reloaded_cutoff = load_logs_cleared_after(&paths);
+    let reloaded_entries = read_recent_log_file_after(&log_file, 200, reloaded_cutoff)
+        .into_iter()
+        .map(|mut e| {
+            e.id = 0;
+            e
+        })
+        .collect::<Vec<_>>();
+    rt.update(|s, _tx| {
+        if let Some(ts) = reloaded_cutoff {
+            s.gui.logs_cleared_after = Some(
+                s.gui
+                    .logs_cleared_after
+                    .map_or(ts, |existing| existing.max(ts)),
+            );
+        }
+        s.gui.merge_diagnostic_logs(reloaded_entries);
+    });
+    assert_eq!(rt.state.gui.diagnostic_logs.len(), 1);
+    assert_eq!(
+        rt.state.gui.diagnostic_logs[0].message,
+        "brand new error after clear"
+    );
+    assert!(rt.state.gui.diagnostic_logs[0].is_persisted_history());
+
+    // Simulate fresh app restart: new GuiState::from_backend + ListDiagnosticLogs.
+    let mut restarted = GuiState::from_backend(backend.as_ref());
+    assert_eq!(restarted.logs_cleared_after, Some(persisted_cutoff));
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::ListDiagnosticLogs { limit: 200 },
+            ev_tx,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("list diagnostic logs after restart");
+    while let Some(ev) = ev_rx.recv().await {
+        restarted.apply_event(ev);
+    }
+    assert_eq!(restarted.diagnostic_logs.len(), 1);
+    assert_eq!(
+        restarted.diagnostic_logs[0].message,
+        "brand new error after clear"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_completed() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use broomie_core::{
+        BroomieError, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand, CoreEvent,
+        DeletionMode, MockCoreBackend,
+    };
+    use rune::{App, AppSpec, Env, Runtime};
+    use tokio::sync::{Notify, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    use super::dispatch::dispatch_live;
+    use super::tray_poll::RuneAppState;
+    use super::{GuiTaskManager, TaskSlot, view_app_state};
+    use crate::state::{GuiAction, GuiConfirmAction};
+
+    struct RecordingBackend {
+        inner: MockCoreBackend,
+        commands: Arc<Mutex<Vec<CoreCommand>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl CoreBackend for RecordingBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut log) = self.commands.lock() {
+                log.push(cmd.clone());
+            }
+            self.notify.notify_waiters();
+            self.inner.execute(cmd, events, cancel)
+        }
+
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(Notify::new());
+    let backend: Arc<dyn CoreBackend> = Arc::new(RecordingBackend {
+        inner: MockCoreBackend::new(),
+        commands: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+
+    let mut gui = GuiState::from_backend(backend.as_ref());
+    gui.section = GuiSection::Disk;
+    gui.disk_root = PathBuf::from("/tmp/broomie-disk-root");
+    gui.add_to_collector_basket(PathBuf::from("/tmp/broomie-disk-root/cache"), 4096, true);
+    gui.add_to_collector_basket(PathBuf::from("/tmp/broomie-disk-root/locked"), 2048, true);
+
+    let spec = AppSpec::new(
+        "test-basket",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: tokio::runtime::Handle::current(),
+        tasks: GuiTaskManager::new(
+            tokio::runtime::Handle::current(),
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        ),
+        home_dir: PathBuf::from("/tmp/home"),
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        app_handle,
+    };
+
+    let mut rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1280.0, 900.0),
+        Env::new(true, 1.0),
+    );
+
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::RequestCleanCollectorBasket);
+        assert!(matches!(
+            s.gui.confirm_modal.as_ref().map(|m| &m.action),
+            Some(GuiConfirmAction::CleanCollectorBasket { items, mode: DeletionMode::Trash }) if items.len() == 2
+        ));
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert!(s.tasks.slots.contains_key(&TaskSlot::Mutation));
+        assert_eq!(s.gui.collector_basket.len(), 2);
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !recorded.lock().expect("lock").is_empty() {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("CleanCollectorBasket dispatched to backend");
+
+    {
+        let cmds = recorded.lock().expect("lock");
+        assert!(matches!(
+            cmds.as_slice(),
+            [CoreCommand::CleanCollectorBasket {
+                items,
+                mode: DeletionMode::Trash
+            }] if items.len() == 2
+        ));
+    }
+
+    // Applying CleanCompleted prunes Trashed item and retains Failed item with error reason.
+    rt.update(|s, _tx| {
+        s.gui.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "live-basket".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 4096,
+            succeeded_count: 1,
+            failed_count: 1,
+            skipped_count: 0,
+            outcomes: vec![
+                CleanItemOutcome {
+                    item_id: "basket:/tmp/broomie-disk-root/cache".to_string(),
+                    path: PathBuf::from("/tmp/broomie-disk-root/cache"),
+                    size_bytes: 4096,
+                    outcome: "Trashed".to_string(),
+                    error: None,
+                },
+                CleanItemOutcome {
+                    item_id: "basket:/tmp/broomie-disk-root/locked".to_string(),
+                    path: PathBuf::from("/tmp/broomie-disk-root/locked"),
+                    size_bytes: 2048,
+                    outcome: "Failed".to_string(),
+                    error: Some("Permission denied".to_string()),
+                },
+            ],
+        }));
+        assert_eq!(s.gui.collector_basket.len(), 1);
+        assert_eq!(
+            s.gui.collector_basket.items()[0].path,
+            PathBuf::from("/tmp/broomie-disk-root/locked")
+        );
+    });
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dry_run() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use broomie_core::analyzer::{AppRemnant, AppSource, InstalledApp, RemnantKind};
+    use broomie_core::{CleanItemOutcome, CleanSummary};
+    use rune::{Env, Runtime};
+
+    use super::dispatch::dispatch_live;
+    use super::tasks::handle_slot_post_completion;
+    use super::tray_poll::RuneAppState;
+    use crate::state::GuiAction;
+
+    struct RecordingAppsBackend {
+        inner: MockCoreBackend,
+        recorded: Arc<Mutex<Vec<CoreCommand>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl CoreBackend for RecordingAppsBackend {
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+
+        fn runtime_info(&self) -> broomie_core::BackendRuntimeInfo {
+            self.inner.runtime_info()
+        }
+
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            _events: mpsc::Sender<CoreEvent>,
+            _cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.recorded.lock().expect("lock").push(cmd);
+            self.notify.notify_waiters();
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let backend: Arc<dyn CoreBackend> = Arc::new(RecordingAppsBackend {
+        inner: MockCoreBackend::new(),
+        recorded: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+
+    let app1 = InstalledApp {
+        name: "DemoApp".to_string(),
+        identifier: "com.example.demo".to_string(),
+        version: Some("1.0.0".to_string()),
+        source: AppSource::MacAppBundle,
+        install_path: Some(PathBuf::from("/Applications/DemoApp.app")),
+        estimated_size_bytes: Some(10_000),
+        installed_at: None,
+    };
+    let app2 = InstalledApp {
+        name: "KeepApp".to_string(),
+        identifier: "com.example.keep".to_string(),
+        version: Some("2.0.0".to_string()),
+        source: AppSource::MacAppBundle,
+        install_path: Some(PathBuf::from("/Applications/KeepApp.app")),
+        estimated_size_bytes: Some(20_000),
+        installed_at: None,
+    };
+    let rem1 = AppRemnant {
+        app_name: "DemoApp".to_string(),
+        path: PathBuf::from("/tmp/demo-remnant"),
+        kind: RemnantKind::Cache,
+        size_bytes: 1_500,
+    };
+
+    let mut gui = GuiState::from_backend(backend.as_ref());
+    gui.section = GuiSection::AppsStartup;
+    gui.installed_apps = vec![app1.clone(), app2.clone()];
+    gui.app_remnants = vec![rem1.clone()];
+    gui.selected_app_id = Some(app1.identifier.clone());
+
+    let spec = AppSpec::new(
+        "test-apps-reload",
+        (1280.0, 800.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        app_handle,
+    };
+
+    let mut rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+
+    // 1. Dry-run CleanCompleted must NOT prune apps or remnants and must NOT trigger reload.
+    rt.update(|s, _tx| {
+        s.gui.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "dry-uninstall".to_string(),
+            mode: DeletionMode::DryRun,
+            freed_bytes: 11_500,
+            succeeded_count: 2,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: vec![
+                CleanItemOutcome {
+                    item_id: "app.bundle:com.example.demo".to_string(),
+                    path: PathBuf::from("/Applications/DemoApp.app"),
+                    size_bytes: 10_000,
+                    outcome: "DryRun".to_string(),
+                    error: None,
+                },
+                CleanItemOutcome {
+                    item_id: "remnant:/tmp/demo-remnant".to_string(),
+                    path: rem1.path.clone(),
+                    size_bytes: 1_500,
+                    outcome: "DryRun".to_string(),
+                    error: None,
+                },
+            ],
+        }));
+        assert_eq!(s.gui.installed_apps.len(), 2);
+        assert_eq!(s.gui.app_remnants.len(), 1);
+        assert!(!s.gui.apps_reload_needed);
+        handle_slot_post_completion(s, TaskSlot::Mutation, false, false);
+    });
+    tokio::task::yield_now().await;
+    assert!(recorded.lock().expect("lock").is_empty());
+
+    // 2. RequestUninstallApp -> ConfirmModalExecute dispatches UninstallApp on TaskSlot::Mutation.
+    rt.update(|s, tx| {
+        s.gui.deletion_mode = DeletionMode::Trash;
+        dispatch_live(s, tx, GuiAction::RequestUninstallApp);
+        assert!(s.gui.confirm_modal.is_some());
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert!(s.gui.confirm_modal.is_none());
+        assert!(s.tasks.slots.contains_key(&TaskSlot::Mutation));
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !recorded.lock().expect("lock").is_empty() {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("UninstallApp dispatched");
+    recorded.lock().expect("lock").clear();
+
+    // 3. Live CleanCompleted prunes uninstalled app + remnants, preserves banner/toast,
+    //    and post-completion hook automatically spawns ListInstalledApps + remnant/orphan reload.
+    rt.update(|s, _tx| {
+        s.gui.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "live-uninstall".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 11_500,
+            succeeded_count: 2,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: vec![
+                CleanItemOutcome {
+                    item_id: "app.bundle:com.example.demo".to_string(),
+                    path: PathBuf::from("/Applications/DemoApp.app"),
+                    size_bytes: 10_000,
+                    outcome: "Trashed".to_string(),
+                    error: None,
+                },
+                CleanItemOutcome {
+                    item_id: "remnant:/tmp/demo-remnant".to_string(),
+                    path: rem1.path.clone(),
+                    size_bytes: 1_500,
+                    outcome: "Trashed".to_string(),
+                    error: None,
+                },
+            ],
+        }));
+
+        assert_eq!(s.gui.installed_apps.len(), 1);
+        assert_eq!(s.gui.installed_apps[0].identifier, "com.example.keep");
+        assert_eq!(s.gui.selected_app_id.as_deref(), Some("com.example.keep"));
+        assert!(s.gui.app_remnants.is_empty());
+        assert!(s.gui.clean_banner_visible);
+        assert!(s.gui.clean_summary.is_some());
+        assert!(
+            s.gui
+                .toasts
+                .iter()
+                .any(|t| t.level == GuiToastLevel::Success)
+        );
+        assert!(s.gui.apps_reload_needed);
+
+        handle_slot_post_completion(s, TaskSlot::Mutation, false, false);
+        assert!(!s.gui.apps_reload_needed);
+        assert!(s.tasks.slots.contains_key(&TaskSlot::Apps));
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let len = recorded.lock().expect("lock").len();
+            if len >= 4 {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("apps reload commands dispatched");
+
+    let cmds = recorded.lock().expect("lock");
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, CoreCommand::ListInstalledApps)),
+        "expected CoreCommand::ListInstalledApps in reload commands, got: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, CoreCommand::FindAppRemnants { .. })),
+        "expected CoreCommand::FindAppRemnants in reload commands, got: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, CoreCommand::ScanOrphanedAppData)),
+        "expected CoreCommand::ScanOrphanedAppData in reload commands, got: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, CoreCommand::ListInstallTraces { .. })),
+        "expected CoreCommand::ListInstallTraces in reload commands, got: {cmds:?}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn live_run_safe_fixes_and_clean_safe_items_dispatch_end_to_end() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::{OptimizationReport, ScanSummary, SmartCareReport};
+    use rune::{Env, Runtime};
+    use tokio::sync::Notify;
+
+    use super::dispatch::dispatch_live;
+    use super::tray_poll::RuneAppState;
+    use crate::state::GuiAction;
+
+    struct RecordingSafeBackend {
+        inner: MockCoreBackend,
+        commands: Arc<Mutex<Vec<CoreCommand>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl CoreBackend for RecordingSafeBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            _events: mpsc::Sender<CoreEvent>,
+            _cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut log) = self.commands.lock() {
+                log.push(cmd);
+            }
+            self.notify.notify_waiters();
+            Box::pin(async { Ok(()) })
+        }
+
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+    }
+
+    fn mk_safe_item(id: &str, category: CleanerCategory, risk: RiskLevel) -> CleanItem {
+        CleanItem {
+            id: id.to_string(),
+            cleaner_id: "test.safe".to_string(),
+            label: format!("Item {id}"),
+            path: PathBuf::from(format!("/tmp/{id}")),
+            allowed_root: Some(PathBuf::from("/tmp")),
+            size_bytes: 4096,
+            file_count: 1,
+            category,
+            risk,
+            method: CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(Notify::new());
+    let backend: Arc<dyn CoreBackend> = Arc::new(RecordingSafeBackend {
+        inner: MockCoreBackend::new(),
+        commands: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+
+    let mut gui = GuiState::from_backend(backend.as_ref());
+    gui.section = GuiSection::Dashboard;
+    assert!(!gui.backend_read_only);
+
+    let spec = AppSpec::new(
+        "test-safe-fixes-live",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        app_handle,
+    };
+
+    let mut rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1280.0, 900.0),
+        Env::new(true, 1.0),
+    );
+
+    // 1. Clicking Run Safe Fixes before any Smart Care scan must NEVER silently return:
+    // it queues RunSmartCareScan on TaskSlot::CleanerScan, shows active running task + toast.
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::SmartCareRunSafeFixes);
+        assert!(s.gui.smart_care_scanning);
+        assert!(s.gui.smart_care_auto_prompt_after_scan);
+        assert!(s.gui.busy);
+        assert!(s.gui.confirm_modal.is_none());
+        assert!(s.tasks.slots.contains_key(&TaskSlot::CleanerScan));
+        assert!(
+            s.gui
+                .running_tasks
+                .iter()
+                .any(|t| t.slot == TaskSlot::CleanerScan)
+        );
+        assert!(s.gui.status_message.contains("Smart Care"));
+        assert!(!s.gui.toasts.is_empty());
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if recorded
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|c| matches!(c, CoreCommand::RunSmartCareScan))
+            {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("RunSmartCareScan dispatched when unscanned");
+
+    // 2. When SmartCareReady arrives with safe items, confirmation modal opens automatically,
+    // and confirming dispatches ApplySmartCareSafe on TaskSlot::Mutation with live running task.
+    let safe_sc = mk_safe_item("sc:safe_1", CleanerCategory::System, RiskLevel::Safe);
+    rt.update(move |s, tx| {
+        s.gui.toasts.clear();
+        s.gui
+            .apply_event(CoreEvent::SmartCareReady(Box::new(SmartCareReport {
+                pre_health: None,
+                safe_clean_items: vec![safe_sc],
+                safe_reclaimable_bytes: 4096,
+                skipped_non_safe_count: 0,
+                optimizations: OptimizationReport {
+                    recommendations: Vec::new(),
+                    scanned_rules: 0,
+                    duration_ms: 1,
+                },
+                agent_anomalies: 0,
+                hygiene_count: 0,
+                duration_ms: 10,
+            })));
+        assert!(!s.gui.smart_care_scanning);
+        assert!(!s.gui.smart_care_auto_prompt_after_scan);
+        assert!(matches!(
+            s.gui.confirm_modal.as_ref().map(|m| &m.action),
+            Some(GuiConfirmAction::SmartCareApply { items, dry_run: false }) if items.len() == 1
+        ));
+
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert!(s.gui.confirm_modal.is_none());
+        assert!(s.gui.smart_care_applying);
+        assert!(s.gui.busy);
+        assert!(s.tasks.slots.contains_key(&TaskSlot::Mutation));
+        assert!(
+            s.gui
+                .running_tasks
+                .iter()
+                .any(|t| t.slot == TaskSlot::Mutation)
+        );
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if recorded.lock().expect("lock").iter().any(|c| {
+                matches!(
+                    c,
+                    CoreCommand::ApplySmartCareSafe {
+                        items,
+                        dry_run: false
+                    } if items.len() == 1 && items[0].id == "sc:safe_1"
+                )
+            }) {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("ApplySmartCareSafe dispatched on TaskSlot::Mutation");
+
+    // 3. Clicking Run Safe Fixes when Smart Care report has 0 safe items produces clear toast + feedback.
+    rt.update(|s, tx| {
+        s.gui.toasts.clear();
+        s.gui.smart_care_applying = false;
+        s.gui.busy = false;
+        s.gui.smart_care_report = Some(SmartCareReport {
+            pre_health: None,
+            safe_clean_items: Vec::new(),
+            safe_reclaimable_bytes: 0,
+            skipped_non_safe_count: 2,
+            optimizations: OptimizationReport {
+                recommendations: Vec::new(),
+                scanned_rules: 0,
+                duration_ms: 1,
+            },
+            agent_anomalies: 0,
+            hygiene_count: 0,
+            duration_ms: 5,
+        });
+        dispatch_live(s, tx, GuiAction::SmartCareRunSafeFixes);
+        assert!(s.gui.confirm_modal.is_none());
+        assert!(s.gui.status_message.contains("Smart Care"));
+        assert!(!s.gui.toasts.is_empty());
+    });
+
+    // 4. Clicking Clean Safe Items before any Cleaner scan triggers ScanCleaners(Quick) on
+    // TaskSlot::CleanerScan, shows running task + toast, and auto-opens Confirm Modal when done.
+    rt.update(|s, tx| {
+        s.gui.section = GuiSection::Cleaner;
+        s.gui.toasts.clear();
+        dispatch_live(s, tx, GuiAction::RequestCleanSafeItems);
+        assert!(s.gui.clean_safe_auto_prompt_after_scan);
+        assert!(s.gui.busy);
+        assert!(s.tasks.slots.contains_key(&TaskSlot::CleanerScan));
+        assert!(
+            s.gui
+                .running_tasks
+                .iter()
+                .any(|t| t.slot == TaskSlot::CleanerScan)
+        );
+        assert!(!s.gui.toasts.is_empty());
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if recorded.lock().expect("lock").iter().any(|c| {
+                matches!(
+                    c,
+                    CoreCommand::ScanCleaners {
+                        profile: ScanProfile::Quick,
+                        ..
+                    }
+                )
+            }) {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("ScanCleaners(Quick) dispatched for unscanned Clean Safe Items");
+
+    // Simulate ScanCompleted with mixed items: only non-dev safe non-elevated items enter modal.
+    let sys_safe = mk_safe_item("cln:sys_safe", CleanerCategory::System, RiskLevel::Safe);
+    let sys_mod = mk_safe_item("cln:sys_mod", CleanerCategory::System, RiskLevel::Moderate);
+    let dev_safe = mk_safe_item("cln:dev_safe", CleanerCategory::DevGlobal, RiskLevel::Safe);
+    rt.update(move |s, tx| {
+        s.gui.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![sys_safe, sys_mod, dev_safe],
+            total_bytes: 12_288,
+            selected_bytes: 0,
+            duration_ms: 4,
+        }));
+        assert!(!s.gui.clean_safe_auto_prompt_after_scan);
+        assert!(matches!(
+            s.gui.confirm_modal.as_ref().map(|m| &m.action),
+            Some(GuiConfirmAction::CleanItems {
+                section: GuiSection::Cleaner,
+                items,
+                mode: DeletionMode::Trash,
+            }) if items.len() == 1 && items[0].id == "cln:sys_safe"
+        ));
+
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert!(s.gui.confirm_modal.is_none());
+        assert!(s.gui.busy);
+        assert!(s.tasks.slots.contains_key(&TaskSlot::Mutation));
+        assert!(
+            s.gui
+                .running_tasks
+                .iter()
+                .any(|t| t.slot == TaskSlot::Mutation)
+        );
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if recorded.lock().expect("lock").iter().any(|c| {
+                matches!(
+                    c,
+                    CoreCommand::CleanItems {
+                        items,
+                        mode: DeletionMode::Trash,
+                        allow_active: false,
+                    } if items.len() == 1 && items[0].id == "cln:sys_safe"
+                )
+            }) {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("CleanItems dispatched on TaskSlot::Mutation after Clean Safe Items confirm");
+
+    // 5. Clicking Clean Safe Items or Run Clean when nothing is eligible/selected warns via toast.
+    rt.update(|s, tx| {
+        s.gui.toasts.clear();
+        s.gui.selected_clean_ids.clear();
+        s.gui.scan_summary = Some(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: Vec::new(),
+            total_bytes: 0,
+            selected_bytes: 0,
+            duration_ms: 1,
+        });
+        dispatch_live(s, tx, GuiAction::RequestCleanSafeItems);
+        assert!(s.gui.confirm_modal.is_none());
+        assert!(!s.gui.toasts.is_empty());
+
+        s.gui.toasts.clear();
+        dispatch_live(s, tx, GuiAction::RequestCleanCleaner);
+        assert!(s.gui.confirm_modal.is_none());
+        assert!(s.gui.toasts.iter().any(|t| t.level == GuiToastLevel::Warn));
+    });
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn live_read_only_mode_blocks_safe_fixes_and_clean_safe_with_toast() {
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    use rune::{Env, Runtime};
+
+    use super::dispatch::dispatch_live;
+    use super::tray_poll::RuneAppState;
+    use crate::state::GuiAction;
+
+    struct CountingReadOnlyBackend {
+        inner: MockCoreBackend,
+        commands: Arc<Mutex<Vec<CoreCommand>>>,
+    }
+
+    impl CoreBackend for CountingReadOnlyBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut log) = self.commands.lock() {
+                log.push(cmd.clone());
+            }
+            self.inner.execute(cmd, events, cancel)
+        }
+
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let backend: Arc<dyn CoreBackend> = Arc::new(CountingReadOnlyBackend {
+        inner: MockCoreBackend::new().with_read_only(true),
+        commands: Arc::clone(&recorded),
+    });
+
+    let gui = GuiState::from_backend(backend.as_ref());
+    assert!(gui.backend_read_only);
+
+    let spec = AppSpec::new(
+        "test-readonly-safe",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        app_handle,
+    };
+
+    let mut rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1280.0, 900.0),
+        Env::new(true, 1.0),
+    );
+
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::SmartCareRunSafeFixes);
+        assert!(s.gui.confirm_modal.is_none());
+        assert!(!s.gui.smart_care_scanning);
+        assert!(s.gui.status_message.contains("Smart Care"));
+        assert!(s.gui.toasts.iter().any(|t| t.level == GuiToastLevel::Warn));
+
+        s.gui.toasts.clear();
+        dispatch_live(s, tx, GuiAction::RequestCleanSafeItems);
+        assert!(s.gui.confirm_modal.is_none());
+        assert!(s.gui.toasts.iter().any(|t| t.level == GuiToastLevel::Warn));
+    });
+    assert!(recorded.lock().expect("lock").is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, clippy::expect_used)]
+async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_on_clean() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use broomie_core::CleanSummary;
+    use broomie_core::analyzer::DiskTreeNode;
+    use rune::{Env, Runtime};
+    use tokio::sync::{Notify, mpsc};
+
+    use super::dispatch::dispatch_live;
+    use super::tray_poll::RuneAppState;
+    use crate::state::GuiAction;
+
+    struct RecordingDiskBackend {
+        inner: MockCoreBackend,
+        commands: Arc<Mutex<Vec<CoreCommand>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl CoreBackend for RecordingDiskBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut log) = self.commands.lock() {
+                log.push(cmd.clone());
+            }
+            self.notify.notify_waiters();
+            self.inner.execute(cmd, events, cancel)
+        }
+
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(Notify::new());
+    let backend: Arc<dyn CoreBackend> = Arc::new(RecordingDiskBackend {
+        inner: MockCoreBackend::new(),
+        commands: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+
+    let gui = GuiState::from_backend(backend.as_ref());
+    let spec = AppSpec::new(
+        "test-disk-perf-cache",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let home = backend.paths().home;
+
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: home.clone(),
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        app_handle,
+    };
+
+    let mut rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1280.0, 900.0),
+        Env::new(true, 1.0),
+    );
+
+    // 1. Entering Storage (SpaceLens tab) runs ScanDisk + metadata, NOT FindLargeOld.
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Disk));
+        assert!(s.tasks.slots.contains_key(&TaskSlot::DiskTree));
+        assert!(s.tasks.slots.contains_key(&TaskSlot::DiskMeta));
+        assert!(!s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if recorded.lock().expect("lock").len() >= 4 {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("initial disk + meta commands dispatched");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    {
+        let cmds = recorded.lock().expect("lock");
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, CoreCommand::ScanDisk { .. }))
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, CoreCommand::FindLargeOld { .. })),
+            "FindLargeOld must be deferred until user opens the LargeOld subview"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, CoreCommand::InspectPackageDiskOwnership { .. })),
+            "InspectPackageDiskOwnership must not auto-run off-Linux"
+        );
+    }
+
+    // Apply synthetic DiskTreeReady & simulate tab switch away and back -> 0 new commands!
+    rt.update(|s, tx| {
+        s.tasks.cancel_all();
+        s.gui.apply_event(CoreEvent::DiskTreeReady(DiskTreeNode {
+            name: "home".to_string(),
+            path: home.clone(),
+            size_bytes: 1024,
+            apparent_bytes: 1024,
+            file_count: 1,
+            dir_count: 1,
+            is_dir: true,
+            modified_at: None,
+            children: vec![DiskTreeNode {
+                name: "a".to_string(),
+                path: home.join("a"),
+                size_bytes: 512,
+                apparent_bytes: 512,
+                file_count: 1,
+                dir_count: 0,
+                is_dir: true,
+                modified_at: None,
+                children: Vec::new(),
+            }],
+        }));
+        s.gui.disk_drill_scanned_paths.insert(home.join("a"));
+        s.gui.disk_breadcrumb.push("a".to_string());
+        assert_eq!(s.gui.disk_scanned_root.as_ref(), Some(&home));
+        assert!(!s.gui.disk_rescan_needed);
+
+        recorded.lock().expect("lock").clear();
+        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Settings));
+        s.tasks.cancel_all();
+        s.sync_task_state();
+        s.gui.busy = false;
+    });
+
+    recorded.lock().expect("lock").clear();
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Disk));
+        assert!(!s.gui.busy);
+        assert_eq!(s.gui.disk_breadcrumb, vec!["a".to_string()]);
+        assert!(s.gui.disk_drill_scanned_paths.contains(&home.join("a")));
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        recorded.lock().expect("lock").is_empty(),
+        "switching back to Storage with fresh cached tree must spawn zero scans"
+    );
+
+    // 2. Switching to LargeOld loads FindLargeOld lazily once, then caches across subview toggles.
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::SetDiskSubView(DiskSubView::LargeOld));
+        assert!(s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !recorded.lock().expect("lock").is_empty() {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("lazy FindLargeOld dispatched");
+
+    rt.update(|s, tx| {
+        s.tasks.cancel_all();
+        s.gui.apply_event(CoreEvent::LargeOldReady(Vec::new()));
+        assert_eq!(s.gui.large_files_scanned_root.as_ref(), Some(&home));
+        recorded.lock().expect("lock").clear();
+        dispatch_live(s, tx, GuiAction::SetDiskSubView(DiskSubView::SpaceLens));
+        dispatch_live(s, tx, GuiAction::SetDiskSubView(DiskSubView::LargeOld));
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(recorded.lock().expect("lock").is_empty());
+
+    // 3. A non-dry-run CleanCompleted marks disk_rescan_needed and invalidates cache.
+    rt.update(|s, tx| {
+        s.gui.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "test-disk-clean".to_string(),
+            mode: broomie_core::DeletionMode::Trash,
+            freed_bytes: 128,
+            succeeded_count: 1,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: Vec::new(),
+        }));
+        assert!(s.gui.disk_rescan_needed);
+        assert!(s.gui.large_files_scanned_root.is_none());
+
+        recorded.lock().expect("lock").clear();
+        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Disk));
+        assert!(s.tasks.slots.contains_key(&TaskSlot::DiskTree));
+        assert!(s.tasks.slots.contains_key(&TaskSlot::DiskMeta));
+        assert!(s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
+    });
+}
+
+fn wave_a_primary_mods() -> rune::Mods {
+    if cfg!(target_os = "macos") {
+        rune::Mods {
+            cmd: true,
+            ..rune::Mods::default()
+        }
+    } else {
+        rune::Mods {
+            ctrl: true,
+            ..rune::Mods::default()
+        }
+    }
+}
+
+fn wave_a_key_runtime(state: GuiState) -> rune::Runtime<GuiState> {
+    let mut rt = App::new(AppSpec::new(
+        "test-wave-a-keys",
+        (1240.0, 820.0),
+        || unreachable!(),
+        super::view_gui,
+    ))
+    .on_key_capture(|s: &mut GuiState, ev, tx| {
+        super::tray_poll::handle_key_capture(s, ev, tx, super::dispatch::dispatch_headless)
+    })
+    .init(move || state)
+    .headless_runtime((1240.0, 820.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn wave_a_cmd_1_to_8_switches_hubs_and_contextual_cmd_f_focuses_active_search() {
+    use crate::state::{AppsSubView, GuiHub, RecoverySubTab};
+
+    let backend = MockCoreBackend::new();
+    let mut rt = wave_a_key_runtime(GuiState::new(backend.profile(), backend.config()));
+
+    // 1. ⌘1..8 switch to every top-level hub's default section.
+    for (idx, hub) in GuiHub::ALL.iter().enumerate() {
+        let digit = (idx + 1).to_string();
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text(digit),
+            mods: wave_a_primary_mods(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, hub.default_section());
+    }
+
+    // 2. Contextual ⌘F resolves the current hub/subview's active search input.
+    rt.update(|s, _tx| {
+        s.section = GuiSection::AppsStartup;
+        s.apps_subview = AppsSubView::Uninstaller;
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        super::tray_poll::contextual_search_focus_key(&rt.state),
+        Some("apps-search-input")
+    );
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("f".into()),
+        mods: wave_a_primary_mods(),
+    });
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        assert!(tx.focus_within("apps-search-input"));
+    });
+
+    // Switch to Cleaner -> ⌘F must focus header-search-input instead of apps-search-input!
+    rt.update(|s, _tx| s.section = GuiSection::Cleaner);
+    rt.frame(0.0);
+    assert_eq!(
+        super::tray_poll::contextual_search_focus_key(&rt.state),
+        Some("header-search-input")
+    );
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("f".into()),
+        mods: wave_a_primary_mods(),
+    });
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        assert!(tx.focus_within("header-search-input"));
+    });
+
+    // Recovery TrashUndo vs DeepScan contextual targets.
+    rt.update(|s, _tx| {
+        s.section = GuiSection::Recovery;
+        s.recovery.sub_tab = RecoverySubTab::TrashUndo;
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        super::tray_poll::contextual_search_focus_key(&rt.state),
+        Some("recovery-trash-search")
+    );
+    rt.update(|s, _tx| s.recovery.sub_tab = RecoverySubTab::DeepScan);
+    rt.frame(0.0);
+    assert_eq!(
+        super::tray_poll::contextual_search_focus_key(&rt.state),
+        Some("recovery-cand-search")
+    );
+}
+
+#[test]
+fn wave_a_shortcuts_cheatsheet_guards_text_focus_and_toggles_cleanly() {
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::new(backend.profile(), backend.config());
+    state.section = GuiSection::Cleaner;
+    let mut rt = wave_a_key_runtime(state);
+
+    // Focus header search first: typing `?` into a text input MUST NOT open Shortcuts Cheatsheet!
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("f".into()),
+        mods: wave_a_primary_mods(),
+    });
+    rt.frame(0.0);
+    rt.update(|_, tx| assert!(tx.focus_within("header-search-input")));
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("?".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.shortcuts_modal_open);
+    assert!(rt.find("shortcuts-cheatsheet-modal").is_none());
+    assert_eq!(rt.state.search_query, "?");
+
+    // Blur text focus (switch to Dashboard which has no text input focused), then `?` opens modal.
+    rt.update(|s, tx| {
+        s.section = GuiSection::Dashboard;
+        tx.blur();
+    });
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("?".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(rt.state.shortcuts_modal_open);
+    assert!(rt.find("shortcuts-cheatsheet-modal").is_some());
+
+    // Escape closes the cheatsheet modal.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.shortcuts_modal_open);
+    assert!(rt.find("shortcuts-cheatsheet-modal").is_none());
+}
+
+#[test]
+fn wave_a_keyboard_list_nav_and_inspect_cleaner_item_semantics() {
+    use crate::state::GuiAction;
+    use broomie_core::analyzer::DiskTreeNode;
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::new(backend.profile(), backend.config());
+    state.section = GuiSection::Cleaner;
+    state.scan_summary = Some(broomie_core::ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![
+            CleanItem {
+                id: "clean:alpha".to_string(),
+                cleaner_id: "system.cache".to_string(),
+                label: "Alpha Cache".to_string(),
+                path: PathBuf::from("/tmp/alpha"),
+                allowed_root: None,
+                size_bytes: 4096,
+                file_count: 2,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            },
+            CleanItem {
+                id: "clean:beta".to_string(),
+                cleaner_id: "system.cache".to_string(),
+                label: "Beta Cache".to_string(),
+                path: PathBuf::from("/tmp/beta"),
+                allowed_root: None,
+                size_bytes: 8192,
+                file_count: 4,
+                category: CleanerCategory::System,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            },
+        ],
+        total_bytes: 12_288,
+        selected_bytes: 0,
+        duration_ms: 1,
+    });
+    let mut rt = wave_a_key_runtime(state);
+
+    // InspectCleanerItem opens inspector and selects item WITHOUT toggling its clean checkbox.
+    rt.update(|s, tx| {
+        super::dispatch::dispatch_headless(
+            s,
+            tx,
+            GuiAction::InspectCleanerItem("clean:beta".to_string()),
+        );
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.selected_cleaner_item_id.as_deref(),
+        Some("clean:beta")
+    );
+    assert!(rt.state.widgets.inspector_pane.is_open());
+    assert!(!rt.state.selected_clean_ids.contains("clean:beta"));
+
+    // Escape closes inspector; j/k/Space/Enter navigate, toggle selection, and inspect.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.widgets.inspector_pane.is_open());
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("j".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.keyboard_list_cursor, Some(0));
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("j".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.keyboard_list_cursor, Some(1));
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("k".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.keyboard_list_cursor, Some(0));
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text(" ".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(rt.state.selected_clean_ids.contains("clean:alpha"));
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.selected_cleaner_item_id.as_deref(),
+        Some("clean:alpha")
+    );
+    assert!(rt.state.widgets.inspector_pane.is_open());
+
+    // Backspace inside Disk::SpaceLens walks back up a drilled breadcrumb level.
+    rt.update(|s, _tx| {
+        s.section = GuiSection::Disk;
+        s.disk_subview = DiskSubView::SpaceLens;
+        s.disk_tree = Some(DiskTreeNode {
+            name: "root".into(),
+            path: PathBuf::from("/tmp/root"),
+            size_bytes: 100,
+            apparent_bytes: 100,
+            file_count: 1,
+            dir_count: 1,
+            is_dir: true,
+            modified_at: None,
+            children: vec![DiskTreeNode {
+                name: "child".into(),
+                path: PathBuf::from("/tmp/root/child"),
+                size_bytes: 100,
+                apparent_bytes: 100,
+                file_count: 1,
+                dir_count: 0,
+                is_dir: true,
+                modified_at: None,
+                children: Vec::new(),
+            }],
+        });
+        s.disk_breadcrumb = vec!["child".into()];
+    });
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Backspace,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(rt.state.disk_breadcrumb.is_empty());
+}
+
+#[test]
+fn wave_a_command_palette_fuzzy_search_and_studio_light_switch() {
+    use crate::state::{CommandPaletteAction, GuiAction};
+    use broomie_core::{Language, ThemeKind};
+
+    let entries = crate::components::modals::filtered_palette_entries(Language::En, "stdlgt");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.action == CommandPaletteAction::SwitchTheme(ThemeKind::StudioLight)),
+        "fuzzy subsequence 'stdlgt' should match Theme: Studio Light"
+    );
+
+    let backend = MockCoreBackend::new();
+    let mut rt = wave_a_key_runtime(GuiState::new(backend.profile(), backend.config()));
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("k".into()),
+        mods: wave_a_primary_mods(),
+    });
+    rt.frame(0.0);
+    assert!(rt.state.command_palette.open);
+    assert!(rt.find("command-palette-modal").is_some());
+
+    rt.update(|s, tx| {
+        super::dispatch::dispatch_headless(
+            s,
+            tx,
+            GuiAction::SetCommandPaletteQuery("Studio Light".to_string()),
+        );
+        super::dispatch::dispatch_headless(s, tx, GuiAction::CommandPaletteActivate);
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.command_palette.open);
+    assert_eq!(rt.state.active_theme(), ThemeKind::StudioLight);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, clippy::expect_used)]
+async fn wave_a_onboarding_steps_skip_persistence_and_drop_files_routing() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use broomie_core::BroomieConfig;
+    use broomie_core::analyzer::{AppSource, InstalledApp};
+    use rune::{Env, Runtime};
+    use tempfile::TempDir;
+    use tokio::sync::{Notify, mpsc};
+
+    use super::dispatch::dispatch_live;
+    use super::tray_poll::RuneAppState;
+    use crate::state::GuiAction;
+
+    // 1. First-run gating invariants: default GuiState/preview stays closed, genuine missing config opens.
+    assert!(super::should_auto_open_onboarding(
+        false,
+        &BroomieConfig::default()
+    ));
+    assert!(!super::should_auto_open_onboarding(
+        true,
+        &BroomieConfig::default()
+    ));
+    let completed_cfg = BroomieConfig {
+        onboarding_completed: true,
+        ..BroomieConfig::default()
+    };
+    assert!(!super::should_auto_open_onboarding(false, &completed_cfg));
+
+    // 2. Onboarding 3 steps & live SaveConfig persistence on Skip/Complete.
+    let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+    let notify = Arc::new(Notify::new());
+    struct RecordingConfigBackend {
+        inner: MockCoreBackend,
+        recorded: Arc<Mutex<Vec<String>>>,
+        notify: Arc<Notify>,
+    }
+    impl CoreBackend for RecordingConfigBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let CoreCommand::SaveConfig(ref cfg) = cmd
+                && let Ok(mut log) = self.recorded.lock()
+            {
+                log.push(format!("save:{}", cfg.onboarding_completed));
+                self.notify.notify_waiters();
+            }
+            self.inner.execute(cmd, events, cancel)
+        }
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+    }
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(RecordingConfigBackend {
+        inner: MockCoreBackend::new(),
+        recorded: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+
+    let mut gui = GuiState::from_backend(backend.as_ref());
+    gui.installed_apps.push(InstalledApp {
+        name: "Raycast".to_string(),
+        identifier: "com.raycast.macos".to_string(),
+        version: Some("1.80.0".to_string()),
+        install_path: Some(PathBuf::from("/Applications/Raycast.app")),
+        estimated_size_bytes: Some(150_000_000),
+        installed_at: None,
+        source: AppSource::MacAppBundle,
+    });
+    let spec = AppSpec::new(
+        "test-wave-a",
+        (1240.0, 820.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let home = backend.paths().home;
+
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        app_handle,
+    };
+
+    let mut rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1240.0, 820.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.state.gui.onboarding_open);
+
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::OpenOnboarding);
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetOnboardingDeletionMode(DeletionMode::DryRun),
+        );
+        dispatch_live(s, tx, GuiAction::SetOnboardingStep(1));
+        dispatch_live(s, tx, GuiAction::SetOnboardingStep(2));
+    });
+    rt.frame(0.0);
+    assert!(rt.state.gui.onboarding_open);
+    assert_eq!(rt.state.gui.onboarding_step, 2);
+    assert_eq!(rt.state.gui.deletion_mode, DeletionMode::DryRun);
+    assert!(rt.find("onboarding-modal").is_some());
+
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::SkipOnboarding);
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.gui.onboarding_open);
+    assert!(rt.state.gui.config.onboarding_completed);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if recorded
+                .lock()
+                .expect("lock")
+                .contains(&"save:true".to_string())
+            {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("onboarding completion persisted SaveConfig");
+
+    // 3. Global DropFiles routing: .app -> Apps Uninstaller, TempDir -> Disk Space Lens.
+    let tmp = TempDir::new().expect("tempdir");
+    let drop_dir = tmp.path().to_path_buf();
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::DropFiles(vec![PathBuf::from("/Applications/Raycast.app")]),
+        );
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.gui.section, GuiSection::AppsStartup);
+    assert_eq!(
+        rt.state.gui.selected_app_id.as_deref(),
+        Some("com.raycast.macos")
+    );
+    assert!(rt.state.gui.widgets.inspector_pane.is_open());
+
+    let drop_dir_clone = drop_dir.clone();
+    rt.update(|s, tx| {
+        s.tasks.cancel_all();
+        dispatch_live(s, tx, GuiAction::DropFiles(vec![drop_dir_clone]));
+        s.tasks.cancel_all();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.gui.section, GuiSection::Disk);
+    assert_eq!(rt.state.gui.disk_subview, DiskSubView::SpaceLens);
+    assert_eq!(rt.state.gui.disk_root, drop_dir);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, clippy::expect_used)]
+async fn wave_c_shared_state_hooks_and_live_dispatch() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use broomie_core::BroomieConfig;
+    use broomie_core::analyzer::{
+        UniversalUpgradeCandidate, UpgradeDecision, UpgradePlan, UpgradePlanItem, UpgradePolicy,
+    };
+    use broomie_core::monitor::ResourceSnapshot;
+    use broomie_core::recovery::{DdrescueOptions, DestinationCheck};
+    use broomie_core::storage::DiskSnapshotSummary;
+    use broomie_core::{DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin, Language};
+    use chrono::Utc;
+    use rune::{Env, Runtime};
+    use tokio::sync::{Notify, mpsc};
+
+    use super::dispatch::dispatch_live;
+    use super::tray_poll::RuneAppState;
+    use crate::state::{AppsSubView, GuiAction, MONITOR_HISTORY_CAP, RecoverySubTab};
+
+    let recorded = Arc::new(Mutex::new(Vec::<CoreCommand>::new()));
+    let notify = Arc::new(Notify::new());
+    struct RecordingCmdBackend {
+        inner: MockCoreBackend,
+        recorded: Arc<Mutex<Vec<CoreCommand>>>,
+        notify: Arc<Notify>,
+    }
+    impl CoreBackend for RecordingCmdBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut log) = self.recorded.lock() {
+                log.push(cmd.clone());
+                self.notify.notify_waiters();
+            }
+            self.inner.execute(cmd, events, cancel)
+        }
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+    }
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(RecordingCmdBackend {
+        inner: MockCoreBackend::new(),
+        recorded: recorded.clone(),
+        notify: notify.clone(),
+    });
+    let mut gui = GuiState::new(backend.profile(), backend.config());
+
+    // 1. GuiState::mem_history populated & capped via ResourceTick -> push_resource_history
+    for i in 0..(MONITOR_HISTORY_CAP + 5) {
+        let used = ((i % 4) + 1) as u64 * 2 * 1024 * 1024 * 1024;
+        let total = 16 * 1024 * 1024 * 1024;
+        gui.apply_event(CoreEvent::ResourceTick(Box::new(ResourceSnapshot {
+            captured_at: Utc::now(),
+            cpu_total_percent: 25.0 + i as f32,
+            cpu_per_core: vec![25.0],
+            load_avg: [1.0, 0.8, 0.5],
+            mem_used_bytes: used,
+            mem_total_bytes: total,
+            mem_available_bytes: total - used,
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
+            disks: Vec::new(),
+            net_rx_bytes_per_sec: 1024.0,
+            net_tx_bytes_per_sec: 512.0,
+            net_total_rx_bytes: 1024,
+            net_total_tx_bytes: 512,
+            top_processes: Vec::new(),
+            cpu_temp_celsius: None,
+            gpu_temp_celsius: None,
+            gpu_usage_percent: None,
+        })));
+    }
+    assert_eq!(gui.mem_history.len(), MONITOR_HISTORY_CAP);
+    assert_eq!(gui.cpu_history.len(), MONITOR_HISTORY_CAP);
+    gui.section = GuiSection::Monitor;
+    gui.monitor_mem_chart_hover = Some(0);
+    let mut mon_rt = new_headless_runtime(gui.clone(), (1280.0, 820.0));
+    mon_rt.frame(0.0);
+    assert!(mon_rt.find("monitor-mem-chart").is_some());
+    assert!(mon_rt.find("mem-spark").is_some());
+
+    // 2. Logs Raw Detail pure state toggle + ClearLogs reset
+    gui.section = GuiSection::Logs;
+    gui.push_diagnostic(
+        DiagnosticEntry {
+            id: 707,
+            timestamp: Utc::now(),
+            level: DiagnosticLevel::Error,
+            source: "broomie_gui::test".to_string(),
+            message: "Synthetic diagnostic".to_string(),
+            detail: Some("DETAIL_PAYLOAD_707".to_string()),
+            origin: DiagnosticOrigin::Live,
+        },
+        false,
+    );
+    gui.select_log(707);
+    gui.open_log_detail_modal();
+    let mut log_rt = new_headless_runtime(gui.clone(), (1280.0, 820.0));
+    log_rt.frame(0.0);
+    assert!(!log_rt.state.log_raw_detail_expanded.contains(&707));
+    log_rt.update(|s, tx| {
+        crate::GuiHost::dispatch_action(s, tx, GuiAction::ToggleLogRawDetail(707));
+    });
+    log_rt.frame(0.0);
+    assert!(log_rt.state.log_raw_detail_expanded.contains(&707));
+    assert!(log_rt.elements().iter().any(|e| {
+        e.text
+            .as_deref()
+            .is_some_and(|t| t.contains("DETAIL_PAYLOAD_707"))
+    }));
+    log_rt.update(|s, tx| {
+        crate::GuiHost::dispatch_action(s, tx, GuiAction::ClearLogs);
+    });
+    assert!(log_rt.state.log_raw_detail_expanded.is_empty());
+
+    // 3. Live runtime tests for DiffDiskSnapshots, TogglePackagePin, and ddrescue options
+    let mut live_gui = GuiState::new(backend.profile(), backend.config());
+    live_gui.section = GuiSection::Disk;
+    live_gui.disk_subview = DiskSubView::Insights;
+    live_gui.disk_snapshots = vec![
+        DiskSnapshotSummary {
+            id: "snap-new".to_string(),
+            root_path: "/tmp".to_string(),
+            label: Some("After".to_string()),
+            captured_at_ms: 2000,
+            total_bytes: 20_000,
+            file_count: 10,
+            dir_count: 3,
+        },
+        DiskSnapshotSummary {
+            id: "snap-old".to_string(),
+            root_path: "/tmp".to_string(),
+            label: Some("Before".to_string()),
+            captured_at_ms: 1000,
+            total_bytes: 12_000,
+            file_count: 6,
+            dir_count: 2,
+        },
+    ];
+    live_gui.universal_upgrade_plan = Some(UpgradePlan {
+        generated_at: Utc::now(),
+        policy: UpgradePolicy {
+            pinned_packages: Vec::new(),
+            min_release_age_days: 0,
+            pre_upgrade_snapshot: false,
+            included_managers: Vec::new(),
+            excluded_managers: Vec::new(),
+        },
+        checked_managers: vec!["brew".into()],
+        items: vec![UpgradePlanItem {
+            candidate: UniversalUpgradeCandidate {
+                manager: "brew".into(),
+                name: "bat".into(),
+                current_version: "0.24.0".into(),
+                latest_version: "0.25.0".into(),
+                update_command: "brew upgrade bat".into(),
+                requires_elevation: false,
+                argv: vec!["brew".into(), "upgrade".into(), "bat".into()],
+                released_at: None,
+                release_notes_url: None,
+            },
+            decision: UpgradeDecision::Ready,
+        }],
+        ready_count: 1,
+        skipped_pinned_count: 0,
+        skipped_cooldown_count: 0,
+        manual_only_count: 0,
+    });
+
+    let spec = AppSpec::new(
+        "test-wave-c",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let app_state = RuneAppState {
+        gui: live_gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            backend,
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: PathBuf::from("/tmp"),
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        app_handle,
+    };
+
+    let mut live_rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1280.0, 900.0),
+        Env::new(true, 1.0),
+    );
+    live_rt.frame(0.0);
+
+    // 3a. Click 2-snapshot pair chip -> dispatches GuiAction::DiffDiskSnapshots -> CoreCommand::DiffDiskSnapshots
+    let (ax, ay) = live_rt
+        .find("disk-snap-pair-after-0")
+        .expect("disk-snap-pair-after-0");
+    live_rt.pointer_down(ax, ay);
+    live_rt.pointer_up(ax, ay);
+    live_rt.frame(0.0);
+    assert!(live_rt.find("disk-snapshot-pair-diff-btn").is_some());
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if recorded.lock().expect("lock").iter().any(|c| {
+                matches!(
+                    c,
+                    CoreCommand::DiffDiskSnapshots {
+                        before_id,
+                        after_id: Some(after_id),
+                        ..
+                    } if before_id == "snap-old" && after_id == "snap-new"
+                )
+            }) {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("2-snapshot pair diff emitted CoreCommand::DiffDiskSnapshots");
+
+    // 3b. Apps Package Pinning -> TogglePackagePin updates config + draft + plan and saves config
+    live_rt.update(|s, _tx| {
+        s.gui.section = GuiSection::AppsStartup;
+        s.gui.apps_subview = AppsSubView::Outdated;
+        s.gui.config.lang = Language::En;
+    });
+    live_rt.frame(0.0);
+    let (px, py) = live_rt
+        .find("upgrade-pin-btn-0")
+        .expect("upgrade-pin-btn-0");
+    live_rt.pointer_down(px, py);
+    live_rt.pointer_up(px, py);
+    live_rt.frame(0.0);
+    assert!(
+        live_rt
+            .state
+            .gui
+            .config
+            .pinned_packages
+            .contains(&"brew:bat".to_string())
+    );
+    assert!(
+        live_rt
+            .state
+            .gui
+            .settings_draft
+            .pinned_packages
+            .contains(&"brew:bat".to_string())
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if recorded.lock().expect("lock").iter().any(|c| {
+                matches!(
+                    c,
+                    CoreCommand::SaveConfig(cfg) if cfg.pinned_packages.contains(&"brew:bat".to_string())
+                )
+            }) {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("TogglePackagePin persisted SaveConfig");
+
+    // 3c. Recovery ddrescue custom block/skip/force presets + SameDrive guard
+    live_rt.update(|s, tx| {
+        s.gui.section = GuiSection::Recovery;
+        s.gui.recovery.sub_tab = RecoverySubTab::Imaging;
+        s.gui.recovery.selected_source_path = Some(PathBuf::from("/dev/disk2"));
+        s.gui.recovery.image_dest_path = Some(PathBuf::from("/mnt/backup/disk2.img"));
+        s.gui.recovery.image_dest_check = Some((
+            PathBuf::from("/dev/disk2"),
+            PathBuf::from("/mnt/backup/disk2.img"),
+            DestinationCheck::SameDrive {
+                reason: "Same disk".to_string(),
+            },
+        ));
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetDdrescueBlockSize(Some("512B".to_string())),
+        );
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetDdrescueSkipSize(Some("4KiB".to_string())),
+        );
+        dispatch_live(s, tx, GuiAction::ToggleDdrescueForce);
+        dispatch_live(s, tx, GuiAction::SetDdrescueRetries(5));
+    });
+    // Even with ddrescue_force = true, SameDrive MUST remain strictly blocked!
+    assert!(!live_rt.state.gui.recovery.can_start_ddrescue());
+
+    // Switch destination check to Unknown; ddrescue_force = true permits ddrescue with custom options
+    live_rt.update(|s, tx| {
+        s.gui.recovery.image_dest_check = Some((
+            PathBuf::from("/dev/disk2"),
+            PathBuf::from("/mnt/backup/disk2.img"),
+            DestinationCheck::Unknown {
+                reason: "Unverified target".to_string(),
+            },
+        ));
+        assert!(s.gui.recovery.can_start_ddrescue());
+        assert_eq!(
+            s.gui.recovery.ddrescue_options(),
+            DdrescueOptions {
+                block_size: 512,
+                skip_size: 4096,
+                max_retries: 5,
+                allow_unknown_destination: true,
+            }
+        );
+        dispatch_live(s, tx, GuiAction::StartDdrescueImage);
+    });
+    live_rt.frame(0.0);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if recorded.lock().expect("lock").iter().any(|c| {
+                matches!(
+                    c,
+                    CoreCommand::CreateDdrescueImage { options, .. }
+                        if options.block_size == 512
+                            && options.skip_size == 4096
+                            && options.max_retries == 5
+                            && options.allow_unknown_destination
+                )
+            }) {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("StartDdrescueImage emitted CreateDdrescueImage with custom options");
+    live_rt.update(|s, _tx| {
+        s.tasks.cancel_all();
+    });
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn pass1_gui_core_regressions_verified() {
+    use std::path::Path;
+    use std::time::Instant;
+
+    use broomie_core::BroomieConfig;
+    use broomie_core::analyzer::{AppSource, InstalledApp};
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::platform::{ElevationPlan, ElevationTool};
+    use broomie_core::{CleanSummary, Language, ScanSummary, SmartCareApplyResult, ThemeKind};
+    use rune::{Env, Runtime};
+
+    use super::dispatch::dispatch_live;
+    use super::tray_poll::RuneAppState;
+    use crate::components::modals::filtered_palette_entries;
+    use crate::state::{
+        AppsSubView, CommandPaletteAction, DevCachesSubView, GuiAction,
+        format_elevation_plan_command,
+    };
+
+    // 1. HIGH #2: full target_program + target_args (and command + args fallback) formatting.
+    let plan = ElevationPlan {
+        tool: ElevationTool::Pkexec,
+        command: "pkexec".to_string(),
+        args: vec![
+            "sysctl".to_string(),
+            "-w".to_string(),
+            "vm.swappiness=10".to_string(),
+        ],
+        description: "Tune swappiness".to_string(),
+        requires_tty: false,
+        target_program: "sysctl".to_string(),
+        target_args: vec!["-w".to_string(), "vm.swappiness=10".to_string()],
+        supports_password_stdin: false,
+    };
+    let rendered = format_elevation_plan_command(&plan);
+    assert!(rendered.contains("sysctl"));
+    assert!(rendered.contains("vm.swappiness=10"));
+    assert_ne!(rendered, "pkexec");
+
+    let fallback_plan = ElevationPlan {
+        target_program: String::new(),
+        target_args: Vec::new(),
+        ..plan
+    };
+    let fallback_rendered = format_elevation_plan_command(&fallback_plan);
+    assert!(fallback_rendered.contains("sysctl -w vm.swappiness=10"));
+
+    // 2. HIGH #10 + MEDIUM #3 + MEDIUM #11 + MEDIUM #14 + MEDIUM #17 on GuiState + headless dispatch.
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let mut state = GuiState::from_backend(backend.as_ref());
+    state.section = GuiSection::Optimize;
+    assert_eq!(
+        super::tray_poll::contextual_search_focus_key(&state),
+        Some("opt-search-input")
+    );
+    state.section = GuiSection::AppsStartup;
+    state.apps_subview = AppsSubView::Outdated;
+    assert_eq!(super::tray_poll::contextual_search_focus_key(&state), None);
+
+    // Command Palette Gruvbox + Vietnamese Unicode search (MEDIUM #2 & #3).
+    let palette_all = filtered_palette_entries(Language::En, "");
+    assert!(palette_all.iter().any(|e| matches!(
+        e.action,
+        CommandPaletteAction::SwitchTheme(ThemeKind::Gruvbox)
+    )));
+    let vi_hits = filtered_palette_entries(Language::Vi, "ứng");
+    assert!(
+        !vi_hits.is_empty(),
+        "expected Vietnamese uppercase 'Ứng' items to match lowercase query 'ứng'"
+    );
+
+    // ConfigUpdated preserves dirty settings_draft while merging non-Settings config fields (MEDIUM #1).
+    state.settings_draft.idle_days = 77;
+    state.settings_dirty = true;
+    let external_cfg = BroomieConfig {
+        idle_days: 14,
+        pinned_packages: vec!["brew:rg".to_string()],
+        onboarding_completed: true,
+        ..BroomieConfig::default()
+    };
+    state.apply_event(CoreEvent::ConfigUpdated(external_cfg));
+    assert!(state.settings_dirty);
+    assert_eq!(state.settings_draft.idle_days, 77);
+    assert_eq!(
+        state.settings_draft.pinned_packages,
+        vec!["brew:rg".to_string()]
+    );
+    assert!(state.config.onboarding_completed);
+
+    // SmartCareApplied syncs clean_summary and invalidates recovery cache + pushes undo toast (HIGH #7).
+    state.recovery.loaded_once = true;
+    state.apply_event(CoreEvent::SmartCareApplied(Box::new(
+        SmartCareApplyResult {
+            clean_summary: CleanSummary {
+                mode: DeletionMode::Trash,
+                succeeded_count: 2,
+                failed_count: 0,
+                skipped_count: 0,
+                freed_bytes: 4096,
+                session_id: "sc-session-1".to_string(),
+                outcomes: Vec::new(),
+            },
+            skipped_non_safe_or_elevated: 0,
+            post_health: None,
+            dry_run: false,
+        },
+    )));
+    assert_eq!(
+        state.clean_summary.as_ref().map(|s| s.session_id.as_str()),
+        Some("sc-session-1")
+    );
+    assert!(!state.recovery.loaded_once);
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|t| t.undo_session_id.as_deref() == Some("sc-session-1"))
+    );
+
+    // Live runtime checks: Onboarding X-close persistence (HIGH #4), InspectSentinelAppInUninstaller (MEDIUM #11),
+    // cold-start .app DropFiles (MEDIUM #14), and sub-tab nav isolation (HIGH #10).
+    let spec = AppSpec::new(
+        "test-pass1-regressions",
+        (1240.0, 820.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let home = backend.paths().home;
+    let app_state = RuneAppState {
+        gui: state,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            backend,
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        app_handle,
+    };
+    let mut live_rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1240.0, 820.0),
+        Env::new(true, 1.0),
+    );
+
+    live_rt.update(|s, _tx| {
+        s.gui.config.onboarding_completed = false;
+        s.gui.onboarding_open = true;
+        s.gui.onboarding_step = 0;
+    });
+    live_rt.frame(0.0);
+    let (cx, cy) = live_rt.find("close").expect("onboarding close button");
+    live_rt.pointer_down(cx, cy);
+    live_rt.pointer_up(cx, cy);
+    live_rt.frame(0.0);
+    assert!(!live_rt.state.gui.onboarding_open);
+    assert!(live_rt.state.gui.config.onboarding_completed);
+
+    live_rt.update(|s, tx| {
+        s.gui.search_query = "keep-global".to_string();
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::InspectSentinelAppInUninstaller("Cursor".to_string()),
+        );
+    });
+    assert_eq!(live_rt.state.gui.apps_search_query, "Cursor");
+    assert_eq!(live_rt.state.gui.widgets.apps_search_edit.text, "Cursor");
+    assert_eq!(live_rt.state.gui.search_query, "keep-global");
+
+    // Cold-start DropFiles remembers pending .app until UninstallerReady arrives.
+    live_rt.update(|s, tx| {
+        s.gui.installed_apps.clear();
+        s.gui.selected_app_id = None;
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::DropFiles(vec![PathBuf::from("/Applications/DemoDrop.app")]),
+        );
+        assert_eq!(
+            s.gui.pending_dropped_app_path.as_deref(),
+            Some(Path::new("/Applications/DemoDrop.app"))
+        );
+        s.gui.apply_event(CoreEvent::UninstallerReady {
+            apps: vec![InstalledApp {
+                identifier: "com.demo.drop".to_string(),
+                name: "DemoDrop".to_string(),
+                version: Some("1.0".to_string()),
+                source: AppSource::MacAppBundle,
+                install_path: Some(PathBuf::from("/Applications/DemoDrop.app")),
+                installed_at: None,
+                estimated_size_bytes: Some(1024),
+            }],
+            remnants: Vec::new(),
+        });
+    });
+    assert_eq!(
+        live_rt.state.gui.selected_app_id.as_deref(),
+        Some("com.demo.drop")
+    );
+    assert!(live_rt.state.gui.pending_dropped_app_path.is_none());
+
+    // DevCaches sub-tab nav isolation: KeyboardNavToggle on GitHygiene never toggles hidden DevCaches item.
+    live_rt.update(|s, tx| {
+        s.gui.section = GuiSection::DevCaches;
+        s.gui.dev_caches_subview = DevCachesSubView::GitHygiene;
+        s.gui.selected_clean_ids.clear();
+        s.gui.scan_summary = Some(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![CleanItem {
+                id: "hidden-dev-item".to_string(),
+                cleaner_id: "dev.cargo".to_string(),
+                label: "Cargo target".to_string(),
+                path: PathBuf::from("/tmp/target"),
+                allowed_root: Some(PathBuf::from("/tmp")),
+                category: CleanerCategory::DevGlobal,
+                size_bytes: 2048,
+                file_count: 1,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            }],
+            total_bytes: 2048,
+            selected_bytes: 0,
+            duration_ms: 1,
+        });
+        dispatch_live(s, tx, GuiAction::KeyboardNavToggle);
+    });
+    assert!(
+        !live_rt.state.gui.is_item_selected("hidden-dev-item"),
+        "KeyboardNavToggle on GitHygiene must not toggle hidden DevCaches items"
+    );
+
+    live_rt.update(|s, _tx| {
+        s.tasks.cancel_all();
+    });
 }

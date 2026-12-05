@@ -8247,6 +8247,7 @@ fn v0_6_0_coding_agents_security_and_dev_parity_formatters() {
             is_stale_agent_worktree: true,
             size_bytes: 4096,
             branch: Some("agent/feat".to_string()),
+            ..Default::default()
         }],
         total_bloated_git_bytes: 0,
         total_orphaned_worktree_bytes: 4096,

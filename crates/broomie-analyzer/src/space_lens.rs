@@ -593,24 +593,34 @@ pub fn inspect_volume_space_breakdown(
     #[cfg(target_os = "macos")]
     {
         use std::ffi::OsStr;
-        if let Ok(out) = broomie_platform::run_command_bounded_os(
-            "tmutil",
-            &[OsStr::new("listlocalsnapshots"), mount_point.as_os_str()],
-            &[],
-            VOLUME_PROBE_TIMEOUT,
-            VOLUME_PROBE_MAX_BYTES,
-        ) && out.status.success()
+        let (tm_out, apfs_out) = std::thread::scope(|scope| {
+            let tm_handle = scope.spawn(|| {
+                broomie_platform::run_command_bounded_os(
+                    "tmutil",
+                    &[OsStr::new("listlocalsnapshots"), mount_point.as_os_str()],
+                    &[],
+                    VOLUME_PROBE_TIMEOUT,
+                    VOLUME_PROBE_MAX_BYTES,
+                )
+            });
+            let apfs_out = broomie_platform::run_command_bounded(
+                "diskutil",
+                &["apfs", "list"],
+                &[],
+                VOLUME_PROBE_TIMEOUT,
+                VOLUME_PROBE_MAX_BYTES,
+            );
+            (tm_handle.join().ok().and_then(Result::ok), apfs_out.ok())
+        });
+
+        if let Some(out) = tm_out
+            && out.status.success()
         {
             apfs_snapshots = parse_tmutil_local_snapshots(&String::from_utf8_lossy(&out.stdout));
         }
 
-        if let Ok(out) = broomie_platform::run_command_bounded(
-            "diskutil",
-            &["apfs", "list"],
-            &[],
-            VOLUME_PROBE_TIMEOUT,
-            VOLUME_PROBE_MAX_BYTES,
-        ) && out.status.success()
+        if let Some(out) = apfs_out
+            && out.status.success()
             && let Some(acct) = parse_diskutil_apfs_list(
                 &String::from_utf8_lossy(&out.stdout),
                 mount_point.to_str(),

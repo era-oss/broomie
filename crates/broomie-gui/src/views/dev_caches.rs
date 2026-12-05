@@ -1,91 +1,452 @@
-//! Dev Caches view: split into Global Toolchains & AI Caches vs `$HOME` Project Artifacts
-//! (Stale/Recent/Active + idle days), `idle_days` presets, `Include Recent` switch, Rust `cargo sweep`,
-//! Docker/Podman mutual-exclusion guard, Deletion Mode, Export Report, and SplitPane Inspector.
+//! Developer Cleanup 2.0 view:
+//! - Unified Global Right Inspector via `GuiAction::InspectDevItem(id)` (no internal `SplitPane`)
+//! - Strict separation between checkbox Select (`GuiAction::ToggleCleanItem`) vs row click Inspect
+//! - Compact Hero Bento Banner (`bento_card_hero`) with clickable Ecosystem Stacked Proportion Bar
+//!   colored via `theme.ecosystem_color_by_key` + `Popover` Sweep Settings (`Idle Days`,
+//!   `Include Recent Projects`, `Cargo Sweep`) wired to `state.dev_settings_popover_open`
+//! - Dev project rows with Staleness Temperature Pills (`Active` / `Warm` / `Stale` / `Dormant`)
+//! - AI Models duplicate reflink savings spotlight, Git Worktrees primary/dirty guards, and
+//!   VM Disk Physical vs Apparent dual comparison bars
+//! - Floating frosted-glass `StickyActionDock`, `skeleton_table_rows` while scanning, and
+//!   `render_post_clean_impact_card` after live cleans.
 
-use broomie_core::cleaners::{AgentStorageKind, CleanItem};
+use broomie_core::cleaners::{AgentStorageKind, CleanItem, CleanMethod, ProjectActivityStatus};
+use broomie_core::{DeletionMode, Language};
 use broomie_i18n::tr;
-use rune::{Cx, El, Tx, col, row, spacer, text};
+use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Progress, SegmentedControl, SplitPane, Switch,
-    glyphs,
+    Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Popover,
+    RollingText, ScrollBar, SegmentedControl, Switch, glyphs,
 };
 
-use crate::components::inspector::{
-    copyable_command_box, deletion_mode_bar, empty_state, hub_tabs_bar, kv_row, neutral_badge,
-    risk_badge, section_card, status_pill,
+use crate::components::celebration::{
+    PostCleanImpact, render_post_clean_impact_card, should_show_post_clean_impact,
 };
+use crate::components::inspector::{
+    HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, apply_card_surface,
+    bento_card_hero, callout_banner, copyable_command_box, deletion_mode_bar,
+    hub_tabs_bar_with_badges, kv_row, metric_tile_v2, neutral_badge, risk_badge, section_card,
+    status_pill,
+};
+use crate::components::skeleton::skeleton_table_rows;
 use crate::state::cleaner::format_selection_summary;
 use crate::state::{
-    CargoSweepOption, DevCachesSubView, GuiAction, GuiListKind, GuiState, format_activity,
-    format_bytes, format_cleaner_category,
+    CargoSweepOption, DevCachesSubView, DevEcosystem, DevEcosystemStat, GuiAction, GuiListKind,
+    GuiState, TaskSlot, classify_dev_ecosystem, format_activity, format_bytes,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner::{
-    outcome_subtitle_color, render_clean_outcome_badge, render_post_clean_banner,
+    empty_state_card, localized_cleaner_category, outcome_subtitle_color,
+    render_clean_outcome_badge,
 };
 use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
 
 const IDLE_DAY_PRESETS: [u64; 5] = [7, 14, 30, 60, 90];
 
+fn localized_deletion_mode(lang: Language, mode: DeletionMode) -> &'static str {
+    match mode {
+        DeletionMode::DryRun => tr(lang, "delete_mode.dry_run"),
+        DeletionMode::Trash => tr(lang, "delete_mode.trash"),
+        DeletionMode::Permanent => tr(lang, "delete_mode.permanent"),
+        DeletionMode::Shred => tr(lang, "delete_mode.shred"),
+    }
+}
+
+fn localized_activity(lang: Language, activity: Option<&ProjectActivityStatus>) -> &'static str {
+    match lang {
+        Language::En => format_activity(activity),
+        Language::Vi => match activity {
+            Some(ProjectActivityStatus::Stale { .. }) => "Cũ",
+            Some(ProjectActivityStatus::Recent { .. }) => "Gần đây",
+            Some(ProjectActivityStatus::Active { .. }) => "Đang chạy",
+            None => "Tiêu chuẩn",
+        },
+    }
+}
+
+fn ecosystem_palette_key(eco: DevEcosystem) -> &'static str {
+    match eco {
+        DevEcosystem::Rust => "rust",
+        DevEcosystem::Go => "go",
+        DevEcosystem::NodeJs => "nodejs",
+        DevEcosystem::Python => "python",
+        DevEcosystem::Ruby => "ruby",
+        DevEcosystem::SwiftXcode => "xcode",
+        DevEcosystem::JavaJvm => "java",
+        DevEcosystem::BrewToolchains => "brew",
+        DevEcosystem::DockerVm => "docker",
+        DevEcosystem::AiAgents => "ai",
+        DevEcosystem::CppZig => "cpp",
+        DevEcosystem::All | DevEcosystem::OtherLangs | DevEcosystem::Other => "other",
+    }
+}
+
+fn ecosystem_accent_color(theme: &BroomieTheme, eco: DevEcosystem) -> Color {
+    match eco {
+        DevEcosystem::All => theme.kit.c.bg_accent,
+        _ => theme.ecosystem_color_by_key(ecosystem_palette_key(eco)),
+    }
+}
+
 pub fn render<S: GuiHost>(
     _host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
-    _cx: &mut Cx<S>,
-    _layer: &mut Vec<El>,
+    cx: &mut Cx<S>,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let lang = state.active_lang();
+    let reduced_motion = cx.is_reduced_motion();
 
-    let tab_specs: Vec<(&str, bool, GuiAction)> = DevCachesSubView::ALL
+    let dev_count = state.dev_cache_items().len();
+    let ai_count = state
+        .ai_models
+        .as_ref()
+        .map_or(0, |inv| inv.models.len() + inv.orphan_blobs.len());
+    let agent_storage_count = state
+        .agent_storage
+        .as_ref()
+        .map_or(0, |rep| rep.entries.len());
+    let git_count = state
+        .git_hygiene
+        .as_ref()
+        .map_or(0, |rep| rep.worktrees.len() + rep.repos.len());
+    let infra_count = state.dev_infra.as_ref().map_or(0, |inf| {
+        inf.xcode.entries.len()
+            + inf.android_gradle.entries.len()
+            + inf.toolchains.entries.len()
+            + inf.vm_disks.disks.len()
+    });
+
+    let tab_specs: Vec<HubTabItem<'_>> = DevCachesSubView::ALL
         .iter()
         .map(|&sv| {
-            (
+            let count = match sv {
+                DevCachesSubView::DevCaches => dev_count,
+                DevCachesSubView::AiModels => ai_count,
+                DevCachesSubView::AgentStorage => agent_storage_count,
+                DevCachesSubView::GitHygiene => git_count,
+                DevCachesSubView::DevInfra => infra_count,
+            };
+            let mut item = HubTabItem::new(
                 tr(lang, sv.i18n_key()),
                 state.dev_caches_subview == sv,
                 GuiAction::SetDevCachesSubView(sv),
-            )
+            );
+            if count > 0 {
+                item = item.badge(count.to_string());
+            }
+            item
         })
         .collect();
 
-    let subview_bar = rune::el()
+    let subview_bar = el()
         .key("dev-caches-subview-bar")
         .w_full()
         .min_w(0.0)
-        .child(hub_tabs_bar(
+        .child(hub_tabs_bar_with_badges(
             theme,
             "dev-caches-subview-tabs",
             &tab_specs,
             None,
+            reduced_motion,
             dispatch,
         ));
 
     let body = match state.dev_caches_subview {
-        DevCachesSubView::DevCaches => render_dev_caches_tab(state, theme, dispatch),
-        DevCachesSubView::AiModels => render_ai_models_tab(state, theme, dispatch),
-        DevCachesSubView::AgentStorage => render_agent_storage_tab(state, theme, dispatch),
-        DevCachesSubView::GitHygiene => render_git_hygiene_tab(state, theme, dispatch),
-        DevCachesSubView::DevInfra => render_dev_infra_tab(state, theme, dispatch),
+        DevCachesSubView::DevCaches => {
+            render_dev_caches_tab(state, theme, reduced_motion, layer, dispatch)
+        }
+        DevCachesSubView::AiModels => render_ai_models_tab(state, theme, reduced_motion, dispatch),
+        DevCachesSubView::AgentStorage => {
+            render_agent_storage_tab(state, theme, reduced_motion, dispatch)
+        }
+        DevCachesSubView::GitHygiene => {
+            render_git_hygiene_tab(state, theme, reduced_motion, dispatch)
+        }
+        DevCachesSubView::DevInfra => render_dev_infra_tab(state, theme, reduced_motion, dispatch),
     };
 
     col()
         .key("view-dev-caches")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(subview_bar)
         .child(body)
 }
 
-fn render_dev_caches_tab<S: GuiHost>(
+fn ecosystem_badge(theme: &BroomieTheme, lang: Language, eco: DevEcosystem, key: String) -> El {
+    let k = &theme.kit;
+    let accent = ecosystem_accent_color(theme, eco);
+    let label = tr(lang, eco.i18n_key());
+    let bg = if theme.is_high_contrast() {
+        k.c.bg_deep
+    } else {
+        k.c.layer_01.mix(accent, 0.14)
+    };
+    let border = if theme.is_high_contrast() {
+        accent
+    } else {
+        k.c.border_weak.mix(accent, 0.45)
+    };
+    row()
+        .key(key)
+        .role("status")
+        .label(label.to_string())
+        .h(20.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .continuous_corners()
+        .fill(bg)
+        .border(1.0, border)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(accent).a11y_hidden())
+        .child(
+            text(label)
+                .font(k.ty.small_medium)
+                .color(accent)
+                .a11y_hidden(),
+        )
+}
+
+fn staleness_temperature_pill(
+    theme: &BroomieTheme,
+    lang: Language,
+    activity: &ProjectActivityStatus,
+    key: String,
+) -> El {
+    let k = &theme.kit;
+    let (label, role) = match activity {
+        ProjectActivityStatus::Active { pids } => {
+            let txt = if pids.is_empty() {
+                match lang {
+                    Language::En => "Active".to_string(),
+                    Language::Vi => "Đang hoạt động".to_string(),
+                }
+            } else {
+                match lang {
+                    Language::En => format!("Active ({} PID)", pids.len()),
+                    Language::Vi => format!("Đang chạy ({} PID)", pids.len()),
+                }
+            };
+            (txt, k.c.success)
+        }
+        ProjectActivityStatus::Recent { idle_days } => {
+            let txt = match lang {
+                Language::En => format!("Warm ({idle_days}d)"),
+                Language::Vi => format!("Gần đây ({idle_days}n)"),
+            };
+            (txt, k.c.info)
+        }
+        ProjectActivityStatus::Stale { idle_days } if *idle_days >= 90 => {
+            let txt = match lang {
+                Language::En => format!("Dormant ({idle_days}d)"),
+                Language::Vi => format!("Ngủ đông ({idle_days}n)"),
+            };
+            (txt, k.c.danger)
+        }
+        ProjectActivityStatus::Stale { idle_days } => {
+            let txt = match lang {
+                Language::En => format!("Stale ({idle_days}d)"),
+                Language::Vi => format!("Cũ ({idle_days}n)"),
+            };
+            (txt, k.c.warning)
+        }
+    };
+    status_pill(theme, label, role.fg, role.bg, role.border).key(key)
+}
+
+fn dev_kpi_tile(
+    theme: &BroomieTheme,
+    key: &str,
+    title: &str,
+    value: impl Into<String>,
+    detail: impl Into<String>,
+    accent: Option<Color>,
+    rolling: bool,
+    reduced_motion: bool,
+) -> El {
+    let mut tile = metric_tile_v2(key, title, value)
+        .size(MetricTileSize::Compact)
+        .detail(detail)
+        .rolling(rolling)
+        .reduced_motion(reduced_motion);
+    if let Some(c) = accent {
+        tile = tile.accent(c);
+    }
+    tile.build(theme).shrink()
+}
+
+fn render_clickable_ecosystem_breakdown_bar<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
+    lang: Language,
+    stats: &[DevEcosystemStat],
+    total_bytes: u64,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let lang = state.active_lang();
-    let items = state.filtered_dev_cache_items();
+    let track = el()
+        .key("dev-eco-stacked-bar")
+        .w_full()
+        .min_w(0.0)
+        .h(10.0)
+        .radius(5.0)
+        .continuous_corners()
+        .fill(if theme.is_high_contrast() {
+            k.c.bg_deep
+        } else {
+            k.c.layer_03
+        });
+
+    if stats.is_empty() || total_bytes == 0 {
+        return track;
+    }
+
+    let mut seg_row = row().w_full().min_w(0.0).h(10.0).gap(2.0);
+    let shown = stats.len().min(8);
+    for (idx, stat) in stats.iter().take(shown).enumerate() {
+        let eco = stat.ecosystem;
+        let color = ecosystem_accent_color(theme, eco);
+        let active = state.dev_ecosystem_filter == eco;
+        let dimmed = state.dev_ecosystem_filter != DevEcosystem::All && !active;
+        let weight = (stat.total_bytes.max(1) as f32).max(0.01);
+        let radius = if idx == 0 || idx + 1 == shown {
+            4.0
+        } else {
+            2.0
+        };
+        let seg_fill = if dimmed && !theme.is_high_contrast() {
+            color.alpha(0.32)
+        } else {
+            color
+        };
+        let label = format!(
+            "{}: {} ({})",
+            tr(lang, eco.i18n_key()),
+            format_bytes(stat.total_bytes),
+            stat.count
+        );
+        seg_row = seg_row.child(
+            el().key(format!("dev-eco-bar-seg-{}", eco.slug()))
+                .role("button")
+                .label(label)
+                .grow(weight)
+                .min_w(6.0)
+                .h(10.0)
+                .radius(radius)
+                .fill(seg_fill)
+                .hover_border(k.c.text_base)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let next = if s.gui().dev_ecosystem_filter == eco {
+                        DevEcosystem::All
+                    } else {
+                        eco
+                    };
+                    dispatch(s, tx, GuiAction::SetDevEcosystemFilter(next));
+                }),
+        );
+    }
+    track.child(seg_row)
+}
+
+fn render_single_progress_bar(theme: &BroomieTheme, ratio: f32, color: Color) -> El {
+    let k = &theme.kit;
+    let track = el()
+        .w_full()
+        .min_w(0.0)
+        .h(5.0)
+        .radius(2.5)
+        .continuous_corners()
+        .fill(if theme.is_high_contrast() {
+            k.c.bg_deep
+        } else {
+            k.c.layer_03
+        });
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return track;
+    }
+    let clamped = ratio.clamp(0.03, 1.0);
+    track.child(
+        row().w_frac(clamped).h(5.0).child(
+            el().w_full()
+                .h(5.0)
+                .radius(2.5)
+                .continuous_corners()
+                .fill(color),
+        ),
+    )
+}
+
+fn format_clean_method_preview(item: &CleanItem) -> Option<String> {
+    match &item.method {
+        CleanMethod::CliCommand { program, args } => {
+            if args.is_empty() {
+                Some(format!("$ {program}"))
+            } else {
+                Some(format!("$ {program} {}", args.join(" ")))
+            }
+        }
+        CleanMethod::SqliteVacuum => Some("SQLite VACUUM".to_string()),
+        CleanMethod::SqliteDomainPrune { .. } => Some("SQLite Prune".to_string()),
+        CleanMethod::CloudDehydrate => Some("Cloud Dehydrate".to_string()),
+        CleanMethod::FileDelete => None,
+    }
+}
+
+fn render_dev_post_clean_impact<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    reduced_motion: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> Option<El> {
+    if state.post_clean_impact_dismissed {
+        return None;
+    }
+    let summary = state
+        .dev_clean_report
+        .as_ref()
+        .filter(|s| should_show_post_clean_impact(s))
+        .or_else(|| {
+            state
+                .clean_summary
+                .as_ref()
+                .filter(|s| should_show_post_clean_impact(s))
+        })?;
+    let health_delta = state
+        .last_health_score_before_clean
+        .zip(state.health_score().map(|h| h.score));
+    let can_undo_trash = summary.mode == DeletionMode::Trash && !summary.session_id.is_empty();
+
+    render_post_clean_impact_card(
+        theme,
+        lang,
+        "dev-post-clean-impact",
+        &PostCleanImpact {
+            summary,
+            health_delta,
+            can_undo_trash,
+            reduced_motion,
+        },
+        GuiAction::DismissPostCleanImpact,
+        dispatch,
+    )
+}
+
+fn render_dev_settings_popover<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    layer: &mut Vec<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
 
     let sweep_labels: Vec<&str> = CargoSweepOption::ALL
         .iter()
@@ -95,25 +456,46 @@ fn render_dev_caches_tab<S: GuiHost>(
         .iter()
         .position(|&o| o == state.dev_sweep_days);
 
-    let idle_labels: Vec<String> = IDLE_DAY_PRESETS.iter().map(|d| format!("{d}d")).collect();
+    let idle_labels: Vec<String> = IDLE_DAY_PRESETS
+        .iter()
+        .map(|d| match lang {
+            Language::En => format!("{d}d"),
+            Language::Vi => format!("{d}n"),
+        })
+        .collect();
     let idle_label_refs: Vec<&str> = idle_labels.iter().map(String::as_str).collect();
     let idle_idx = IDLE_DAY_PRESETS
         .iter()
         .position(|&d| d == state.dev_idle_days);
-    let all_dev_selected = state.are_all_filtered_dev_cache_items_selected();
-    let dev_stats = state.dev_cache_selection_stats();
-    let dev_summary_text = format_selection_summary(lang, state.scan_summary.is_some(), dev_stats);
 
-    let toolbar = col()
-        .key("dev-caches-summary")
+    let sweep_short = tr(lang, state.dev_sweep_days.i18n_key());
+    let trigger_label = match lang {
+        Language::En => format!("Stale ≥ {}d · Sweep: {sweep_short} ▾", state.dev_idle_days),
+        Language::Vi => format!("Cũ ≥ {}n · Sweep: {sweep_short} ▾", state.dev_idle_days),
+    };
+
+    let trigger_btn = Button::new(trigger_label)
+        .variant(if state.dev_settings_popover_open {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleDevSettingsPopover);
+        })
+        .build(k)
+        .key("dev-settings-popover-btn");
+
+    let settings_body = col()
+        .key("dev-settings-popover-body")
         .w_full()
-        .gap(8.0)
+        .min_w(0.0)
+        .gap(10.0)
         .child(
-            row()
+            col()
                 .w_full()
-                .gap(10.0)
-                .flex_wrap()
-                .center_y()
+                .gap(5.0)
                 .child(
                     text(tr(lang, "dev.idle_days"))
                         .font(k.ty.small_medium)
@@ -129,16 +511,21 @@ fn render_dev_caches_tab<S: GuiHost>(
                         })
                         .build(k)
                         .key("dev-idle-days-control"),
-                )
-                .child(
-                    Switch::new(state.dev_include_recent)
-                        .label(tr(lang, "dev.include_recent"))
-                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleDevIncludeRecent);
-                        })
-                        .build(k)
-                        .key("dev-include-recent-switch"),
-                )
+                ),
+        )
+        .child(
+            Switch::new(state.dev_include_recent)
+                .label(tr(lang, "dev.include_recent"))
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleDevIncludeRecent);
+                })
+                .build(k)
+                .key("dev-include-recent-switch"),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
                 .child(
                     text(tr(lang, "dev.cargo_sweep"))
                         .font(k.ty.small_medium)
@@ -152,110 +539,394 @@ fn render_dev_caches_tab<S: GuiHost>(
                                 dispatch(s, tx, GuiAction::SetDevSweepOption(opt));
                             }
                         })
-                        .build(k),
-                )
-                .child(status_pill(
-                    theme,
-                    tr(lang, "dev.container_mutex_note"),
-                    k.c.info.fg,
-                    k.c.info.bg,
-                    k.c.info.border,
-                )),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .flex_wrap()
-                .center_y()
-                .child(deletion_mode_bar(
-                    theme,
-                    lang,
-                    state.deletion_mode,
-                    dispatch,
-                ))
-                .child(
-                    Button::new(tr(
-                        lang,
-                        if all_dev_selected {
-                            "gui.cleaner.deselect_all"
-                        } else {
-                            "gui.cleaner.select_all"
-                        },
-                    ))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .disabled(items.is_empty())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleSelectAllDevCacheItems);
-                    })
-                    .build(k)
-                    .key("dev-select-all-btn"),
-                )
-                .child(
-                    Button::new(tr(lang, "dev.select_safe_stale"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SelectSafeStaleDevItems);
-                        })
                         .build(k)
-                        .key("dev-select-safe-btn"),
-                )
-                .child(
-                    Button::new(tr(lang, "gui.cleaner.clear_sel"))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .disabled(dev_stats.section_selected_count == 0)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ClearDevCacheSelection);
-                        })
-                        .build(k)
-                        .key("dev-clear-sel-btn"),
-                )
-                .child(neutral_badge(theme, dev_summary_text).key("dev-selection-summary"))
-                .child(
-                    Button::new(tr(lang, "dev.scan"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ScanDevCaches);
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "report.export"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(state.clean_summary.is_none())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::PickExportReportPath);
-                        })
-                        .build(k)
-                        .key("dev-export-report-btn"),
-                )
-                .child(
-                    Button::new(tr(lang, "dev.clean_selected"))
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::RequestCleanDevCaches);
-                        })
-                        .build(k)
-                        .key("dev-clean-btn"),
+                        .key("dev-cargo-sweep-control"),
                 ),
         );
 
-    let mut list_col = col().w_full().min_h(0.0).gap(10.0);
-    if let Some(banner) = render_post_clean_banner(state, theme, dispatch) {
-        list_col = list_col.child(banner);
+    let popover_title = match lang {
+        Language::En => "Sweep & Staleness Settings",
+        Language::Vi => "Cài đặt Quét & Độ cũ dự án",
+    };
+
+    let mut popover = Popover::new("dev-settings-popover")
+        .trigger(trigger_btn)
+        .title(popover_title)
+        .open(state.dev_settings_popover_open)
+        .on_close_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::CloseDevSettingsPopover);
+        })
+        .child(settings_body);
+
+    if theme.allows_glass() {
+        popover = popover
+            .backdrop_blur(18.0)
+            .surface_fill(theme.surface_glass);
     }
-    if items.is_empty() {
-        list_col = list_col.child(empty_state(
+
+    popover.build(k, layer)
+}
+
+fn render_dev_hero_strip<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    eco_stats: &[DevEcosystemStat],
+    reduced_motion: bool,
+    layer: &mut Vec<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let stats = state.dev_cache_selection_stats();
+    let total_all_bytes = eco_stats
+        .iter()
+        .fold(0u64, |acc, st| acc.saturating_add(st.total_bytes))
+        .max(stats.section_total_bytes);
+
+    let reclaim_detail = match lang {
+        Language::En => format!("{} item(s) scanned", stats.section_count),
+        Language::Vi => format!("{} mục đã quét", stats.section_count),
+    };
+    let top_eco_detail = eco_stats
+        .first()
+        .map(|top| {
+            format!(
+                "{} • {}",
+                tr(lang, top.ecosystem.i18n_key()),
+                format_bytes(top.total_bytes)
+            )
+        })
+        .unwrap_or_else(|| tr(lang, "dev.empty_hint").to_string());
+    let selected_detail = match lang {
+        Language::En => format!(
+            "{} / {} selected",
+            stats.section_selected_count, stats.section_count
+        ),
+        Language::Vi => format!(
+            "{} / {} đã chọn",
+            stats.section_selected_count, stats.section_count
+        ),
+    };
+
+    let kpis = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .child(dev_kpi_tile(
+            theme,
+            "dev-hero-kpi-reclaimable",
+            tr(lang, "dev.hero.reclaimable"),
+            format_bytes(total_all_bytes),
+            reclaim_detail,
+            Some(k.c.info.fg),
+            true,
+            reduced_motion,
+        ))
+        .child(dev_kpi_tile(
+            theme,
+            "dev-hero-kpi-ecosystems",
+            tr(lang, "dev.hero.ecosystems"),
+            eco_stats.len().to_string(),
+            top_eco_detail,
+            Some(theme.ecosystem_color_by_key("ai")),
+            false,
+            reduced_motion,
+        ))
+        .child(dev_kpi_tile(
+            theme,
+            "dev-hero-kpi-selected",
+            tr(lang, "dev.hero.selected"),
+            format_bytes(stats.section_selected_bytes),
+            selected_detail,
+            Some(k.c.text_accent),
+            true,
+            reduced_motion,
+        ));
+
+    let settings_popover = render_dev_settings_popover(state, theme, lang, layer, dispatch);
+    let actions = vec![
+        settings_popover,
+        Button::new(tr(lang, "dev.rescan"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanDevCaches);
+            })
+            .build(k)
+            .key("dev-rescan-btn"),
+    ];
+
+    let mut body = col().w_full().min_w(0.0).gap(10.0).child(kpis);
+    if !eco_stats.is_empty() && total_all_bytes > 0 {
+        body = body.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(tr(lang, "dev.hero.top_breakdown"))
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_muted),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(match lang {
+                                Language::En => "Click a segment to filter",
+                                Language::Vi => "Bấm vào phân đoạn để lọc",
+                            })
+                            .font(k.ty.small)
+                            .color(k.c.text_faint),
+                        ),
+                )
+                .child(render_clickable_ecosystem_breakdown_bar(
+                    state,
+                    theme,
+                    lang,
+                    eco_stats,
+                    total_all_bytes,
+                    dispatch,
+                )),
+        );
+    }
+
+    body = body.child(render_dev_ecosystem_filter_bar(
+        state, theme, eco_stats, dispatch,
+    ));
+
+    bento_card_hero(
+        theme,
+        "dev-hero-bento",
+        tr(lang, "dev.title"),
+        Some(tr(lang, "dev.container_mutex_note").to_string()),
+        Some(k.c.info.fg),
+        Some(&glyphs::SPARKLE),
+        actions,
+        body,
+    )
+}
+
+fn render_dev_ecosystem_filter_bar<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    eco_stats: &[DevEcosystemStat],
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let total_count: usize = eco_stats.iter().map(|s| s.count).sum();
+    let total_bytes: u64 = eco_stats
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.total_bytes));
+
+    let all_label = if total_count > 0 {
+        format!(
+            "{} ({} • {})",
+            tr(lang, "dev.filter.all"),
+            total_count,
+            format_bytes(total_bytes)
+        )
+    } else {
+        tr(lang, "dev.filter.all").to_string()
+    };
+
+    let mut chips = row()
+        .key("dev-ecosystem-chips")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            Button::new(all_label)
+                .variant(if state.dev_ecosystem_filter == DevEcosystem::All {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDevEcosystemFilter(DevEcosystem::All));
+                })
+                .build(k)
+                .key("dev-eco-chip-all"),
+        );
+
+    for stat in eco_stats {
+        let eco = stat.ecosystem;
+        let active = state.dev_ecosystem_filter == eco;
+        let label = format!(
+            "{} ({} • {})",
+            tr(lang, eco.i18n_key()),
+            stat.count,
+            format_bytes(stat.total_bytes)
+        );
+        chips = chips.child(
+            Button::new(label)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDevEcosystemFilter(eco));
+                })
+                .build(k)
+                .key(format!("dev-eco-chip-{}", eco.slug())),
+        );
+    }
+
+    chips
+}
+
+fn render_dev_caches_tab<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    reduced_motion: bool,
+    layer: &mut Vec<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let items = state.filtered_dev_cache_items();
+    let eco_stats = state.dev_ecosystem_counts();
+
+    let all_dev_selected = state.are_all_filtered_dev_cache_items_selected();
+    let dev_stats = state.dev_cache_selection_stats();
+    let dev_summary_text = format_selection_summary(lang, state.scan_summary.is_some(), dev_stats);
+
+    let controls_strip = apply_card_surface(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(8.0)
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(deletion_mode_bar(
+                theme,
+                lang,
+                state.deletion_mode,
+                dispatch,
+            ))
+            .child(
+                Button::new(tr(
+                    lang,
+                    if all_dev_selected {
+                        "gui.cleaner.deselect_all"
+                    } else {
+                        "gui.cleaner.select_all"
+                    },
+                ))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(items.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleSelectAllDevCacheItems);
+                })
+                .build(k)
+                .key("dev-select-all-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "dev.select_safe_stale"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectSafeStaleDevItems);
+                    })
+                    .build(k)
+                    .key("dev-select-safe-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "gui.cleaner.clear_sel"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .disabled(dev_stats.section_selected_count == 0)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ClearDevCacheSelection);
+                    })
+                    .build(k)
+                    .key("dev-clear-sel-btn"),
+            )
+            .child(neutral_badge(theme, dev_summary_text).key("dev-selection-summary"))
+            .child(spacer())
+            .child(
+                Button::new(tr(lang, "report.export"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .disabled(state.clean_summary.is_none())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::PickExportReportPath);
+                    })
+                    .build(k)
+                    .key("dev-export-report-btn"),
+            ),
+        theme,
+        k.radius.md,
+    );
+
+    let toolbar = col()
+        .key("dev-caches-summary")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(render_dev_hero_strip(
+            state,
+            theme,
+            &eco_stats,
+            reduced_motion,
+            layer,
+            dispatch,
+        ))
+        .child(controls_strip);
+
+    let is_scanning = state
+        .visible_running_tasks()
+        .iter()
+        .any(|t| matches!(t.slot, TaskSlot::CleanerScan));
+
+    let mut list_col = col().w_full().min_w(0.0).min_h(0.0).gap(10.0);
+    if let Some(impact) = render_dev_post_clean_impact(state, theme, lang, reduced_motion, dispatch)
+    {
+        list_col = list_col.child(impact);
+    }
+    if let Some(report_card) = render_dev_clean_report_card(state, theme, dispatch) {
+        list_col = list_col.child(report_card);
+    }
+
+    if is_scanning && items.is_empty() {
+        list_col = list_col.child(skeleton_table_rows(
+            theme,
+            "dev-scan-skeleton",
+            6,
+            reduced_motion,
+        ));
+    } else if items.is_empty() {
+        let scan_cta = Button::new(tr(lang, "dev.rescan"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .icon(&glyphs::SPARKLE)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanDevCaches);
+            })
+            .build(k)
+            .key("dev-empty-scan-cta");
+        list_col = list_col.child(empty_state_card(
             theme,
             "dev-empty",
+            &glyphs::FILE_CODE,
+            Some(k.c.info.fg),
             tr(lang, "nav.section.dev_caches"),
-            "Run Scan Dev Caches to discover global toolchains, AI caches, and stale project artifacts.",
+            tr(lang, "dev.empty_hint"),
+            Some(scan_cta),
         ));
     } else {
         let max_bytes = items.iter().map(|i| i.size_bytes).max().unwrap_or(1).max(1);
@@ -305,102 +976,91 @@ fn render_dev_caches_tab<S: GuiHost>(
         }
     }
 
-    let inspected = items
-        .iter()
-        .copied()
-        .find(|i| state.is_item_selected(&i.id))
-        .or_else(|| items.first().copied());
-
-    let inspector = if let Some(item) = inspected {
-        let mut dcol = col()
-            .gap(8.0)
-            .child(kv_row(theme, "Path", item.path.display().to_string(), true))
-            .child(kv_row(theme, "Size", format_bytes(item.size_bytes), true))
-            .child(kv_row(theme, "Files", item.file_count.to_string(), true))
-            .child(kv_row(theme, "Cleaner ID", &item.cleaner_id, true))
-            .child(kv_row(
-                theme,
-                "Category",
-                format_cleaner_category(item.category),
-                false,
-            ))
-            .child(kv_row(
-                theme,
-                "Activity",
-                format_activity(item.activity.as_ref()),
-                false,
-            ));
-
-        if !item.active_pids.is_empty() {
-            let pids = item
-                .active_pids
-                .iter()
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            dcol = dcol.child(status_pill(
-                theme,
-                format!("Locked by active PID(s): {pids}"),
-                k.c.warning.fg,
-                k.c.warning.bg,
-                k.c.warning.border,
-            ));
-        }
-
-        if let Some(plan) = &item.requires_elevation {
-            dcol = dcol
-                .child(kv_row(theme, "Elevation Reason", &plan.description, false))
-                .child(copyable_command_box(
-                    theme,
-                    "dev-inspector-elevate-cmd",
-                    &plan.command,
-                    "Elevated command copied",
-                    dispatch,
-                ));
-        }
-
-        if let Some(notes) = &item.notes {
-            dcol = dcol.child(kv_row(theme, "Notes", notes, false));
-        }
-
-        section_card(
-            theme,
-            "dev-inspector",
-            &item.label,
-            Some(item.cleaner_id.clone()),
-            Some(theme.risk_color(item.risk)),
-            None,
-            vec![risk_badge(theme, item.risk)],
-            dcol,
-        )
+    let is_danger_mode = matches!(
+        state.deletion_mode,
+        DeletionMode::Permanent | DeletionMode::Shred
+    );
+    let selected_count_label = match lang {
+        Language::En => format!("{} selected", dev_stats.section_selected_count),
+        Language::Vi => format!("{} đã chọn", dev_stats.section_selected_count),
+    };
+    let mode_role = if is_danger_mode {
+        k.c.danger
+    } else if state.deletion_mode == DeletionMode::DryRun {
+        k.c.info
     } else {
-        empty_state(
-            theme,
-            "dev-inspector-empty",
-            tr(lang, "dev.inspector_title"),
-            "Select or scan dev caches to inspect artifact details.",
-        )
+        k.c.success
     };
 
-    let split = SplitPane::horizontal(state.widgets.split_dev_ratio, list_col, inspector)
-        .key("dev-split")
-        .min_sizes(320.0, 260.0)
-        .on_change(|s: &mut S, r: f32| {
-            s.gui_mut().widgets.split_dev_ratio = r;
-        })
-        .build(k);
+    let sticky_dock = StickyActionDock::new("dev-action-dock")
+        .danger(is_danger_mode)
+        .leading(neutral_badge(theme, selected_count_label))
+        .leading(
+            RollingText::new(
+                "dev-dock-bytes-rolling",
+                format_bytes(dev_stats.section_selected_bytes),
+            )
+            .font(theme.ty_kpi)
+            .color(if is_danger_mode {
+                k.c.danger.fg
+            } else {
+                k.c.text_accent
+            })
+            .duration(0.38)
+            .reduced_motion(reduced_motion)
+            .build(k),
+        )
+        .center(status_pill(
+            theme,
+            localized_deletion_mode(lang, state.deletion_mode),
+            mode_role.fg,
+            mode_role.bg,
+            mode_role.border,
+        ))
+        .trailing(
+            Button::new(tr(lang, "dev.dry_run"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .disabled(dev_stats.section_selected_count == 0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestDryRunDevCaches);
+                })
+                .build(k)
+                .key("dev-dry-run-btn"),
+        )
+        .trailing(
+            Button::new(tr(lang, "dev.clean_selected"))
+                .variant(if is_danger_mode {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Submit
+                })
+                .control_size(ControlSize::Regular)
+                .disabled(dev_stats.section_selected_count == 0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestCleanDevCaches);
+                })
+                .build(k)
+                .key("dev-clean-btn"),
+        )
+        .build(theme)
+        .role("region");
 
     col()
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(toolbar)
-        .child(split)
+        .child(list_col)
+        .child(el().w_full().h(76.0).a11y_hidden())
+        .child(sticky_dock)
 }
 
 fn render_ai_models_tab<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -410,6 +1070,7 @@ fn render_ai_models_tab<S: GuiHost>(
     let mut toolbar = row()
         .key("ai-models-toolbar")
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .flex_wrap()
         .center_y()
@@ -445,158 +1106,142 @@ fn render_ai_models_tab<S: GuiHost>(
         toolbar = toolbar
             .child(neutral_badge(
                 theme,
-                format!(
-                    "{} models • {}",
-                    inv.models.len(),
-                    format_bytes(inv.total_bytes)
-                ),
+                match lang {
+                    Language::En => format!(
+                        "{} models • {}",
+                        inv.models.len(),
+                        format_bytes(inv.total_bytes)
+                    ),
+                    Language::Vi => format!(
+                        "{} mô hình • {}",
+                        inv.models.len(),
+                        format_bytes(inv.total_bytes)
+                    ),
+                },
             ))
             .child(neutral_badge(
                 theme,
-                format!(
-                    "{} orphans ({})",
-                    inv.orphan_blobs.len(),
-                    format_bytes(inv.orphan_bytes)
-                ),
+                match lang {
+                    Language::En => format!(
+                        "{} orphans ({})",
+                        inv.orphan_blobs.len(),
+                        format_bytes(inv.orphan_bytes)
+                    ),
+                    Language::Vi => format!(
+                        "{} blob mồ côi ({})",
+                        inv.orphan_blobs.len(),
+                        format_bytes(inv.orphan_bytes)
+                    ),
+                },
             ))
             .child(neutral_badge(
                 theme,
-                format!(
-                    "{} dup clusters ({})",
-                    inv.duplicate_clusters.len(),
-                    format_bytes(inv.duplicate_reclaimable_bytes)
-                ),
+                match lang {
+                    Language::En => format!(
+                        "{} dup clusters ({})",
+                        inv.duplicate_clusters.len(),
+                        format_bytes(inv.duplicate_reclaimable_bytes)
+                    ),
+                    Language::Vi => format!(
+                        "{} cụm trùng ({})",
+                        inv.duplicate_clusters.len(),
+                        format_bytes(inv.duplicate_reclaimable_bytes)
+                    ),
+                },
             ));
     }
 
     let mut out = col()
         .key("view-ai-models")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(toolbar);
 
+    if let Some(report_card) = render_dev_clean_report_card(state, theme, dispatch) {
+        out = out.child(report_card);
+    }
+
     let Some(inv) = &state.ai_models else {
-        return out.child(empty_state(
+        let scan_cta = Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .icon(&glyphs::SPARKLE)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanAiModels);
+            })
+            .build(k);
+        return out.child(empty_state_card(
             theme,
             "ai-models-empty",
+            &glyphs::SPARKLE,
+            Some(theme.ecosystem_color_by_key("ai")),
             tr(lang, "ai_models.title"),
             tr(lang, "ai_models.empty"),
+            Some(scan_cta),
         ));
     };
 
     if inv.models.is_empty() && inv.orphan_blobs.is_empty() && inv.duplicate_clusters.is_empty() {
-        return out.child(empty_state(
+        let scan_cta = Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanAiModels);
+            })
+            .build(k);
+        return out.child(empty_state_card(
             theme,
             "ai-models-empty",
+            &glyphs::SPARKLE,
+            Some(theme.ecosystem_color_by_key("ai")),
             tr(lang, "ai_models.title"),
             tr(lang, "ai_models.empty"),
+            Some(scan_cta),
         ));
     }
 
-    let mut models_col = col().w_full().gap(6.0);
-    for (idx, m) in inv.models.iter().enumerate() {
-        let mut r = row()
-            .key(format!("ai-model-row-{idx}"))
-            .w_full()
-            .padding(8.0)
-            .gap(8.0)
-            .center_y()
-            .flex_wrap()
-            .radius(k.radius.sm)
-            .fill(k.c.layer_02)
-            .child(neutral_badge(theme, m.runtime.display_name()))
-            .child(
-                text(&m.model_name)
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base),
-            );
-        if let Some(quant) = &m.quant {
-            r = r.child(status_pill(
-                theme,
-                quant,
-                k.c.info.fg,
-                k.c.info.bg,
-                k.c.info.border,
-            ));
-        }
-        r = r
-            .child(spacer())
-            .child(
-                text(m.path.display().to_string())
-                    .font(k.ty.mono)
-                    .color(k.c.text_muted)
-                    .truncate(),
-            )
-            .child(
-                text(format_bytes(m.size_bytes))
-                    .font(k.ty.mono)
-                    .color(k.c.text_accent),
-            );
-        models_col = models_col.child(r);
-    }
-    out = out.child(section_card(
-        theme,
-        "ai-models-card",
-        tr(lang, "ai_models.title"),
-        Some(format!("{} model(s)", inv.models.len())),
-        None,
-        None,
-        vec![],
-        models_col,
-    ));
-
-    if !inv.orphan_blobs.is_empty() {
-        let mut orphan_col = col().w_full().gap(6.0);
-        for (idx, o) in inv.orphan_blobs.iter().enumerate() {
-            orphan_col = orphan_col.child(
-                row()
-                    .key(format!("ai-orphan-row-{idx}"))
-                    .w_full()
-                    .padding(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .flex_wrap()
-                    .radius(k.radius.sm)
-                    .fill(k.c.layer_02)
-                    .child(neutral_badge(theme, o.runtime.display_name()))
-                    .child(
-                        text(&o.model_name)
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base),
-                    )
-                    .child(spacer())
-                    .child(
-                        text(o.path.display().to_string())
-                            .font(k.ty.mono)
-                            .color(k.c.text_muted)
-                            .truncate(),
-                    )
-                    .child(
-                        text(format_bytes(o.size_bytes))
-                            .font(k.ty.mono)
-                            .color(k.c.warning.fg),
-                    ),
-            );
-        }
-        out = out.child(section_card(
+    // Highlight AI Models duplicate reflink reclaimable savings prominently!
+    if inv.duplicate_reclaimable_bytes > 0 && !inv.duplicate_clusters.is_empty() {
+        let savings_str = format_bytes(inv.duplicate_reclaimable_bytes);
+        let (title, detail) = match lang {
+            Language::En => (
+                format!("Zero-Loss Reflink Deduplication Ready — Save {savings_str}"),
+                format!(
+                    "{} duplicate model weight cluster(s) across local AI runtimes can be deduplicated via CoW/APFS reflinks with 0 data loss.",
+                    inv.duplicate_clusters.len()
+                ),
+            ),
+            Language::Vi => (
+                format!("Chống trùng lặp Reflink không mất dữ liệu — Tiết kiệm {savings_str}"),
+                format!(
+                    "{} cụm trọng số mô hình trùng giữa các runtime AI có thể gộp bằng CoW/APFS reflink mà không mất dữ liệu.",
+                    inv.duplicate_clusters.len()
+                ),
+            ),
+        };
+        out = out.child(callout_banner(
             theme,
-            "ai-orphans-card",
-            tr(lang, "ai_models.orphans"),
-            Some(format!(
-                "{} • {}",
-                inv.orphan_blobs.len(),
-                format_bytes(inv.orphan_bytes)
-            )),
-            Some(k.c.warning.fg),
-            None,
-            vec![],
-            orphan_col,
+            "ai-models-reflink-savings-banner",
+            title,
+            detail,
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+            vec![
+                RollingText::new("ai-reflink-savings-rolling", savings_str)
+                    .font(theme.ty_kpi)
+                    .color(k.c.success.fg)
+                    .duration(0.42)
+                    .reduced_motion(reduced_motion)
+                    .build(k),
+            ],
         ));
     }
 
     if !inv.duplicate_clusters.is_empty() {
-        let mut dup_col = col().w_full().gap(8.0);
+        let mut dup_col = col().w_full().min_w(0.0).gap(8.0);
         for (idx, cluster) in inv.duplicate_clusters.iter().enumerate() {
             let keep = cluster
                 .entries
@@ -620,25 +1265,47 @@ fn render_ai_models_tab<S: GuiHost>(
             let mut cluster_box = col()
                 .key(format!("ai-dup-cluster-{idx}"))
                 .w_full()
-                .padding(8.0)
+                .min_w(0.0)
+                .padding(10.0)
                 .gap(6.0)
-                .radius(k.radius.sm)
+                .radius(k.radius.md)
+                .continuous_corners()
                 .fill(k.c.layer_02)
-                .border(1.0, k.c.info.border)
+                .border(1.0, k.c.success.border)
                 .child(
                     row()
                         .w_full()
+                        .min_w(0.0)
                         .gap(8.0)
                         .center_y()
                         .flex_wrap()
-                        .child(neutral_badge(theme, runtimes))
+                        .child(status_pill(
+                            theme,
+                            runtimes,
+                            theme.ecosystem_color_by_key("ai"),
+                            k.c.layer_01,
+                            theme.ecosystem_color_by_key("ai").alpha(0.5),
+                        ))
+                        .child(status_pill(
+                            theme,
+                            match lang {
+                                Language::En => format!(
+                                    "{} reclaimable · 0 data loss",
+                                    format_bytes(cluster.reclaimable_bytes)
+                                ),
+                                Language::Vi => format!(
+                                    "Tiết kiệm {} · 0 mất dữ liệu",
+                                    format_bytes(cluster.reclaimable_bytes)
+                                ),
+                            },
+                            k.c.success.fg,
+                            k.c.success.bg,
+                            k.c.success.border,
+                        ))
                         .child(
-                            text(format!(
-                                "sha256:{sha_prefix}... • {} reclaimable",
-                                format_bytes(cluster.reclaimable_bytes)
-                            ))
-                            .font(k.ty.mono)
-                            .color(k.c.text_base),
+                            text(format!("sha256:{sha_prefix}…"))
+                                .font(theme.ty_mono_path)
+                                .color(k.c.text_muted),
                         )
                         .child(spacer())
                         .child(
@@ -667,9 +1334,10 @@ fn render_ai_models_tab<S: GuiHost>(
                         member.runtime.display_name(),
                         member.path.display()
                     ))
-                    .font(k.ty.mono)
+                    .font(theme.ty_mono_path)
                     .color(k.c.text_muted)
-                    .truncate(),
+                    .truncate()
+                    .w_full(),
                 );
             }
             dup_col = dup_col.child(cluster_box);
@@ -678,37 +1346,259 @@ fn render_ai_models_tab<S: GuiHost>(
             theme,
             "ai-duplicates-card",
             tr(lang, "ai_models.duplicates"),
-            Some(format!(
-                "{} cluster(s) • {} reclaimable",
-                inv.duplicate_clusters.len(),
-                format_bytes(inv.duplicate_reclaimable_bytes)
-            )),
-            Some(k.c.info.fg),
-            None,
+            Some(match lang {
+                Language::En => format!(
+                    "{} cluster(s) • {} reclaimable via reflink",
+                    inv.duplicate_clusters.len(),
+                    format_bytes(inv.duplicate_reclaimable_bytes)
+                ),
+                Language::Vi => format!(
+                    "{} cụm • Tiết kiệm {} qua reflink",
+                    inv.duplicate_clusters.len(),
+                    format_bytes(inv.duplicate_reclaimable_bytes)
+                ),
+            }),
+            Some(k.c.success.fg),
+            Some(&glyphs::SPARKLE),
             vec![],
             dup_col,
+        ));
+    }
+
+    let mut models_col = col().w_full().min_w(0.0).gap(4.0);
+    for (idx, m) in inv.models.iter().enumerate() {
+        let rt_name = m.runtime.display_name();
+        let rt_color = theme.ecosystem_color_by_key(rt_name);
+        let id_inspect = m.id.clone();
+        let inspected = state.selected_dev_item_id.as_deref() == Some(m.id.as_str());
+        let mut title_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(status_pill(
+                theme,
+                rt_name,
+                rt_color,
+                k.c.layer_01,
+                rt_color.alpha(0.45),
+            ))
+            .child(
+                text(&m.model_name)
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+            );
+        if let Some(quant) = &m.quant {
+            title_row = title_row.child(status_pill(
+                theme,
+                quant,
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+            ));
+        }
+        let body = col()
+            .key(format!("ai-model-item-{idx}"))
+            .role("button")
+            .label(format!(
+                "{} [{rt_name}] ({}) — {}",
+                m.model_name,
+                format_bytes(m.size_bytes),
+                m.path.display()
+            ))
+            .w_full()
+            .min_w(0.0)
+            .gap(2.0)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectDevItem(id_inspect.clone()));
+            })
+            .child(title_row)
+            .child(
+                text(m.path.display().to_string())
+                    .font(theme.ty_mono_path)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .w_full(),
+            );
+        let path_copy = m.path.clone();
+        models_col = models_col.child(
+            InteractiveRow::new(format!("ai-model-row-{idx}"), &m.model_name, body)
+                .selected(inspected)
+                .accent(rt_color)
+                .padding(10.0, 8.0)
+                .hover_action(
+                    IconButton::new(&glyphs::COPY)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .label(match lang {
+                            Language::En => "Copy model path",
+                            Language::Vi => "Sao chép đường dẫn mô hình",
+                        })
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
+                        })
+                        .build(k),
+                )
+                .trailing(
+                    text(format_bytes(m.size_bytes))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_accent),
+                )
+                .build(theme)
+                .border(
+                    1.0,
+                    if inspected {
+                        k.c.border_focus
+                    } else {
+                        k.c.border_muted
+                    },
+                ),
+        );
+    }
+    out = out.child(section_card(
+        theme,
+        "ai-models-card",
+        tr(lang, "ai_models.title"),
+        Some(match lang {
+            Language::En => format!("{} model(s)", inv.models.len()),
+            Language::Vi => format!("{} mô hình", inv.models.len()),
+        }),
+        Some(theme.ecosystem_color_by_key("ai")),
+        Some(&glyphs::SPARKLE),
+        vec![],
+        models_col,
+    ));
+
+    if !inv.orphan_blobs.is_empty() {
+        let mut orphan_col = col().w_full().min_w(0.0).gap(4.0);
+        for (idx, o) in inv.orphan_blobs.iter().enumerate() {
+            let id_inspect = o.id.clone();
+            let inspected = state.selected_dev_item_id.as_deref() == Some(o.id.as_str());
+            let body = col()
+                .key(format!("ai-orphan-item-{idx}"))
+                .role("button")
+                .label(format!(
+                    "{} [{}] ({}) — {}",
+                    o.model_name,
+                    o.runtime.display_name(),
+                    format_bytes(o.size_bytes),
+                    o.path.display()
+                ))
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::InspectDevItem(id_inspect.clone()));
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(neutral_badge(theme, o.runtime.display_name()))
+                        .child(
+                            text(&o.model_name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        ),
+                )
+                .child(
+                    text(o.path.display().to_string())
+                        .font(theme.ty_mono_path)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .w_full(),
+                );
+            orphan_col = orphan_col.child(
+                InteractiveRow::new(format!("ai-orphan-row-{idx}"), &o.model_name, body)
+                    .selected(inspected)
+                    .accent(k.c.warning.fg)
+                    .padding(10.0, 8.0)
+                    .trailing(
+                        text(format_bytes(o.size_bytes))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.warning.fg),
+                    )
+                    .build(theme)
+                    .border(
+                        1.0,
+                        if inspected {
+                            k.c.border_focus
+                        } else {
+                            k.c.border_muted
+                        },
+                    ),
+            );
+        }
+        out = out.child(section_card(
+            theme,
+            "ai-orphans-card",
+            tr(lang, "ai_models.orphans"),
+            Some(format!(
+                "{} • {}",
+                inv.orphan_blobs.len(),
+                format_bytes(inv.orphan_bytes)
+            )),
+            Some(k.c.warning.fg),
+            None,
+            vec![],
+            orphan_col,
         ));
     }
 
     out
 }
 
-fn format_agent_storage_kind(kind: AgentStorageKind) -> &'static str {
-    match kind {
-        AgentStorageKind::CursorStateDb => "state.vscdb",
-        AgentStorageKind::ClaudeTranscripts => "Claude Transcripts",
-        AgentStorageKind::ClaudeFileHistory => "Claude File History",
-        AgentStorageKind::ClineCheckpoints => "Cline Checkpoints",
-        AgentStorageKind::RooCheckpoints => "Roo Checkpoints",
-        AgentStorageKind::CodexLogs => "Codex Logs",
-        AgentStorageKind::AiderCache => "Aider Cache",
-        AgentStorageKind::Other => "Other",
+fn format_agent_storage_kind(lang: Language, kind: AgentStorageKind) -> &'static str {
+    match (lang, kind) {
+        (_, AgentStorageKind::CursorStateDb) => "state.vscdb",
+        (Language::En, AgentStorageKind::ClaudeTranscripts) => "Claude Transcripts",
+        (Language::En, AgentStorageKind::ClaudeFileHistory) => "Claude File History",
+        (Language::En, AgentStorageKind::ClineCheckpoints) => "Cline Checkpoints",
+        (Language::En, AgentStorageKind::RooCheckpoints) => "Roo Checkpoints",
+        (Language::En, AgentStorageKind::CodexLogs) => "Codex Logs",
+        (Language::En, AgentStorageKind::AiderCache) => "Aider Cache",
+        (Language::En, AgentStorageKind::Other) => "Other",
+        (Language::Vi, AgentStorageKind::ClaudeTranscripts) => "Lịch sử hội thoại Claude",
+        (Language::Vi, AgentStorageKind::ClaudeFileHistory) => "Lịch sử tệp Claude",
+        (Language::Vi, AgentStorageKind::ClineCheckpoints) => "Điểm lưu Cline",
+        (Language::Vi, AgentStorageKind::RooCheckpoints) => "Điểm lưu Roo",
+        (Language::Vi, AgentStorageKind::CodexLogs) => "Nhật ký Codex",
+        (Language::Vi, AgentStorageKind::AiderCache) => "Bộ nhớ đệm Aider",
+        (Language::Vi, AgentStorageKind::Other) => "Khác",
+    }
+}
+
+fn agent_storage_kind_badge_label(lang: Language, kind: AgentStorageKind) -> &'static str {
+    match (lang, kind) {
+        (Language::En, AgentStorageKind::CursorStateDb) => "SQLite DB",
+        (Language::En, AgentStorageKind::ClaudeTranscripts) => "Session Transcripts",
+        (Language::En, AgentStorageKind::ClaudeFileHistory) => "File History",
+        (Language::En, AgentStorageKind::ClineCheckpoints | AgentStorageKind::RooCheckpoints) => {
+            "Checkpoints"
+        }
+        (Language::En, AgentStorageKind::CodexLogs) => "Logs",
+        (Language::En, AgentStorageKind::AiderCache) => "Cache",
+        (Language::En, AgentStorageKind::Other) => "Agent Data",
+        (Language::Vi, AgentStorageKind::CursorStateDb) => "Cơ sở dữ liệu SQLite",
+        (Language::Vi, AgentStorageKind::ClaudeTranscripts) => "Lịch sử hội thoại",
+        (Language::Vi, AgentStorageKind::ClaudeFileHistory) => "Lịch sử tệp",
+        (Language::Vi, AgentStorageKind::ClineCheckpoints | AgentStorageKind::RooCheckpoints) => {
+            "Điểm lưu"
+        }
+        (Language::Vi, AgentStorageKind::CodexLogs) => "Nhật ký",
+        (Language::Vi, AgentStorageKind::AiderCache) => "Bộ nhớ đệm",
+        (Language::Vi, AgentStorageKind::Other) => "Dữ liệu Agent",
     }
 }
 
 fn render_agent_storage_tab<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -721,6 +1611,7 @@ fn render_agent_storage_tab<S: GuiHost>(
     let mut toolbar = row()
         .key("agent-storage-toolbar")
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .flex_wrap()
         .center_y()
@@ -774,11 +1665,18 @@ fn render_agent_storage_tab<S: GuiHost>(
         toolbar = toolbar.child(
             neutral_badge(
                 theme,
-                format!(
-                    "{ag_sel_count} / {ag_total_count} selected • {} / {}",
-                    format_bytes(ag_sel_bytes),
-                    format_bytes(ag_total_bytes)
-                ),
+                match lang {
+                    Language::En => format!(
+                        "{ag_sel_count} / {ag_total_count} selected • {} / {}",
+                        format_bytes(ag_sel_bytes),
+                        format_bytes(ag_total_bytes)
+                    ),
+                    Language::Vi => format!(
+                        "{ag_sel_count} / {ag_total_count} đã chọn • {} / {}",
+                        format_bytes(ag_sel_bytes),
+                        format_bytes(ag_total_bytes)
+                    ),
+                },
             )
             .key("agent-storage-selection-summary"),
         );
@@ -787,25 +1685,54 @@ fn render_agent_storage_tab<S: GuiHost>(
     let mut out = col()
         .key("view-agent-storage")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(toolbar);
 
+    if let Some(impact) = render_dev_post_clean_impact(state, theme, lang, reduced_motion, dispatch)
+    {
+        out = out.child(impact);
+    }
+    if let Some(report_card) = render_dev_clean_report_card(state, theme, dispatch) {
+        out = out.child(report_card);
+    }
+
     let Some(report) = &state.agent_storage else {
-        return out.child(empty_state(
+        let scan_cta = Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanAgentStorage);
+            })
+            .build(k);
+        return out.child(empty_state_card(
             theme,
             "agent-storage-empty",
+            &glyphs::SPARKLE,
+            Some(theme.ecosystem_color_by_key("ai")),
             tr(lang, "agent_storage.title"),
             tr(lang, "agent_storage.empty"),
+            Some(scan_cta),
         ));
     };
 
     if report.entries.is_empty() {
-        return out.child(empty_state(
+        let scan_cta = Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanAgentStorage);
+            })
+            .build(k);
+        return out.child(empty_state_card(
             theme,
             "agent-storage-empty",
+            &glyphs::SPARKLE,
+            Some(theme.ecosystem_color_by_key("ai")),
             tr(lang, "agent_storage.title"),
             tr(lang, "agent_storage.empty"),
+            Some(scan_cta),
         ));
     }
 
@@ -816,82 +1743,178 @@ fn render_agent_storage_tab<S: GuiHost>(
                 .w_full()
                 .padding(8.0)
                 .radius(k.radius.sm)
+                .continuous_corners()
                 .fill(k.c.info.bg)
                 .border(1.0, k.c.info.border)
                 .child(text(adv).font(k.ty.small_medium).color(k.c.info.fg).wrap()),
         );
     }
 
-    let mut entries_col = col().w_full().gap(6.0);
+    let mut entries_col = col().w_full().min_w(0.0).gap(5.0);
     for (idx, entry) in report.entries.iter().enumerate() {
         let id = entry.id.clone();
+        let id_inspect = entry.id.clone();
         let selected = state.selected_agent_storage_ids.contains(&id);
-        let mut r = row()
-            .key(format!("agent-storage-row-{idx}"))
+        let inspected = state.selected_dev_item_id.as_deref() == Some(entry.id.as_str());
+        let item_outcome = state.dev_item_outcome(&id);
+        let kind_label = format_agent_storage_kind(lang, entry.kind);
+
+        let mut top = row()
             .w_full()
-            .padding(8.0)
-            .gap(8.0)
+            .min_w(0.0)
+            .gap(6.0)
             .center_y()
             .flex_wrap()
-            .radius(k.radius.sm)
-            .fill(k.c.layer_02)
             .child(
-                Checkbox::new(selected)
-                    .label(format!(
-                        "{} ({})",
-                        entry.agent_name,
-                        format_agent_storage_kind(entry.kind)
-                    ))
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleAgentStorageEntry(id.clone()));
-                    })
-                    .build(k),
+                text(format!("{} ({kind_label})", entry.agent_name))
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
             );
         if entry.can_vacuum {
-            r = r.child(status_pill(
-                theme,
-                tr(lang, "agent_storage.vacuum_db"),
-                k.c.info.fg,
-                k.c.info.bg,
-                k.c.info.border,
-            ));
+            top = top.child(
+                status_pill(
+                    theme,
+                    tr(lang, "agent_storage.vacuum_db"),
+                    k.c.info.fg,
+                    k.c.info.bg,
+                    k.c.info.border,
+                )
+                .key(format!("agent-storage-kind-badge-{idx}")),
+            );
+        } else {
+            let role = if matches!(entry.kind, AgentStorageKind::CursorStateDb) {
+                k.c.info
+            } else {
+                k.c.warning
+            };
+            top = top.child(
+                status_pill(
+                    theme,
+                    agent_storage_kind_badge_label(lang, entry.kind),
+                    role.fg,
+                    role.bg,
+                    role.border,
+                )
+                .key(format!("agent-storage-kind-badge-{idx}")),
+            );
         }
-        r = r
+        top = top
             .child(neutral_badge(
                 theme,
-                format!("{} items • {}d", entry.item_count, entry.age_days),
+                match lang {
+                    Language::En => format!("{} items • {}d", entry.item_count, entry.age_days),
+                    Language::Vi => format!("{} mục • {}n", entry.item_count, entry.age_days),
+                },
             ))
             .child(
                 text(&entry.safe_action_hint)
                     .font(k.ty.small)
                     .color(k.c.text_muted),
+            );
+        if let Some(outcome) = item_outcome
+            && let Some(badge) = render_clean_outcome_badge(
+                theme,
+                lang,
+                outcome,
+                format!("agent-storage-outcome-{idx}"),
             )
-            .child(spacer())
+        {
+            top = top.child(badge);
+        }
+
+        let mut body = col()
+            .key(format!("agent-storage-item-{idx}"))
+            .role("button")
+            .label(format!(
+                "{} ({kind_label}) — {}",
+                entry.agent_name,
+                format_bytes(entry.size_bytes)
+            ))
+            .w_full()
+            .min_w(0.0)
+            .gap(3.0)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectDevItem(id_inspect.clone()));
+            })
+            .child(top)
             .child(
                 text(entry.path.display().to_string())
-                    .font(k.ty.mono)
+                    .font(theme.ty_mono_path)
                     .color(k.c.text_muted)
-                    .truncate(),
-            )
-            .child(
-                text(format_bytes(entry.size_bytes))
-                    .font(k.ty.mono)
-                    .color(k.c.text_accent),
+                    .wrap()
+                    .w_full(),
             );
-        entries_col = entries_col.child(r);
+        if let Some(outcome) = item_outcome
+            && let Some(reason) = outcome.error.as_deref()
+        {
+            body = body.child(
+                text(reason)
+                    .font(k.ty.small)
+                    .color(outcome_subtitle_color(theme, outcome))
+                    .wrap()
+                    .w_full(),
+            );
+        }
+
+        let card = InteractiveRow::new(
+            format!("agent-storage-row-{idx}"),
+            format!(
+                "{} ({kind_label}) — {}",
+                entry.agent_name,
+                format_bytes(entry.size_bytes)
+            ),
+            body,
+        )
+        .selected(inspected || selected)
+        .accent(theme.ecosystem_color_by_key("ai"))
+        .padding(10.0, 8.0)
+        .leading(
+            Checkbox::new(selected)
+                .label(format!("{} ({kind_label})", entry.agent_name))
+                .hide_label()
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleAgentStorageEntry(id.clone()));
+                })
+                .build(k)
+                .key(format!("agent-storage-check-{idx}")),
+        )
+        .trailing(
+            text(format_bytes(entry.size_bytes))
+                .font(theme.ty_mono_num)
+                .color(k.c.text_accent),
+        )
+        .build(theme)
+        .border(
+            1.0,
+            if inspected {
+                k.c.border_focus
+            } else if selected {
+                k.c.info.border
+            } else {
+                k.c.border_muted
+            },
+        );
+        entries_col = entries_col.child(card);
     }
 
     out.child(section_card(
         theme,
         "agent-storage-card",
         tr(lang, "agent_storage.title"),
-        Some(format!(
-            "{} store(s) • {}",
-            report.entries.len(),
-            format_bytes(report.total_bytes)
-        )),
-        None,
-        None,
+        Some(match lang {
+            Language::En => format!(
+                "{} store(s) • {}",
+                report.entries.len(),
+                format_bytes(report.total_bytes)
+            ),
+            Language::Vi => format!(
+                "{} kho lưu trữ • {}",
+                report.entries.len(),
+                format_bytes(report.total_bytes)
+            ),
+        }),
+        Some(theme.ecosystem_color_by_key("ai")),
+        Some(&glyphs::SPARKLE),
         vec![],
         entries_col,
     ))
@@ -900,15 +1923,28 @@ fn render_agent_storage_tab<S: GuiHost>(
 fn render_git_hygiene_tab<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
-    let orphan_items = state.orphaned_worktree_clean_items();
+    let (wt_sel_count, wt_rem_count, wt_safe_count, wt_sel_bytes, wt_total_bytes) =
+        state.worktree_selection_stats();
+    let all_safe_wt = state.are_all_safe_worktrees_selected();
+
+    let clean_wt_label = if wt_sel_count > 0 {
+        format!(
+            "{} ({wt_sel_count})",
+            tr(lang, "git_hygiene.remove_selected")
+        )
+    } else {
+        tr(lang, "git_hygiene.remove_selected").to_string()
+    };
 
     let mut toolbar = row()
         .key("git-hygiene-toolbar")
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .flex_wrap()
         .center_y()
@@ -918,6 +1954,24 @@ fn render_git_hygiene_tab<S: GuiHost>(
             state.deletion_mode,
             dispatch,
         ))
+        .child(
+            Button::new(tr(
+                lang,
+                if all_safe_wt {
+                    "git_hygiene.deselect_all"
+                } else {
+                    "git_hygiene.select_all_safe"
+                },
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .disabled(wt_safe_count == 0)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleSelectAllWorktrees);
+            })
+            .build(k)
+            .key("git-hygiene-select-all-btn"),
+        )
         .child(
             Button::new(tr(lang, "jobs.refresh"))
                 .variant(ButtonVariant::Outline)
@@ -929,12 +1983,12 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 .key("git-hygiene-scan-btn"),
         )
         .child(
-            Button::new(tr(lang, "git_hygiene.orphaned_worktrees"))
+            Button::new(clean_wt_label)
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .disabled(orphan_items.is_empty())
+                .disabled(wt_sel_count == 0)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestCleanOrphanedWorktrees);
+                    dispatch(s, tx, GuiAction::RequestCleanSelectedWorktrees);
                 })
                 .build(k)
                 .key("git-hygiene-clean-wt-btn"),
@@ -944,81 +1998,155 @@ fn render_git_hygiene_tab<S: GuiHost>(
         toolbar = toolbar
             .child(neutral_badge(
                 theme,
-                format!(
-                    "{} repos ({})",
-                    report.repos.len(),
-                    format_bytes(report.total_bloated_git_bytes)
-                ),
+                match lang {
+                    Language::En => format!(
+                        "{} repos ({})",
+                        report.repos.len(),
+                        format_bytes(report.total_bloated_git_bytes)
+                    ),
+                    Language::Vi => format!(
+                        "{} kho ({})",
+                        report.repos.len(),
+                        format_bytes(report.total_bloated_git_bytes)
+                    ),
+                },
             ))
-            .child(neutral_badge(
-                theme,
-                format!(
-                    "{} worktrees ({})",
-                    report.worktrees.len(),
-                    format_bytes(report.total_orphaned_worktree_bytes)
-                ),
-            ));
+            .child(
+                neutral_badge(
+                    theme,
+                    match lang {
+                        Language::En => format!(
+                            "{wt_sel_count}/{wt_rem_count} sel ({}) • {} total ({})",
+                            format_bytes(wt_sel_bytes),
+                            report.worktrees.len(),
+                            format_bytes(wt_total_bytes)
+                        ),
+                        Language::Vi => format!(
+                            "{wt_sel_count}/{wt_rem_count} chọn ({}) • {} tổng ({})",
+                            format_bytes(wt_sel_bytes),
+                            report.worktrees.len(),
+                            format_bytes(wt_total_bytes)
+                        ),
+                    },
+                )
+                .key("git-hygiene-selection-summary"),
+            );
     }
 
     let mut out = col()
         .key("view-git-hygiene")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(toolbar);
 
+    if let Some(impact) = render_dev_post_clean_impact(state, theme, lang, reduced_motion, dispatch)
+    {
+        out = out.child(impact);
+    }
+    if let Some(report_card) = render_dev_clean_report_card(state, theme, dispatch) {
+        out = out.child(report_card);
+    }
+
     let Some(report) = &state.git_hygiene else {
-        return out.child(empty_state(
+        let scan_cta = Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanGitHygiene);
+            })
+            .build(k);
+        return out.child(empty_state_card(
             theme,
             "git-hygiene-empty",
+            &glyphs::FILE_CODE,
+            Some(k.c.warning.fg),
             tr(lang, "git_hygiene.title"),
             tr(lang, "git_hygiene.empty"),
+            Some(scan_cta),
         ));
     };
 
     if report.repos.is_empty() && report.worktrees.is_empty() {
-        return out.child(empty_state(
+        let scan_cta = Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanGitHygiene);
+            })
+            .build(k);
+        return out.child(empty_state_card(
             theme,
             "git-hygiene-empty",
+            &glyphs::FILE_CODE,
+            Some(k.c.warning.fg),
             tr(lang, "git_hygiene.title"),
             tr(lang, "git_hygiene.empty"),
+            Some(scan_cta),
         ));
     }
 
     if !report.worktrees.is_empty() {
-        let mut wt_col = col().w_full().gap(6.0);
+        let mut wt_col = col().w_full().min_w(0.0).gap(5.0);
         for (idx, wt) in report.worktrees.iter().enumerate() {
-            let mut r = row()
-                .key(format!("git-worktree-row-{idx}"))
+            let wt_id = wt.clean_item_id();
+            let wt_id_inspect = wt_id.clone();
+            let is_primary = wt.is_primary_worktree();
+            let is_removable = wt.is_removable();
+            let selected = is_removable && state.selected_worktree_ids.contains(&wt_id);
+            let inspected = state.selected_dev_item_id.as_deref() == Some(wt_id.as_str());
+            let item_outcome = state.dev_item_outcome(&wt_id);
+
+            let mut top = row()
                 .w_full()
-                .padding(8.0)
-                .gap(8.0)
+                .min_w(0.0)
+                .gap(6.0)
                 .center_y()
                 .flex_wrap()
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02)
                 .child(
                     text(&wt.worktree_name)
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base),
                 );
             if let Some(branch) = &wt.branch {
-                r = r.child(neutral_badge(theme, branch));
+                top = top.child(neutral_badge(theme, branch));
+            }
+            if is_primary {
+                top = top.child(
+                    status_pill(
+                        theme,
+                        tr(lang, "git_hygiene.badge_primary"),
+                        k.c.info.fg,
+                        k.c.info.bg,
+                        k.c.info.border,
+                    )
+                    .key(format!("git-worktree-primary-{idx}")),
+                );
+            }
+            if wt.is_locked {
+                top = top.child(status_pill(
+                    theme,
+                    tr(lang, "git_hygiene.badge_locked"),
+                    k.c.warning.fg,
+                    k.c.warning.bg,
+                    k.c.warning.border,
+                ));
             }
             if wt.is_orphaned {
-                r = r.child(status_pill(
+                top = top.child(status_pill(
                     theme,
-                    "Orphaned",
+                    tr(lang, "git_hygiene.badge_orphaned"),
                     k.c.warning.fg,
                     k.c.warning.bg,
                     k.c.warning.border,
                 ));
             }
             if wt.is_stale_agent_worktree {
-                r = r.child(
+                top = top.child(
                     status_pill(
                         theme,
-                        "Stale Agent Worktree",
+                        tr(lang, "git_hygiene.badge_stale_agent"),
                         k.c.danger.fg,
                         k.c.danger.bg,
                         k.c.danger.border,
@@ -1026,45 +2154,178 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     .key(format!("git-worktree-stale-agent-{idx}")),
                 );
             }
-            r = r
-                .child(spacer())
+            if wt.is_dirty {
+                let dirty_label = if wt.dirty_count > 0 {
+                    format!(
+                        "{} ({})",
+                        tr(lang, "git_hygiene.badge_dirty"),
+                        wt.dirty_count
+                    )
+                } else {
+                    tr(lang, "git_hygiene.badge_dirty").to_string()
+                };
+                top = top.child(
+                    status_pill(
+                        theme,
+                        dirty_label,
+                        k.c.danger.fg,
+                        k.c.danger.bg,
+                        k.c.danger.border,
+                    )
+                    .key(format!("git-worktree-dirty-{idx}")),
+                );
+            } else if wt.is_unmerged && !wt.is_orphaned {
+                top = top.child(
+                    status_pill(
+                        theme,
+                        tr(lang, "git_hygiene.badge_unmerged"),
+                        k.c.warning.fg,
+                        k.c.warning.bg,
+                        k.c.warning.border,
+                    )
+                    .key(format!("git-worktree-unmerged-{idx}")),
+                );
+            } else if !wt.is_orphaned && !is_primary {
+                top = top.child(status_pill(
+                    theme,
+                    tr(lang, "git_hygiene.badge_clean"),
+                    k.c.success.fg,
+                    k.c.success.bg,
+                    k.c.success.border,
+                ));
+            }
+            if let Some(outcome) = item_outcome
+                && let Some(badge) = render_clean_outcome_badge(
+                    theme,
+                    lang,
+                    outcome,
+                    format!("git-worktree-outcome-{idx}"),
+                )
+            {
+                top = top.child(badge);
+            }
+
+            let mut body = col()
+                .key(format!("git-worktree-item-{idx}"))
+                .role("button")
+                .label(format!(
+                    "{} ({})",
+                    wt.worktree_name,
+                    format_bytes(wt.size_bytes)
+                ))
+                .w_full()
+                .min_w(0.0)
+                .gap(3.0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::InspectDevItem(wt_id_inspect.clone()));
+                })
+                .child(top)
                 .child(
                     text(wt.worktree_path.display().to_string())
-                        .font(k.ty.mono)
+                        .font(theme.ty_mono_path)
                         .color(k.c.text_muted)
-                        .truncate(),
-                )
-                .child(
-                    text(format_bytes(wt.size_bytes))
-                        .font(k.ty.mono)
-                        .color(k.c.text_accent),
+                        .wrap()
+                        .w_full(),
                 );
-            wt_col = wt_col.child(r);
+            if let Some(outcome) = item_outcome
+                && let Some(reason) = outcome.error.as_deref()
+            {
+                body = body.child(
+                    text(reason)
+                        .font(k.ty.small)
+                        .color(outcome_subtitle_color(theme, outcome))
+                        .wrap()
+                        .w_full(),
+                );
+            }
+
+            let card = InteractiveRow::new(
+                format!("git-worktree-row-{idx}"),
+                format!("{} ({})", wt.worktree_name, format_bytes(wt.size_bytes)),
+                body,
+            )
+            .selected(inspected || selected)
+            .accent(if wt.is_dirty {
+                k.c.danger.fg
+            } else if is_primary {
+                k.c.info.fg
+            } else {
+                k.c.success.fg
+            })
+            .padding(10.0, 8.0)
+            .leading(
+                Checkbox::new(selected)
+                    .label(&wt.worktree_name)
+                    .hide_label()
+                    .disabled(!is_removable)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleWorktreeSelection(wt_id.clone()));
+                    })
+                    .build(k)
+                    .key(format!("git-worktree-check-{idx}")),
+            )
+            .trailing(
+                text(format_bytes(wt.size_bytes))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_accent),
+            )
+            .build(theme)
+            .border(
+                1.0,
+                if inspected || selected {
+                    k.c.border_focus
+                } else {
+                    k.c.border_muted
+                },
+            );
+            wt_col = wt_col.child(card);
         }
         out = out.child(section_card(
             theme,
             "git-worktrees-card",
-            tr(lang, "git_hygiene.orphaned_worktrees"),
-            Some(format!(
-                "{} worktree(s) • {}",
-                report.worktrees.len(),
-                format_bytes(report.total_orphaned_worktree_bytes)
-            )),
+            tr(lang, "git_hygiene.worktrees_card"),
+            Some(match lang {
+                Language::En => format!(
+                    "{} worktree(s) • {} • {} orphaned",
+                    report.worktrees.len(),
+                    format_bytes(wt_total_bytes),
+                    format_bytes(report.total_orphaned_worktree_bytes)
+                ),
+                Language::Vi => format!(
+                    "{} worktree • {} • {} mồ côi",
+                    report.worktrees.len(),
+                    format_bytes(wt_total_bytes),
+                    format_bytes(report.total_orphaned_worktree_bytes)
+                ),
+            }),
             Some(k.c.warning.fg),
-            None,
+            Some(&glyphs::FILE_CODE),
             vec![],
             wt_col,
         ));
     }
 
     if !report.repos.is_empty() {
-        let mut repo_col = col().w_full().gap(6.0);
+        let mut repo_col = col().w_full().min_w(0.0).gap(6.0);
         for (idx, repo) in report.repos.iter().enumerate() {
-            let mut top = row().w_full().gap(6.0).center_y().flex_wrap().child(
-                text(repo.repo_root.display().to_string())
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base),
-            );
+            let mut top = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(repo.repo_root.display().to_string())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(status_pill(
+                    theme,
+                    tr(lang, "git_hygiene.badge_primary"),
+                    k.c.info.fg,
+                    k.c.info.bg,
+                    k.c.info.border,
+                ));
             if let Some(branch) = &repo.branch {
                 top = top.child(neutral_badge(theme, branch));
             }
@@ -1078,22 +2339,32 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 ));
             }
             top = top.child(spacer()).child(
-                text(format!(
-                    ".git {} • objects {} • loose {}",
-                    format_bytes(repo.git_dir_bytes),
-                    format_bytes(repo.objects_bytes),
-                    repo.loose_objects_estimate
-                ))
-                .font(k.ty.mono)
+                text(match lang {
+                    Language::En => format!(
+                        ".git {} • objects {} • loose {}",
+                        format_bytes(repo.git_dir_bytes),
+                        format_bytes(repo.objects_bytes),
+                        repo.loose_objects_estimate
+                    ),
+                    Language::Vi => format!(
+                        ".git {} • đối tượng {} • rời {}",
+                        format_bytes(repo.git_dir_bytes),
+                        format_bytes(repo.objects_bytes),
+                        repo.loose_objects_estimate
+                    ),
+                })
+                .font(theme.ty_mono_num)
                 .color(k.c.text_accent),
             );
 
             let mut card = col()
                 .key(format!("git-repo-row-{idx}"))
                 .w_full()
+                .min_w(0.0)
                 .padding(8.0)
                 .gap(4.0)
                 .radius(k.radius.sm)
+                .continuous_corners()
                 .fill(k.c.layer_02)
                 .child(top);
             for rec in &repo.recommendations {
@@ -1105,11 +2376,18 @@ fn render_git_hygiene_tab<S: GuiHost>(
             theme,
             "git-repos-card",
             tr(lang, "git_hygiene.repo_bloat"),
-            Some(format!(
-                "{} repo(s) • {}",
-                report.repos.len(),
-                format_bytes(report.total_bloated_git_bytes)
-            )),
+            Some(match lang {
+                Language::En => format!(
+                    "{} repo(s) • {}",
+                    report.repos.len(),
+                    format_bytes(report.total_bloated_git_bytes)
+                ),
+                Language::Vi => format!(
+                    "{} kho • {}",
+                    report.repos.len(),
+                    format_bytes(report.total_bloated_git_bytes)
+                ),
+            }),
             None,
             None,
             vec![],
@@ -1120,9 +2398,142 @@ fn render_git_hygiene_tab<S: GuiHost>(
     out
 }
 
+fn render_vm_dual_comparison_bar(
+    theme: &BroomieTheme,
+    lang: Language,
+    idx: usize,
+    physical_bytes: u64,
+    apparent_bytes: u64,
+    reclaimable_bytes: u64,
+) -> El {
+    let k = &theme.kit;
+    let max_cap = physical_bytes.max(apparent_bytes).max(1);
+    let apparent_frac = (apparent_bytes as f32 / max_cap as f32).clamp(0.04, 1.0);
+    let phys_frac = (physical_bytes as f32 / max_cap as f32).clamp(0.0, 1.0);
+    let reclaim_clamped = reclaimable_bytes.min(physical_bytes);
+    let retained_bytes = physical_bytes.saturating_sub(reclaim_clamped);
+    let retained_weight = (retained_bytes as f32).max(0.0);
+    let reclaim_weight = (reclaim_clamped as f32).max(0.0);
+
+    let (phys_lbl, app_lbl, reclaim_lbl) = match lang {
+        Language::En => ("Physical on SSD", "Apparent Virtual", "Est. Reclaimable"),
+        Language::Vi => ("Thực tế trên SSD", "Dung lượng ảo", "Ước tính thu hồi"),
+    };
+
+    let track_bg = if theme.is_high_contrast() {
+        k.c.bg_deep
+    } else {
+        k.c.layer_03
+    };
+
+    let mut phys_fill = row().w_frac(phys_frac.clamp(0.03, 1.0)).h(7.0).gap(1.0);
+    if retained_weight > 0.0 {
+        phys_fill = phys_fill.child(
+            el().grow(retained_weight)
+                .min_w(2.0)
+                .h(7.0)
+                .radius(3.0)
+                .fill(k.c.info.fg),
+        );
+    }
+    if reclaim_weight > 0.0 {
+        phys_fill = phys_fill.child(
+            el().grow(reclaim_weight)
+                .min_w(3.0)
+                .h(7.0)
+                .radius(3.0)
+                .fill(k.c.warning.fg),
+        );
+    }
+
+    col()
+        .key(format!("dev-infra-vm-dualbar-{idx}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(phys_lbl)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .w(108.0),
+                )
+                .child(
+                    el().grow(1.0)
+                        .shrink()
+                        .min_w(40.0)
+                        .h(7.0)
+                        .radius(3.5)
+                        .continuous_corners()
+                        .fill(track_bg)
+                        .child(phys_fill),
+                )
+                .child(
+                    text(format_bytes(physical_bytes))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.info.fg),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(app_lbl)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .w(108.0),
+                )
+                .child(
+                    el().grow(1.0)
+                        .shrink()
+                        .min_w(40.0)
+                        .h(7.0)
+                        .radius(3.5)
+                        .continuous_corners()
+                        .fill(track_bg)
+                        .child(
+                            el().w_frac(apparent_frac)
+                                .h(7.0)
+                                .radius(3.5)
+                                .continuous_corners()
+                                .fill(k.c.text_faint),
+                        ),
+                )
+                .child(
+                    text(format_bytes(apparent_bytes))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(status_pill(
+                    theme,
+                    format!("{reclaim_lbl}: ~{}", format_bytes(reclaimable_bytes)),
+                    k.c.warning.fg,
+                    k.c.warning.bg,
+                    k.c.warning.border,
+                )),
+        )
+}
+
 fn render_dev_infra_tab<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
+    _reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -1131,6 +2542,7 @@ fn render_dev_infra_tab<S: GuiHost>(
     let toolbar = row()
         .key("dev-infra-toolbar")
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .flex_wrap()
         .center_y()
@@ -1148,44 +2560,76 @@ fn render_dev_infra_tab<S: GuiHost>(
     let mut out = col()
         .key("view-dev-infra")
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
         .child(toolbar);
 
     let Some(infra) = &state.dev_infra else {
-        return out.child(empty_state(
+        let scan_cta = Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanDevInfra);
+            })
+            .build(k);
+        return out.child(empty_state_card(
             theme,
             "dev-infra-empty",
+            &glyphs::FILE_CODE,
+            Some(theme.ecosystem_color_by_key("docker")),
             tr(lang, "dev_infra.mobile_sdk"),
-            "Run Refresh to inspect Mobile SDKs, toolchains, containers, and VM virtual disks.",
+            tr(lang, "dev.infra_empty_hint"),
+            Some(scan_cta),
         ));
     };
 
     // 1. Mobile SDKs & Simulators (Xcode / Android)
     let mut mobile_col = col()
         .w_full()
+        .min_w(0.0)
         .gap(6.0)
         .child(kv_row(
             theme,
-            "Xcode Total",
-            format!(
-                "{} ({} unavailable sims, {} runtime DMGs)",
-                format_bytes(infra.xcode.total_bytes),
-                infra.xcode.unavailable_simulator_count,
-                infra.xcode.runtime_dmg_count
-            ),
+            match lang {
+                Language::En => "Xcode Total",
+                Language::Vi => "Tổng Xcode",
+            },
+            match lang {
+                Language::En => format!(
+                    "{} ({} unavailable sims, {} runtime DMGs)",
+                    format_bytes(infra.xcode.total_bytes),
+                    infra.xcode.unavailable_simulator_count,
+                    infra.xcode.runtime_dmg_count
+                ),
+                Language::Vi => format!(
+                    "{} ({} trình giả lập không khả dụng, {} runtime DMG)",
+                    format_bytes(infra.xcode.total_bytes),
+                    infra.xcode.unavailable_simulator_count,
+                    infra.xcode.runtime_dmg_count
+                ),
+            },
             true,
         ))
         .child(kv_row(
             theme,
             "Android / Gradle",
-            format!(
-                "{} (Android NDK: {}, AVD: {}, Gradle dists: {})",
-                format_bytes(infra.android_gradle.total_bytes),
-                infra.android_gradle.ndk_versions.len(),
-                infra.android_gradle.avd_names.len(),
-                infra.android_gradle.gradle_dist_count
-            ),
+            match lang {
+                Language::En => format!(
+                    "{} (Android NDK: {}, AVD: {}, Gradle dists: {})",
+                    format_bytes(infra.android_gradle.total_bytes),
+                    infra.android_gradle.ndk_versions.len(),
+                    infra.android_gradle.avd_names.len(),
+                    infra.android_gradle.gradle_dist_count
+                ),
+                Language::Vi => format!(
+                    "{} (Android NDK: {}, AVD: {}, bản phân phối Gradle: {})",
+                    format_bytes(infra.android_gradle.total_bytes),
+                    infra.android_gradle.ndk_versions.len(),
+                    infra.android_gradle.avd_names.len(),
+                    infra.android_gradle.gradle_dist_count
+                ),
+            },
             true,
         ));
     for (idx, entry) in infra.xcode.entries.iter().enumerate() {
@@ -1198,12 +2642,18 @@ fn render_dev_infra_tab<S: GuiHost>(
                 .center_y()
                 .radius(k.radius.xs)
                 .fill(k.c.layer_02)
-                .child(neutral_badge(theme, "Xcode"))
+                .child(status_pill(
+                    theme,
+                    "Xcode",
+                    theme.ecosystem_color_by_key("xcode"),
+                    k.c.layer_01,
+                    theme.ecosystem_color_by_key("xcode").alpha(0.45),
+                ))
                 .child(text(&entry.name).font(k.ty.ui_medium).color(k.c.text_base))
                 .child(spacer())
                 .child(
                     text(format_bytes(entry.size_bytes))
-                        .font(k.ty.mono)
+                        .font(theme.ty_mono_num)
                         .color(k.c.text_accent),
                 ),
         );
@@ -1218,12 +2668,18 @@ fn render_dev_infra_tab<S: GuiHost>(
                 .center_y()
                 .radius(k.radius.xs)
                 .fill(k.c.layer_02)
-                .child(neutral_badge(theme, "Android/Gradle"))
+                .child(status_pill(
+                    theme,
+                    "Android/Gradle",
+                    theme.ecosystem_color_by_key("android"),
+                    k.c.layer_01,
+                    theme.ecosystem_color_by_key("android").alpha(0.45),
+                ))
                 .child(text(&entry.name).font(k.ty.ui_medium).color(k.c.text_base))
                 .child(spacer())
                 .child(
                     text(format_bytes(entry.size_bytes))
-                        .font(k.ty.mono)
+                        .font(theme.ty_mono_num)
                         .color(k.c.text_accent),
                 ),
         );
@@ -1233,22 +2689,33 @@ fn render_dev_infra_tab<S: GuiHost>(
         "dev-infra-mobile-card",
         tr(lang, "dev_infra.mobile_sdk"),
         None,
-        None,
+        Some(theme.ecosystem_color_by_key("xcode")),
         None,
         vec![],
         mobile_col,
     ));
 
     // 2. Hardlink-Aware Toolchains
-    let mut tc_col = col().w_full().gap(6.0).child(kv_row(
+    let mut tc_col = col().w_full().min_w(0.0).gap(6.0).child(kv_row(
         theme,
-        "Toolchains CAS",
-        format!(
-            "Dedup {} / Apparent {} (Saved {})",
-            format_bytes(infra.toolchains.total_dedup_bytes),
-            format_bytes(infra.toolchains.total_apparent_bytes),
-            format_bytes(infra.toolchains.total_hardlink_saved_bytes)
-        ),
+        match lang {
+            Language::En => "Toolchains CAS",
+            Language::Vi => "Bộ nhớ đệm Toolchains CAS",
+        },
+        match lang {
+            Language::En => format!(
+                "Dedup {} / Apparent {} (Saved {})",
+                format_bytes(infra.toolchains.total_dedup_bytes),
+                format_bytes(infra.toolchains.total_apparent_bytes),
+                format_bytes(infra.toolchains.total_hardlink_saved_bytes)
+            ),
+            Language::Vi => format!(
+                "Chống trùng {} / Ảo {} (Tiết kiệm {})",
+                format_bytes(infra.toolchains.total_dedup_bytes),
+                format_bytes(infra.toolchains.total_apparent_bytes),
+                format_bytes(infra.toolchains.total_hardlink_saved_bytes)
+            ),
+        },
         true,
     ));
     for (idx, tc) in infra.toolchains.entries.iter().enumerate() {
@@ -1264,12 +2731,19 @@ fn render_dev_infra_tab<S: GuiHost>(
                 .child(text(&tc.name).font(k.ty.ui_medium).color(k.c.text_base))
                 .child(spacer())
                 .child(
-                    text(format!(
-                        "{} dedup ({} saved)",
-                        format_bytes(tc.dedup_bytes),
-                        format_bytes(tc.hardlink_saved_bytes)
-                    ))
-                    .font(k.ty.mono)
+                    text(match lang {
+                        Language::En => format!(
+                            "{} dedup ({} saved)",
+                            format_bytes(tc.dedup_bytes),
+                            format_bytes(tc.hardlink_saved_bytes)
+                        ),
+                        Language::Vi => format!(
+                            "{} chống trùng (tiết kiệm {})",
+                            format_bytes(tc.dedup_bytes),
+                            format_bytes(tc.hardlink_saved_bytes)
+                        ),
+                    })
+                    .font(theme.ty_mono_num)
                     .color(k.c.text_accent),
                 ),
         );
@@ -1277,32 +2751,51 @@ fn render_dev_infra_tab<S: GuiHost>(
     out = out.child(section_card(
         theme,
         "dev-infra-toolchains-card",
-        "Toolchains & Hardlink CAS",
+        match lang {
+            Language::En => "Toolchains & Hardlink CAS",
+            Language::Vi => "Công cụ & Hardlink CAS",
+        },
         None,
-        None,
+        Some(theme.ecosystem_color_by_key("brew")),
         None,
         vec![],
         tc_col,
     ));
 
     // 3. Containers
-    let mut c_col = col().w_full().gap(6.0).child(kv_row(
+    let mut c_col = col().w_full().min_w(0.0).gap(6.0).child(kv_row(
         theme,
-        "Reclaimable",
-        format!(
-            "{} (Images {}, Containers {}, Volumes {}, BuildKit {})",
-            format_bytes(infra.containers.total_reclaimable_bytes),
-            format_bytes(infra.containers.images_reclaimable_bytes),
-            format_bytes(infra.containers.containers_reclaimable_bytes),
-            format_bytes(infra.containers.volumes_reclaimable_bytes),
-            format_bytes(infra.containers.buildx_reclaimable_bytes),
-        ),
+        match lang {
+            Language::En => "Reclaimable",
+            Language::Vi => "Có thể giải phóng",
+        },
+        match lang {
+            Language::En => format!(
+                "{} (Images {}, Containers {}, Volumes {}, BuildKit {})",
+                format_bytes(infra.containers.total_reclaimable_bytes),
+                format_bytes(infra.containers.images_reclaimable_bytes),
+                format_bytes(infra.containers.containers_reclaimable_bytes),
+                format_bytes(infra.containers.volumes_reclaimable_bytes),
+                format_bytes(infra.containers.buildx_reclaimable_bytes),
+            ),
+            Language::Vi => format!(
+                "{} (Image {}, Container {}, Volume {}, BuildKit {})",
+                format_bytes(infra.containers.total_reclaimable_bytes),
+                format_bytes(infra.containers.images_reclaimable_bytes),
+                format_bytes(infra.containers.containers_reclaimable_bytes),
+                format_bytes(infra.containers.volumes_reclaimable_bytes),
+                format_bytes(infra.containers.buildx_reclaimable_bytes),
+            ),
+        },
         true,
     ));
     if !infra.containers.inactive_buildx_builders.is_empty() {
         c_col = c_col.child(kv_row(
             theme,
-            "Inactive Buildx",
+            match lang {
+                Language::En => "Inactive Buildx",
+                Language::Vi => "Buildx không hoạt động",
+            },
             infra.containers.inactive_buildx_builders.join(", "),
             true,
         ));
@@ -1321,51 +2814,85 @@ fn render_dev_infra_tab<S: GuiHost>(
         "dev-infra-containers-card",
         tr(lang, "dev_infra.containers"),
         None,
-        None,
+        Some(theme.ecosystem_color_by_key("docker")),
         None,
         vec![],
         c_col,
     ));
 
-    // 4. VM Disk Images & Guided Compaction
-    let mut vm_col = col().w_full().gap(8.0).child(kv_row(
+    // 4. VM Disk Images & Guided Compaction (Physical vs Apparent Dual Comparison Bar)
+    let mut vm_col = col().w_full().min_w(0.0).gap(8.0).child(kv_row(
         theme,
-        "VM Disks Total",
-        format!(
-            "Physical {} / Apparent {}",
-            format_bytes(infra.vm_disks.total_physical_bytes),
-            format_bytes(infra.vm_disks.total_apparent_bytes)
-        ),
+        match lang {
+            Language::En => "VM Disks Total",
+            Language::Vi => "Tổng đĩa máy ảo",
+        },
+        match lang {
+            Language::En => format!(
+                "Physical {} / Apparent {}",
+                format_bytes(infra.vm_disks.total_physical_bytes),
+                format_bytes(infra.vm_disks.total_apparent_bytes)
+            ),
+            Language::Vi => format!(
+                "Thực tế {} / Ảo {}",
+                format_bytes(infra.vm_disks.total_physical_bytes),
+                format_bytes(infra.vm_disks.total_apparent_bytes)
+            ),
+        },
         true,
     ));
     for (idx, disk) in infra.vm_disks.disks.iter().enumerate() {
         let mut dbox = col()
             .key(format!("dev-infra-vm-{idx}"))
             .w_full()
-            .padding(8.0)
-            .gap(6.0)
-            .radius(k.radius.sm)
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(8.0)
+            .radius(k.radius.md)
+            .continuous_corners()
             .fill(k.c.layer_02)
+            .border(1.0, k.c.border_weak)
             .child(
                 row()
                     .w_full()
+                    .min_w(0.0)
                     .gap(8.0)
                     .center_y()
                     .flex_wrap()
                     .child(text(&disk.label).font(k.ty.ui_medium).color(k.c.text_base))
-                    .child(neutral_badge(theme, &disk.compaction_plan.tool))
+                    .child(status_pill(
+                        theme,
+                        &disk.compaction_plan.tool,
+                        theme.ecosystem_color_by_key("docker"),
+                        k.c.layer_01,
+                        theme.ecosystem_color_by_key("docker").alpha(0.45),
+                    ))
                     .child(spacer())
                     .child(
-                        text(format!(
-                            "Phys {} / App {} (~{} reclaimable)",
-                            format_bytes(disk.physical_bytes),
-                            format_bytes(disk.apparent_bytes),
-                            format_bytes(disk.reclaimable_estimate_bytes)
-                        ))
-                        .font(k.ty.mono)
+                        text(match lang {
+                            Language::En => format!(
+                                "Phys {} / App {}",
+                                format_bytes(disk.physical_bytes),
+                                format_bytes(disk.apparent_bytes),
+                            ),
+                            Language::Vi => format!(
+                                "Thực {} / Ảo {}",
+                                format_bytes(disk.physical_bytes),
+                                format_bytes(disk.apparent_bytes),
+                            ),
+                        })
+                        .font(theme.ty_mono_num)
                         .color(k.c.text_accent),
                     ),
             )
+            .child(render_vm_dual_comparison_bar(
+                theme,
+                lang,
+                idx,
+                disk.physical_bytes,
+                disk.apparent_bytes,
+                disk.reclaimable_estimate_bytes,
+            ))
             .child(
                 text(format!(
                     "{}: {}",
@@ -1381,7 +2908,10 @@ fn render_dev_infra_tab<S: GuiHost>(
                 theme,
                 &format!("vm-compact-cmd-{idx}-{c_idx}"),
                 cmd,
-                "Compaction command copied",
+                match lang {
+                    Language::En => "Compaction command copied",
+                    Language::Vi => "Đã sao chép lệnh nén đĩa ảo",
+                },
                 dispatch,
             ));
         }
@@ -1393,7 +2923,7 @@ fn render_dev_infra_tab<S: GuiHost>(
         "dev-infra-vm-card",
         tr(lang, "dev_infra.vm_disks"),
         Some(tr(lang, "dev_infra.compact_guide").to_string()),
-        None,
+        Some(theme.ecosystem_color_by_key("vm")),
         None,
         vec![],
         vm_col,
@@ -1409,118 +2939,142 @@ fn render_dev_group<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
+    let lang = state.active_lang();
     let total_bytes: u64 = group_items
         .iter()
         .fold(0u64, |acc, (_, i)| acc.saturating_add(i.size_bytes));
-    let mut rows_col = col().w_full().gap(6.0);
+    let mut rows_col = col().w_full().min_w(0.0).gap(5.0);
+
+    let reveal_lbl = match lang {
+        Language::En => "Reveal in File Manager",
+        Language::Vi => "Mở trong trình quản lý tệp",
+    };
+    let copy_lbl = match lang {
+        Language::En => "Copy path",
+        Language::Vi => "Sao chép đường dẫn",
+    };
 
     for &(idx, item) in group_items {
-        let id = item.id.clone();
+        let id_inspect = item.id.clone();
+        let id_check = item.id.clone();
         let id_elev = item.id.clone();
-        let checked = state.is_item_selected(&id);
+        let path_reveal = item.path.clone();
+        let path_copy = item.path.clone();
+        let checked = state.is_item_selected(&item.id);
+        let inspected = state.selected_dev_item_id.as_deref() == Some(item.id.as_str());
         let ratio = (item.size_bytes as f32 / max_bytes as f32).clamp(0.0, 1.0);
-        let activity_str = format_activity(item.activity.as_ref());
+        let activity_str = localized_activity(lang, item.activity.as_ref());
+        let eco = classify_dev_ecosystem(item);
+        let eco_color = ecosystem_accent_color(theme, eco);
+        let cli_preview = format_clean_method_preview(item);
 
-        let item_outcome = state.cleaner_item_outcome(&item.id);
+        let item_outcome = state.dev_item_outcome(&item.id);
         let mut title_row = row()
             .w_full()
-            .gap(8.0)
+            .min_w(0.0)
+            .gap(6.0)
             .center_y()
+            .flex_wrap()
             .child(
                 text(&item.label)
                     .font(k.ty.ui_medium)
                     .color(k.c.text_base)
-                    .truncate(),
+                    .wrap()
+                    .shrink(),
             )
-            .child(
-                text(format_bytes(item.size_bytes))
-                    .font(k.ty.mono)
-                    .color(k.c.text_accent),
-            );
-        if let Some(outcome) = item_outcome
-            && let Some(badge) = render_clean_outcome_badge(
+            .child(ecosystem_badge(
                 theme,
-                state.active_lang(),
-                outcome,
-                format!("dev-item-outcome-{idx}"),
-            )
+                lang,
+                eco,
+                format!("dev-item-eco-{idx}"),
+            ))
+            .child(if cli_preview.is_some() {
+                status_pill(
+                    theme,
+                    tr(lang, "dev.method.cli"),
+                    k.c.info.fg,
+                    k.c.info.bg,
+                    k.c.info.border,
+                )
+            } else {
+                status_pill(
+                    theme,
+                    tr(lang, "dev.method.trash"),
+                    k.c.text_muted,
+                    k.c.layer_01,
+                    k.c.border_weak,
+                )
+            })
+            .child(risk_badge(theme, item.risk));
+        if let Some(act) = &item.activity {
+            title_row = title_row.child(staleness_temperature_pill(
+                theme,
+                lang,
+                act,
+                format!("dev-item-staleness-{idx}"),
+            ));
+        }
+        if let Some(outcome) = item_outcome
+            && let Some(badge) =
+                render_clean_outcome_badge(theme, lang, outcome, format!("dev-item-outcome-{idx}"))
         {
             title_row = title_row.child(badge);
         }
+
+        let base_detail = if let Some(cmd) = &cli_preview {
+            format!("{cmd} • {}", item.path.display())
+        } else {
+            format!(
+                "{} • {}",
+                localized_cleaner_category(lang, item.category),
+                item.path.display()
+            )
+        };
         let (subtitle, subtitle_color) = if let Some(outcome) = item_outcome
             && let Some(reason) = outcome.error.as_deref()
         {
             (
-                format!("{reason} • {}", item.path.display()),
+                format!("{reason} • {base_detail}"),
                 outcome_subtitle_color(theme, outcome),
             )
         } else {
-            (
-                format!(
-                    "{} • {}",
-                    format_cleaner_category(item.category),
-                    item.path.display()
-                ),
-                k.c.text_muted,
-            )
+            (base_detail, k.c.text_muted)
         };
 
-        let clickable_body = row()
+        // Strictly separate row click = Inspect (Global Right Inspector) vs checkbox = Select!
+        let inspect_body = col()
             .key(format!("dev-item-{idx}"))
-            .role("checkbox")
+            .role("button")
             .label(format!(
-                "{} ({}) [{activity_str}]",
+                "{} [{}] ({}) [{activity_str}]",
                 item.label,
+                tr(lang, eco.i18n_key()),
                 format_bytes(item.size_bytes),
             ))
-            .grow(1.0)
-            .gap(8.0)
-            .center_y()
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleCleanItem(id.clone()));
-            })
-            .child(
-                col()
-                    .grow(1.0)
-                    .gap(3.0)
-                    .child(title_row)
-                    .child(
-                        text(subtitle)
-                            .font(k.ty.small)
-                            .color(subtitle_color)
-                            .truncate(),
-                    )
-                    .child(Progress::new(Some(ratio)).build(k)),
-            )
-            .child(status_pill(
-                theme,
-                activity_str,
-                k.c.text_muted,
-                k.c.layer_02,
-                k.c.border_base,
-            ))
-            .child(risk_badge(theme, item.risk));
-
-        let mut outer = row()
             .w_full()
-            .padding(10.0)
-            .gap(8.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .fill(if checked { k.c.layer_02 } else { k.c.layer_01 })
-            .border(
-                1.0,
-                if checked {
-                    k.c.border_focus
-                } else {
-                    k.c.border_muted
-                },
-            )
-            .child(clickable_body);
+            .min_w(0.0)
+            .gap(5.0)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectDevItem(id_inspect.clone()));
+            })
+            .child(title_row)
+            .child(render_single_progress_bar(theme, ratio, eco_color))
+            .child(
+                text(subtitle)
+                    .font(theme.ty_mono_path)
+                    .color(subtitle_color)
+                    .wrap()
+                    .w_full(),
+            );
 
+        let mut trailing = row().shrink().min_w(0.0).gap(8.0).center_y().child(
+            text(format_bytes(item.size_bytes))
+                .font(theme.ty_mono_num)
+                .color(k.c.text_accent),
+        );
         if item.requires_elevation.is_some() {
-            outer = outer.child(
-                Button::new(tr(state.config.lang, "gui.cleaner.elevate_btn"))
+            trailing = trailing.child(
+                Button::new(tr(lang, "gui.cleaner.elevate_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
                     .icon(&glyphs::LOCK)
@@ -1531,6 +3085,57 @@ fn render_dev_group<S: GuiHost>(
             );
         }
 
+        let outer = InteractiveRow::new(
+            format!("dev-row-{idx}"),
+            format!("{} ({})", item.label, format_bytes(item.size_bytes)),
+            inspect_body,
+        )
+        .selected(inspected || checked)
+        .accent(eco_color)
+        .padding(10.0, 9.0)
+        .leading(
+            Checkbox::new(checked)
+                .label(&item.label)
+                .hide_label()
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleCleanItem(id_check.clone()));
+                })
+                .build(k)
+                .key(format!("dev-item-check-{idx}")),
+        )
+        .hover_action(
+            IconButton::new(&glyphs::FOLDER)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .label(reveal_lbl)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RevealPath(path_reveal.clone()));
+                })
+                .build(k),
+        )
+        .hover_action(
+            IconButton::new(&glyphs::COPY)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .label(copy_lbl)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
+                })
+                .build(k),
+        )
+        .trailing(trailing)
+        .build(theme)
+        .border(
+            1.0,
+            if inspected {
+                k.c.border_focus
+            } else if checked {
+                eco_color.alpha(0.55)
+            } else {
+                k.c.border_muted
+            },
+        );
+
         rows_col = rows_col.child(outer);
     }
 
@@ -1538,14 +3143,314 @@ fn render_dev_group<S: GuiHost>(
         theme,
         &format!("dev-group-{}", title.to_ascii_lowercase().replace(' ', "-")),
         title,
-        Some(format!(
-            "{} item(s) • {}",
-            group_items.len(),
-            format_bytes(total_bytes)
-        )),
+        Some(match lang {
+            Language::En => format!(
+                "{} item(s) • {}",
+                group_items.len(),
+                format_bytes(total_bytes)
+            ),
+            Language::Vi => format!("{} mục • {}", group_items.len(), format_bytes(total_bytes)),
+        }),
         None,
         None,
         vec![],
         rows_col,
     )
+}
+
+fn render_dev_clean_report_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> Option<El> {
+    if !state.dev_clean_report_visible {
+        return None;
+    }
+    let summary = state.dev_clean_report.as_ref()?;
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let freed_str = format_bytes(summary.freed_bytes);
+
+    let role = if summary.mode == DeletionMode::DryRun {
+        k.c.info
+    } else if summary.failed_count > 0 {
+        k.c.danger
+    } else if summary.skipped_count > 0 {
+        k.c.warning
+    } else {
+        k.c.success
+    };
+
+    let mode_label = localized_deletion_mode(lang, summary.mode);
+    let toggle_label = if state.dev_clean_report_expanded {
+        tr(lang, "dev.clean_report.hide_details").to_string()
+    } else {
+        format!(
+            "{} ({})",
+            tr(lang, "dev.clean_report.show_details"),
+            summary.outcomes.len()
+        )
+    };
+
+    let header = row()
+        .key("dev-clean-report-header")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(tr(lang, "dev.clean_report.title"))
+                .font(k.ty.ui_medium)
+                .color(role.fg),
+        )
+        .child(status_pill(
+            theme,
+            mode_label,
+            role.fg,
+            role.bg,
+            role.border,
+        ))
+        .child(
+            status_pill(
+                theme,
+                format!("{freed_str} {}", tr(lang, "dev.clean_report.freed")),
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+            )
+            .key("dev-clean-report-freed"),
+        )
+        .child(
+            neutral_badge(
+                theme,
+                format!(
+                    "{}: {} • {}: {} • {}: {}",
+                    tr(lang, "dev.clean_report.cleaned"),
+                    summary.succeeded_count,
+                    tr(lang, "dev.clean_report.skipped"),
+                    summary.skipped_count,
+                    tr(lang, "dev.clean_report.failed"),
+                    summary.failed_count
+                ),
+            )
+            .key("dev-clean-report-counts"),
+        )
+        .child(spacer())
+        .child(
+            Button::new(toggle_label)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleDevCleanReportDetails);
+                })
+                .build(k)
+                .key("dev-clean-report-toggle-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "dev.clean_report.dismiss"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::DismissDevCleanReport);
+                })
+                .build(k)
+                .key("dev-clean-report-dismiss-btn"),
+        );
+
+    let mut card = col()
+        .key("dev-clean-report-card")
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(k.radius.sm)
+        .continuous_corners()
+        .fill(role.bg)
+        .border(1.0, role.border)
+        .child(header);
+
+    if state.dev_clean_report_expanded && !summary.outcomes.is_empty() {
+        let mut list = col().w_full().min_w(0.0).gap(6.0);
+        for (idx, outcome) in summary.outcomes.iter().enumerate() {
+            let meta = state.dev_clean_report_meta.get(&outcome.item_id);
+            let label = meta
+                .map(|m| m.label.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    outcome
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| outcome.path.display().to_string())
+                });
+            let cmd_display = meta.and_then(|m| m.command_display.as_deref());
+            let is_vacuum = meta.is_some_and(|m| m.is_sqlite_vacuum);
+            let pre_bytes = meta.map_or(outcome.size_bytes, |m| m.pre_clean_bytes);
+
+            let is_skipped = outcome.outcome.eq_ignore_ascii_case("skipped")
+                || outcome.outcome.eq_ignore_ascii_case("alreadydataless");
+            let is_dry = outcome.outcome.eq_ignore_ascii_case("dryrun");
+            let is_failed = outcome.outcome.eq_ignore_ascii_case("failed")
+                || (outcome.error.is_some() && !is_skipped && !is_dry);
+
+            let (badge_label, badge_fg, badge_bg, badge_border) = if is_dry {
+                (
+                    tr(lang, "dev.clean_report.badge_dry_run"),
+                    k.c.info.fg,
+                    k.c.info.bg,
+                    k.c.info.border,
+                )
+            } else if is_failed {
+                (
+                    tr(lang, "dev.clean_report.failed"),
+                    k.c.danger.fg,
+                    k.c.danger.bg,
+                    k.c.danger.border,
+                )
+            } else if is_skipped {
+                (
+                    tr(lang, "dev.clean_report.skipped"),
+                    k.c.warning.fg,
+                    k.c.warning.bg,
+                    k.c.warning.border,
+                )
+            } else if cmd_display.is_some() {
+                (
+                    tr(lang, "dev.clean_report.badge_cmd"),
+                    k.c.success.fg,
+                    k.c.success.bg,
+                    k.c.success.border,
+                )
+            } else if is_vacuum {
+                (
+                    tr(lang, "dev.clean_report.badge_vacuumed"),
+                    k.c.success.fg,
+                    k.c.success.bg,
+                    k.c.success.border,
+                )
+            } else if outcome.outcome.eq_ignore_ascii_case("trashed") {
+                (
+                    tr(lang, "dev.clean_report.badge_trashed"),
+                    k.c.success.fg,
+                    k.c.success.bg,
+                    k.c.success.border,
+                )
+            } else {
+                (
+                    tr(lang, "dev.clean_report.badge_deleted"),
+                    k.c.success.fg,
+                    k.c.success.bg,
+                    k.c.success.border,
+                )
+            };
+
+            let size_summary = if is_failed || is_skipped {
+                format!(
+                    "{} ({})",
+                    format_bytes(outcome.size_bytes),
+                    tr(lang, "dev.clean_report.unchanged")
+                )
+            } else if is_dry {
+                format_bytes(outcome.size_bytes)
+            } else if pre_bytes > 0 && outcome.size_bytes != pre_bytes {
+                format!(
+                    "{} {} / {}",
+                    format_bytes(outcome.size_bytes),
+                    tr(lang, "dev.clean_report.freed"),
+                    format_bytes(pre_bytes)
+                )
+            } else {
+                format!(
+                    "{} {}",
+                    format_bytes(outcome.size_bytes),
+                    tr(lang, "dev.clean_report.freed")
+                )
+            };
+
+            let target_line = match cmd_display {
+                Some(cmd) if !outcome.path.as_os_str().is_empty() => {
+                    format!("$ {cmd}  •  {}", outcome.path.display())
+                }
+                Some(cmd) => format!("$ {cmd}"),
+                None => outcome.path.display().to_string(),
+            };
+
+            let mut item_card =
+                col()
+                    .key(format!("dev-clean-report-row-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(4.0)
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_muted)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(
+                                status_pill(theme, badge_label, badge_fg, badge_bg, badge_border)
+                                    .key(format!("dev-clean-report-badge-{idx}")),
+                            )
+                            .child(
+                                text(label)
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .wrap()
+                                    .grow(1.0),
+                            )
+                            .child(text(size_summary).font(theme.ty_mono_num).color(
+                                if is_failed {
+                                    k.c.danger.fg
+                                } else if is_skipped {
+                                    k.c.warning.fg
+                                } else {
+                                    k.c.text_accent
+                                },
+                            )),
+                    )
+                    .child(
+                        text(target_line)
+                            .font(theme.ty_mono_path)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                    );
+
+            if let Some(err) = outcome.error.as_deref() {
+                item_card = item_card.child(
+                    text(err)
+                        .font(k.ty.small)
+                        .color(outcome_subtitle_color(theme, outcome))
+                        .wrap()
+                        .w_full(),
+                );
+            }
+
+            list = list.child(item_card);
+        }
+
+        card = card.child(
+            col()
+                .key("dev-clean-report-list")
+                .w_full()
+                .min_w(0.0)
+                .max_h(260.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_bar(k)
+                .child(list),
+        );
+    }
+
+    Some(card)
 }

@@ -1,5 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use broomie_cleaners::CleanerRegistry;
@@ -32,6 +33,13 @@ pub use tools_optimize::parse_virustotal_file_json;
 
 pub(super) type MonitorReq = tokio::sync::oneshot::Sender<Result<ResourceSnapshot, BroomieError>>;
 
+pub(super) struct CachedDiskScanMetrics {
+    pub(super) root: PathBuf,
+    pub(super) captured_at: Instant,
+    pub(super) scanned_bytes: u64,
+    pub(super) cloud_apparent_bytes: u64,
+}
+
 /// Production [`CoreBackend`] wiring `broomie-platform`, `broomie-storage`, `broomie-cleaners`,
 /// `broomie-monitor`, `broomie-analyzer`, and [`SafetyGuard`].
 pub struct RealCoreBackend {
@@ -43,6 +51,7 @@ pub struct RealCoreBackend {
     pub(super) read_only: bool,
     pub(super) registry: Arc<CleanerRegistry>,
     pub(super) monitor_tx: Mutex<Option<std::sync::mpsc::Sender<MonitorReq>>>,
+    pub(super) last_disk_scan_metrics: Mutex<Option<CachedDiskScanMetrics>>,
     pub(super) io_tracker: Arc<Mutex<IoTracker>>,
     pub(super) bandwidth_sampler: Arc<Mutex<BandwidthSampler>>,
     pub(super) inspector: Arc<dyn ProcessInspector>,
@@ -148,6 +157,7 @@ impl RealCoreBackend {
             read_only: false,
             registry,
             monitor_tx: Mutex::new(None),
+            last_disk_scan_metrics: Mutex::new(None),
             io_tracker: Arc::new(Mutex::new(IoTracker::new())),
             bandwidth_sampler: Arc::new(Mutex::new(BandwidthSampler::new())),
             inspector: sys.clone(),
@@ -350,6 +360,9 @@ impl CoreBackend for RealCoreBackend {
             CoreCommand::ListAuditLogs { limit } => self.cmd_list_audit_logs(limit, events).await,
             CoreCommand::ListDiagnosticLogs { limit } => {
                 self.cmd_list_diagnostic_logs(limit, events).await
+            }
+            CoreCommand::ClearDiagnosticLogs { cleared_after } => {
+                self.cmd_clear_diagnostic_logs(cleared_after).await
             }
 
             CoreCommand::ListStartup => self.cmd_list_startup(events).await,
@@ -762,6 +775,10 @@ impl CoreBackend for RealCoreBackend {
 
     fn has_passwordless_elevation(&self) -> bool {
         self.elevation_runner.has_cached_or_nopasswd_sudo()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
     }
 }
 

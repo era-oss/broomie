@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use broomie_core::analyzer::{
@@ -9,9 +9,10 @@ use broomie_core::analyzer::{
     HiddenSpaceInsight, HygieneScanReport, InstallDiffReport, InstallSnapshot, InstalledApp,
     LargeFileEntry, MachineBundle, MachineBundleDiff, MediaDuplicateGroup, MediaDuplicateReport,
     MediaItem, MediaKind, NestedBarRow, OrphanedAppEntry, OutdatedReport, PackageOwnershipReport,
-    PersistenceAuditReport, PersistenceEntry, PrivacyPermissionsReport, SecretHygieneFinding,
-    SecretHygieneReport, StartupEntry, UpgradePlan, UpgradePlanItem, VolumeSpaceBreakdown,
-    ZeroLossDedupeReport, build_nested_bar_rows,
+    PersistenceAuditReport, PersistenceEntry, PrivacyPermissionsReport, RemnantConfidence,
+    SecretHygieneFinding, SecretHygieneReport, StartupEntry, UpgradePlan, UpgradePlanItem,
+    VolumeSpaceBreakdown, ZeroLossDedupeReport, build_nested_bar_rows,
+    official_uninstaller_warning,
 };
 use broomie_core::cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
@@ -34,10 +35,11 @@ use broomie_core::platform::{
     VolumeSanitizationProfile,
 };
 use broomie_core::recovery::{
-    AuditUndoSession, DdrescueOptions, DdrescueProgress, DdrescueSummary, DestinationCheck,
-    DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, LostPartitionCandidate,
-    LostPartitionReport, Mp4RepairReport, PreviewPayload, RecoveryCandidate, RecoveryExportSummary,
-    RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem,
+    AuditUndoSession, ConflictPolicy, DdrescueOptions, DdrescueProgress, DdrescueSummary,
+    DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection,
+    LostPartitionCandidate, LostPartitionReport, MediaCategory, Mp4RepairReport, PreviewPayload,
+    Recoverability, RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress,
+    RecoveryScanSummary, ScanCategories, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem,
     TrashPermissionNotice, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome,
     VirtualTreeNode,
 };
@@ -46,13 +48,16 @@ use broomie_core::storage::{
     SentinelEventRecord, SpaceReclaimedAnalytics, VaultEntryRecord,
 };
 use broomie_core::{
-    AutoStartStatus, BackendMode, BackendRuntimeInfo, BroomieConfig, CleanSummary, CleanupPlan,
-    CoreCommand, DeletionMode, DevInfraInventory, DiagnosticCounts, DiagnosticEntry,
-    DiagnosticLevel, IconSet, Language, OptimizationRecommendation, OptimizationReport,
-    RecoverySessionSummary, ScanSummary, SmartCareApplyResult, SmartCareReport, ThemeKind,
-    UniversalUpgradeApplyResult, UpdateApplyResult, UpdateCheckResult, VirusTotalHashVerdict,
+    AutoStartStatus, BackendMode, BackendRuntimeInfo, BackgroundJobInfo, BroomieConfig,
+    CleanSummary, CleanupPlan, CoreCommand, DaemonStatusInfo, DeletionMode, DevInfraInventory,
+    DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin, HiddenSpaceInsightAction,
+    IconSet, Language, OptimizationRecommendation, OptimizationReport, RecoverySessionSummary,
+    ResolvedSupportedAgent, ScanSummary, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult,
+    SmartCareReport, ThemeKind, TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult,
+    UpdateCheckResult, VirusTotalHashVerdict, clean_item_from_hygiene_path,
+    load_logs_cleared_after, resolve_supported_coding_agents,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use ratatui::layout::Rect;
 use ratatui::widgets::{ListState, TableState};
 use throbber_widgets_tui::ThrobberState;
@@ -61,6 +66,7 @@ use tui_tree_widget::TreeState;
 use zeroize::Zeroizing;
 
 use crate::action::Action;
+use crate::app::permissions::{PermissionId, SystemPermissionsSnapshot};
 use crate::components::toasts::{MAX_QUEUED_TOASTS, ToastNotification, toast_ttl};
 use crate::components::widgets::{LayoutTier, format_optimization_category_label};
 use crate::i18n::tr;
@@ -73,7 +79,7 @@ pub const LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
 pub(super) const MAX_DIAGNOSTIC_LOGS: usize = 500;
 
 /// Number of settings entries in `8: Tools -> Settings`.
-pub const SETTINGS_COUNT: usize = 13;
+pub const SETTINGS_COUNT: usize = 33;
 
 /// Number of interactive Quick Actions on `1: Dashboard`.
 pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
@@ -159,6 +165,15 @@ pub enum LogFilter {
     Warnings,
 }
 
+/// Active session origin filter on Tab `[9] Logs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogSessionFilter {
+    #[default]
+    All,
+    CurrentSession,
+    History,
+}
+
 /// Active focus pane inside master-detail views (`w` toggles between them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FocusPane {
@@ -216,6 +231,10 @@ pub struct StatusBanner {
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
     CleanSelected,
+    CleanExplicitItems {
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+    },
     CleanLargeFiles,
     CleanDuplicatesAndHygiene,
     ReapAgent(ReapAction),
@@ -297,6 +316,10 @@ pub enum ConfirmAction {
     CleanCollectorBasket {
         items: Vec<BasketItem>,
     },
+    CleanHiddenSpaceInsight {
+        insight_id: String,
+        action: HiddenSpaceInsightAction,
+    },
     ApplyUniversalUpgrade,
     CreateDdrescueImage {
         source_path: PathBuf,
@@ -322,6 +345,34 @@ pub enum ConfirmAction {
         broken_path: PathBuf,
         reference_path: PathBuf,
         output_path: PathBuf,
+    },
+    DeleteDiskSnapshot {
+        id: String,
+    },
+    CleanBrokenAndBadExtensions {
+        items: Vec<CleanItem>,
+    },
+    CleanExternalVolume {
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+    },
+    CleanOrphanedAppData {
+        items: Vec<CleanItem>,
+    },
+    RunHygieneProfile {
+        profile_name: String,
+        dry_run: bool,
+    },
+    SetTouchId {
+        enabled: bool,
+        dry_run: bool,
+    },
+    SlimUniversalApps {
+        paths: Vec<PathBuf>,
+        dry_run: bool,
+    },
+    ShutdownDaemon {
+        graceful: bool,
     },
 }
 
@@ -544,12 +595,463 @@ impl PartialEq for ConfirmAction {
                     output_path: out_b,
                 },
             ) => broken_a == broken_b && ref_a == ref_b && out_a == out_b,
+            (Self::DeleteDiskSnapshot { id: a }, Self::DeleteDiskSnapshot { id: b }) => a == b,
+            (
+                Self::CleanBrokenAndBadExtensions { items: a },
+                Self::CleanBrokenAndBadExtensions { items: b },
+            )
+            | (Self::CleanOrphanedAppData { items: a }, Self::CleanOrphanedAppData { items: b }) => {
+                clean_items_eq(a, b)
+            }
+            (
+                Self::CleanExternalVolume {
+                    items: ia,
+                    mode: ma,
+                },
+                Self::CleanExternalVolume {
+                    items: ib,
+                    mode: mb,
+                },
+            ) => ma == mb && clean_items_eq(ia, ib),
+            (
+                Self::RunHygieneProfile {
+                    profile_name: pa,
+                    dry_run: da,
+                },
+                Self::RunHygieneProfile {
+                    profile_name: pb,
+                    dry_run: db,
+                },
+            ) => pa == pb && da == db,
+            (
+                Self::SetTouchId {
+                    enabled: ea,
+                    dry_run: da,
+                },
+                Self::SetTouchId {
+                    enabled: eb,
+                    dry_run: db,
+                },
+            ) => ea == eb && da == db,
+            (
+                Self::SlimUniversalApps {
+                    paths: pa,
+                    dry_run: da,
+                },
+                Self::SlimUniversalApps {
+                    paths: pb,
+                    dry_run: db,
+                },
+            ) => pa == pb && da == db,
+            (Self::ShutdownDaemon { graceful: a }, Self::ShutdownDaemon { graceful: b }) => a == b,
             _ => false,
         }
     }
 }
 
 impl Eq for ConfirmAction {}
+
+/// Semantic action executed when a [`PromptModal`] submits text input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptAction {
+    ExternalVolumeScanPath,
+    CustomDiskRoot,
+    SaveDiskSnapshotLabel,
+    DiffDiskSnapshotIds,
+    ProtectVaultFilePath,
+    VaultRestoreDestPath {
+        entry_id: String,
+        original_path: PathBuf,
+    },
+    RecoveryCustomSourcePath,
+    RecoveryHexOffset {
+        source_path: PathBuf,
+    },
+    RecoveryExportDestPath,
+    DdrescueMapfilePath {
+        source_path: PathBuf,
+        image_path: PathBuf,
+    },
+    RepairMp4BrokenPath,
+    RepairMp4ReferencePath {
+        broken_path: PathBuf,
+    },
+    RepairMp4OutputPath {
+        broken_path: PathBuf,
+        reference_path: PathBuf,
+    },
+    ImportCleanerMlPath,
+    InstallCommunityRulePackPath {
+        dry_run: bool,
+    },
+    DiffMachineBundleBaselinePath,
+    ScrubMetadataPaths {
+        dry_run: bool,
+    },
+    SlimUniversalAppsRoot,
+    InstallBaselineLabel,
+    InstallDiffAppName,
+    AddExcludePath,
+    AddWhitelistDomain,
+    SetVaultQuotaMb,
+    SetVaultRetentionDays,
+    SetSmartCareQuietHours,
+    SetVirusTotalApiKey,
+    ExportCleanReportPath,
+    ExportCleanupPlanPath,
+    VerifyCleanupPlanPath,
+}
+
+/// Single-line text prompt overlay state.
+#[derive(Debug, Clone)]
+pub struct PromptModal {
+    pub title: String,
+    pub hint: String,
+    pub input: Input,
+    pub masked: bool,
+    pub action: PromptAction,
+}
+
+impl PromptModal {
+    pub fn new(
+        title: impl Into<String>,
+        hint: impl Into<String>,
+        initial_value: impl AsRef<str>,
+        masked: bool,
+        action: PromptAction,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            hint: hint.into(),
+            input: Input::from(initial_value.as_ref()),
+            masked,
+            action,
+        }
+    }
+}
+
+/// Discovered leftover item toggled inside the Uninstall Review modal.
+#[derive(Debug, Clone)]
+pub struct UninstallLeftoverChoice {
+    pub remnant: AppRemnant,
+    pub selected: bool,
+    pub is_personal_data: bool,
+}
+
+/// Interactive leftover review & system-app guard state inside Uninstall confirmation.
+#[derive(Debug, Clone)]
+pub struct UninstallReviewState {
+    pub app: InstalledApp,
+    pub is_system_app: bool,
+    pub system_app_reason: Option<String>,
+    pub official_warning: Option<String>,
+    pub scanning: bool,
+    pub selected_idx: usize,
+    pub leftovers: Vec<UninstallLeftoverChoice>,
+}
+
+impl UninstallReviewState {
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        self.leftovers
+            .iter()
+            .filter(|item| item.selected)
+            .map(|item| item.remnant.path.clone())
+            .collect()
+    }
+
+    pub fn selected_leftover_totals(&self) -> (usize, u64) {
+        self.leftovers
+            .iter()
+            .filter(|item| item.selected)
+            .fold((0usize, 0u64), |(c, b), item| {
+                (c + 1, b.saturating_add(item.remnant.size_bytes))
+            })
+    }
+}
+
+/// Rust `cargo sweep` cleanup age preset in `[3] Developer Cleanup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CargoSweepOption {
+    #[default]
+    Off,
+    Days14,
+    Days30,
+    Days60,
+}
+
+impl CargoSweepOption {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Days14, Self::Days30, Self::Days60];
+
+    pub const fn days(self) -> Option<u64> {
+        match self {
+            Self::Off => None,
+            Self::Days14 => Some(14),
+            Self::Days30 => Some(30),
+            Self::Days60 => Some(60),
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Days14,
+            Self::Days14 => Self::Days30,
+            Self::Days30 => Self::Days60,
+            Self::Days60 => Self::Off,
+        }
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Off, Language::En) => "Off",
+            (Self::Off, Language::Vi) => "Tắt",
+            (Self::Days14, Language::En) => "14d",
+            (Self::Days14, Language::Vi) => "14 ngày",
+            (Self::Days30, Language::En) => "30d",
+            (Self::Days30, Language::Vi) => "30 ngày",
+            (Self::Days60, Language::En) => "60d",
+            (Self::Days60, Language::Vi) => "60 ngày",
+        }
+    }
+}
+
+/// Age filter on `[4] Disk -> Large/Old`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LargeAgeFilter {
+    #[default]
+    All,
+    Days30,
+    Days90,
+    Days180,
+    Days365,
+}
+
+impl LargeAgeFilter {
+    pub const fn min_days(self) -> Option<u64> {
+        match self {
+            Self::All => None,
+            Self::Days30 => Some(30),
+            Self::Days90 => Some(90),
+            Self::Days180 => Some(180),
+            Self::Days365 => Some(365),
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Days30,
+            Self::Days30 => Self::Days90,
+            Self::Days90 => Self::Days180,
+            Self::Days180 => Self::Days365,
+            Self::Days365 => Self::All,
+        }
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::All, Language::En) => "Any Age",
+            (Self::All, Language::Vi) => "Mọi tuổi",
+            (Self::Days30, _) => ">30d",
+            (Self::Days90, _) => ">90d",
+            (Self::Days180, _) => ">180d",
+            (Self::Days365, _) => ">365d",
+        }
+    }
+}
+
+/// Execution-mode filter on `[7] Junk Radar -> Audit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuditModeFilter {
+    #[default]
+    All,
+    DryRun,
+    Live,
+}
+
+impl AuditModeFilter {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::DryRun,
+            Self::DryRun => Self::Live,
+            Self::Live => Self::All,
+        }
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::All, Language::En) => "Mode: All",
+            (Self::All, Language::Vi) => "Chế độ: Tất cả",
+            (Self::DryRun, Language::En) => "Mode: Dry-Run",
+            (Self::DryRun, Language::Vi) => "Chế độ: Chạy thử",
+            (Self::Live, Language::En) => "Mode: Live",
+            (Self::Live, Language::Vi) => "Chế độ: Thật",
+        }
+    }
+}
+
+/// Outcome filter on `[7] Junk Radar -> Audit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuditOutcomeFilter {
+    #[default]
+    All,
+    Succeeded,
+    Skipped,
+    Failed,
+}
+
+impl AuditOutcomeFilter {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Succeeded,
+            Self::Succeeded => Self::Skipped,
+            Self::Skipped => Self::Failed,
+            Self::Failed => Self::All,
+        }
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::All, Language::En) => "Outcome: All",
+            (Self::All, Language::Vi) => "Kết quả: Tất cả",
+            (Self::Succeeded, Language::En) => "Succeeded",
+            (Self::Succeeded, Language::Vi) => "Thành công",
+            (Self::Skipped, Language::En) => "Skipped",
+            (Self::Skipped, Language::Vi) => "Bỏ qua",
+            (Self::Failed, Language::En) => "Failed",
+            (Self::Failed, Language::Vi) => "Lỗi",
+        }
+    }
+}
+
+/// Confidence filter on `[8] Tools -> Orphans`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OrphanConfidenceFilter {
+    #[default]
+    All,
+    High,
+    Medium,
+    Low,
+}
+
+impl OrphanConfidenceFilter {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::High,
+            Self::High => Self::Medium,
+            Self::Medium => Self::Low,
+            Self::Low => Self::All,
+        }
+    }
+
+    pub fn matches(self, c: RemnantConfidence) -> bool {
+        match self {
+            Self::All => true,
+            Self::High => c == RemnantConfidence::High,
+            Self::Medium => c == RemnantConfidence::Medium,
+            Self::Low => c == RemnantConfidence::Low,
+        }
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::All, Language::En) => "All",
+            (Self::All, Language::Vi) => "Tất cả",
+            (Self::High, Language::En) => "High",
+            (Self::High, Language::Vi) => "Cao",
+            (Self::Medium, Language::En) => "Medium",
+            (Self::Medium, Language::Vi) => "Trung bình",
+            (Self::Low, Language::En) => "Low",
+            (Self::Low, Language::Vi) => "Thấp",
+        }
+    }
+}
+
+/// Filter on `[8] Tools -> Extensions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExtensionFilter {
+    #[default]
+    All,
+    RiskyOnly,
+    DisabledOnly,
+}
+
+impl ExtensionFilter {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::RiskyOnly,
+            Self::RiskyOnly => Self::DisabledOnly,
+            Self::DisabledOnly => Self::All,
+        }
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::All, Language::En) => "All",
+            (Self::All, Language::Vi) => "Tất cả",
+            (Self::RiskyOnly, Language::En) => "Risky",
+            (Self::RiskyOnly, Language::Vi) => "Rủi ro cao",
+            (Self::DisabledOnly, Language::En) => "Disabled",
+            (Self::DisabledOnly, Language::Vi) => "Đã tắt",
+        }
+    }
+}
+
+/// Manager/Category filter on `[8] Tools -> Upgrades`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpgradeManagerFilter {
+    #[default]
+    All,
+    Os,
+    Dev,
+    Named(String),
+}
+
+/// Recoverability filter on `[R] Recovery -> DeepScan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecoverabilityFilter {
+    #[default]
+    All,
+    HighOnly,
+    PartialOrHigher,
+}
+
+impl RecoverabilityFilter {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::HighOnly,
+            Self::HighOnly => Self::PartialOrHigher,
+            Self::PartialOrHigher => Self::All,
+        }
+    }
+
+    pub fn matches(self, r: Recoverability) -> bool {
+        match self {
+            Self::All => true,
+            Self::HighOnly => matches!(r, Recoverability::High),
+            Self::PartialOrHigher => {
+                matches!(r, Recoverability::High | Recoverability::Partial { .. })
+            }
+        }
+    }
+
+    pub fn as_core_str(self) -> Option<String> {
+        match self {
+            Self::All => None,
+            Self::HighOnly => Some("high".to_string()),
+            Self::PartialOrHigher => Some("partial".to_string()),
+        }
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::All, Language::En) => "Recov: All",
+            (Self::All, Language::Vi) => "Khôi phục: Tất cả",
+            (Self::HighOnly, Language::En) => "High Only",
+            (Self::HighOnly, Language::Vi) => "Chỉ mức Cao",
+            (Self::PartialOrHigher, Language::En) => "High+Partial",
+            (Self::PartialOrHigher, Language::Vi) => "Cao+Một phần",
+        }
+    }
+}
 
 /// Flattened visual row in `4: Disk -> Duplicates`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -601,6 +1103,8 @@ pub struct ConfirmModal {
 pub enum ElevationTarget {
     CleanBatch,
     Optimize(Box<OptimizationRecommendation>),
+    TouchId { enabled: bool },
+    Slim { paths: Vec<PathBuf> },
 }
 
 /// Elevation dialog state supporting inline sudo password entry and native OS prompt fallback.
@@ -760,6 +1264,89 @@ impl ElevationModal {
             submitting: false,
         }
     }
+
+    /// Creates an [`ElevationModal`] targeting macOS Touch ID sudo PAM setup.
+    pub fn for_touchid(enabled: bool, plan: ElevationPlan, password_supported: bool) -> Self {
+        let password_supported = password_supported && plan.sudo_stdin_command().is_some();
+        let placeholder_item = CleanItem {
+            id: "macos.touchid".to_string(),
+            cleaner_id: "touchid".to_string(),
+            label: if enabled {
+                "Enable Touch ID for sudo (/etc/pam.d/sudo_local)".to_string()
+            } else {
+                "Disable Touch ID for sudo (/etc/pam.d/sudo_local)".to_string()
+            },
+            path: PathBuf::from("/etc/pam.d/sudo_local"),
+            allowed_root: None,
+            size_bytes: 0,
+            file_count: 0,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Moderate,
+            method: CleanMethod::CliCommand {
+                program: plan.target_program.clone(),
+                args: plan.target_args.clone(),
+            },
+            selected_by_default: false,
+            requires_elevation: Some(plan.clone()),
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        };
+        Self {
+            target: ElevationTarget::TouchId { enabled },
+            item: placeholder_item,
+            plan,
+            items: Vec::new(),
+            elevated_items: Vec::new(),
+            mode: DeletionMode::Trash,
+            password_supported,
+            entering_password: password_supported,
+            password: Zeroizing::new(String::new()),
+            error_message: None,
+            attempts: 0,
+            submitting: false,
+        }
+    }
+
+    /// Creates an [`ElevationModal`] targeting macOS Universal App Slimming.
+    pub fn for_slim(paths: Vec<PathBuf>, plan: ElevationPlan, password_supported: bool) -> Self {
+        let password_supported = password_supported && plan.sudo_stdin_command().is_some();
+        let first_path = paths.first().cloned().unwrap_or_default();
+        let placeholder_item = CleanItem {
+            id: "macos.slim".to_string(),
+            cleaner_id: "slim".to_string(),
+            label: format!("Slim {} Universal .app bundle(s)", paths.len()),
+            path: first_path,
+            allowed_root: None,
+            size_bytes: 0,
+            file_count: 0,
+            category: CleanerCategory::App,
+            risk: RiskLevel::Moderate,
+            method: CleanMethod::CliCommand {
+                program: plan.target_program.clone(),
+                args: plan.target_args.clone(),
+            },
+            selected_by_default: false,
+            requires_elevation: Some(plan.clone()),
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        };
+        Self {
+            target: ElevationTarget::Slim { paths },
+            item: placeholder_item,
+            plan,
+            items: Vec::new(),
+            elevated_items: Vec::new(),
+            mode: DeletionMode::Trash,
+            password_supported,
+            entering_password: password_supported,
+            password: Zeroizing::new(String::new()),
+            error_message: None,
+            attempts: 0,
+            submitting: false,
+        }
+    }
 }
 
 /// Entry inside the `Ctrl+P` Command Palette.
@@ -809,6 +1396,12 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             label: tr(lang, "palette.clean_selected"),
             hint: "c",
             action: Action::TriggerClean,
+        },
+        PaletteCommand {
+            id: "clean.safe",
+            label: tr(lang, "gui.cleaner.clean_safe"),
+            hint: "F",
+            action: Action::CleanSafeItems,
         },
         PaletteCommand {
             id: "select.safe",
@@ -1226,6 +1819,328 @@ pub enum CleanerSubView {
     #[default]
     Items,
     OsTraces,
+    DomainPrivacy,
+    CloudStorage,
+    External,
+}
+
+/// Active category filter pill on `[2] Cleaner -> Items`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CleanerCategoryFilter {
+    #[default]
+    All,
+    System,
+    UserCache,
+    Browser,
+    App,
+    Privacy,
+    Installers,
+}
+
+/// Active protection filter on `[2] Cleaner -> Domain Privacy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DomainFilterMode {
+    #[default]
+    All,
+    Protected,
+    Unprotected,
+    SuggestedLogins,
+}
+
+pub(crate) fn is_installer_clean_item(item: &CleanItem) -> bool {
+    let lower = item.label.to_ascii_lowercase();
+    item.cleaner_id.contains("installer")
+        || lower.contains("installer")
+        || lower.contains(".dmg")
+        || lower.contains(".pkg")
+}
+
+/// Returns `true` if `item` belongs in the dedicated **User Cache** filter
+/// (`~/Library/Caches/*`, `~/.cache/*` common user caches, and per-app cache entries).
+pub fn is_user_cache_clean_item(item: &CleanItem) -> bool {
+    if is_installer_clean_item(item) {
+        return false;
+    }
+    if item.cleaner_id == "system.macos" {
+        return item.id.starts_with("system.macos:cache_")
+            || item.id.starts_with("system.macos:cache:")
+            || item.label.starts_with("macOS Cache:");
+    }
+    if item.cleaner_id == "system.common" {
+        return item.label == "Thumbnail Cache"
+            || item.label == "Fontconfig Cache"
+            || item.label.starts_with("User Cache:")
+            || item.id.contains("thumbnails")
+            || item.id.contains("fontconfig")
+            || item.id.contains("user_cache");
+    }
+    if item.category == CleanerCategory::App {
+        let lower_id = item.id.to_ascii_lowercase();
+        let lower_label = item.label.to_ascii_lowercase();
+        let path_str = item.path.to_string_lossy().to_ascii_lowercase();
+        return lower_id.contains("cache")
+            || lower_label.contains("cache")
+            || path_str.contains("/caches/")
+            || path_str.contains("\\caches\\")
+            || path_str.contains("/.cache/")
+            || path_str.contains("\\.cache\\");
+    }
+    false
+}
+
+/// Active ecosystem filter category on `[3] Developer Cleanup -> Caches`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DevEcosystem {
+    Rust,
+    Go,
+    NodeJs,
+    Python,
+    Ruby,
+    SwiftXcode,
+    JavaJvm,
+    BrewToolchains,
+    DockerVm,
+    AiAgents,
+    CppZig,
+    OtherLangs,
+    Other,
+}
+
+impl DevEcosystem {
+    /// All ecosystem categories in display order.
+    pub const ALL: [Self; 13] = [
+        Self::Rust,
+        Self::Go,
+        Self::NodeJs,
+        Self::Python,
+        Self::Ruby,
+        Self::SwiftXcode,
+        Self::JavaJvm,
+        Self::BrewToolchains,
+        Self::DockerVm,
+        Self::AiAgents,
+        Self::CppZig,
+        Self::OtherLangs,
+        Self::Other,
+    ];
+
+    /// Localization key in `broomie-i18n`.
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Rust => "dev.eco.rust",
+            Self::Go => "dev.eco.go",
+            Self::NodeJs => "dev.eco.nodejs",
+            Self::Python => "dev.eco.python",
+            Self::Ruby => "dev.eco.ruby",
+            Self::SwiftXcode => "dev.eco.swift_xcode",
+            Self::JavaJvm => "dev.eco.java_jvm",
+            Self::BrewToolchains => "dev.eco.brew_toolchains",
+            Self::DockerVm => "dev.eco.docker_vm",
+            Self::AiAgents => "dev.eco.ai_agents",
+            Self::CppZig => "dev.eco.cpp_zig",
+            Self::OtherLangs => "dev.eco.other_langs",
+            Self::Other => "dev.eco.other",
+        }
+    }
+
+    /// Compact row tag suitable for 80-column tables.
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::Go => "Go",
+            Self::NodeJs => "Node",
+            Self::Python => "Py",
+            Self::Ruby => "Ruby",
+            Self::SwiftXcode => "Swift",
+            Self::JavaJvm => "JVM",
+            Self::BrewToolchains => "Brew",
+            Self::DockerVm => "Docker",
+            Self::AiAgents => "AI",
+            Self::CppZig => "C/Zig",
+            Self::OtherLangs => "Lang",
+            Self::Other => "Other",
+        }
+    }
+}
+
+const DEV_ECO_KEYWORDS: &[(DevEcosystem, &[&str])] = &[
+    (
+        DevEcosystem::SwiftXcode,
+        &[
+            "xcode",
+            "swift",
+            "cocoapods",
+            "coresimulator",
+            "devicesupport",
+            "deriveddata",
+            ".swiftpm",
+        ],
+    ),
+    (
+        DevEcosystem::JavaJvm,
+        &["gradle", "maven", "android", ".m2", "jvm", "kotlin"],
+    ),
+    (DevEcosystem::Rust, &["cargo", "rust", "sccache"]),
+    (
+        DevEcosystem::Go,
+        &[
+            "gocache",
+            "gomodcache",
+            "go-build",
+            "golangci-lint",
+            "go build",
+            "go module",
+            "go scattered",
+            "go/pkg/mod",
+            "go\\pkg\\mod",
+            "golang",
+        ],
+    ),
+    (
+        DevEcosystem::NodeJs,
+        &[
+            "node_modules",
+            "npm",
+            "pnpm",
+            "yarn",
+            "bun",
+            "deno",
+            "turbo",
+            "next.js",
+            ".next",
+            "nuxt",
+            "vite",
+            "webpack",
+            "parcel",
+            "svelte",
+            "playwright",
+            "cypress",
+            "corepack",
+            "nx global",
+            "/.nx",
+            "/nx",
+        ],
+    ),
+    (
+        DevEcosystem::Python,
+        &[
+            "python",
+            "pip",
+            "uv ",
+            "/uv",
+            "pypoetry",
+            "poetry",
+            "conda",
+            "micromamba",
+            "ruff",
+            "mypy",
+            "pytest",
+            "pre-commit",
+            ".venv",
+            "__pycache__",
+            ".tox",
+        ],
+    ),
+    (
+        DevEcosystem::Ruby,
+        &["ruby", "bundler", "rubygems", ".bundle", ".gem", "/gem"],
+    ),
+    (
+        DevEcosystem::DockerVm,
+        &[
+            "docker",
+            "podman",
+            "colima",
+            "orbstack",
+            "lima",
+            "utm",
+            "parallels",
+            "vmware",
+            "wsl",
+            "qemu",
+        ],
+    ),
+    (
+        DevEcosystem::AiAgents,
+        &[
+            "ollama",
+            "huggingface",
+            "hugging face",
+            "lm-studio",
+            "lm studio",
+            "mlx",
+            "llama.cpp",
+            "gpt4all",
+            "comfyui",
+            "pytorch",
+            "triton",
+            "claude",
+            "codex",
+            "cursor",
+            "opencode",
+            "gemini",
+            "windsurf",
+            "aider",
+            "copilot",
+        ],
+    ),
+    (
+        DevEcosystem::BrewToolchains,
+        &[
+            "homebrew", "brew", "mise", "nix", "asdf", "volta", "fnm", "rustup", "pyenv", "rbenv",
+        ],
+    ),
+    (
+        DevEcosystem::CppZig,
+        &[
+            "ccache",
+            "bazel",
+            "zig",
+            "cmake",
+            "ninja",
+            "c/c++",
+            "terraform",
+        ],
+    ),
+    (
+        DevEcosystem::OtherLangs,
+        &[
+            "nuget",
+            ".net",
+            "composer",
+            "php",
+            "dart",
+            "flutter",
+            ".pub-cache",
+            "pub cache",
+        ],
+    ),
+];
+
+/// Classifies a Developer Cleanup item into its primary [`DevEcosystem`].
+pub fn classify_dev_ecosystem(item: &CleanItem) -> DevEcosystem {
+    let id = item.cleaner_id.as_str();
+    match id {
+        "dev.rust" | "dev.rust.sweep" => return DevEcosystem::Rust,
+        "dev.go" => return DevEcosystem::Go,
+        "dev.nodejs" => return DevEcosystem::NodeJs,
+        "dev.python" => return DevEcosystem::Python,
+        "dev.xcode" => return DevEcosystem::SwiftXcode,
+        "dev.android_gradle" => return DevEcosystem::JavaJvm,
+        "dev.docker" | "dev.vm_compact" => return DevEcosystem::DockerVm,
+        "dev.ai_dev" | "agent.storage" => return DevEcosystem::AiAgents,
+        "dev.mise" | "dev.homebrew" => return DevEcosystem::BrewToolchains,
+        _ if id.starts_with("ai.") => return DevEcosystem::AiAgents,
+        _ => {}
+    }
+
+    let hay = format!("{} {}", item.label, item.path.display()).to_ascii_lowercase();
+    for &(eco, keywords) in DEV_ECO_KEYWORDS {
+        if keywords.iter().any(|kw| hay.contains(kw)) {
+            return eco;
+        }
+    }
+    DevEcosystem::Other
 }
 
 /// Active subview within Tab `[3] Dev Caches`.
@@ -1272,6 +2187,17 @@ pub enum DiskSubView {
     Tree,
     LargeOld,
     Duplicates,
+    Basket,
+    Insights,
+}
+
+/// Collector Basket staging status of a filesystem path in Space Lens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BasketPathStatus {
+    Unstaged,
+    StagedDirect,
+    CoveredByAncestor,
+    ContainsStagedDescendants(usize),
 }
 
 /// Active subview within Tab `[7] Junk Radar`.
@@ -1294,6 +2220,9 @@ pub enum ToolsSubView {
     Privacy,
     Settings,
     Upgrades,
+    Orphans,
+    Extensions,
+    Permissions,
 }
 
 /// Active subview within Tab `[R] Recovery`.
@@ -1317,6 +2246,23 @@ pub enum TuiEffect {
     },
     RunElevatedCore(CoreCommand),
     CopyClipboard(String),
+    ImportCleanerMlFile(PathBuf),
+    InstallRulePackFile {
+        path: PathBuf,
+        dry_run: bool,
+    },
+    ExportCleanReportMarkdown(PathBuf),
+    ExportCleanupPlanJson(PathBuf),
+    VerifyCleanupPlanJson(PathBuf),
+    RefreshDaemonJobs,
+    CancelDaemonJob(String),
+    ShutdownDaemon {
+        graceful: bool,
+    },
+    ProbeSystemPermissions {
+        probe_user_folders: bool,
+    },
+    GrantSystemPermission(PermissionId),
     Quit,
 }
 
@@ -1329,6 +2275,10 @@ pub(super) enum BusyOp {
     Clean,
     SmartCareApply,
     HygieneProfile,
+    HygieneTimer,
+    TouchId,
+    UniversalApps,
+    DaemonControl,
     Reap,
     DiskTree,
     DiskLargeOld,
@@ -1449,6 +2399,10 @@ pub struct AppState {
     pub status_banner: Option<StatusBanner>,
 
     pub confirm_modal: Option<ConfirmModal>,
+    pub prompt_modal: Option<PromptModal>,
+    pub uninstall_review: Option<UninstallReviewState>,
+    pub uninstall_remnants_only: bool,
+    pub uninstall_keep_data: bool,
     pub elevation_modal: Option<ElevationModal>,
     pub command_palette: Option<CommandPaletteState>,
     pub show_help: bool,
@@ -1477,11 +2431,30 @@ pub struct AppState {
     pub agent_tree_state: TreeState<u32>,
     pub(super) seen_agent_paths: HashSet<Vec<u32>>,
     pub last_reap_report: Option<ReapReport>,
+    pub agents_catalog_open: bool,
+    pub agents_catalog_selected: usize,
+    pub agents_catalog_list_state: ListState,
 
     pub scan_summary: Option<ScanSummary>,
+    pub external_volume_root: Option<PathBuf>,
+    pub external_volume_items: Vec<CleanItem>,
+    pub external_volume_total_bytes: u64,
+    pub external_volume_selected_ids: HashSet<String>,
+    pub external_volume_selected: usize,
+    pub external_volume_list_state: ListState,
     pub cleaner_subview: CleanerSubView,
+    pub cleaner_category_filter: CleanerCategoryFilter,
+    pub domain_filter_mode: DomainFilterMode,
     pub cleaner_deletion_mode: DeletionMode,
+    pub cleaner_idle_days_override: Option<u64>,
+    pub include_recent_projects: bool,
+    pub cargo_sweep_option: CargoSweepOption,
+    pub last_clean_report_path: Option<PathBuf>,
+    pub last_cleanup_plan_path: Option<PathBuf>,
+    pub last_plan_verification: Option<String>,
     pub dev_subview: DevSubView,
+    pub dev_ecosystem_filter: Option<DevEcosystem>,
+    pub selected_worktree_ids: BTreeSet<String>,
     pub ai_models: Option<AiModelInventory>,
     pub agent_storage: Option<AgentStorageReport>,
     pub git_hygiene: Option<GitHygieneReport>,
@@ -1507,6 +2480,9 @@ pub struct AppState {
     pub cleaner_row_map: Vec<Option<usize>>,
     pub os_trace_selected: usize,
     pub selected_os_trace_ids: HashSet<String>,
+    pub domain_selected: usize,
+    pub selected_domain_names: HashSet<String>,
+    pub cloud_selected: usize,
     pub dev_selected: usize,
     pub dev_row_map: Vec<Option<usize>>,
     pub ai_model_selected: usize,
@@ -1519,11 +2495,22 @@ pub struct AppState {
     pub privacy_selected: usize,
     pub last_clean_summary: Option<CleanSummary>,
 
+    pub disk_root: PathBuf,
     pub disk_tree: Option<DiskTreeNode>,
+    pub disk_scanned_root: Option<PathBuf>,
+    pub disk_rescan_needed: bool,
+    pub large_files_scanned_root: Option<PathBuf>,
+    pub(super) pending_large_files_root: Option<PathBuf>,
+    pub(super) preserve_disk_breadcrumb_on_next_scan: bool,
+    pub(super) pending_basket_clean_refresh: bool,
+    pub basket_refresh_needed: bool,
+    pub apps_reload_needed: bool,
     pub hidden_space_insights: Vec<HiddenSpaceInsight>,
     pub disk_breadcrumb: Vec<String>,
     pub disk_breadcrumb_areas: Vec<(usize, Rect)>,
     pub disk_selected: usize,
+    pub disk_basket_selected: usize,
+    pub disk_insights_selected: usize,
     pub disk_subview: DiskSubView,
     pub disk_bar_mode: bool,
     pub disk_color_mode: DiskColorMode,
@@ -1531,16 +2518,21 @@ pub struct AppState {
     pub collector_basket: CollectorBasket,
     pub large_files: Vec<LargeFileEntry>,
     pub large_threshold_idx: usize,
+    pub large_age_filter: LargeAgeFilter,
     pub selected_large_paths: HashSet<PathBuf>,
     pub duplicates: Option<DuplicateReport>,
     pub hygiene: Option<HygieneScanReport>,
     pub broken_files: Option<BrokenFilesReport>,
+    pub selected_broken_paths: HashSet<PathBuf>,
+    pub broken_selected: usize,
     pub expanded_dupe_groups: HashSet<String>,
     pub selected_dupe_paths: HashSet<PathBuf>,
     pub selected_hygiene_paths: HashSet<PathBuf>,
     pub hygiene_selected: usize,
     pub media_duplicates: Option<MediaDuplicateReport>,
     pub media_dupe_mode: bool,
+    pub media_hamming_distance: u32,
+    pub media_include_video: bool,
     pub media_selected: BTreeSet<PathBuf>,
     pub media_cursor: usize,
     pub collapsed_media_groups: HashSet<String>,
@@ -1552,6 +2544,8 @@ pub struct AppState {
 
     pub junk_report: Option<JunkReport>,
     pub audit_logs: Vec<AuditRecord>,
+    pub audit_mode_filter: AuditModeFilter,
+    pub audit_outcome_filter: AuditOutcomeFilter,
     pub radar_timer: Option<TimerStatus>,
     pub radar_subview: RadarSubView,
     pub radar_selected: usize,
@@ -1561,12 +2555,34 @@ pub struct AppState {
     pub apps_sort_desc: bool,
     pub app_remnants: Vec<AppRemnant>,
     pub orphaned_app_data: Vec<OrphanedAppEntry>,
+    pub selected_orphan_ids: HashSet<String>,
+    pub orphan_confidence_filter: OrphanConfidenceFilter,
+    pub orphan_selected: usize,
+    pub extension_filter: ExtensionFilter,
+    pub extension_selected: usize,
     pub outdated_report: Option<OutdatedReport>,
     pub universal_upgrade_plan: Option<UpgradePlan>,
     pub universal_upgrade_result: Option<UniversalUpgradeApplyResult>,
+    pub upgrade_manager_filter: UpgradeManagerFilter,
+    pub upgrade_dry_run: bool,
     pub machine_bundle: Option<MachineBundle>,
     pub machine_bundle_saved_path: Option<PathBuf>,
     pub machine_bundle_diff: Option<MachineBundleDiff>,
+    pub hygiene_profile_selected: usize,
+    pub hygiene_timer_statuses: HashMap<String, TimerStatus>,
+    pub last_hygiene_summary: Option<(String, CleanSummary)>,
+    pub touchid_status: Option<TouchIdStatus>,
+    pub last_touchid_detail: Option<String>,
+    pub slim_candidates: Vec<SlimCandidate>,
+    pub slim_root: Option<PathBuf>,
+    pub slim_selected_paths: HashSet<PathBuf>,
+    pub slim_selected: usize,
+    pub last_slim_outcomes: Vec<SlimExecutionOutcome>,
+    pub system_permissions: SystemPermissionsSnapshot,
+    pub permissions_selected: usize,
+    pub daemon_status_info: Option<DaemonStatusInfo>,
+    pub daemon_background_jobs: Vec<BackgroundJobInfo>,
+    pub daemon_job_selected: usize,
     pub sentinel_status: Option<SentinelStatus>,
     pub sentinel_events: Vec<SentinelEventRecord>,
     pub auto_start_status: Option<AutoStartStatus>,
@@ -1579,6 +2595,8 @@ pub struct AppState {
 
     pub diagnostic_logs: Vec<DiagnosticEntry>,
     pub log_filter: LogFilter,
+    pub log_session_filter: LogSessionFilter,
+    pub logs_cleared_after: Option<DateTime<Utc>>,
     pub logs_selected: usize,
     pub unread_error_count: usize,
     pub update_check: Option<UpdateCheckResult>,
@@ -1595,6 +2613,8 @@ pub struct AppState {
 
     pub cleaner_list_state: ListState,
     pub cleaner_os_traces_list_state: ListState,
+    pub cleaner_domains_list_state: ListState,
+    pub cleaner_cloud_list_state: ListState,
     pub dev_table_state: TableState,
     pub dev_list_state: ListState,
     pub dev_ai_models_list_state: ListState,
@@ -1606,6 +2626,8 @@ pub struct AppState {
     pub disk_large_table_state: TableState,
     pub disk_dupes_list_state: ListState,
     pub disk_media_dupes_list_state: ListState,
+    pub disk_basket_list_state: ListState,
+    pub disk_insights_list_state: ListState,
     pub hygiene_list_state: ListState,
     pub hygiene_body_area: Rect,
     pub hygiene_row_map: Vec<usize>,
@@ -1669,9 +2691,21 @@ pub struct AppState {
     pub lost_partition_selected: usize,
     pub recovery_partitions_table_state: TableState,
     pub recovery_source_hex: Option<(PathBuf, u64, Vec<u8>)>,
+    pub recovery_hex_offset: u64,
+    pub recovery_categories: ScanCategories,
+    pub recovery_recoverability_filter: RecoverabilityFilter,
+    pub recovery_conflict_policy: ConflictPolicy,
+    pub recovery_dry_run: bool,
+    pub ddrescue_max_retries: u32,
+    pub ddrescue_block_size: Option<u64>,
+    pub ddrescue_skip_size: Option<u64>,
+    pub mp4_repair_dry_run: bool,
     pub recovery_table_state: TableState,
     pub recovery_list_state: ListState,
     pub recovery_vault_list_state: ListState,
+    pub tools_orphans_table_state: TableState,
+    pub tools_extensions_table_state: TableState,
+    pub tools_permissions_list_state: ListState,
 
     // v0.6.0 state
     pub install_baseline: Option<InstallSnapshot>,
@@ -1694,6 +2728,9 @@ pub struct AppState {
     pub(super) cleaner_scanned: bool,
     pub(super) dev_scanned: bool,
     pub(super) logs_loaded: bool,
+    pub backend_read_only: bool,
+    pub(super) pending_clean_safe_after_scan: bool,
+    pub(super) pending_smart_care_after_scan: bool,
     pub(super) sentinel_toggle_pending: bool,
     pub(super) auto_start_toggle_pending: bool,
     pub(super) update_manual_recheck: bool,
@@ -1712,6 +2749,9 @@ impl AppState {
     ) -> Self {
         let recovery_restore_dest = paths.home.join("broomie-recovered");
         let recovery_export_dest = std::env::temp_dir().join("broomie-recovery-export");
+        let disk_root = paths.home.clone();
+        let system_permissions = SystemPermissionsSnapshot::baseline_for_profile(&profile, None);
+        let logs_cleared_after = load_logs_cleared_after(&paths);
         Self {
             active_tab: initial_tab.unwrap_or(TabId::Dashboard),
             theme_kind: config.theme,
@@ -1740,6 +2780,10 @@ impl AppState {
             busy_label: None,
             status_banner: None,
             confirm_modal: None,
+            prompt_modal: None,
+            uninstall_review: None,
+            uninstall_remnants_only: true,
+            uninstall_keep_data: false,
             elevation_modal: None,
             command_palette: None,
             show_help: false,
@@ -1766,10 +2810,29 @@ impl AppState {
             agent_tree_state: TreeState::default(),
             seen_agent_paths: HashSet::new(),
             last_reap_report: None,
+            agents_catalog_open: false,
+            agents_catalog_selected: 0,
+            agents_catalog_list_state: ListState::default(),
             scan_summary: None,
+            external_volume_root: None,
+            external_volume_items: Vec::new(),
+            external_volume_total_bytes: 0,
+            external_volume_selected_ids: HashSet::new(),
+            external_volume_selected: 0,
+            external_volume_list_state: ListState::default(),
             cleaner_subview: CleanerSubView::Items,
+            cleaner_category_filter: CleanerCategoryFilter::All,
+            domain_filter_mode: DomainFilterMode::All,
             cleaner_deletion_mode: DeletionMode::Trash,
+            cleaner_idle_days_override: None,
+            include_recent_projects: false,
+            cargo_sweep_option: CargoSweepOption::default(),
+            last_clean_report_path: None,
+            last_cleanup_plan_path: None,
+            last_plan_verification: None,
             dev_subview: DevSubView::Caches,
+            dev_ecosystem_filter: None,
+            selected_worktree_ids: BTreeSet::new(),
             ai_models: None,
             agent_storage: None,
             git_hygiene: None,
@@ -1795,6 +2858,9 @@ impl AppState {
             cleaner_row_map: Vec::new(),
             os_trace_selected: 0,
             selected_os_trace_ids: HashSet::new(),
+            domain_selected: 0,
+            selected_domain_names: HashSet::new(),
+            cloud_selected: 0,
             dev_selected: 0,
             dev_row_map: Vec::new(),
             ai_model_selected: 0,
@@ -1806,11 +2872,22 @@ impl AppState {
             secret_selected: 0,
             privacy_selected: 0,
             last_clean_summary: None,
+            disk_root,
             disk_tree: None,
+            disk_scanned_root: None,
+            disk_rescan_needed: true,
+            large_files_scanned_root: None,
+            pending_large_files_root: None,
+            preserve_disk_breadcrumb_on_next_scan: false,
+            pending_basket_clean_refresh: false,
+            basket_refresh_needed: false,
+            apps_reload_needed: false,
             hidden_space_insights: Vec::new(),
             disk_breadcrumb: Vec::new(),
             disk_breadcrumb_areas: Vec::new(),
             disk_selected: 0,
+            disk_basket_selected: 0,
+            disk_insights_selected: 0,
             disk_subview: DiskSubView::Tree,
             disk_bar_mode: false,
             disk_color_mode: DiskColorMode::ByType,
@@ -1818,16 +2895,21 @@ impl AppState {
             collector_basket: CollectorBasket::new(),
             large_files: Vec::new(),
             large_threshold_idx: 0,
+            large_age_filter: LargeAgeFilter::All,
             selected_large_paths: HashSet::new(),
             duplicates: None,
             hygiene: None,
             broken_files: None,
+            selected_broken_paths: HashSet::new(),
+            broken_selected: 0,
             expanded_dupe_groups: HashSet::new(),
             selected_dupe_paths: HashSet::new(),
             selected_hygiene_paths: HashSet::new(),
             hygiene_selected: 0,
             media_duplicates: None,
             media_dupe_mode: false,
+            media_hamming_distance: 6,
+            media_include_video: false,
             media_selected: BTreeSet::new(),
             media_cursor: 0,
             collapsed_media_groups: HashSet::new(),
@@ -1838,6 +2920,8 @@ impl AppState {
             last_disk_snapshot_export: None,
             junk_report: None,
             audit_logs: Vec::new(),
+            audit_mode_filter: AuditModeFilter::All,
+            audit_outcome_filter: AuditOutcomeFilter::All,
             radar_timer: None,
             radar_subview: RadarSubView::Writers,
             radar_selected: 0,
@@ -1846,12 +2930,34 @@ impl AppState {
             apps_sort_desc: false,
             app_remnants: Vec::new(),
             orphaned_app_data: Vec::new(),
+            selected_orphan_ids: HashSet::new(),
+            orphan_confidence_filter: OrphanConfidenceFilter::All,
+            orphan_selected: 0,
+            extension_filter: ExtensionFilter::All,
+            extension_selected: 0,
             outdated_report: None,
             universal_upgrade_plan: None,
             universal_upgrade_result: None,
+            upgrade_manager_filter: UpgradeManagerFilter::All,
+            upgrade_dry_run: false,
             machine_bundle: None,
             machine_bundle_saved_path: None,
             machine_bundle_diff: None,
+            hygiene_profile_selected: 0,
+            hygiene_timer_statuses: HashMap::new(),
+            last_hygiene_summary: None,
+            touchid_status: None,
+            last_touchid_detail: None,
+            slim_candidates: Vec::new(),
+            slim_root: None,
+            slim_selected_paths: HashSet::new(),
+            slim_selected: 0,
+            last_slim_outcomes: Vec::new(),
+            system_permissions,
+            permissions_selected: 0,
+            daemon_status_info: None,
+            daemon_background_jobs: Vec::new(),
+            daemon_job_selected: 0,
             sentinel_status: None,
             sentinel_events: Vec::new(),
             auto_start_status: None,
@@ -1863,6 +2969,8 @@ impl AppState {
             settings_selected: 0,
             diagnostic_logs: Vec::new(),
             log_filter: LogFilter::default(),
+            log_session_filter: LogSessionFilter::default(),
+            logs_cleared_after,
             logs_selected: 0,
             unread_error_count: 0,
             update_check: None,
@@ -1877,6 +2985,8 @@ impl AppState {
             content_area: Rect::default(),
             cleaner_list_state: ListState::default(),
             cleaner_os_traces_list_state: ListState::default(),
+            cleaner_domains_list_state: ListState::default(),
+            cleaner_cloud_list_state: ListState::default(),
             dev_table_state: TableState::default(),
             dev_list_state: ListState::default(),
             dev_ai_models_list_state: ListState::default(),
@@ -1888,6 +2998,8 @@ impl AppState {
             disk_large_table_state: TableState::default(),
             disk_dupes_list_state: ListState::default(),
             disk_media_dupes_list_state: ListState::default(),
+            disk_basket_list_state: ListState::default(),
+            disk_insights_list_state: ListState::default(),
             hygiene_list_state: ListState::default(),
             hygiene_body_area: Rect::default(),
             hygiene_row_map: Vec::new(),
@@ -1950,9 +3062,21 @@ impl AppState {
             lost_partition_selected: 0,
             recovery_partitions_table_state: TableState::default(),
             recovery_source_hex: None,
+            recovery_hex_offset: 0,
+            recovery_categories: ScanCategories::all(),
+            recovery_recoverability_filter: RecoverabilityFilter::All,
+            recovery_conflict_policy: ConflictPolicy::Rename,
+            recovery_dry_run: false,
+            ddrescue_max_retries: 2,
+            ddrescue_block_size: None,
+            ddrescue_skip_size: None,
+            mp4_repair_dry_run: false,
             recovery_table_state: TableState::default(),
             recovery_list_state: ListState::default(),
             recovery_vault_list_state: ListState::default(),
+            tools_orphans_table_state: TableState::default(),
+            tools_extensions_table_state: TableState::default(),
+            tools_permissions_list_state: ListState::default(),
             install_baseline: None,
             last_install_diff: None,
             install_traces: Vec::new(),
@@ -1972,6 +3096,9 @@ impl AppState {
             cleaner_scanned: false,
             dev_scanned: false,
             logs_loaded: false,
+            backend_read_only: false,
+            pending_clean_safe_after_scan: false,
+            pending_smart_care_after_scan: false,
             sentinel_toggle_pending: false,
             auto_start_toggle_pending: false,
             update_manual_recheck: false,
@@ -1984,6 +3111,12 @@ impl AppState {
     /// Overrides the active backend runtime metadata (e.g. when attached to a daemon).
     pub fn with_runtime_info(mut self, runtime_info: BackendRuntimeInfo) -> Self {
         self.runtime_info = runtime_info;
+        self
+    }
+
+    /// Records whether the attached core backend operates in read-only mode.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.backend_read_only = read_only;
         self
     }
 
@@ -2008,10 +3141,13 @@ impl AppState {
                 self.tools_subview,
                 ToolsSubView::Apps
                     | ToolsSubView::Upgrades
+                    | ToolsSubView::Orphans
+                    | ToolsSubView::Extensions
                     | ToolsSubView::Optimize
                     | ToolsSubView::Persistence
                     | ToolsSubView::Secrets
                     | ToolsSubView::Privacy
+                    | ToolsSubView::Permissions
             ),
         }
     }
@@ -2144,6 +3280,11 @@ impl AppState {
 
     pub(super) fn merge_historical_diagnostics(&mut self, entries: Vec<DiagnosticEntry>) {
         for entry in entries {
+            if let Some(cleared_at) = self.logs_cleared_after
+                && entry.timestamp <= cleared_at
+            {
+                continue;
+            }
             let duplicate = if entry.id > 0 {
                 self.diagnostic_logs.iter().any(|e| {
                     e.id == entry.id
@@ -2466,6 +3607,19 @@ impl AppState {
             .collect()
     }
 
+    pub fn diagnostic_origin_counts(&self) -> (usize, usize) {
+        let mut live = 0usize;
+        let mut history = 0usize;
+        for entry in &self.diagnostic_logs {
+            if entry.is_persisted_history() {
+                history += 1;
+            } else {
+                live += 1;
+            }
+        }
+        (live, history)
+    }
+
     pub fn filtered_diagnostic_logs(&self) -> Vec<&DiagnosticEntry> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
         self.diagnostic_logs
@@ -2474,6 +3628,11 @@ impl AppState {
                 LogFilter::All => true,
                 LogFilter::Errors => entry.level == DiagnosticLevel::Error,
                 LogFilter::Warnings => entry.level == DiagnosticLevel::Warn,
+            })
+            .filter(|entry| match self.log_session_filter {
+                LogSessionFilter::All => true,
+                LogSessionFilter::CurrentSession => !entry.is_persisted_history(),
+                LogSessionFilter::History => entry.is_persisted_history(),
             })
             .filter(|entry| {
                 needle.is_empty()
@@ -2498,6 +3657,7 @@ impl AppState {
                 source: "core".to_string(),
                 message: msg.clone(),
                 detail: None,
+                origin: DiagnosticOrigin::Live,
             },
             true,
         );
@@ -2530,6 +3690,7 @@ impl AppState {
                 source: module.to_string(),
                 message: msg.clone(),
                 detail: Some(detail),
+                origin: DiagnosticOrigin::Live,
             },
             true,
         );
@@ -2547,9 +3708,24 @@ impl AppState {
             CleanerCategory::Browser,
             CleanerCategory::App,
             CleanerCategory::Privacy,
+            CleanerCategory::Remnant,
         ] {
             for item in &summary.items {
-                if item.category == cat
+                if item.category != cat {
+                    continue;
+                }
+                let matches_cat_filter = match self.cleaner_category_filter {
+                    CleanerCategoryFilter::All => true,
+                    CleanerCategoryFilter::System => {
+                        item.category == CleanerCategory::System && !is_installer_clean_item(item)
+                    }
+                    CleanerCategoryFilter::UserCache => is_user_cache_clean_item(item),
+                    CleanerCategoryFilter::Browser => item.category == CleanerCategory::Browser,
+                    CleanerCategoryFilter::App => item.category == CleanerCategory::App,
+                    CleanerCategoryFilter::Privacy => item.category == CleanerCategory::Privacy,
+                    CleanerCategoryFilter::Installers => is_installer_clean_item(item),
+                };
+                if matches_cat_filter
                     && (needle.is_empty()
                         || item.label.to_ascii_lowercase().contains(&needle)
                         || item
@@ -2579,9 +3755,329 @@ impl AppState {
                         | CleanerCategory::Browser
                         | CleanerCategory::App
                         | CleanerCategory::Privacy
+                        | CleanerCategory::Remnant
                 )
             })
             .count()
+    }
+
+    pub fn filtered_browser_domains(&self) -> Vec<&DomainStorageEntry> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        self.browser_domains
+            .iter()
+            .filter(|entry| match self.domain_filter_mode {
+                DomainFilterMode::All => true,
+                DomainFilterMode::Protected => entry.is_allowlisted,
+                DomainFilterMode::Unprotected => !entry.is_allowlisted,
+                DomainFilterMode::SuggestedLogins => entry.is_suggested_login,
+            })
+            .filter(|entry| {
+                needle.is_empty()
+                    || entry.domain.to_ascii_lowercase().contains(&needle)
+                    || entry
+                        .browsers
+                        .iter()
+                        .any(|b| b.to_ascii_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    pub fn cloud_clean_items(&self) -> Vec<&CleanItem> {
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        summary
+            .items
+            .iter()
+            .filter(|item| {
+                item.cleaner_id == "system.cloud_dehydrate"
+                    || item.cleaner_id == "cloud.dehydrate"
+                    || matches!(item.method, CleanMethod::CloudDehydrate)
+            })
+            .filter(|item| {
+                needle.is_empty()
+                    || item.label.to_ascii_lowercase().contains(&needle)
+                    || item
+                        .path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .collect()
+    }
+
+    pub fn eligible_safe_cleaner_items(&self, ignore_filters: bool) -> Vec<CleanItem> {
+        let candidates: Vec<&CleanItem> = if ignore_filters {
+            self.scan_summary
+                .as_ref()
+                .map(|s| {
+                    s.items
+                        .iter()
+                        .filter(|item| {
+                            matches!(
+                                item.category,
+                                CleanerCategory::System
+                                    | CleanerCategory::Browser
+                                    | CleanerCategory::App
+                                    | CleanerCategory::Privacy
+                                    | CleanerCategory::Remnant
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            self.cleaner_items()
+        };
+        candidates
+            .into_iter()
+            .filter(|item| {
+                item.risk == RiskLevel::Safe
+                    && item.requires_elevation.is_none()
+                    && item.active_pids.is_empty()
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn browser_privacy_clean_items(&self) -> Vec<CleanItem> {
+        let Some(scan) = &self.scan_summary else {
+            return Vec::new();
+        };
+        scan.items
+            .iter()
+            .filter(|item| item.cleaner_id == "privacy.browser")
+            .cloned()
+            .map(|mut item| {
+                if let CleanMethod::SqliteDomainPrune {
+                    ref mut whitelist_domains,
+                    ..
+                } = item.method
+                {
+                    *whitelist_domains = self.config.whitelist_domains.clone();
+                }
+                item
+            })
+            .collect()
+    }
+
+    pub fn toggle_domain_allowlist(&mut self, domain: &str) -> Option<bool> {
+        let trimmed = domain.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let exists = self
+            .config
+            .whitelist_domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(trimmed));
+        let protect = !exists;
+        if protect {
+            self.config.whitelist_domains.push(trimmed.to_string());
+        } else {
+            self.config
+                .whitelist_domains
+                .retain(|d| !d.eq_ignore_ascii_case(trimmed));
+        }
+        for entry in &mut self.browser_domains {
+            if entry.domain.eq_ignore_ascii_case(trimmed) {
+                entry.is_allowlisted = protect;
+            }
+        }
+        self.config_dirty = true;
+        Some(protect)
+    }
+
+    /// Opens the Smart Care safe-fixes confirmation modal when safe items exist, or emits
+    /// immediate status + toast feedback when blocked, unscanned, or empty.
+    pub fn open_smart_care_confirm_modal_or_feedback(&mut self) -> bool {
+        let lang = self.language;
+        if self.backend_read_only {
+            let msg = tr(lang, "gui.dash.smart_care_readonly").to_string();
+            self.set_banner_only(StatusLevel::Warning, msg.clone());
+            self.push_toast(StatusLevel::Warning, "smart_care", msg);
+            return false;
+        }
+        let Some(report) = &self.smart_care_report else {
+            let msg = tr(lang, "gui.dash.smart_care_unscanned_hint").to_string();
+            self.set_banner_only(StatusLevel::Info, msg.clone());
+            self.push_toast(StatusLevel::Info, "smart_care", msg);
+            return false;
+        };
+        if report.safe_clean_items.is_empty() {
+            let msg = tr(lang, "gui.dash.smart_care_empty_msg").to_string();
+            self.set_banner_only(StatusLevel::Info, msg.clone());
+            self.push_toast(StatusLevel::Info, "smart_care", msg);
+            return false;
+        }
+        let safe_count = report.safe_clean_items.len();
+        let size_str = crate::components::widgets::format_bytes(report.safe_reclaimable_bytes);
+        let skipped = report.skipped_non_safe_count;
+        let message = match lang {
+            Language::En => format!(
+                "Safely move {safe_count} Safe non-elevated item(s) ({size_str}) to Trash?\n{skipped} non-safe or elevated item(s) will remain untouched."
+            ),
+            Language::Vi => format!(
+                "Chuyển an toàn {safe_count} mục An toàn không cần quyền quản trị ({size_str}) vào Thùng rác?\n{skipped} mục không an toàn hoặc cần quyền cao sẽ được giữ nguyên."
+            ),
+        };
+        self.confirm_modal = Some(ConfirmModal {
+            title: tr(lang, "modal.confirm_smart_care_title").to_string(),
+            message,
+            action: ConfirmAction::ApplySmartCareSafe,
+        });
+        true
+    }
+
+    /// Opens the Clean Safe Items confirmation modal when eligible safe non-elevated Cleaner
+    /// items exist, or emits immediate toast & banner feedback when blocked, unscanned,
+    /// filtered out, or empty.
+    pub fn open_clean_safe_confirm_modal_or_feedback(&mut self) -> bool {
+        let lang = self.language;
+        if self.backend_read_only {
+            let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+            self.set_banner_only(StatusLevel::Warning, msg.clone());
+            self.push_toast(StatusLevel::Warning, "cleaner", msg);
+            return false;
+        }
+        if self.scan_summary.is_none() {
+            let msg = tr(lang, "gui.cleaner.clean_safe_empty").to_string();
+            self.set_banner_only(StatusLevel::Info, msg.clone());
+            self.push_toast(StatusLevel::Info, "cleaner", msg);
+            return false;
+        }
+        let ignore_filters = self.active_tab != TabId::Cleaner;
+        let items = self.eligible_safe_cleaner_items(ignore_filters);
+        if items.is_empty() {
+            let filtered_out =
+                !ignore_filters && !self.eligible_safe_cleaner_items(true).is_empty();
+            let (level, msg) = if filtered_out {
+                (
+                    StatusLevel::Warning,
+                    tr(lang, "gui.cleaner.clean_safe_filtered_empty").to_string(),
+                )
+            } else {
+                (
+                    StatusLevel::Info,
+                    tr(lang, "gui.cleaner.clean_safe_empty").to_string(),
+                )
+            };
+            self.set_banner_only(level, msg.clone());
+            self.push_toast(level, "cleaner", msg);
+            return false;
+        }
+        let total_bytes: u64 = items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        let size_str = crate::components::widgets::format_bytes(total_bytes);
+        let message = match lang {
+            Language::En => format!(
+                "Move {} Safe non-elevated item(s) ({size_str}) to Trash?",
+                items.len()
+            ),
+            Language::Vi => format!(
+                "Chuyển {} mục An toàn không cần quyền quản trị ({size_str}) vào Thùng rác?",
+                items.len()
+            ),
+        };
+        self.confirm_modal = Some(ConfirmModal {
+            title: tr(lang, "gui.cleaner.clean_safe").to_string(),
+            message,
+            action: ConfirmAction::CleanExplicitItems {
+                items,
+                mode: DeletionMode::Trash,
+            },
+        });
+        true
+    }
+
+    /// Detected ecosystems present in scanned developer caches, sorted by total size desc.
+    pub fn detected_dev_ecosystems(&self) -> Vec<(DevEcosystem, usize, u64)> {
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
+        let mut totals: HashMap<DevEcosystem, (usize, u64)> = HashMap::new();
+        for item in &summary.items {
+            if matches!(
+                item.category,
+                CleanerCategory::DevGlobal | CleanerCategory::DevProject | CleanerCategory::AiAgent
+            ) {
+                let eco = classify_dev_ecosystem(item);
+                let entry = totals.entry(eco).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(item.size_bytes);
+            }
+        }
+        let mut out: Vec<(DevEcosystem, usize, u64)> =
+            totals.into_iter().map(|(e, (c, b))| (e, c, b)).collect();
+        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+        out
+    }
+
+    /// Cycles [`Self::dev_ecosystem_filter`] across `None` (All) and detected ecosystems.
+    pub fn cycle_dev_ecosystem_filter(&mut self) {
+        let detected: Vec<DevEcosystem> = self
+            .detected_dev_ecosystems()
+            .into_iter()
+            .map(|(e, _, _)| e)
+            .collect();
+        if detected.is_empty() {
+            self.dev_ecosystem_filter = None;
+            return;
+        }
+        self.dev_ecosystem_filter = match self.dev_ecosystem_filter {
+            None => Some(detected[0]),
+            Some(cur) => detected
+                .iter()
+                .position(|&e| e == cur)
+                .and_then(|pos| detected.get(pos + 1).copied()),
+        };
+    }
+
+    /// Toggles a Git worktree clean ID in [`Self::selected_worktree_ids`], enforcing primary and
+    /// locked/active-CWD safety checks.
+    pub fn toggle_worktree_selection(&mut self, clean_id: &str) -> Result<bool, String> {
+        let Some(report) = &self.git_hygiene else {
+            return Err(tr(self.language, "git_hygiene.empty").to_string());
+        };
+        let Some(wt) = report
+            .worktrees
+            .iter()
+            .find(|w| w.clean_item_id() == clean_id)
+        else {
+            return Err(tr(self.language, "git_hygiene.empty").to_string());
+        };
+        if wt.is_primary_worktree() {
+            return Err(tr(self.language, "git_hygiene.badge_primary").to_string());
+        }
+        if !wt.is_removable() {
+            let msg = if wt.is_locked {
+                tr(self.language, "git_hygiene.badge_locked").to_string()
+            } else {
+                tr(self.language, "git_hygiene.dirty_guard").to_string()
+            };
+            return Err(msg);
+        }
+        if self.selected_worktree_ids.remove(clean_id) {
+            Ok(false)
+        } else {
+            self.selected_worktree_ids.insert(clean_id.to_string());
+            Ok(true)
+        }
+    }
+
+    /// Selects all safe removable Git worktrees (orphaned or stale agent, never primary/locked/dirty/unmerged).
+    pub fn select_all_safe_worktrees(&mut self) -> usize {
+        let before = self.selected_worktree_ids.len();
+        if let Some(report) = &self.git_hygiene {
+            for wt in &report.worktrees {
+                if wt.is_safe_for_select_all() {
+                    self.selected_worktree_ids.insert(wt.clean_item_id());
+                }
+            }
+        }
+        self.selected_worktree_ids.len().saturating_sub(before)
     }
 
     pub fn dev_items(&self) -> Vec<&CleanItem> {
@@ -2589,14 +4085,17 @@ impl AppState {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
-        let matches_needle = |item: &&CleanItem| {
-            needle.is_empty()
+        let eco_filter = self.dev_ecosystem_filter;
+        let matches_filters = |item: &&CleanItem| {
+            let matches_eco = eco_filter.is_none_or(|eco| classify_dev_ecosystem(item) == eco);
+            let matches_search = needle.is_empty()
                 || item.label.to_ascii_lowercase().contains(&needle)
                 || item
                     .path
                     .to_string_lossy()
                     .to_ascii_lowercase()
-                    .contains(&needle)
+                    .contains(&needle);
+            matches_eco && matches_search
         };
         let mut grouped = Vec::new();
         for item in summary.items.iter().filter(|i| {
@@ -2605,7 +4104,7 @@ impl AppState {
                 CleanerCategory::DevGlobal | CleanerCategory::AiAgent
             )
         }) {
-            if matches_needle(&item) {
+            if matches_filters(&item) {
                 grouped.push(item);
             }
         }
@@ -2614,7 +4113,7 @@ impl AppState {
             .iter()
             .filter(|i| i.category == CleanerCategory::DevProject)
         {
-            if matches_needle(&item) {
+            if matches_filters(&item) {
                 grouped.push(item);
             }
         }
@@ -2736,6 +4235,44 @@ impl AppState {
         self.agents.as_ref().map_or(0, |s| count_nodes(&s.roots))
     }
 
+    /// Returns [`BasketPathStatus`] indicating whether `path` is staged directly, covered
+    /// by a staged ancestor directory, or contains staged descendants in [`Self::collector_basket`].
+    pub fn basket_path_status(&self, path: &Path) -> BasketPathStatus {
+        let items = self.collector_basket.items();
+        if items.iter().any(|item| item.path == path) {
+            return BasketPathStatus::StagedDirect;
+        }
+        if items
+            .iter()
+            .any(|item| item.is_dir && path != item.path && path.starts_with(&item.path))
+        {
+            return BasketPathStatus::CoveredByAncestor;
+        }
+        let nested = items
+            .iter()
+            .filter(|item| item.path != path && item.path.starts_with(path))
+            .count();
+        if nested > 0 {
+            BasketPathStatus::ContainsStagedDescendants(nested)
+        } else {
+            BasketPathStatus::Unstaged
+        }
+    }
+
+    pub(super) fn trim_disk_breadcrumb_to_tree(&mut self, tree: &DiskTreeNode) {
+        let mut valid_depth = 0usize;
+        let mut cur = tree;
+        for seg in &self.disk_breadcrumb {
+            if let Some(child) = cur.children.iter().find(|c| &c.name == seg) {
+                cur = child;
+                valid_depth += 1;
+            } else {
+                break;
+            }
+        }
+        self.disk_breadcrumb.truncate(valid_depth);
+    }
+
     pub fn current_disk_node(&self) -> Option<&DiskTreeNode> {
         let mut cur = self.disk_tree.as_ref()?;
         for seg in &self.disk_breadcrumb {
@@ -2823,8 +4360,10 @@ impl AppState {
 
     pub fn filtered_large_files(&self) -> Vec<&LargeFileEntry> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let min_days = self.large_age_filter.min_days();
         self.large_files
             .iter()
+            .filter(|e| min_days.is_none_or(|d| e.age_days >= d))
             .filter(|e| {
                 needle.is_empty()
                     || e.path
@@ -3044,6 +4583,23 @@ impl AppState {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
         self.audit_logs
             .iter()
+            .filter(|log| match self.audit_mode_filter {
+                AuditModeFilter::All => true,
+                AuditModeFilter::DryRun => log.deletion_mode.eq_ignore_ascii_case("DryRun"),
+                AuditModeFilter::Live => !log.deletion_mode.eq_ignore_ascii_case("DryRun"),
+            })
+            .filter(|log| match self.audit_outcome_filter {
+                AuditOutcomeFilter::All => true,
+                AuditOutcomeFilter::Succeeded => !matches!(
+                    log.outcome.to_ascii_lowercase().as_str(),
+                    "skipped" | "failed" | "error"
+                ),
+                AuditOutcomeFilter::Skipped => log.outcome.eq_ignore_ascii_case("skipped"),
+                AuditOutcomeFilter::Failed => matches!(
+                    log.outcome.to_ascii_lowercase().as_str(),
+                    "failed" | "error"
+                ),
+            })
             .filter(|log| {
                 needle.is_empty()
                     || log.cleaner_id.to_ascii_lowercase().contains(&needle)
@@ -3128,7 +4684,7 @@ impl AppState {
         apps
     }
 
-    /// Returns universal upgrade plan items matching the active inline search query.
+    /// Returns universal upgrade plan items matching manager/category filter and inline search query.
     pub fn filtered_upgrade_items(&self) -> Vec<&UpgradePlanItem> {
         let Some(plan) = &self.universal_upgrade_plan else {
             return Vec::new();
@@ -3136,6 +4692,14 @@ impl AppState {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
         plan.items
             .iter()
+            .filter(|item| match &self.upgrade_manager_filter {
+                UpgradeManagerFilter::All => true,
+                UpgradeManagerFilter::Os => !is_dev_package_manager(&item.candidate.manager),
+                UpgradeManagerFilter::Dev => is_dev_package_manager(&item.candidate.manager),
+                UpgradeManagerFilter::Named(name) => {
+                    item.candidate.manager.eq_ignore_ascii_case(name)
+                }
+            })
             .filter(|item| {
                 needle.is_empty()
                     || item
@@ -3151,6 +4715,231 @@ impl AppState {
                         .contains(&needle)
             })
             .collect()
+    }
+
+    /// Returns filtered orphaned app data entries in `[8] Tools -> Orphans`.
+    pub fn filtered_orphaned_app_data(&self) -> Vec<&OrphanedAppEntry> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        self.orphaned_app_data
+            .iter()
+            .filter(|e| self.orphan_confidence_filter.matches(e.confidence))
+            .filter(|e| {
+                needle.is_empty()
+                    || e.app_guess.to_ascii_lowercase().contains(&needle)
+                    || e.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Returns filtered browser extensions in `[8] Tools -> Extensions`.
+    pub fn filtered_browser_extensions(&self) -> Vec<&BrowserExtensionInfo> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        self.browser_extensions
+            .iter()
+            .filter(|ext| match self.extension_filter {
+                ExtensionFilter::All => true,
+                ExtensionFilter::RiskyOnly => !ext.risk_flags.is_empty(),
+                ExtensionFilter::DisabledOnly => ext.enabled == Some(false),
+            })
+            .filter(|ext| {
+                needle.is_empty()
+                    || ext.name.to_ascii_lowercase().contains(&needle)
+                    || ext.id.to_ascii_lowercase().contains(&needle)
+                    || ext.browser.to_ascii_lowercase().contains(&needle)
+                    || ext.profile.to_ascii_lowercase().contains(&needle)
+                    || ext
+                        .risk_flags
+                        .iter()
+                        .any(|r| r.to_ascii_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    /// Returns filtered External Volume items in `[2] Cleaner -> External`.
+    pub fn filtered_external_volume_items(&self) -> Vec<&CleanItem> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        self.external_volume_items
+            .iter()
+            .filter(|i| {
+                needle.is_empty()
+                    || i.label.to_ascii_lowercase().contains(&needle)
+                    || i.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Returns resolved supported coding agent catalog entries filtered by `/` search query.
+    pub fn filtered_agent_catalog(&self) -> Vec<ResolvedSupportedAgent> {
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let scan_items = self
+            .scan_summary
+            .as_ref()
+            .map_or(&[][..], |s| s.items.as_slice());
+        resolve_supported_coding_agents(
+            self.agents.as_ref(),
+            self.agent_storage.as_ref(),
+            scan_items,
+            self.secret_hygiene.as_ref(),
+        )
+        .agents
+        .into_iter()
+        .filter(|a| {
+            needle.is_empty()
+                || a.agent.display_name.to_ascii_lowercase().contains(&needle)
+                || a.agent.id.to_ascii_lowercase().contains(&needle)
+        })
+        .collect()
+    }
+
+    /// Returns combined list of broken & bad-extension paths in `4: Disk -> Duplicates` inspector.
+    pub fn broken_and_bad_ext_paths(&self) -> Vec<(PathBuf, u64, String)> {
+        let Some(report) = &self.broken_files else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for b in &report.broken_files {
+            out.push((
+                b.path.clone(),
+                b.size_bytes,
+                format!("[BROKEN {}] {}", b.format, b.reason),
+            ));
+        }
+        for e in &report.bad_extensions {
+            out.push((
+                e.path.clone(),
+                e.size_bytes,
+                format!(
+                    "[BAD EXT .{} != .{}]",
+                    e.current_extension, e.detected_extension
+                ),
+            ));
+        }
+        out
+    }
+
+    /// Builds [`CleanItem`] entries for all selected broken/bad-extension paths (or the focused row).
+    pub fn selected_broken_clean_items(&self) -> Vec<CleanItem> {
+        let entries = self.broken_and_bad_ext_paths();
+        let selected: Vec<(PathBuf, u64, String)> = if !self.selected_broken_paths.is_empty() {
+            entries
+                .into_iter()
+                .filter(|(p, _, _)| self.selected_broken_paths.contains(p))
+                .collect()
+        } else {
+            entries
+                .get(clamp_index(self.broken_selected, entries.len()))
+                .cloned()
+                .into_iter()
+                .collect()
+        };
+        selected
+            .into_iter()
+            .map(|(path, size_bytes, desc)| {
+                let mut item = clean_item_from_hygiene_path(&path, false);
+                item.size_bytes = size_bytes;
+                item.notes = Some(desc);
+                item
+            })
+            .collect()
+    }
+
+    /// Returns a human-friendly localized badge label for a [`DeletionMode`].
+    pub fn deletion_mode_label(&self, mode: DeletionMode) -> &'static str {
+        match (mode, self.language) {
+            (DeletionMode::DryRun, Language::En) => "Dry-Run (Simulate)",
+            (DeletionMode::DryRun, Language::Vi) => "Chạy thử (Không xóa)",
+            (DeletionMode::Trash, Language::En) => "Trash (Safe)",
+            (DeletionMode::Trash, Language::Vi) => "Thùng rác (An toàn)",
+            (DeletionMode::Permanent, Language::En) => "Permanent Delete",
+            (DeletionMode::Permanent, Language::Vi) => "Xóa vĩnh viễn",
+            (DeletionMode::Shred, Language::En) => "Shred (Overwrite)",
+            (DeletionMode::Shred, Language::Vi) => "Hủy dữ liệu (Ghi đè)",
+        }
+    }
+
+    /// Short compact pill tag for a [`DeletionMode`] in subview header strips.
+    pub fn deletion_mode_short_label(&self, mode: DeletionMode) -> &'static str {
+        match (mode, self.language) {
+            (DeletionMode::DryRun, Language::En) => "DryRun",
+            (DeletionMode::DryRun, Language::Vi) => "Thử",
+            (DeletionMode::Trash, Language::En) => "Trash",
+            (DeletionMode::Trash, Language::Vi) => "Thùng rác",
+            (DeletionMode::Permanent, Language::En) => "Perm",
+            (DeletionMode::Permanent, Language::Vi) => "Vĩnh viễn",
+            (DeletionMode::Shred, Language::En) => "Shred",
+            (DeletionMode::Shred, Language::Vi) => "Hủy",
+        }
+    }
+
+    /// Opens an Uninstall Review modal with optional leftover pre-population and system-app warning.
+    pub fn open_uninstall_review(&mut self, app: InstalledApp, matched: &[AppRemnant]) {
+        let is_system_app = app.is_system_app();
+        if is_system_app {
+            self.uninstall_remnants_only = true;
+        }
+        let system_app_reason = app.system_app_reason().map(str::to_string);
+        let official_warning =
+            official_uninstaller_warning(&app.name, Some(app.identifier.as_str()))
+                .map(str::to_string);
+        let keep_data = self.uninstall_keep_data;
+        let leftovers = matched
+            .iter()
+            .cloned()
+            .map(|remnant| {
+                let is_personal_data = is_personal_remnant_path(&remnant.path);
+                let selected = !keep_data || !is_personal_data;
+                UninstallLeftoverChoice {
+                    remnant,
+                    selected,
+                    is_personal_data,
+                }
+            })
+            .collect();
+        self.uninstall_review = Some(UninstallReviewState {
+            app: app.clone(),
+            is_system_app,
+            system_app_reason: system_app_reason.clone(),
+            official_warning: official_warning.clone(),
+            scanning: matched.is_empty(),
+            selected_idx: 0,
+            leftovers,
+        });
+        let mode_label = self.deletion_mode_short_label(self.cleaner_deletion_mode);
+        let remnants_only = self.uninstall_remnants_only;
+        let verb = if remnants_only {
+            match self.language {
+                Language::En => "Remove remnants for",
+                Language::Vi => "Dọn dữ liệu thừa cho",
+            }
+        } else {
+            match self.language {
+                Language::En => "Uninstall",
+                Language::Vi => "Gỡ cài đặt",
+            }
+        };
+        let mut msg = format!("{verb} `{}` ({}) [{mode_label}]?", app.name, app.identifier);
+        if let Some(reason) = system_app_reason {
+            msg.push_str("\n\n⚠ ");
+            msg.push_str(&reason);
+        }
+        if let Some(warning) = official_warning {
+            msg.push_str("\n\n⚠ ");
+            msg.push_str(&warning);
+        }
+        self.confirm_modal = Some(ConfirmModal {
+            title: tr(self.language, "modal.confirm_title").to_string(),
+            message: msg,
+            action: ConfirmAction::UninstallApp {
+                identifier: app.identifier,
+                remnants_only,
+            },
+        });
     }
 
     /// Returns live process bandwidth rows matching the active inline search query.
@@ -3395,14 +5184,27 @@ impl AppState {
         }
         self.selection_dirty = false;
         self.selection_clamp_runs = self.selection_clamp_runs.saturating_add(1);
-        let cleaner_len = match self.cleaner_subview {
-            CleanerSubView::Items => self.cleaner_items().len(),
-            CleanerSubView::OsTraces => self.filtered_os_traces().len(),
-        };
-        if self.cleaner_subview == CleanerSubView::Items {
-            self.cleaner_selected = clamp_index(self.cleaner_selected, cleaner_len);
-        } else {
-            self.os_trace_selected = clamp_index(self.os_trace_selected, cleaner_len);
+        match self.cleaner_subview {
+            CleanerSubView::Items => {
+                let len = self.cleaner_items().len();
+                self.cleaner_selected = clamp_index(self.cleaner_selected, len);
+            }
+            CleanerSubView::OsTraces => {
+                let len = self.filtered_os_traces().len();
+                self.os_trace_selected = clamp_index(self.os_trace_selected, len);
+            }
+            CleanerSubView::DomainPrivacy => {
+                let len = self.filtered_browser_domains().len();
+                self.domain_selected = clamp_index(self.domain_selected, len);
+            }
+            CleanerSubView::CloudStorage => {
+                let len = self.cloud_clean_items().len();
+                self.cloud_selected = clamp_index(self.cloud_selected, len);
+            }
+            CleanerSubView::External => {
+                let len = self.filtered_external_volume_items().len();
+                self.external_volume_selected = clamp_index(self.external_volume_selected, len);
+            }
         }
         match self.dev_subview {
             DevSubView::Caches => {
@@ -3430,8 +5232,16 @@ impl AppState {
         self.monitor_selected = clamp_index(self.monitor_selected, monitor_len);
         let bw_len = self.filtered_bandwidth_processes().len();
         self.bandwidth_selected = clamp_index(self.bandwidth_selected, bw_len);
-        let agents_len = self.flattened_agents().len();
-        self.agent_selected = clamp_index(self.agent_selected, agents_len);
+        let agents_len = if self.agents_catalog_open {
+            self.filtered_agent_catalog().len()
+        } else {
+            self.flattened_agents().len()
+        };
+        if self.agents_catalog_open {
+            self.agents_catalog_selected = clamp_index(self.agents_catalog_selected, agents_len);
+        } else {
+            self.agent_selected = clamp_index(self.agent_selected, agents_len);
+        }
         let disk_len = match self.disk_subview {
             DiskSubView::Tree => self.disk_tree_selectable_len(),
             DiskSubView::LargeOld => self.filtered_large_files().len(),
@@ -3442,9 +5252,17 @@ impl AppState {
                     self.flattened_dupe_rows().len()
                 }
             }
+            DiskSubView::Basket => self.collector_basket.len(),
+            DiskSubView::Insights => self.hidden_space_insights.len(),
         };
+        let broken_len = self.broken_and_bad_ext_paths().len();
+        self.broken_selected = clamp_index(self.broken_selected, broken_len);
         if self.disk_subview == DiskSubView::Duplicates && self.media_dupe_mode {
             self.media_cursor = clamp_index(self.media_cursor, disk_len);
+        } else if self.disk_subview == DiskSubView::Basket {
+            self.disk_basket_selected = clamp_index(self.disk_basket_selected, disk_len);
+        } else if self.disk_subview == DiskSubView::Insights {
+            self.disk_insights_selected = clamp_index(self.disk_insights_selected, disk_len);
         } else {
             self.disk_selected = clamp_index(self.disk_selected, disk_len);
         }
@@ -3462,6 +5280,9 @@ impl AppState {
         let tools_len = match self.tools_subview {
             ToolsSubView::Apps => self.filtered_installed_apps().len(),
             ToolsSubView::Upgrades => self.filtered_upgrade_items().len(),
+            ToolsSubView::Orphans => self.filtered_orphaned_app_data().len(),
+            ToolsSubView::Extensions => self.filtered_browser_extensions().len(),
+            ToolsSubView::Permissions => self.system_permissions.entries.len(),
             ToolsSubView::Startup => self.filtered_startup_entries().len(),
             ToolsSubView::Optimize => self.filtered_optimizations().len(),
             ToolsSubView::Persistence => self.filtered_persistence_entries().len(),
@@ -3479,6 +5300,15 @@ impl AppState {
             ToolsSubView::Privacy => {
                 self.privacy_selected = clamp_index(self.privacy_selected, tools_len);
             }
+            ToolsSubView::Orphans => {
+                self.orphan_selected = clamp_index(self.orphan_selected, tools_len);
+            }
+            ToolsSubView::Extensions => {
+                self.extension_selected = clamp_index(self.extension_selected, tools_len);
+            }
+            ToolsSubView::Permissions => {
+                self.permissions_selected = clamp_index(self.permissions_selected, tools_len);
+            }
             ToolsSubView::Settings => {
                 self.settings_selected = clamp_index(self.settings_selected, SETTINGS_COUNT);
             }
@@ -3486,6 +5316,8 @@ impl AppState {
                 self.tools_selected = clamp_index(self.tools_selected, tools_len);
             }
         }
+        self.daemon_job_selected =
+            clamp_index(self.daemon_job_selected, self.daemon_background_jobs.len());
         let logs_len = self.filtered_diagnostic_logs().len();
         self.logs_selected = clamp_index(self.logs_selected, logs_len);
         let trash_len = self.filtered_recovery_trash_items().len();
@@ -3539,8 +5371,19 @@ impl AppState {
 
     pub fn filtered_recovery_candidates(&self) -> Vec<&RecoveryCandidate> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let all_categories = self.recovery_categories == ScanCategories::all();
         self.recovery_candidates
             .iter()
+            .filter(|cand| {
+                all_categories
+                    || self
+                        .recovery_categories
+                        .contains(media_category_from_label(&cand.kind))
+            })
+            .filter(|cand| {
+                self.recovery_recoverability_filter
+                    .matches(cand.recoverability)
+            })
             .filter(|cand| {
                 needle.is_empty()
                     || cand.kind.to_ascii_lowercase().contains(&needle)
@@ -3837,7 +5680,7 @@ pub(super) fn push_bounded(buf: &mut Vec<u64>, val: u64, cap: usize) {
     buf.push(val);
 }
 
-pub(super) fn clamp_index(idx: usize, len: usize) -> usize {
+pub fn clamp_index(idx: usize, len: usize) -> usize {
     if len == 0 { 0 } else { idx.min(len - 1) }
 }
 
@@ -3923,4 +5766,86 @@ pub fn sanitize_drive_image_stem(drive_id: &str) -> String {
 /// Returns the default initial [`PathBuf`] used when scanning disk spaces.
 pub fn default_disk_root(paths: &StandardPaths) -> PathBuf {
     paths.home.clone()
+}
+
+/// Maps a recovery candidate `kind` string into its [`MediaCategory`].
+pub fn media_category_from_label(kind: &str) -> MediaCategory {
+    let lower = kind.to_ascii_lowercase();
+    if lower.contains("image") || lower.contains("photo") || lower.contains("raw") {
+        MediaCategory::Image
+    } else if lower.contains("video") || lower.contains("movie") {
+        MediaCategory::Video
+    } else if lower.contains("audio") || lower.contains("sound") || lower.contains("music") {
+        MediaCategory::Audio
+    } else if lower.contains("archive") || lower.contains("zip") || lower.contains("compressed") {
+        MediaCategory::Archive
+    } else if lower.contains("database") || lower.contains("sqlite") {
+        MediaCategory::Database
+    } else if lower.contains("doc") || lower.contains("pdf") || lower.contains("text") {
+        MediaCategory::Document
+    } else {
+        MediaCategory::Other
+    }
+}
+
+/// Returns `true` when a package manager belongs to a developer / language toolchain ecosystem.
+pub fn is_dev_package_manager(manager: &str) -> bool {
+    matches!(
+        manager.to_ascii_lowercase().as_str(),
+        "cargo"
+            | "rustup"
+            | "uv"
+            | "pip"
+            | "pipx"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "bun"
+            | "go"
+            | "deno"
+            | "mise"
+            | "gem"
+            | "composer"
+    )
+}
+
+/// Heuristic indicating whether a remnant path holds personal documents or user settings rather
+/// than disposable cache/binary artifacts.
+pub fn is_personal_remnant_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("documents")
+        || lower.contains("desktop")
+        || lower.contains("downloads")
+        || lower.contains("/.config/")
+        || lower.contains("\\appdata\\roaming\\")
+        || lower.contains("/preferences/")
+}
+
+/// Drains post-completion follow-up [`CoreCommand`]s triggered by mutations (such as refreshing
+/// Space Lens after a Collector Basket clean while preserving breadcrumbs, or reloading Installed
+/// Apps + Remnants + Orphans after a live uninstall/remnant/orphan clean).
+pub fn take_post_event_commands(state: &mut AppState) -> Vec<CoreCommand> {
+    let mut cmds = Vec::new();
+    if std::mem::take(&mut state.basket_refresh_needed) {
+        let root = state
+            .disk_scanned_root
+            .clone()
+            .unwrap_or_else(|| state.paths.home.clone());
+        let scan_label = tr(state.language, "status.scanning").to_string();
+        state.start_busy(BusyOp::DiskTree, Some(scan_label));
+        cmds.push(CoreCommand::ScanDisk {
+            root,
+            max_depth: Some(4),
+        });
+        cmds.push(CoreCommand::ListHiddenSpaceInsights);
+    }
+    if std::mem::take(&mut state.apps_reload_needed) {
+        let label = tr(state.language, "status.scanning").to_string();
+        state.start_busy(BusyOp::ToolsInstalledApps, Some(label.clone()));
+        state.start_busy(BusyOp::ToolsApps, Some(label));
+        cmds.push(CoreCommand::ListInstalledApps);
+        cmds.push(CoreCommand::FindAppRemnants { app_filter: None });
+        cmds.push(CoreCommand::ScanOrphanedAppData);
+    }
+    cmds
 }

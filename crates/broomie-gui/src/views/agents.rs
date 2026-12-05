@@ -1,23 +1,31 @@
-//! Coding Agents view: summary badges, Anomalies Only toggle, Reap All Orphans (with Dry-Run),
-//! hierarchical harness/helper tree, full Agent Inspector, and `last_reap` outcome card.
+//! Coding Agents 2.0 view: structured Agent Session Cards (`InteractiveRow`) with Git branch pills,
+//! role/state badges, RAM thermal bars, crisp vector tree connectors & hover quick-reap actions,
+//! Actionable Duplicate MCP Storm Card, `last_reap` outcome card, and `Collapsible` 41-Agent
+//! Supported Catalog with live status/query filtering.
 
 use broomie_core::Language;
-use broomie_core::monitor::{AgentRole, AgentState, ReapAction, ReapReport};
+use broomie_core::monitor::{AgentRole, AgentState, DuplicateMcpAlert, ReapAction, ReapReport};
 use broomie_core::{
     ResolvedSupportedAgent, SupportedAgentCapability, SupportedAgentLiveStatus,
     resolve_supported_coding_agents,
 };
 use broomie_i18n::tr;
-use rune::{Cx, El, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize};
+use rune::{Color, Cx, El, LineCap, LoopSpec, Shape, Tx, canvas_with, col, el, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Checkbox, Collapsible, ControlSize, glyphs};
 
+use crate::components::charts::thermal_load_color;
 use crate::components::inspector::{
-    bento_card, empty_state, kv_row, neutral_badge, section_card, status_pill,
+    InteractiveRow, apply_card_surface, bento_card, kv_row, neutral_badge, section_card,
+    status_pill, unified_empty_state,
 };
+use crate::components::skeleton::skeleton_table_rows;
 use crate::state::{
     FlatAgentRow, GuiAction, GuiListKind, GuiState, format_agent_role, format_agent_state,
     format_bytes,
 };
+use crate::theme::BroomieTheme;
+use crate::views::pagination_bar;
+use crate::widgets::GuiHost;
 
 fn localized_agent_role(lang: Language, role: AgentRole) -> &'static str {
     match role {
@@ -52,25 +60,30 @@ fn role_badge_el(theme: &BroomieTheme, lang: Language, role: AgentRole) -> Optio
             k.c.layer_02,
             k.c.border_focus,
         )),
+        AgentRole::McpServer => Some(status_pill(
+            theme,
+            "MCP",
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        )),
         _ => None,
     }
 }
-use crate::theme::BroomieTheme;
-use crate::views::pagination_bar;
-use crate::widgets::GuiHost;
 
-/// Renders the Coding Agents view.
+/// Renders the Coding Agents 2.0 view.
 pub fn render<S: GuiHost>(
     _host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
-    _cx: &mut Cx<S>,
+    cx: &mut Cx<S>,
     _layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    let lang = state.config.lang;
+    let lang = state.active_lang();
+    let reduced_motion = cx.is_reduced_motion();
     let toolbar = render_summary_toolbar(state, theme, lang, dispatch);
-    let tree_list = render_agent_tree_list(state, theme, lang, dispatch);
+    let tree_list = render_agent_tree_list(state, theme, lang, reduced_motion, dispatch);
 
     let mut out = col()
         .key("view-agents")
@@ -83,60 +96,13 @@ pub fn render<S: GuiHost>(
     if let Some(snapshot) = &state.agents
         && !snapshot.duplicate_mcp_alerts.is_empty()
     {
-        let mut storm_box = col()
-            .key("agents-duplicate-mcp-storm-banner")
-            .role("alert")
-            .label(tr(lang, "agents.duplicate_mcp_storm"))
-            .w_full()
-            .min_w(0.0)
-            .padding(12.0)
-            .gap(6.0)
-            .radius(theme.kit.radius.md)
-            .fill(theme.kit.c.danger.bg)
-            .border(1.0, theme.kit.c.danger.border)
-            .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(
-                        text(tr(lang, "agents.duplicate_mcp_storm"))
-                            .font(theme.kit.ty.ui_medium)
-                            .color(theme.kit.c.danger.fg),
-                    )
-                    .child(neutral_badge(
-                        theme,
-                        format!("{} storm(s)", snapshot.duplicate_mcp_alerts.len()),
-                    )),
-            );
-        for (idx, alert) in snapshot.duplicate_mcp_alerts.iter().enumerate() {
-            let pid_list = alert
-                .pids
-                .iter()
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let harness_list = if alert.harnesses.is_empty() {
-                "—".to_string()
-            } else {
-                alert.harnesses.join(", ")
-            };
-            storm_box = storm_box.child(
-                text(format!(
-                    "{} · {} instances · {} RSS · harnesses: [{harness_list}] · PIDs: [{pid_list}]",
-                    alert.server_signature,
-                    alert.pids.len(),
-                    format_bytes(alert.total_rss_bytes),
-                ))
-                .key(format!("agents-mcp-storm-row-{idx}"))
-                .font(theme.kit.ty.small)
-                .color(theme.kit.c.text_base)
-                .wrap(),
-            );
-        }
-        out = out.child(storm_box);
+        out = out.child(render_duplicate_mcp_storm_card(
+            theme,
+            lang,
+            &snapshot.duplicate_mcp_alerts,
+            snapshot.orphan_count,
+            dispatch,
+        ));
     }
 
     out = out.child(bento_card(
@@ -144,8 +110,8 @@ pub fn render<S: GuiHost>(
         "agents-tree-card",
         tr(lang, "agents.title"),
         Some(match lang {
-            Language::En => "Select any coding agent process to inspect PID, Git branch, ports, and safe reap controls in the Inspector.".to_string(),
-            Language::Vi => "Chọn một tiến trình coding agent để xem PID, nhánh Git, cổng và thao tác dọn trong bảng Chi tiết bên phải.".to_string(),
+            Language::En => "Select any coding agent session to inspect PID, Git branch, ports, and safe reap controls in the Inspector.".to_string(),
+            Language::Vi => "Chọn một phiên coding agent để xem PID, nhánh Git, cổng và thao tác dọn an toàn trong bảng Chi tiết bên phải.".to_string(),
         }),
         None,
         None,
@@ -157,9 +123,217 @@ pub fn render<S: GuiHost>(
         out = out.child(render_last_reap_card(theme, lang, report));
     }
 
-    out = out.child(render_supported_agents_section(state, theme, lang));
+    out = out.child(render_supported_agents_section(
+        state, theme, lang, dispatch,
+    ));
 
     out
+}
+
+fn render_duplicate_mcp_storm_card<S: GuiHost>(
+    theme: &BroomieTheme,
+    lang: Language,
+    alerts: &[DuplicateMcpAlert],
+    orphan_count: usize,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let total_rss: u64 = alerts
+        .iter()
+        .fold(0u64, |acc, a| acc.saturating_add(a.total_rss_bytes));
+    let total_instances: usize = alerts.iter().map(|a| a.pids.len()).sum();
+
+    let mut header_actions = vec![
+        status_pill(
+            theme,
+            match lang {
+                Language::En => format!("{} storm(s) · {total_instances} proc", alerts.len()),
+                Language::Vi => {
+                    format!("{} cụm trùng · {total_instances} tiến trình", alerts.len())
+                }
+            },
+            k.c.danger.fg,
+            k.c.danger.bg,
+            k.c.danger.border,
+        ),
+        status_pill(
+            theme,
+            format!("{} RSS", format_bytes(total_rss)),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+        ),
+    ];
+
+    if orphan_count > 0 {
+        header_actions.push(
+            Button::new(match lang {
+                Language::En => "Reap Orphans",
+                Language::Vi => "Dọn mồ côi",
+            })
+            .variant(ButtonVariant::Danger)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::RequestReapAgents {
+                        action: ReapAction::ReapAllOrphans { force: false },
+                        dry_run: false,
+                    },
+                );
+            })
+            .build(k)
+            .key("agents-mcp-storm-reap-orphans-btn"),
+        );
+    }
+
+    let guidance = match lang {
+        Language::En => {
+            "Multiple duplicate MCP server processes are running concurrently and consuming memory. Inspect or gracefully stop redundant instances while keeping your active session intact."
+        }
+        Language::Vi => {
+            "Nhiều tiến trình MCP server trùng lặp đang chạy song song và chiếm bộ nhớ. Hãy kiểm tra hoặc dừng mềm các bản dư thừa mà vẫn giữ phiên làm việc hiện tại."
+        }
+    };
+
+    let mut rows_col = col().w_full().min_w(0.0).gap(8.0).child(
+        text(guidance)
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+    );
+
+    for (idx, alert) in alerts.iter().enumerate() {
+        let pid_list = alert
+            .pids
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let harness_list = if alert.harnesses.is_empty() {
+            "—".to_string()
+        } else {
+            alert.harnesses.join(", ")
+        };
+
+        let mut action_btns = row().gap(6.0).center_y().flex_wrap();
+        if let Some(&first_pid) = alert.pids.first() {
+            action_btns = action_btns.child(
+                Button::new(match lang {
+                    Language::En => "Inspect",
+                    Language::Vi => "Xem",
+                })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectAgentPid(Some(first_pid)));
+                })
+                .build(k)
+                .key(format!("agents-mcp-storm-inspect-{idx}")),
+            );
+            if alert.pids.len() > 1 {
+                action_btns = action_btns.child(
+                    Button::new(match lang {
+                        Language::En => format!("Stop PID {first_pid}"),
+                        Language::Vi => format!("Dừng PID {first_pid}"),
+                    })
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestReapAgents {
+                                action: ReapAction::GracefulKill { pid: first_pid },
+                                dry_run: false,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("agents-mcp-storm-stop-{idx}")),
+                );
+            }
+        }
+
+        let row_body = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text(&alert.server_signature)
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .truncate(),
+                    )
+                    .child(status_pill(
+                        theme,
+                        match lang {
+                            Language::En => format!("{} instances", alert.pids.len()),
+                            Language::Vi => format!("{} phiên bản", alert.pids.len()),
+                        },
+                        k.c.danger.fg,
+                        k.c.danger.bg,
+                        k.c.danger.border,
+                    ))
+                    .child(neutral_badge(theme, format_bytes(alert.total_rss_bytes))),
+            )
+            .child(
+                text(match lang {
+                    Language::En => format!("Harnesses: [{harness_list}] · PIDs: [{pid_list}]"),
+                    Language::Vi => format!("Nền tảng: [{harness_list}] · PID: [{pid_list}]"),
+                })
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+            );
+
+        rows_col = rows_col.child(
+            row()
+                .key(format!("agents-mcp-storm-row-{idx}"))
+                .role("group")
+                .label(format!(
+                    "{} · {} instances · {} RSS",
+                    alert.server_signature,
+                    alert.pids.len(),
+                    format_bytes(alert.total_rss_bytes)
+                ))
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(10.0)
+                .center_y()
+                .flex_wrap()
+                .radius(k.radius.sm)
+                .continuous_corners()
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.danger.border)
+                .child(el().grow(1.0).shrink().min_w(160.0).child(row_body))
+                .child(action_btns),
+        );
+    }
+
+    bento_card(
+        theme,
+        "agents-duplicate-mcp-storm-banner",
+        tr(lang, "agents.duplicate_mcp_storm"),
+        None,
+        Some(k.c.danger.fg),
+        None,
+        header_actions,
+        rows_col,
+    )
+    .role("alert")
+    .border(1.0, k.c.danger.border)
 }
 
 fn render_summary_toolbar<S: GuiHost>(
@@ -220,16 +394,14 @@ fn render_summary_toolbar<S: GuiHost>(
             (k.c.danger.fg, k.c.danger.bg, k.c.danger.border),
         ));
 
-    row()
+    let bar = row()
         .key("agents-summary")
         .w_full()
+        .min_w(0.0)
         .padding(10.0)
         .gap(10.0)
         .center_y()
         .flex_wrap()
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
         .child(badges)
         .child(spacer())
         .child(
@@ -263,6 +435,7 @@ fn render_summary_toolbar<S: GuiHost>(
             Button::new(tr(lang, "gui.agents.reap_all_orphans"))
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
+                .disabled(orphans == 0)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
@@ -275,14 +448,15 @@ fn render_summary_toolbar<S: GuiHost>(
                 })
                 .build(k)
                 .key("agents-reap-orphans-btn"),
-        )
+        );
+    apply_card_surface(bar, theme, k.radius.md)
 }
 
 fn anomaly_pill(
     theme: &BroomieTheme,
     label: String,
     highlighted: bool,
-    role: (rune::Color, rune::Color, rune::Color),
+    role: (Color, Color, Color),
 ) -> El {
     let k = &theme.kit;
     if highlighted {
@@ -292,20 +466,80 @@ fn anomaly_pill(
     }
 }
 
+fn render_tree_connector(theme: &BroomieTheme, depth: usize) -> El {
+    let stroke = theme.kit.c.border_base;
+    let accent_dot = theme.kit.c.text_faint;
+    let indent_w = ((depth.saturating_sub(1) as f32) * 14.0).min(56.0);
+    let total_w = indent_w + 18.0;
+
+    canvas_with(move |size: [f32; 2], _scale: f32| {
+        let h = size[1].max(24.0);
+        let mid_y = h * 0.5;
+        let x_stem = indent_w + 5.0;
+        let x_end = indent_w + 15.0;
+        Shape::new()
+            .line([x_stem, 2.0], [x_stem, mid_y], 1.25, LineCap::Round, stroke)
+            .line(
+                [x_stem, mid_y],
+                [x_end, mid_y],
+                1.25,
+                LineCap::Round,
+                stroke,
+            )
+            .line(
+                [x_end, mid_y],
+                [x_end + 0.01, mid_y],
+                3.0,
+                LineCap::Round,
+                accent_dot,
+            )
+    })
+    .w(total_w)
+    .h(28.0)
+    .a11y_hidden()
+}
+
 fn render_agent_tree_list<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
+    let k = &theme.kit;
     let rows = state.filtered_agent_rows();
-    let mut table_col = col().key("agents-table").w_full().min_h(0.0).gap(6.0);
+    let mut table_col = col()
+        .key("agents-table")
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(6.0);
+
+    if state.agents.is_none() && (state.busy || state.active_slot_count > 0) {
+        return table_col.child(skeleton_table_rows(
+            theme,
+            "agents-loading-skeleton",
+            4,
+            reduced_motion,
+        ));
+    }
+
     if rows.is_empty() {
-        table_col = table_col.child(empty_state(
+        let cta = Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshActiveSection);
+            })
+            .build(k);
+        table_col = table_col.child(unified_empty_state(
             theme,
             "agents-empty",
+            &glyphs::SPARKLE,
+            Some(k.c.info.fg),
             tr(lang, "agents.title"),
             tr(lang, "gui.agents.empty"),
+            Some(cta),
         ));
         return table_col;
     }
@@ -326,99 +560,238 @@ fn render_agent_tree_list<S: GuiHost>(
     } else {
         None
     };
+    let max_ram = rows
+        .iter()
+        .map(|r| r.memory_bytes)
+        .max()
+        .unwrap_or(1)
+        .max(256 * 1024 * 1024);
 
     for r in &rows[start..end] {
         let selected =
             state.selected_agent_pid == Some(r.pid) || selected_fallback_pid == Some(r.pid);
-        table_col = table_col.child(render_agent_row(theme, lang, r, selected, dispatch));
+        table_col = table_col.child(render_agent_row(
+            theme,
+            lang,
+            r,
+            selected,
+            max_ram,
+            reduced_motion,
+            dispatch,
+        ));
     }
     table_col
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_agent_row<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
     r: &FlatAgentRow,
     selected: bool,
+    max_ram: u64,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let pid = r.pid;
     let st_color = theme.agent_state_color(r.state);
-    let indent = (r.depth as f32) * 18.0;
-    let branch_suffix = r
-        .git_branch
-        .as_deref()
-        .map(|b| format!(" • git:{b}"))
-        .unwrap_or_default();
+    let eco_color = theme.ecosystem_color_by_key(&r.harness_id);
 
-    let mut row_el = row()
-        .key(format!("agent-row-{pid}"))
-        .role("button")
-        .label(format!(
-            "{} (PID {pid}) — {}",
-            r.name,
-            format_agent_state(r.state)
-        ))
-        .w_full()
-        .padding(8.0)
-        .pl(10.0 + indent)
-        .gap(8.0)
-        .center_y()
-        .radius(k.radius.sm)
-        .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
-        .border(
-            1.0,
-            if selected {
-                k.c.border_focus
-            } else if r.state != AgentState::Active {
-                st_color.alpha(0.45)
-            } else {
-                k.c.border_muted
-            },
-        )
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::SelectAgentPid(Some(pid)));
-        });
-
-    if r.depth > 0 {
-        row_el = row_el.child(text("└─").font(k.ty.mono).color(k.c.text_faint));
+    // Leading: crisp SVG tree connector for children + status dot (pulsing when Active).
+    let mut dot = el().size(8.0, 8.0).radius(4.0).fill(st_color).a11y_hidden();
+    if r.state == AgentState::Active && !reduced_motion && !theme.is_high_contrast() {
+        dot = dot.looping(LoopSpec::opacity(2.0, 0.0, 0.45, 1.0));
     }
 
+    let mut leading = row().gap(6.0).center_y().a11y_hidden();
+    if r.depth > 0 {
+        leading = leading.child(render_tree_connector(theme, r.depth));
+    }
+    leading = leading.child(dot);
+
+    // Title row: name + harness badge + Git branch pill + role badge
     let mut title_row = row()
+        .w_full()
+        .min_w(0.0)
         .gap(6.0)
         .center_y()
-        .child(text(&r.name).font(k.ty.ui_medium).color(k.c.text_base))
+        .flex_wrap()
         .child(
-            text(format!("[{}]", r.harness_id))
-                .font(k.ty.mono)
-                .color(k.c.text_accent),
+            text(&r.name)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .truncate(),
+        )
+        .child(status_pill(
+            theme,
+            &r.harness_id,
+            eco_color,
+            if theme.is_high_contrast() {
+                k.c.bg_deep
+            } else {
+                eco_color.alpha(if theme.dark { 0.16 } else { 0.12 })
+            },
+            if theme.is_high_contrast() {
+                eco_color
+            } else {
+                eco_color.alpha(0.36)
+            },
+        ));
+
+    if let Some(branch) = &r.git_branch
+        && !branch.is_empty()
+    {
+        title_row = title_row.child(
+            status_pill(
+                theme,
+                format!("⎇ {branch}"),
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+            )
+            .key(format!("agent-branch-pill-{pid}")),
         );
+    }
+
     if let Some(rb) = role_badge_el(theme, lang, r.role) {
         title_row = title_row.child(rb.key(format!("agent-role-badge-{pid}")));
     }
 
-    row_el
+    // Subtitle metadata: PID, localized role, ports, and anomaly reason
+    let ports_suffix = if r.listening_ports.is_empty() {
+        String::new()
+    } else {
+        let joined = r
+            .listening_ports
+            .iter()
+            .take(3)
+            .map(|p| format!(":{p}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(" • {joined}")
+    };
+    let reason_suffix = if r.state != AgentState::Active && !r.reason.is_empty() {
+        format!(" • {}", r.reason)
+    } else {
+        String::new()
+    };
+
+    let body = col().w_full().min_w(0.0).gap(3.0).child(title_row).child(
+        text(format!(
+            "PID {pid} • {}{ports_suffix}{reason_suffix}",
+            localized_agent_role(lang, r.role)
+        ))
+        .font(k.ty.small)
+        .color(k.c.text_muted)
+        .truncate(),
+    );
+
+    // RAM heat bar (proportional to highest agent RAM / 1 GiB thermal scale)
+    let ram_frac = (r.memory_bytes as f32 / max_ram as f32).clamp(0.06, 1.0);
+    let ram_heat_pct =
+        ((r.memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 65.0).clamp(10.0, 100.0) as f32;
+    let ram_color = thermal_load_color(theme, ram_heat_pct);
+
+    let ram_bar = row()
+        .w(52.0)
+        .h(5.0)
+        .radius(2.5)
+        .continuous_corners()
+        .fill(k.c.layer_03)
+        .a11y_hidden()
         .child(
-            col().grow(1.0).shrink().gap(2.0).child(title_row).child(
-                text(format!(
-                    "PID {pid} • {} • {:.1}% CPU • {}{branch_suffix}",
-                    localized_agent_role(lang, r.role),
-                    r.cpu_percent,
-                    format_bytes(r.memory_bytes)
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate(),
-            ),
+            el().grow(ram_frac)
+                .min_w(0.0)
+                .h_full()
+                .radius(2.5)
+                .fill(ram_color),
         )
+        .child(el().grow((1.0 - ram_frac).max(0.0)).min_w(0.0).h_full());
+
+    let metrics_col = col()
+        .gap(3.0)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!("{:.1}% CPU", r.cpu_percent))
+                        .font(theme.ty_mono_num)
+                        .color(if r.cpu_percent >= 50.0 {
+                            k.c.warning.fg
+                        } else {
+                            k.c.text_muted
+                        }),
+                )
+                .child(
+                    text(format_bytes(r.memory_bytes))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base),
+                ),
+        )
+        .child(ram_bar);
+
+    let trailing = row()
+        .gap(10.0)
+        .center_y()
+        .child(metrics_col)
         .child(status_pill(
             theme,
             format_agent_state(r.state),
             st_color,
             k.c.layer_02,
             st_color.alpha(0.45),
-        ))
+        ));
+
+    // Hover quick-reap action
+    let quick_reap_label = if r.state != AgentState::Active {
+        match lang {
+            Language::En => "Reap",
+            Language::Vi => "Dọn",
+        }
+    } else {
+        match lang {
+            Language::En => "Stop",
+            Language::Vi => "Dừng",
+        }
+    };
+    let quick_reap_btn = Button::new(quick_reap_label)
+        .variant(if r.state != AgentState::Active {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::RequestReapAgents {
+                    action: ReapAction::GracefulKill { pid },
+                    dry_run: false,
+                },
+            );
+        })
+        .build(k)
+        .key(format!("agent-quick-reap-{pid}"));
+
+    let mut card = InteractiveRow::new(
+        format!("agent-row-{pid}"),
+        format!("{} (PID {pid}) — {}", r.name, format_agent_state(r.state)),
+        body,
+    )
+    .selected(selected)
+    .accent(st_color)
+    .leading(leading)
+    .hover_action(quick_reap_btn)
+    .trailing(trailing)
+    .build_clickable(theme, GuiAction::SelectAgentPid(Some(pid)), dispatch);
+
+    if !selected && r.state != AgentState::Active {
+        card = card.border(1.0, st_color.alpha(0.42));
+    }
+    card
 }
 
 fn render_last_reap_card(theme: &BroomieTheme, lang: Language, report: &ReapReport) -> El {
@@ -494,7 +867,12 @@ fn format_pid_list(pids: &[u32]) -> String {
     }
 }
 
-fn render_supported_agents_section(state: &GuiState, theme: &BroomieTheme, lang: Language) -> El {
+fn render_supported_agents_section<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
     let k = &theme.kit;
     let clean_items = state
         .scan_summary
@@ -559,19 +937,151 @@ fn render_supported_agents_section(state: &GuiState, theme: &BroomieTheme, lang:
         );
     }
 
-    let query = state.search_query.trim().to_ascii_lowercase();
+    let global_query = state.search_query.trim().to_ascii_lowercase();
+    let cat_filter = state.agents_catalog_filter.trim().to_ascii_lowercase();
+    let status_filter = match cat_filter.as_str() {
+        "status:running" => Some(SupportedAgentLiveStatus::Running),
+        "status:detected" => Some(SupportedAgentLiveStatus::Detected),
+        "status:supported" => Some(SupportedAgentLiveStatus::Supported),
+        _ => None,
+    };
+    let catalog_text_query = if status_filter.is_some() {
+        ""
+    } else {
+        cat_filter.as_str()
+    };
+
     let visible_agents: Vec<&ResolvedSupportedAgent> = dir
         .agents
         .iter()
-        .filter(|entry| matches_supported_agent_query(entry, lang, &query))
+        .filter(|entry| {
+            if let Some(sf) = status_filter
+                && entry.status != sf
+            {
+                return false;
+            }
+            if !catalog_text_query.is_empty()
+                && !matches_supported_agent_query(entry, lang, catalog_text_query)
+            {
+                return false;
+            }
+            matches_supported_agent_query(entry, lang, &global_query)
+        })
         .collect();
 
-    let body = if visible_agents.is_empty() {
-        empty_state(
+    let supported_only_count = dir
+        .total_supported
+        .saturating_sub(dir.running_count + dir.detected_count);
+
+    let filter_chips = [
+        (
+            "",
+            match lang {
+                Language::En => format!("All ({})", dir.total_supported),
+                Language::Vi => format!("Tất cả ({})", dir.total_supported),
+            },
+            "agents-catalog-filter-all",
+        ),
+        (
+            "status:running",
+            format!(
+                "{} ({})",
+                tr(lang, "agents.supported.summary_running"),
+                dir.running_count
+            ),
+            "agents-catalog-filter-running",
+        ),
+        (
+            "status:detected",
+            format!(
+                "{} ({})",
+                tr(lang, "agents.supported.summary_detected"),
+                dir.detected_count
+            ),
+            "agents-catalog-filter-detected",
+        ),
+        (
+            "status:supported",
+            format!(
+                "{} ({})",
+                tr(lang, "agents.supported.summary_supported"),
+                supported_only_count
+            ),
+            "agents-catalog-filter-supported",
+        ),
+    ];
+
+    let mut filter_bar = row()
+        .key("agents-catalog-filter-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap();
+    for (token, label, key) in filter_chips {
+        let active = cat_filter == token;
+        let token_owned = token.to_string();
+        filter_bar = filter_bar.child(
+            Button::new(label)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetAgentsCatalogFilter(token_owned.clone()),
+                    );
+                })
+                .build(k)
+                .key(key),
+        );
+    }
+
+    if !cat_filter.is_empty() || !global_query.is_empty() {
+        filter_bar = filter_bar.child(
+            text(match lang {
+                Language::En => {
+                    format!("Showing {} / {}", visible_agents.len(), dir.total_supported)
+                }
+                Language::Vi => format!(
+                    "Hiển thị {} / {}",
+                    visible_agents.len(),
+                    dir.total_supported
+                ),
+            })
+            .font(theme.ty_mono_num)
+            .color(k.c.text_muted),
+        );
+    }
+
+    let grid_body = if visible_agents.is_empty() {
+        unified_empty_state(
             theme,
             "agents-supported-empty",
+            &glyphs::SEARCH,
+            Some(k.c.text_muted),
             tr(lang, "agents.supported.title"),
             tr(lang, "agents.supported.no_match"),
+            if !cat_filter.is_empty() {
+                Some(
+                    Button::new(match lang {
+                        Language::En => "Reset Filter",
+                        Language::Vi => "Xóa bộ lọc",
+                    })
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetAgentsCatalogFilter(String::new()));
+                    })
+                    .build(k),
+                )
+            } else {
+                None
+            },
         )
     } else {
         let mut grid = row()
@@ -586,6 +1096,41 @@ fn render_supported_agents_section(state: &GuiState, theme: &BroomieTheme, lang:
         grid
     };
 
+    let catalog_open = !state.agents_catalog_user_collapsed
+        && (state.agents_catalog_expanded || !cat_filter.is_empty() || !global_query.is_empty());
+
+    let toggle_title = if catalog_open {
+        match lang {
+            Language::En => format!("Hide catalog ({} agents)", dir.total_supported),
+            Language::Vi => format!("Thu gọn danh mục ({} agent)", dir.total_supported),
+        }
+    } else {
+        match lang {
+            Language::En => format!("Browse all {} supported coding agents", dir.total_supported),
+            Language::Vi => format!(
+                "Xem tất cả {} coding agent được hỗ trợ",
+                dir.total_supported
+            ),
+        }
+    };
+
+    let collapsible = Collapsible::new(toggle_title, catalog_open)
+        .arrow_always()
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleAgentsCatalogExpanded);
+        })
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .pt(8.0)
+                .gap(10.0)
+                .child(filter_bar)
+                .child(grid_body),
+        )
+        .build(k)
+        .key("agents-supported-collapsible");
+
     bento_card(
         theme,
         "agents-supported-catalog-card",
@@ -594,7 +1139,7 @@ fn render_supported_agents_section(state: &GuiState, theme: &BroomieTheme, lang:
         None,
         None,
         header_actions,
-        body,
+        collapsible,
     )
 }
 
@@ -749,6 +1294,7 @@ fn render_supported_agent_card(
         .padding(12.0)
         .gap(8.0)
         .radius(k.radius.md)
+        .continuous_corners()
         .fill(k.c.layer_02)
         .border(1.0, card_border)
         .child(header)

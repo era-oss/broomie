@@ -3,17 +3,20 @@ use std::path::PathBuf;
 
 use broomie_core::Language;
 use broomie_core::platform::OsKind;
+use broomie_core::recovery::DestinationCheck;
 use broomie_i18n::tr;
 use rune::{Align, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, ControlSize, Table, TableColumn, TableStyle, TextInput,
 };
 
+use super::safe_destination_flow_strip;
 use crate::components::inspector::{
     bento_card, callout_banner, empty_state, kv_row, neutral_badge, status_pill,
 };
 use crate::state::{
-    FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionId, format_bytes,
+    FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionId, RecoveryInspectorTarget,
+    format_bytes,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -177,7 +180,13 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                 .build(k),
         )
         .child(spacer())
-        .child(neutral_badge(theme, format!("Dest: {dest_label}")))
+        .child(neutral_badge(
+            theme,
+            match lang {
+                Language::En => format!("Dest: {dest_label}"),
+                Language::Vi => format!("Đích: {dest_label}"),
+            },
+        ))
         .child(
             Button::new(tr(lang, "picker.choose_folder"))
                 .variant(ButtonVariant::Outline)
@@ -192,15 +201,18 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                 .build(k),
         )
         .child(
-            Button::new("Original Path")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .disabled(rec.trash_restore_dest.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
-                })
-                .build(k)
-                .key("recovery-trash-dest-reset-btn"),
+            Button::new(match lang {
+                Language::En => "Reset Path",
+                Language::Vi => "Đặt lại",
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .disabled(rec.trash_restore_dest.is_none())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
+            })
+            .build(k)
+            .key("recovery-trash-dest-reset-btn"),
         )
         .child(
             Button::new(tr(lang, "recovery.trash.restore_selected"))
@@ -323,7 +335,13 @@ pub(super) fn render_trash_undo<S: GuiHost>(
             }
         })
         .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleTrashItem(row_id.to_string()));
+            dispatch(
+                s,
+                tx,
+                GuiAction::InspectRecoveryItem(RecoveryInspectorTarget::TrashItem(
+                    row_id.to_string(),
+                )),
+            );
         })
         .build(host, k);
 
@@ -335,6 +353,31 @@ pub(super) fn render_trash_undo<S: GuiHost>(
             .border(1.0, k.c.border_weak)
             .child(table.h_full())
     };
+
+    let pending_check = DestinationCheck::Unknown {
+        reason: match lang {
+            Language::En => "Destination volume check pending",
+            Language::Vi => "Đang chờ kiểm tra ổ đĩa đích",
+        }
+        .to_string(),
+    };
+    let trash_dest_check_ref = if rec.trash_restore_dest.is_some() {
+        Some(rec.current_trash_dest_check().unwrap_or(&pending_check))
+    } else {
+        None
+    };
+
+    let trash_dest_flow = safe_destination_flow_strip(
+        theme,
+        lang,
+        "recovery-trash-dest-flow",
+        match lang {
+            Language::En => "OS Trash",
+            Language::Vi => "Thùng rác",
+        },
+        &dest_label,
+        trash_dest_check_ref,
+    );
 
     let trash_card = bento_card(
         theme,
@@ -349,6 +392,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
             .min_w(0.0)
             .gap(10.0)
             .child(trash_controls)
+            .child(trash_dest_flow)
             .child(trash_table_el),
     );
 
@@ -481,7 +525,86 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                 .key("recovery-vault-protect-btn"),
         );
 
-    let mut vault_body = col().w_full().min_w(0.0).gap(10.0).child(vault_controls);
+    let vault_dest_label = rec
+        .trash_restore_dest
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| match lang {
+            Language::En => "Original Path (in-place restore)".to_string(),
+            Language::Vi => "Đường dẫn gốc (khôi phục tại chỗ)".to_string(),
+        });
+
+    let pending_vault_check = DestinationCheck::Unknown {
+        reason: match lang {
+            Language::En => "Destination volume check pending",
+            Language::Vi => "Đang chờ kiểm tra ổ đĩa đích",
+        }
+        .to_string(),
+    };
+    let vault_dest_check_ref = if rec.trash_restore_dest.is_some() {
+        Some(
+            rec.current_trash_dest_check()
+                .unwrap_or(&pending_vault_check),
+        )
+    } else {
+        None
+    };
+
+    let vault_dest_strip = row()
+        .key("recovery-vault-dest-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            el().grow(1.0)
+                .shrink()
+                .min_w(220.0)
+                .child(safe_destination_flow_strip(
+                    theme,
+                    lang,
+                    "recovery-vault-dest-flow",
+                    tr(lang, "vault.title"),
+                    &vault_dest_label,
+                    vault_dest_check_ref,
+                )),
+        )
+        .child(
+            Button::new(tr(lang, "picker.choose_folder"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::PickFolder(FolderPickTarget::RecoveryTrashDest),
+                    );
+                })
+                .build(k)
+                .key("recovery-vault-dest-pick-btn"),
+        )
+        .child(
+            Button::new(match lang {
+                Language::En => "Original Path",
+                Language::Vi => "Đường dẫn gốc",
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .disabled(rec.trash_restore_dest.is_none())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetRecoveryTrashRestoreDest(None));
+            })
+            .build(k)
+            .key("recovery-vault-dest-reset-btn"),
+        );
+
+    let mut vault_body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(vault_controls)
+        .child(vault_dest_strip);
 
     if let Some(outcome) = &rec.last_vault_protect {
         vault_body = vault_body.child(kv_row(
@@ -539,7 +662,10 @@ pub(super) fn render_cow_vault<S: GuiHost>(
         let mut entries_col = col().w_full().min_w(0.0).gap(6.0);
         for (idx, entry) in rec.vault_entries.iter().enumerate() {
             let entry_id = entry.id.clone();
+            let entry_id_inspect = entry.id.clone();
             let dest_override = rec.trash_restore_dest.clone();
+            let inspected = state.selected_recovery_inspector_target.as_ref()
+                == Some(&RecoveryInspectorTarget::VaultEntry(entry.id.clone()));
             let cow_pill = if entry.used_cow_clone {
                 status_pill(
                     theme,
@@ -556,6 +682,15 @@ pub(super) fn render_cow_vault<S: GuiHost>(
             entries_col = entries_col.child(
                 row()
                     .key(format!("recovery-vault-row-{idx}"))
+                    .role("button")
+                    .label(format!(
+                        "{} ({}) — {} {}",
+                        entry.original_path,
+                        format_bytes(entry.size_bytes),
+                        tr(lang, "vault.restore"),
+                        vault_dest_label
+                    ))
+                    .focusable(true)
                     .w_full()
                     .min_w(0.0)
                     .padding(10.0)
@@ -563,8 +698,25 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                     .center_y()
                     .flex_wrap()
                     .radius(k.radius.sm)
-                    .fill(k.c.layer_02)
-                    .border(1.0, k.c.border_weak)
+                    .fill(if inspected { k.c.info.bg } else { k.c.layer_02 })
+                    .border(
+                        1.0,
+                        if inspected {
+                            k.c.info.border
+                        } else {
+                            k.c.border_weak
+                        },
+                    )
+                    .hover_fill(k.c.layer_03)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::InspectRecoveryItem(RecoveryInspectorTarget::VaultEntry(
+                                entry_id_inspect.clone(),
+                            )),
+                        );
+                    })
                     .child(cow_pill)
                     .child(
                         col()

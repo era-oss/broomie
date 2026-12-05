@@ -1,5 +1,6 @@
 //! Reusable Broomie UI components built on `rune` and `rune-kit`.
 
+pub mod celebration;
 pub mod charts;
 pub mod detail_inspector;
 pub mod header;
@@ -7,4 +8,5 @@ pub mod inspector;
 pub mod markdown;
 pub mod modals;
 pub mod sidebar;
+pub mod skeleton;
 pub mod toasts;
