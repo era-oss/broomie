@@ -604,11 +604,24 @@ async fn workstation_dev_caches_and_zero_user_cache_overlap() {
             .iter()
             .any(|i| i.path == root.join(".cache/trivy") && i.cleaner_id == "dev.other_langs")
     );
+    #[cfg(target_os = "linux")]
     assert!(
         all_items
             .iter()
             .any(|i| i.path == root.join(".cache/tracker3") && i.cleaner_id == "system.linux")
     );
+    #[cfg(not(target_os = "linux"))]
+    {
+        let linux_items = LinuxSystemCleaner
+            .scan(&ctx, &cancel)
+            .await
+            .expect("linux scan");
+        assert!(
+            linux_items
+                .iter()
+                .any(|i| i.path == root.join(".cache/tracker3") && i.cleaner_id == "system.linux")
+        );
+    }
 }
 
 #[tokio::test]

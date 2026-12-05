@@ -20,7 +20,9 @@ use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro,
     MockElevationRunner, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
 };
-use broomie_core::storage::{LATEST_SCHEMA_VERSION, LEGACY_MAX_SCHEMA_VERSION, StorageDb};
+#[cfg(unix)]
+use broomie_core::storage::LEGACY_MAX_SCHEMA_VERSION;
+use broomie_core::storage::{LATEST_SCHEMA_VERSION, StorageDb};
 use broomie_core::{
     BackendMode, BackgroundJobInfo, BackgroundJobState, BroomieConfig, BroomieError,
     CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, CoreBackend, CoreCommand, CoreEvent,
