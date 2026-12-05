@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0](https://github.com/era-oss/broomie/releases/tag/v0.8.0) - 2026-12-05
+
+### Added
+
+- **workspace:** Deliver batch 3 UI 2.0, GUI/TUI parity, disk optimization, and safe cleaners ([be5c5df](https://github.com/era-oss/broomie/commit/be5c5dfcc56bfa0ccd6cf3fc40c088c8fa845224))
+
+### Fixed
+
+- **ci:** Resolve Windows and macOS clippy lints in analyzer and cleaners ([25e7456](https://github.com/era-oss/broomie/commit/25e7456adce591926fea3d31946a03bfb220475a))
+- **ci:** Satisfy let_underscore_must_use on macOS and unused_mut on Windows ([551f5e5](https://github.com/era-oss/broomie/commit/551f5e577786bff3a18ee44d0d171576eb2961b5))
+- **cross-platform:** Fix macOS /private/var ancestor symlinks, ClearLogs race, worktree path matching, and Windows test parity ([d6fba2a](https://github.com/era-oss/broomie/commit/d6fba2a21367e891fbe8b1688db40056f89e9783))
+- **tui,windows:** Compute word-wrapped scroll bounds accurately in scrollable paragraphs ([919cc52](https://github.com/era-oss/broomie/commit/919cc52da1bc5f590cdba3fd7b9097cffc0045da))
+- **tui,tests:** Dismiss floating toasts before asserting bottom-right inspector diff text ([61f35fd](https://github.com/era-oss/broomie/commit/61f35fd99847e5acf6eaa741ee246d214cb88993))
 ## [0.7.0](https://github.com/era-oss/broomie/releases/tag/v0.7.0) - 2026-12-04
 
 ### Added
