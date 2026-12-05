@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0](https://github.com/era-oss/broomie/releases/tag/v0.9.0) - 2026-12-05
+
+### Added
+
+- **workspace:** Add self-update guard, orphan/sort/trash UX, elevation caching, Linux Btrfs/paccache, and TUI/GUI polish ([fbb89bc](https://github.com/era-oss/broomie/commit/fbb89bc6b45846b72da04b2aef0b146e93abec5e))
+
+### Fixed
+
+- **ci,tests:** Gate unix-only LEGACY_MAX_SCHEMA_VERSION import and non-linux tracker3 registry assertion ([6482c53](https://github.com/era-oss/broomie/commit/6482c53b2169a439eff1239eefd93e871e19eb4a))
+- **ci,tests:** Ungate CoreBackend/CoreCommand imports used cross-platform in safety_guard ([c64db8a](https://github.com/era-oss/broomie/commit/c64db8a0afdbf49fd5b6a50d5ad1819e58d2aca1))
+- **ci,tui:** Scope probe_wayland_socket_in_dir test import to cfg(unix) ([cb1a78d](https://github.com/era-oss/broomie/commit/cb1a78dc17eaa4d287fd8a7531d3ad921376af4a))
+- **ci,tui:** Use Windows named pipe endpoint and isolated tempdir in TUI tests ([0d6e899](https://github.com/era-oss/broomie/commit/0d6e899e41c4925e35bb493a75755e802f795fdb))
 ## [0.8.0](https://github.com/era-oss/broomie/releases/tag/v0.8.0) - 2026-12-05
 
 ### Added
