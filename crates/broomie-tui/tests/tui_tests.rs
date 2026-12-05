@@ -5852,17 +5852,18 @@ async fn v0_3_0_disk_snapshots_temporal_diff_and_ncdu_export() {
     for lang in [Language::En, Language::Vi] {
         state.language = lang;
         state.inspector_scroll = 0;
-        let (_buf_top, txt_top) = draw_to_string(&mut state, 150, 42);
+        let (_buf_top, mut txt) = draw_to_string(&mut state, 150, 42);
         for _ in 0..8 {
-            state.apply_action(Action::MoveDown);
+            let prev = state.inspector_scroll;
+            for _ in 0..8 {
+                state.apply_action(Action::MoveDown);
+            }
+            let (_buf_page, page_txt) = draw_to_string(&mut state, 150, 42);
+            txt.push_str(&page_txt);
+            if state.inspector_scroll == prev {
+                break;
+            }
         }
-        let (_buf_mid, txt_mid) = draw_to_string(&mut state, 150, 42);
-        for _ in 0..8 {
-            state.apply_action(Action::MoveDown);
-        }
-        let (_buf_bot, mut txt) = draw_to_string(&mut state, 150, 42);
-        txt.push_str(&txt_mid);
-        txt.push_str(&txt_top);
         assert!(txt.contains("target/debug"));
         assert!(txt.contains("Downloads/old.iso"));
         match lang {

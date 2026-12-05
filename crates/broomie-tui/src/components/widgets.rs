@@ -940,7 +940,59 @@ pub fn format_health_grade_label(grade: HealthGrade, lang: Language) -> &'static
     }
 }
 
-/// Estimates rendered line count for wrapped lines at `width` columns.
+fn count_word_wrapped_rows(text: &str, max_width: usize) -> usize {
+    if max_width == 0 {
+        return 0;
+    }
+    if display_width(text) <= max_width {
+        return 1;
+    }
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    let mut pending_ws = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            let mut ws_w = 0usize;
+            while let Some(&c) = chars.peek() {
+                if !c.is_whitespace() {
+                    break;
+                }
+                chars.next();
+                ws_w += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            }
+            pending_ws += ws_w;
+        } else {
+            let mut word_w = 0usize;
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                chars.next();
+                word_w += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            }
+            if col > 0 && col + pending_ws + word_w > max_width {
+                rows += 1;
+                col = 0;
+                pending_ws = 0;
+            } else {
+                col += pending_ws;
+                pending_ws = 0;
+            }
+            if word_w > max_width {
+                let extra = (word_w - 1) / max_width;
+                rows += extra;
+                let rem = word_w % max_width;
+                col = if rem == 0 { max_width } else { rem };
+            } else {
+                col += word_w;
+            }
+        }
+    }
+    rows
+}
+
+/// Estimates rendered line count for word-wrapped lines at `width` columns.
 pub fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
     if width == 0 {
         return 0;
@@ -949,8 +1001,8 @@ pub fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
     lines
         .iter()
         .map(|line| {
-            let line_w = line.width();
-            if line_w == 0 { 1 } else { line_w.div_ceil(w) }
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            count_word_wrapped_rows(&text, w)
         })
         .sum()
 }
