@@ -624,6 +624,8 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                     "minimize_to_tray is enabled but system tray is unavailable; quitting normally"
                 );
             }
+            s.gui.clear_session_elevation_password();
+            s.gui.widgets.clear_password();
             s.tray = None;
             s.last_tray_fingerprint = None;
             tx.quit();
@@ -660,6 +662,8 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             last_tray_poll: Instant::now(),
             last_auto_fetched_snapshot: None,
             last_auto_fetched_source: None,
+            force_update_detaching_gen: None,
+            force_update_prep_gen: 0,
             app_handle: init_handle,
         })
         .on_ready(move |_| {

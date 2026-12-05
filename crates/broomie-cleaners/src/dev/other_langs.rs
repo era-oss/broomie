@@ -16,9 +16,9 @@ impl CleanerModule for OtherLangsDevCleaner {
     fn meta(&self) -> CleanerMeta {
         CleanerMeta {
             id: "dev.other_langs".to_string(),
-            name: "Ruby, Dart, Zig, .NET, PHP, C/C++, Terraform & Bazel".to_string(),
+            name: "Ruby, Dart, Zig, .NET, PHP, C/C++, Terraform, Trivy & Bazel".to_string(),
             description:
-                "RubyGems, Bundler, Pub, Zig, NuGet, Composer, ccache, Terraform & Bazel caches"
+                "RubyGems, Bundler, Pub, Zig, NuGet, Composer, ccache, Terraform, Trivy & Bazel caches"
                     .to_string(),
             category: CleanerCategory::DevGlobal,
             risk: RiskLevel::Safe,
@@ -160,7 +160,7 @@ impl CleanerModule for OtherLangsDevCleaner {
             },
         ];
 
-        scan_dev_targets(
+        let mut items = scan_dev_targets(
             "dev.other_langs",
             CleanerCategory::DevGlobal,
             &[
@@ -182,6 +182,35 @@ impl CleanerModule for OtherLangsDevCleaner {
             ctx,
             cancel,
         )
-        .await
+        .await?;
+
+        let trivy_specs = [DevTargetSpec {
+            label: "Trivy Vulnerability DB & Cache",
+            env_overrides: &[("TRIVY_CACHE_DIR", "")],
+            templates: &[
+                "$XDG_CACHE_HOME/trivy",
+                "~/.cache/trivy",
+                "~/Library/Caches/trivy",
+                "%LOCALAPPDATA%/trivy",
+                "%USERPROFILE%/.cache/trivy",
+            ],
+            risk: RiskLevel::Safe,
+            notes: Some(
+                "Trivy vulnerability DB, Java DB, and scan cache (re-downloaded automatically)",
+            ),
+        }];
+        items.extend(
+            scan_dev_targets(
+                "dev.other_langs",
+                CleanerCategory::DevGlobal,
+                &["trivy"],
+                &trivy_specs,
+                ctx,
+                cancel,
+            )
+            .await?,
+        );
+
+        Ok(items)
     }
 }

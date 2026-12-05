@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -9,8 +9,9 @@ use crate::error::CleanerError;
 #[cfg(unix)]
 use crate::fs_util::current_unix_uid;
 use crate::fs_util::{
-    MIN_TEMP_ENTRY_AGE, emit_progress, is_excluded, is_protected_cleaner_target, is_real_dir,
-    is_temp_entry_aged_at_least, make_item_id, measure_path, run_blocking_scan,
+    MIN_TEMP_ENTRY_AGE, ProtectedScanContext, emit_progress, is_excluded,
+    is_protected_cleaner_target, is_real_dir, is_temp_entry_aged_at_least, make_item_id,
+    measure_dir_if_safe_for_clean, measure_path, run_blocking_scan,
 };
 use crate::system::linux::{
     LinuxTempRootSpec, collect_linux_tmp_candidates_with_roots_and_cancel,
@@ -34,10 +35,13 @@ pub struct CommonCandidate {
 
 /// Collects pure candidate paths for [`CommonSystemCleaner`] from [`StandardPaths`].
 pub fn collect_common_candidates(paths: &StandardPaths) -> Vec<CommonCandidate> {
+    let protected_ctx = ProtectedScanContext::for_paths(paths);
     collect_common_candidates_inner(
         paths,
         true,
         cfg!(target_os = "linux"),
+        &protected_ctx,
+        None,
         &CancellationToken::new(),
     )
     .unwrap_or_default()
@@ -53,24 +57,42 @@ pub fn collect_common_candidates_for_profile(
     profile: &PlatformProfile,
     paths: &StandardPaths,
 ) -> Vec<CommonCandidate> {
-    collect_common_candidates_for_profile_with_cancel(profile, paths, &CancellationToken::new())
-        .unwrap_or_default()
+    let protected_ctx = ProtectedScanContext::for_paths(paths);
+    collect_common_candidates_for_profile_with_cancel(
+        profile,
+        paths,
+        &protected_ctx,
+        None,
+        &CancellationToken::new(),
+    )
+    .unwrap_or_default()
 }
 
 fn collect_common_candidates_for_profile_with_cancel(
     profile: &PlatformProfile,
     paths: &StandardPaths,
+    protected_ctx: &ProtectedScanContext,
+    premeasured: Option<&mut HashMap<PathBuf, (u64, u64)>>,
     cancel: &CancellationToken,
 ) -> Result<Vec<CommonCandidate>, CleanerError> {
     let include_temp = !matches!(profile.os, OsKind::Windows { .. });
     let is_linux = matches!(profile.os, OsKind::Linux(_));
-    collect_common_candidates_inner(paths, include_temp, is_linux, cancel)
+    collect_common_candidates_inner(
+        paths,
+        include_temp,
+        is_linux,
+        protected_ctx,
+        premeasured,
+        cancel,
+    )
 }
 
 fn collect_common_candidates_inner(
     paths: &StandardPaths,
     include_temp: bool,
     is_linux: bool,
+    protected_ctx: &ProtectedScanContext,
+    mut premeasured: Option<&mut HashMap<PathBuf, (u64, u64)>>,
     cancel: &CancellationToken,
 ) -> Result<Vec<CommonCandidate>, CleanerError> {
     let mut candidates = Vec::new();
@@ -156,28 +178,38 @@ fn collect_common_candidates_inner(
         let Ok(entries) = std::fs::read_dir(&cache_root) else {
             continue;
         };
-        let mut child_paths: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.is_empty() || name.starts_with('.') || should_skip_xdg_user_cache(&name) {
-                    return None;
-                }
-                let path = entry.path();
-                let meta = std::fs::symlink_metadata(&path).ok()?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return None;
-                }
-                if dir_contains_socket_or_fifo(&path) || is_protected_cleaner_target(&path) {
-                    return None;
-                }
-                Some((name, path))
-            })
-            .collect();
+        let mut child_paths: Vec<(String, PathBuf, (u64, u64))> = Vec::new();
+        for entry in entries.flatten() {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.is_empty() || name.starts_with('.') || should_skip_xdg_user_cache(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if dir_contains_socket_or_fifo(&path) || is_protected_cleaner_target(&path) {
+                continue;
+            }
+            let Some(measured) = measure_dir_if_safe_for_clean(&path, protected_ctx, cancel)?
+            else {
+                continue;
+            };
+            child_paths.push((name, path, measured));
+        }
         child_paths.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (name, path) in child_paths {
+        for (name, path, measured) in child_paths {
             if seen.insert(path.clone()) {
+                if let Some(cache_map) = premeasured.as_deref_mut() {
+                    cache_map.insert(path.clone(), measured);
+                }
                 candidates.push(CommonCandidate {
                     label: format!("User Cache: {name}"),
                     allowed_root: Some(cache_root.clone()),
@@ -199,6 +231,7 @@ const XDG_SKIPPED_CACHE_NAMES: &[&str] = &[
     // Dedicated system / Broomie entries
     "thumbnails",
     "fontconfig",
+    "tracker3",
     "yay",
     "paru",
     "broomie",
@@ -229,6 +262,7 @@ const XDG_SKIPPED_CACHE_NAMES: &[&str] = &[
     "pnpm",
     "yarn",
     "bun",
+    ".bun",
     "cargo",
     "pip",
     "pypoetry",
@@ -241,12 +275,14 @@ const XDG_SKIPPED_CACHE_NAMES: &[&str] = &[
     "ruff",
     "mypy",
     "pre-commit",
+    "prek",
     "turbo",
     "deno",
     "zig",
     "gem",
     "dart",
     "terraform",
+    "trivy",
     // Coding agent rules
     "claude-cli-nodejs",
     "copilot",
@@ -475,10 +511,22 @@ impl CleanerModule for CommonSystemCleaner {
         let cancel_bg = cancel.clone();
 
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
-            let candidates =
-                collect_common_candidates_for_profile_with_cancel(&profile, &paths, &cancel_bg)?;
-            let (mut items, mut total_files, mut total_bytes) =
-                common_candidates_to_clean_items(candidates, &excludes, &cancel_bg)?;
+            let protected_ctx = ProtectedScanContext::for_paths(&paths);
+            let mut premeasured = HashMap::new();
+            let candidates = collect_common_candidates_for_profile_with_cancel(
+                &profile,
+                &paths,
+                &protected_ctx,
+                Some(&mut premeasured),
+                &cancel_bg,
+            )?;
+            let (mut items, mut total_files, mut total_bytes) = common_candidates_to_clean_items(
+                candidates,
+                &protected_ctx,
+                Some(&premeasured),
+                &excludes,
+                &cancel_bg,
+            )?;
 
             for trash_item in collect_empty_trash_items(&profile, &paths, &excludes, &cancel_bg)? {
                 total_files = total_files.saturating_add(trash_item.file_count);
@@ -523,12 +571,16 @@ pub fn scan_linux_tmp_items_with_roots(
             notes: Some(cand.notes),
         })
         .collect();
-    let (items, _, _) = common_candidates_to_clean_items(candidates, excludes, cancel)?;
+    let protected_ctx = ProtectedScanContext::for_paths(paths);
+    let (items, _, _) =
+        common_candidates_to_clean_items(candidates, &protected_ctx, None, excludes, cancel)?;
     Ok(items)
 }
 
 fn common_candidates_to_clean_items(
     candidates: Vec<CommonCandidate>,
+    protected_ctx: &ProtectedScanContext,
+    premeasured: Option<&HashMap<PathBuf, (u64, u64)>>,
     excludes: &[String],
     cancel: &CancellationToken,
 ) -> Result<(Vec<CleanItem>, u64, u64), CleanerError> {
@@ -543,7 +595,17 @@ fn common_candidates_to_clean_items(
         if is_excluded(&cand.path, excludes) || is_protected_cleaner_target(&cand.path) {
             continue;
         }
-        let (size_bytes, file_count) = measure_path(&cand.path, cancel)?;
+        let (size_bytes, file_count) = if let Some(&(b, f)) =
+            premeasured.and_then(|map| map.get(&cand.path))
+        {
+            (b, f)
+        } else {
+            let Some(measured) = measure_dir_if_safe_for_clean(&cand.path, protected_ctx, cancel)?
+            else {
+                continue;
+            };
+            measured
+        };
         if size_bytes == 0 && file_count == 0 {
             continue;
         }

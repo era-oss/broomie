@@ -44,17 +44,21 @@ pub use broomie_recovery as recovery;
 pub use broomie_storage as storage;
 
 pub use config::{
-    BroomieConfig, DeletionMode, HygieneProfile, IconSet, Language, ScanProfile, ThemeKind,
+    BroomieConfig, DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS, DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS,
+    DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode, ElevationPreference, HYGIENE_CADENCE_HOURS,
+    HygieneProfile, IconSet, Language, ScanProfile, ThemeKind, default_dev_cache_sweep_profile,
     default_hygiene_profiles,
 };
 pub use daemon::{
     BROOMIE_DAEMON_CHILD_ENV, BROOMIE_DAEMON_SOCKET_ENV, BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo,
     BackgroundJobState, CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
     DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig, DaemonCoreBackend, DaemonEndpoint,
-    DaemonLock, DaemonServer, DaemonServerConfig, DaemonStatusInfo, MAX_DAEMON_FRAME_BYTES,
-    ServerFrame, build_id, connect_existing, connect_or_fallback, connect_or_spawn,
-    daemon_protocol_schema, ensure_secure_socket_dir, init_startup_exe, resolve_daemon_endpoint,
-    resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with, spawn_detached_daemon, startup_exe,
+    DaemonLock, DaemonServer, DaemonServerConfig, DaemonStatusInfo, DaemonUpdatePrepOutcome,
+    MAX_DAEMON_FRAME_BYTES, ServerFrame, build_id, connect_existing, connect_or_fallback,
+    connect_or_spawn, daemon_protocol_schema, ensure_daemon_pid_stopped, ensure_secure_socket_dir,
+    force_stop_running_daemon, init_startup_exe, prepare_daemon_for_self_update,
+    resolve_daemon_endpoint, resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with,
+    spawn_detached_daemon, startup_exe,
 };
 pub use diagnostics::{
     DEFAULT_DIAGNOSTIC_CAPACITY, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
@@ -65,7 +69,7 @@ pub use diagnostics::{
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::MockCoreBackend;
 pub use engine::{RealCoreBackend, parse_virustotal_file_json};
-pub use error::{BroomieError, SafetyError};
+pub use error::{BroomieError, SafetyError, is_daemon_busy_error_message};
 pub use events::{
     BackendMode, BackendRuntimeInfo, CleanItemOutcome, CleanSummary, CoreBackend, CoreCommand,
     CoreEvent, DaemonControl, DevInfraInventory, RecoverySessionSummary, ScanSummary,
@@ -76,10 +80,15 @@ pub use hidden_insights::{
     HiddenSpaceInsightPlan, classify_hidden_space_insight,
 };
 pub use hygiene::{
-    hygiene_timer_status, hygiene_timer_status_with_runner, install_hygiene_timer,
-    install_hygiene_timer_with_runner, render_launchd_hygiene_plist, render_schtasks_hygiene_args,
-    render_systemd_hygiene_service, render_systemd_hygiene_timer, select_hygiene_items,
-    uninstall_hygiene_timer, uninstall_hygiene_timer_with_runner, validate_hygiene_profile_name,
+    DevCacheSweepCliStep, DevCacheSweepPlan, DevCacheSweepStepInfo, HygieneCliRunner,
+    HygieneRunRecord, OsHygieneCliRunner, build_dev_cache_sweep_plan, estimate_next_run_rfc3339,
+    hygiene_timer_status, hygiene_timer_status_with_live_query, hygiene_timer_status_with_runner,
+    inspect_dev_cache_sweep_steps, inspect_dev_cache_sweep_steps_with_runner,
+    install_hygiene_timer, install_hygiene_timer_with_runner, load_hygiene_run,
+    parse_schtasks_query_list, parse_systemd_show_output, record_hygiene_run,
+    render_launchd_hygiene_plist, render_schtasks_hygiene_args, render_systemd_hygiene_service,
+    render_systemd_hygiene_timer, select_hygiene_items, uninstall_hygiene_timer,
+    uninstall_hygiene_timer_with_runner, validate_hygiene_profile_name,
 };
 pub use media_cache::StorageMediaHashCache;
 pub use optimizer::{
@@ -87,9 +96,11 @@ pub use optimizer::{
     OptimizationApplyResult, OptimizationCategory, OptimizationOutcome, OptimizationRecommendation,
     OptimizationRegistry, OptimizationReport, OptimizationRisk, OptimizationRule,
     OptimizationSeverity, OptimizationSummary, OptimizeContext, OversizedMacosDb,
-    build_vm_disk_compaction_recommendation, build_wsl_vhdx_recommendation,
-    evaluate_btrfs_snapshot_advisory, evaluate_hardware_health_recommendation,
-    parse_wslconfig_sparse_vhd,
+    PaccacheDryRunSummary, build_paccache_recommendations, build_vm_disk_compaction_recommendation,
+    build_wsl_vhdx_recommendation, evaluate_btrfs_metadata_balance,
+    evaluate_btrfs_snapshot_advisory, evaluate_btrfs_snapshot_advisory_with_audit,
+    evaluate_hardware_health_recommendation, parse_btrfs_usage_metadata,
+    parse_paccache_dry_run_output, parse_wslconfig_sparse_vhd, probe_paccache_dry_run_preview,
 };
 pub use plan::{CLEANUP_PLAN_VERSION, CleanupPlan, build_cleanup_plan, verify_cleanup_plan};
 pub use safety::{

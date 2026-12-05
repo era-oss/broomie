@@ -7,7 +7,7 @@ use broomie_core::analyzer::{
     DuplicateReport, FileAgeBucket, FileVisualCategory, HiddenSpaceInsight, HygieneScanReport,
     LargeFileEntry, LargeOldFilter, MediaDuplicateReport, MediaItem, MediaKind,
     PackageOwnershipReport, VolumeSpaceBreakdown, ZeroLossDedupeReport, classify_file_age_bucket,
-    classify_file_visual_category,
+    classify_file_visual_category, format_btrfs_binary_bytes,
 };
 use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
@@ -755,7 +755,7 @@ pub async fn run_dupes(
     Ok(())
 }
 
-fn write_analyze_human(
+pub(crate) fn write_analyze_human(
     out: &mut dyn Write,
     output: &AnalyzeOutput,
     top: usize,
@@ -863,6 +863,61 @@ fn write_analyze_human(
                 .map(|b| format!(" ({})", format_bytes(b)))
                 .unwrap_or_default();
             writeln!(out, "  Snapshot: {}{}", snap.name, size_note).into_diagnostic()?;
+        }
+        if let Some(ref btrfs) = vb.btrfs_audit {
+            writeln!(out, "  Btrfs & Snapper Audit:").into_diagnostic()?;
+            if let Some(ref meta) = btrfs.metadata {
+                writeln!(
+                    out,
+                    "    Metadata ({}): {} used / {} allocated ({:.1}%, {} sparse)",
+                    meta.profile_label,
+                    format_btrfs_binary_bytes(meta.bytes_used),
+                    format_btrfs_binary_bytes(meta.total_bytes),
+                    meta.usage_percent(),
+                    format_btrfs_binary_bytes(meta.sparse_bytes),
+                )
+                .into_diagnostic()?;
+                if meta.is_dup {
+                    writeln!(
+                        out,
+                        "    Physical Impact ({} {}x): {} used / {} allocated ({} sparse physical)",
+                        meta.profile_label,
+                        meta.dup_multiplier,
+                        format_btrfs_binary_bytes(meta.disk_used),
+                        format_btrfs_binary_bytes(meta.disk_total),
+                        format_btrfs_binary_bytes(meta.physical_sparse_bytes),
+                    )
+                    .into_diagnostic()?;
+                }
+                if let Some(ref ex) = meta.exclusive_operation {
+                    writeln!(out, "    Exclusive Operation / Balance: {ex}").into_diagnostic()?;
+                }
+            }
+            if !btrfs.snapper_configs.is_empty() {
+                let cfgs: Vec<String> = btrfs
+                    .snapper_configs
+                    .iter()
+                    .map(|c| format!("{} ({})", c.name, c.subvolume.display()))
+                    .collect();
+                writeln!(out, "    Snapper Configs: {}", cfgs.join(", ")).into_diagnostic()?;
+            }
+            if let Some(cnt) = btrfs.accessible_snapshot_count {
+                writeln!(
+                    out,
+                    "    Snapshots Visible: {cnt} (subvolumes: {})",
+                    btrfs.btrfs_subvolumes.len()
+                )
+                .into_diagnostic()?;
+            } else if btrfs.root_required_for_snapshots {
+                writeln!(
+                    out,
+                    "    Snapshots: Root privileges required to enumerate subvolumes/snapshots"
+                )
+                .into_diagnostic()?;
+            }
+            for hint in &btrfs.cli_hints {
+                writeln!(out, "    Hint: {hint}").into_diagnostic()?;
+            }
         }
         for note in &vb.notes {
             writeln!(out, "  Note: {note}").into_diagnostic()?;

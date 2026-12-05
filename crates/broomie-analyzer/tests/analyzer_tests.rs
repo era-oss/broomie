@@ -294,6 +294,7 @@ fn app_remnants_detects_unmatched_and_filtered_remnants() {
         estimated_size_bytes: None,
         installed_at: None,
         source: AppSource::Pacman,
+        icon_path: None,
     }];
 
     let all_remnants = find_app_remnants(&paths, &installed, None).unwrap();
@@ -697,6 +698,7 @@ fn group_containers_and_macos_remnants_enforce_strict_dot_boundary() {
         estimated_size_bytes: None,
         installed_at: None,
         source: AppSource::MacAppBundle,
+        icon_path: None,
     }];
 
     // Unmatched scan: group.com.foo.bar is protected, group.com.foo.barbaz + com.orphan.app are surfaced.
@@ -801,6 +803,7 @@ fn sibling_bundle_id_and_channel_protection_guards_shared_remnants() {
             estimated_size_bytes: None,
             installed_at: None,
             source: AppSource::MacAppBundle,
+            icon_path: None,
         },
         InstalledApp {
             name: "AcmeNote Beta".to_string(),
@@ -810,6 +813,7 @@ fn sibling_bundle_id_and_channel_protection_guards_shared_remnants() {
             estimated_size_bytes: None,
             installed_at: None,
             source: AppSource::MacAppBundle,
+            icon_path: None,
         },
     ];
 
@@ -862,6 +866,7 @@ fn sibling_bundle_id_and_channel_protection_guards_shared_remnants() {
         estimated_size_bytes: None,
         installed_at: None,
         source: AppSource::MacAppBundle,
+        icon_path: None,
     }];
     let ff_remnants = find_app_remnants(&paths, &ff_installed, Some("Firefox")).unwrap();
     assert!(ff_remnants.iter().any(|r| r.path.ends_with("Firefox")));
@@ -904,6 +909,7 @@ fn official_uninstaller_warning_flags_edr_mdm_and_ignores_normal_apps() {
         estimated_size_bytes: None,
         installed_at: None,
         source: AppSource::MacAppBundle,
+        icon_path: None,
     };
     assert!(edr_app.official_uninstaller_warning().is_some());
 }

@@ -1074,6 +1074,14 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
             ]
         } else if state.active_tab == TabId::Monitor {
             vec![("j/k", "key.scroll"), ("w", "key.procs")]
+        } else if state.active_tab == TabId::Logs {
+            vec![
+                ("y", "key.copy_report"),
+                ("Y", "tui.key.copy_all_logs"),
+                ("e", "logs.save_report"),
+                ("j/k", "key.scroll"),
+                ("w", "key.master"),
+            ]
         } else {
             vec![("j/k", "key.scroll"), ("w", "key.master")]
         }
@@ -1090,10 +1098,12 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
             TabId::Cleaner => match state.cleaner_subview {
                 CleanerSubView::Items => vec![
                     ("Space", "key.select"),
+                    ("o/O", "key.sort"),
                     ("f", "cleaner.category"),
                     ("a", "key.safe"),
                     ("F", "gui.cleaner.clean_safe"),
                     ("c", "key.clean"),
+                    ("E", "tui.key.empty_trash"),
                     ("e", "key.admin"),
                     ("p", "plan.title"),
                     ("m", "delete_mode.shred"),
@@ -1103,6 +1113,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 ],
                 CleanerSubView::OsTraces => vec![
                     ("Space", "key.select"),
+                    ("o/O", "key.sort"),
                     ("a", "key.safe"),
                     ("c", "key.clean"),
                     ("h/l", "key.subview"),
@@ -1111,6 +1122,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 ],
                 CleanerSubView::DomainPrivacy => vec![
                     ("u", "privacy_domains.protect_btn"),
+                    ("o/O", "key.sort"),
                     ("f", "privacy_domains.filter_all"),
                     ("Space", "key.select"),
                     ("c", "privacy_domains.clean_unprotected"),
@@ -1120,6 +1132,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 ],
                 CleanerSubView::CloudStorage => vec![
                     ("Space", "key.select"),
+                    ("o/O", "key.sort"),
                     ("a", "key.safe"),
                     ("c", "cloud.clean_selected"),
                     ("h/l", "key.subview"),
@@ -1128,6 +1141,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 ],
                 CleanerSubView::External => vec![
                     ("o", "key.open"),
+                    ("v/O", "key.sort"),
                     ("Space", "key.select"),
                     ("a", "key.safe"),
                     ("c", "key.clean"),
@@ -1140,6 +1154,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
             TabId::DevCaches => match state.dev_subview {
                 DevSubView::Caches => vec![
                     ("Space", "key.select"),
+                    ("o/O", "key.sort"),
                     ("f", "dev.hero.ecosystems"),
                     ("a", "key.safe"),
                     ("c", "key.clean"),
@@ -1149,6 +1164,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("w", "key.inspector"),
                 ],
                 DevSubView::AiModels => vec![
+                    ("o/O", "key.sort"),
                     ("f", "ai_models.dedupe_reflink"),
                     ("c", "key.trash"),
                     ("h/l", "key.subview"),
@@ -1157,6 +1173,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 ],
                 DevSubView::AgentStorage => vec![
                     ("Space", "key.select"),
+                    ("o/O", "key.sort"),
                     ("a", "key.safe"),
                     ("c", "key.clean"),
                     ("h/l", "key.subview"),
@@ -1165,6 +1182,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 ],
                 DevSubView::GitHygiene => vec![
                     ("Space", "key.select"),
+                    ("o/O", "key.sort"),
                     ("a", "git_hygiene.select_all_safe"),
                     ("c", "git_hygiene.remove_selected"),
                     ("h/l", "key.subview"),
@@ -1172,6 +1190,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("w", "key.inspector"),
                 ],
                 DevSubView::DevInfra => vec![
+                    ("o/O", "key.sort"),
                     ("h/l", "key.subview"),
                     ("s", "key.scan"),
                     ("w", "key.inspector"),
@@ -1310,12 +1329,13 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("s", "key.refresh"),
                 ],
                 ToolsSubView::Optimize => vec![
-                    ("Enter", "key.apply"),
-                    ("y", "key.copy"),
+                    ("g", "hygiene.palette_run"),
+                    ("G", "hygiene.cadence_label"),
+                    ("n", "hygiene.schedule_enable"),
+                    ("p", "key.apply"),
+                    ("D", "key.dry_run"),
                     ("w", "key.inspector"),
-                    ("s", "key.scan"),
                     ("h/l", "key.subview"),
-                    ("/", "key.filter"),
                 ],
                 ToolsSubView::Persistence => vec![
                     ("v", "persistence.hide_verified_os"),
@@ -1336,13 +1356,19 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("s", "key.scan"),
                     ("h/l", "key.subview"),
                 ],
-                ToolsSubView::Settings => vec![
-                    ("Space/Enter", "key.toggle"),
-                    ("S", "key.save"),
-                    ("t", "key.theme"),
-                    ("L", "key.lang"),
-                    ("I", "key.icons"),
-                ],
+                ToolsSubView::Settings => {
+                    let mut hints = vec![
+                        ("Space/Enter", "key.toggle"),
+                        ("S", "key.save"),
+                        ("t", "key.theme"),
+                        ("L", "key.lang"),
+                        ("I", "key.icons"),
+                    ];
+                    if state.has_cached_session_elevation_password() {
+                        hints.push(("K", "elevation.session.lock_btn"));
+                    }
+                    hints
+                }
                 ToolsSubView::Upgrades => vec![
                     ("Enter", "upgrade.apply_ready"),
                     ("p", "upgrade.pinned"),
@@ -1354,6 +1380,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 ],
                 ToolsSubView::Orphans => vec![
                     ("Space", "key.select"),
+                    ("o/O", "key.sort"),
                     ("a", "key.safe"),
                     ("f", "cleaner.category"),
                     ("c", "key.clean"),
@@ -1368,17 +1395,25 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("r", "key.refresh"),
                     ("w", "key.inspector"),
                 ],
-                ToolsSubView::Permissions => vec![
-                    ("g", "key.apply"),
-                    ("r", "key.refresh"),
-                    ("h/l", "key.subview"),
-                    ("w", "key.inspector"),
-                ],
+                ToolsSubView::Permissions => {
+                    let mut hints = vec![
+                        ("g", "key.apply"),
+                        ("r", "key.refresh"),
+                        ("h/l", "key.subview"),
+                        ("w", "key.inspector"),
+                    ];
+                    if state.has_cached_session_elevation_password() {
+                        hints.push(("x", "elevation.session.lock_btn"));
+                    }
+                    hints
+                }
             },
             TabId::Logs => vec![
                 ("f", "key.log_filter"),
                 ("o", "gui.logs.origin_label"),
                 ("y", "key.copy_report"),
+                ("Y", "tui.key.copy_all_logs"),
+                ("e", "logs.save_report"),
                 ("x", "key.clear"),
                 ("w", "key.inspector"),
                 ("r", "key.reload"),
@@ -1392,6 +1427,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 if has_update {
                     vec![
                         ("Enter/u", "key.apply"),
+                        ("F", "update.force_btn"),
                         ("r", "key.refresh"),
                         ("y", "key.copy"),
                         ("w", "key.inspector"),
@@ -1409,6 +1445,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
             TabId::Recovery => match state.recovery_subview {
                 RecoverySubView::TrashUndo => vec![
                     ("u", "key.apply"),
+                    ("E", "tui.key.empty_trash"),
                     ("Space", "key.select"),
                     ("c", "key.open"),
                     ("[/]", "key.subview"),
@@ -1475,6 +1512,14 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
     let help_verb = tr(state.language, "key.help");
     let help_w = Span::raw(help_key).width() + 1 + Span::raw(help_verb).width();
 
+    let quit_key = "[q]";
+    let quit_verb = match state.language {
+        broomie_core::Language::En => "Quit",
+        broomie_core::Language::Vi => "Thoát",
+    };
+    let quit_w = Span::raw(quit_key).width() + 1 + Span::raw(quit_verb).width();
+    let tail_w = help_w + 2 + quit_w;
+
     let keycap_style = Style::default()
         .fg(palette.accent)
         .bg(palette.surface)
@@ -1486,9 +1531,9 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
 
     for (key, verb_key) in hints {
         let key_pill = format!("[{key}]");
-        let verb = tr(state.language, verb_key);
+        let verb = resolve_hint_verb(state.language, verb_key);
         let item_w = Span::raw(key_pill.as_str()).width() + 1 + Span::raw(verb).width() + 2;
-        if used_w + item_w + help_w + 1 > max_w {
+        if used_w + item_w + tail_w + 1 > max_w {
             break;
         }
         spans.push(Span::styled(key_pill, keycap_style));
@@ -1498,11 +1543,33 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
         used_w += item_w;
     }
 
-    if used_w + help_w <= max_w {
+    if used_w + tail_w <= max_w {
+        spans.push(Span::styled(help_key, keycap_style));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(help_verb, palette.muted_style()));
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(quit_key, keycap_style));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(quit_verb, palette.muted_style()));
+    } else if used_w + help_w <= max_w {
         spans.push(Span::styled(help_key, keycap_style));
         spans.push(Span::raw(" "));
         spans.push(Span::styled(help_verb, palette.muted_style()));
     }
 
     Line::from(spans)
+}
+
+fn resolve_hint_verb(lang: broomie_core::Language, verb_key: &str) -> &'static str {
+    match verb_key {
+        "tui.key.copy_all_logs" => match lang {
+            broomie_core::Language::En => "Copy All",
+            broomie_core::Language::Vi => "Chép tất cả",
+        },
+        "tui.key.empty_trash" => match lang {
+            broomie_core::Language::En => "Empty Trash",
+            broomie_core::Language::Vi => "Dọn Thùng rác",
+        },
+        _ => tr(lang, verb_key),
+    }
 }

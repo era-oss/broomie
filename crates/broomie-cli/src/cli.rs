@@ -205,7 +205,7 @@ pub enum HygieneSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Install an OS background timer for an auto-hygiene profile
+    /// Install an OS background timer and enable the schedule for an auto-hygiene profile
     InstallTimer {
         /// Hygiene profile name (defaults to "daily-safe")
         #[arg(long, default_value = "daily-safe")]
@@ -213,14 +213,26 @@ pub enum HygieneSubcommand {
         /// Timer interval in hours (defaults to the profile's configured interval_hours)
         #[arg(long)]
         interval_hours: Option<u64>,
+        /// Optional staleness threshold (days) for dev-cache-sweep project caches
+        #[arg(long)]
+        stale_days: Option<u64>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
-    /// Uninstall the OS background timer for an auto-hygiene profile
+    /// Uninstall the OS background timer and disable the schedule for an auto-hygiene profile
     UninstallTimer {
         /// Hygiene profile name (defaults to "daily-safe")
         #[arg(long, default_value = "daily-safe")]
+        profile: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect configured schedule, OS timer state, and included steps for a hygiene profile
+    Status {
+        /// Hygiene profile name (defaults to "dev-cache-sweep")
+        #[arg(long, default_value = "dev-cache-sweep")]
         profile: String,
         /// Output machine-readable JSON
         #[arg(long)]
@@ -1170,7 +1182,7 @@ pub struct UpdateArgs {
     /// Check GitHub Releases without downloading or modifying binaries (default)
     #[arg(long)]
     pub check: bool,
-    /// Bypass the 12-hour update check cache and query GitHub Releases live
+    /// Bypass the 12-hour update check cache, and with --apply force-stop any busy background daemon
     #[arg(long)]
     pub force: bool,
     /// Download, SHA-256 verify, extract, and atomically install the latest GitHub release
@@ -1575,6 +1587,9 @@ pub struct RecoverTrashArgs {
     /// Filter listed Trash items by name or path substring
     #[arg(long)]
     pub search: Option<String>,
+    /// Permanently empty all accessible OS Trash / Recycle Bin entries
+    #[arg(long, conflicts_with_all = ["restore", "search", "dest"])]
+    pub empty: bool,
     /// Trash item ID(s) to restore
     #[arg(long, num_args = 1.., value_delimiter = ',')]
     pub restore: Vec<String>,

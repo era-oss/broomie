@@ -992,7 +992,7 @@ async fn expanded_dev_caches_discover_all_requested_ecosystems_without_common_ca
     write_bytes(&root.join(".cache/turbo/hash.tar.zst"), b"turbo-cache");
     write_bytes(&root.join(".cache/deno/deps/mod.js"), b"deno-cache");
 
-    // Python (uv, pip, ruff, mypy, pre-commit)
+    // Python (uv, pip, ruff, mypy, pre-commit, prek)
     write_bytes(&root.join(".cache/uv/archive/wheel.whl"), b"uv-cache");
     write_bytes(&root.join(".cache/pip/http/entry.bin"), b"pip-cache");
     write_bytes(&root.join(".cache/ruff/0.9.0/index"), b"ruff-cache");
@@ -1000,6 +1000,14 @@ async fn expanded_dev_caches_discover_all_requested_ecosystems_without_common_ca
     write_bytes(
         &root.join(".cache/pre-commit/repo123/hook.py"),
         b"precommit-cache",
+    );
+    write_bytes(
+        &root.join(".cache/prek/repos/a493c81a4fb2c117/.git/HEAD"),
+        b"ref: refs/heads/main\n",
+    );
+    write_bytes(
+        &root.join(".cache/prek/repos/a493c81a4fb2c117/hooks.py"),
+        b"prek-cache",
     );
 
     // RubyGems, Dart Pub, Zig, Terraform + custom generic app cache for CommonSystemCleaner control
@@ -1062,6 +1070,7 @@ async fn expanded_dev_caches_discover_all_requested_ecosystems_without_common_ca
         "Ruff Linter Cache",
         "mypy Type Cache",
         "pre-commit Hook Cache",
+        "prek Hook Cache",
         "RubyGems Cache",
         "Dart / Flutter Pub Cache",
         "Zig Global Cache",
@@ -1083,6 +1092,7 @@ async fn expanded_dev_caches_discover_all_requested_ecosystems_without_common_ca
         "ruff",
         "mypy",
         "pre-commit",
+        "prek",
         "turbo",
         "deno",
         "zig",
@@ -1095,7 +1105,7 @@ async fn expanded_dev_caches_discover_all_requested_ecosystems_without_common_ca
             "expected XDG user cache skip for `{skipped}`"
         );
     }
-    for mac_skipped in ["ruff", "mypy", "pre-commit", "turbo", "deno", "zig"] {
+    for mac_skipped in ["ruff", "mypy", "pre-commit", "prek", "turbo", "deno", "zig"] {
         assert!(
             should_skip_macos_library_cache(mac_skipped),
             "expected macOS Library/Caches skip for `{mac_skipped}`"
@@ -1120,5 +1130,11 @@ async fn expanded_dev_caches_discover_all_requested_ecosystems_without_common_ca
             .iter()
             .any(|i| i.path == root.join(".cache/my-custom-app")),
         "expected unskipped custom cache in CommonSystemCleaner"
+    );
+    assert!(
+        !common_items
+            .iter()
+            .any(|i| i.path == root.join(".cache/prek")),
+        "CommonSystemCleaner must skip ~/.cache/prek owned by PythonDevCleaner"
     );
 }

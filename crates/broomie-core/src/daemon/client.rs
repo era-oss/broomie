@@ -6,7 +6,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use broomie_platform::{PlatformProfile, StandardPaths};
+use broomie_platform::{
+    PlatformProfile, ProcessInspector, ProcessSignaler, SignalKind, StandardPaths,
+};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, OnceCell, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -107,10 +109,11 @@ struct WelcomeSnapshot {
     profile: PlatformProfile,
     config: BroomieConfig,
     paths: StandardPaths,
-    passwordless_elevation: bool,
 }
 
 struct DaemonRpcControl {
+    daemon_pid: u32,
+    endpoint: DaemonEndpoint,
     known_active_jobs: Arc<AtomicUsize>,
     next_req_id: AtomicU64,
     write_tx: mpsc::Sender<ClientFrame>,
@@ -314,6 +317,14 @@ impl DaemonControl for DaemonRpcControl {
             ))),
         }
     }
+
+    fn daemon_endpoint(&self) -> Option<DaemonEndpoint> {
+        Some(self.endpoint.clone())
+    }
+
+    fn daemon_pid(&self) -> Option<u32> {
+        Some(self.daemon_pid)
+    }
 }
 
 /// [`CoreBackend`] implementation backed by a persistent multiplexed IPC connection to `broomie daemon`.
@@ -322,13 +333,13 @@ pub struct DaemonCoreBackend {
     paths: StandardPaths,
     config: Arc<RwLock<BroomieConfig>>,
     client_kind: ClientKind,
-    passwordless_elevation: bool,
     daemon_pid: u32,
     daemon_build_id: String,
     base_uptime_secs: u64,
     connected_at: Instant,
     persistent: bool,
     socket_path: String,
+    endpoint: DaemonEndpoint,
     control: Arc<DaemonRpcControl>,
     local_elevation_backend: OnceCell<(Arc<RealCoreBackend>, bool, bool)>,
     shutdown: CancellationToken,
@@ -387,7 +398,6 @@ impl DaemonCoreBackend {
             profile,
             config,
             paths,
-            passwordless_elevation,
         ) = match welcome_frame {
             ServerFrame::Welcome {
                 protocol_version,
@@ -404,7 +414,7 @@ impl DaemonCoreBackend {
                 profile,
                 config,
                 paths,
-                passwordless_elevation,
+                passwordless_elevation: _,
             } => (
                 protocol_version,
                 binary_version,
@@ -419,7 +429,6 @@ impl DaemonCoreBackend {
                 profile,
                 config,
                 paths,
-                passwordless_elevation,
             ),
             ServerFrame::Error { message, .. } => {
                 return Err(ConnectAttemptError::Other(BroomieError::Other(message)));
@@ -443,7 +452,6 @@ impl DaemonCoreBackend {
             profile: *profile,
             config: *config,
             paths: *paths,
-            passwordless_elevation,
         };
 
         let shared_config = Arc::new(RwLock::new(snapshot.config.clone()));
@@ -495,6 +503,8 @@ impl DaemonCoreBackend {
         });
 
         let control = Arc::new(DaemonRpcControl {
+            daemon_pid: snapshot.pid,
+            endpoint: endpoint.clone(),
             known_active_jobs,
             next_req_id: AtomicU64::new(1),
             write_tx,
@@ -507,13 +517,13 @@ impl DaemonCoreBackend {
             paths: snapshot.paths.clone(),
             config: shared_config,
             client_kind,
-            passwordless_elevation: snapshot.passwordless_elevation,
             daemon_pid: snapshot.pid,
             daemon_build_id: snapshot.build_id.clone(),
             base_uptime_secs: snapshot.uptime_secs,
             connected_at: Instant::now(),
             persistent: snapshot.persistent,
             socket_path: snapshot.socket_path.clone(),
+            endpoint: endpoint.clone(),
             control,
             local_elevation_backend: OnceCell::new(),
             shutdown,
@@ -559,7 +569,8 @@ impl DaemonCoreBackend {
                     self.paths.clone(),
                     self.config(),
                     storage,
-                )?;
+                )?
+                .with_daemon_endpoint(self.endpoint.clone());
                 Ok((Arc::new(local), db_existed_before, has_local_storage))
             })
             .await
@@ -741,6 +752,12 @@ impl DaemonCoreBackend {
                     } if !permission_notices.is_empty()
                 )
             }),
+            (CoreCommand::EmptyTrash { .. }, Ok(())) => ipc_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    CoreEvent::TrashEmptied(summary) if !summary.permission_notices.is_empty()
+                )
+            }),
             (CoreCommand::AuditPrivacyPermissions, Ok(())) => ipc_events.iter().any(|ev| {
                 matches!(
                     ev,
@@ -750,6 +767,7 @@ impl DaemonCoreBackend {
             }),
             (
                 CoreCommand::RestoreTrashItems { .. }
+                | CoreCommand::EmptyTrash { .. }
                 | CoreCommand::BrowseSnapshotDir { .. }
                 | CoreCommand::RestoreSnapshotItems { .. },
                 Err(err),
@@ -789,6 +807,12 @@ impl DaemonCoreBackend {
                     } if permission_notices.is_empty()
                 )
             }),
+            (CoreCommand::EmptyTrash { .. }, Ok(())) => local_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    CoreEvent::TrashEmptied(summary) if summary.permission_notices.is_empty()
+                )
+            }),
             (CoreCommand::AuditPrivacyPermissions, Ok(())) => local_events.iter().any(|ev| {
                 matches!(
                     ev,
@@ -815,6 +839,16 @@ impl DaemonCoreBackend {
             }
         }
         ipc_res
+    }
+
+    /// Returns the PID of the connected daemon process.
+    pub fn daemon_pid(&self) -> u32 {
+        self.daemon_pid
+    }
+
+    /// Returns the IPC endpoint of the connected daemon.
+    pub fn endpoint(&self) -> &DaemonEndpoint {
+        &self.endpoint
     }
 
     /// Queries live runtime status from the connected daemon.
@@ -908,6 +942,14 @@ impl DaemonControl for DaemonCoreBackend {
     ) -> Result<(bool, String), BroomieError> {
         self.control.request_shutdown(graceful, force).await
     }
+
+    fn daemon_endpoint(&self) -> Option<DaemonEndpoint> {
+        Some(self.endpoint.clone())
+    }
+
+    fn daemon_pid(&self) -> Option<u32> {
+        Some(self.daemon_pid)
+    }
 }
 
 #[async_trait]
@@ -940,12 +982,19 @@ impl CoreBackend for DaemonCoreBackend {
             &cmd,
             CoreCommand::ScanTrashAndAuditUndo
                 | CoreCommand::RestoreTrashItems { .. }
+                | CoreCommand::EmptyTrash { .. }
                 | CoreCommand::BrowseSnapshotDir { .. }
                 | CoreCommand::RestoreSnapshotItems { .. }
                 | CoreCommand::AuditPrivacyPermissions
         );
         let needs_local_macos_tcc =
             cfg!(target_os = "macos") && self.client_kind == ClientKind::Gui && is_macos_tcc_cmd;
+
+        // Self-update always runs locally in the client process (never inside the daemon that
+        // may be stopped/replaced during update).
+        if matches!(&cmd, CoreCommand::ApplyUpdate { .. }) {
+            return self.execute_local_elevated(cmd, events, cancel).await;
+        }
 
         if needs_local_elevation || needs_local_macos_tcc {
             return self.execute_local_elevated(cmd, events, cancel).await;
@@ -976,7 +1025,14 @@ impl CoreBackend for DaemonCoreBackend {
     }
 
     fn has_passwordless_elevation(&self) -> bool {
-        self.passwordless_elevation
+        if !self.profile.supports_password_elevation() {
+            return false;
+        }
+        // Probe live `sudo -n true` in addition to daemon startup snapshot because elevated
+        // commands run locally in the client and `sudo -v` / `NOPASSWD` state can change at runtime.
+        broomie_platform::ElevationRunner::has_cached_or_nopasswd_sudo(
+            &broomie_platform::SystemElevationRunner,
+        )
     }
 
     fn runtime_info(&self) -> BackendRuntimeInfo {
@@ -1205,6 +1261,272 @@ fn is_connect_missing_or_refused(err: &std::io::Error) -> bool {
     )
 }
 
+/// Outcome of preparing a running daemon before applying a self-update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonUpdatePrepOutcome {
+    NotRunning,
+    StoppedGracefully { pid: u32 },
+    ForceStopped { pid: u32 },
+}
+
+async fn probe_socket_open(endpoint: &DaemonEndpoint) -> bool {
+    connect_stream(endpoint).await.is_ok()
+}
+
+/// Checks and stops (gracefully when idle, or forcefully when `force == true`) any Broomie
+/// daemon listening on `endpoint` prior to applying a self-update.
+///
+/// When `force == false` and the daemon reports active background jobs or mutating tasks,
+/// returns `Err(BroomieError::DaemonBusy { .. })` without terminating background work.
+pub async fn prepare_daemon_for_self_update(
+    endpoint: &DaemonEndpoint,
+    force: bool,
+    signaler: Option<&dyn ProcessSignaler>,
+    inspector: Option<&dyn ProcessInspector>,
+) -> Result<DaemonUpdatePrepOutcome, BroomieError> {
+    let (client, welcome, _proto, mut active_jobs, mut active_mutating_tasks) =
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            DaemonCoreBackend::connect_raw(endpoint, ClientKind::Cli, build_id()),
+        )
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(ConnectAttemptError::Transport(err))) if is_connect_missing_or_refused(&err) => {
+                return Ok(DaemonUpdatePrepOutcome::NotRunning);
+            }
+            Ok(Err(ConnectAttemptError::Transport(err))) => {
+                if force {
+                    remove_stale_socket_if_dead(endpoint);
+                    return Ok(DaemonUpdatePrepOutcome::NotRunning);
+                }
+                return Err(BroomieError::Io(err));
+            }
+            Ok(Err(
+                ConnectAttemptError::HandshakeClosed(err) | ConnectAttemptError::Other(err),
+            )) => {
+                if force {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    remove_stale_socket_if_dead(endpoint);
+                    return Ok(DaemonUpdatePrepOutcome::NotRunning);
+                }
+                return Err(err);
+            }
+            Err(_) => {
+                if force {
+                    remove_stale_socket_if_dead(endpoint);
+                    return Ok(DaemonUpdatePrepOutcome::NotRunning);
+                }
+                return Err(BroomieError::Other(
+                    "timed out connecting to daemon before self-update".to_string(),
+                ));
+            }
+        };
+
+    let pid = welcome.pid;
+    if let Ok(status) = tokio::time::timeout(Duration::from_secs(2), client.daemon_status()).await
+        && let Ok(status) = status
+    {
+        active_jobs = status.active_jobs;
+    }
+
+    if !force && (active_jobs > 0 || active_mutating_tasks > 0) {
+        return Err(BroomieError::DaemonBusy {
+            active_jobs,
+            active_mutating_tasks,
+        });
+    }
+
+    let shutdown_res =
+        tokio::time::timeout(Duration::from_secs(3), client.request_shutdown(true, force)).await;
+
+    match shutdown_res {
+        Ok(Ok((true, _))) => {
+            drop(client);
+            if force {
+                wait_for_daemon_exit(Some(endpoint), pid, inspector, Duration::from_secs(1)).await;
+                let still_running = pid != 0
+                    && pid != std::process::id()
+                    && (probe_socket_open(endpoint).await
+                        || inspector.is_some_and(|insp| insp.is_process_alive(pid)));
+                if still_running {
+                    force_terminate_daemon_pid(pid, Some(endpoint), signaler, inspector).await;
+                }
+            } else {
+                wait_for_daemon_exit(Some(endpoint), pid, inspector, Duration::from_secs(6)).await;
+                let still_running = probe_socket_open(endpoint).await
+                    || (pid != 0
+                        && pid != std::process::id()
+                        && inspector.is_some_and(|insp| insp.is_process_alive(pid)));
+                if still_running {
+                    return Err(BroomieError::Other(
+                        "running daemon did not exit cleanly before self-update".to_string(),
+                    ));
+                }
+            }
+            remove_stale_socket_if_dead(endpoint);
+            Ok(if force {
+                DaemonUpdatePrepOutcome::ForceStopped { pid }
+            } else {
+                DaemonUpdatePrepOutcome::StoppedGracefully { pid }
+            })
+        }
+        Ok(Ok((false, _))) => {
+            if let Ok(Ok(status)) =
+                tokio::time::timeout(Duration::from_secs(1), client.daemon_status()).await
+            {
+                active_jobs = status.active_jobs;
+                if active_jobs == 0 && active_mutating_tasks == 0 {
+                    active_mutating_tasks = 1;
+                }
+            }
+            Err(BroomieError::DaemonBusy {
+                active_jobs,
+                active_mutating_tasks,
+            })
+        }
+        Ok(Err(_)) | Err(_) => {
+            drop(client);
+            if force {
+                wait_for_daemon_exit(Some(endpoint), pid, inspector, Duration::from_millis(500))
+                    .await;
+                let still_running = pid != 0
+                    && pid != std::process::id()
+                    && (probe_socket_open(endpoint).await
+                        || inspector.is_some_and(|insp| insp.is_process_alive(pid)));
+                if still_running {
+                    force_terminate_daemon_pid(pid, Some(endpoint), signaler, inspector).await;
+                }
+                remove_stale_socket_if_dead(endpoint);
+                Ok(DaemonUpdatePrepOutcome::ForceStopped { pid })
+            } else {
+                wait_for_daemon_exit(Some(endpoint), pid, inspector, Duration::from_secs(5)).await;
+                let still_running = probe_socket_open(endpoint).await
+                    || (pid != 0
+                        && pid != std::process::id()
+                        && inspector.is_some_and(|insp| insp.is_process_alive(pid)));
+                if still_running {
+                    return Err(BroomieError::Other(
+                        "failed shutting down running daemon before self-update".to_string(),
+                    ));
+                }
+                remove_stale_socket_if_dead(endpoint);
+                Ok(DaemonUpdatePrepOutcome::StoppedGracefully { pid })
+            }
+        }
+    }
+}
+
+async fn wait_for_daemon_exit(
+    endpoint: Option<&DaemonEndpoint>,
+    pid: u32,
+    inspector: Option<&dyn ProcessInspector>,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let socket_open = match endpoint {
+            Some(ep) => probe_socket_open(ep).await,
+            None => false,
+        };
+        let pid_alive = pid != 0
+            && pid != std::process::id()
+            && inspector.is_some_and(|insp| insp.is_process_alive(pid));
+        if !socket_open && !pid_alive {
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn force_terminate_daemon_pid(
+    pid: u32,
+    endpoint: Option<&DaemonEndpoint>,
+    signaler: Option<&dyn ProcessSignaler>,
+    inspector: Option<&dyn ProcessInspector>,
+) {
+    if pid == 0 || pid == std::process::id() {
+        if let Some(ep) = endpoint {
+            wait_for_socket_close(ep, Duration::from_millis(600)).await;
+        }
+        return;
+    }
+    let Some(sig) = signaler else {
+        return;
+    };
+    if let Err(err) = sig.send_signal(pid, SignalKind::SigTerm) {
+        tracing::debug!(%err, pid, "SIGTERM to stubborn daemon failed");
+    }
+    wait_for_daemon_exit(endpoint, pid, inspector, Duration::from_millis(600)).await;
+    let socket_open = match endpoint {
+        Some(ep) => probe_socket_open(ep).await,
+        None => false,
+    };
+    let still_alive = socket_open || inspector.is_some_and(|insp| insp.is_process_alive(pid));
+    if still_alive {
+        if let Err(err) = sig.send_signal(pid, SignalKind::SigKill) {
+            tracing::debug!(%err, pid, "SIGKILL to stubborn daemon failed");
+        }
+        wait_for_daemon_exit(endpoint, pid, inspector, Duration::from_millis(500)).await;
+    }
+}
+
+/// Waits for a previously known daemon process `pid` (and optional `endpoint`) to finish exiting
+/// after shutdown has been initiated, escalating to `SIGTERM` / `SIGKILL` when `force == true`.
+pub async fn ensure_daemon_pid_stopped(
+    endpoint: Option<&DaemonEndpoint>,
+    pid: u32,
+    force: bool,
+    signaler: Option<&dyn ProcessSignaler>,
+    inspector: Option<&dyn ProcessInspector>,
+) -> Result<(), BroomieError> {
+    if pid == 0 || pid == std::process::id() {
+        if let Some(ep) = endpoint {
+            wait_for_socket_close(ep, Duration::from_secs(3)).await;
+            remove_stale_socket_if_dead(ep);
+        }
+        return Ok(());
+    }
+
+    let initial_wait = if force {
+        Duration::from_millis(800)
+    } else {
+        Duration::from_secs(6)
+    };
+    wait_for_daemon_exit(endpoint, pid, inspector, initial_wait).await;
+
+    let socket_open = match endpoint {
+        Some(ep) => probe_socket_open(ep).await,
+        None => false,
+    };
+    let still_alive = socket_open || inspector.is_some_and(|insp| insp.is_process_alive(pid));
+    if still_alive {
+        if force {
+            force_terminate_daemon_pid(pid, endpoint, signaler, inspector).await;
+        } else {
+            return Err(BroomieError::Other(
+                "running daemon did not exit cleanly before self-update".to_string(),
+            ));
+        }
+    }
+    if let Some(ep) = endpoint {
+        remove_stale_socket_if_dead(ep);
+    }
+    Ok(())
+}
+
+/// Force-stops any Broomie daemon listening on `endpoint`, cancelling active daemon jobs.
+pub async fn force_stop_running_daemon(
+    endpoint: &DaemonEndpoint,
+    signaler: Option<&dyn ProcessSignaler>,
+    inspector: Option<&dyn ProcessInspector>,
+) -> Result<DaemonUpdatePrepOutcome, BroomieError> {
+    prepare_daemon_for_self_update(endpoint, true, signaler, inspector).await
+}
+
 /// Connects to an already-running daemon without auto-spawning.
 ///
 /// Returns `Ok(None)` when no daemon socket/pipe is currently listening.
@@ -1423,6 +1745,27 @@ enum ConnectChecked {
     ReplacedOldDaemon,
 }
 
+/// Highest release SemVer whose daemons used pre-squash incremental SQLite schema versions `2..=7`.
+const PRE_SQUASH_MAX_VERSION: &str = "0.8.0";
+
+fn daemon_reports_newer_schema(
+    daemon_binary_version: &str,
+    storage_schema_version: Option<i64>,
+) -> bool {
+    let Some(version) = storage_schema_version else {
+        return false;
+    };
+    if version > broomie_storage::LEGACY_MAX_SCHEMA_VERSION {
+        return true;
+    }
+    if version <= broomie_storage::LATEST_SCHEMA_VERSION {
+        return false;
+    }
+    // Pre-squash `<= 0.8.0` daemons emitted schema versions `2..=7`; treat them as replaceable
+    // outdated daemons while failing closed for any post-squash `> 0.8.0` daemon with `v > 1`.
+    crate::update::is_newer_version(PRE_SQUASH_MAX_VERSION, daemon_binary_version)
+}
+
 async fn try_connect_checked(
     config: &DaemonClientConfig,
     expected_build_id: &str,
@@ -1458,9 +1801,8 @@ async fn try_connect_checked(
         return Ok(ConnectChecked::Ready(Box::new(backend)));
     }
 
-    let daemon_has_newer_schema = welcome
-        .storage_schema_version
-        .is_some_and(|v| v > broomie_storage::LATEST_SCHEMA_VERSION);
+    let daemon_has_newer_schema =
+        daemon_reports_newer_schema(&welcome.binary_version, welcome.storage_schema_version);
     let daemon_is_newer_version =
         crate::update::is_newer_version(env!("CARGO_PKG_VERSION"), &welcome.binary_version);
 
@@ -1663,6 +2005,10 @@ fn merge_tcc_fallback_events(
         CoreEvent::TrashUndoReady { sessions, .. } => Some(sessions),
         _ => None,
     });
+    let ipc_emptied = ipc_events.iter().find_map(|ev| match ev {
+        CoreEvent::TrashEmptied(summary) if !summary.dry_run => Some(summary),
+        _ => None,
+    });
 
     local_events
         .into_iter()
@@ -1683,6 +2029,24 @@ fn merge_tcc_fallback_events(
                     items,
                     permission_notices,
                 }
+            }
+            CoreEvent::TrashEmptied(mut summary) => {
+                if !summary.dry_run
+                    && let Some(daemon_summary) = ipc_emptied
+                {
+                    summary.items_removed = summary
+                        .items_removed
+                        .saturating_add(daemon_summary.items_removed);
+                    summary.bytes_freed = summary
+                        .bytes_freed
+                        .saturating_add(daemon_summary.bytes_freed);
+                    for root in &daemon_summary.trash_roots {
+                        if !summary.trash_roots.contains(root) {
+                            summary.trash_roots.push(root.clone());
+                        }
+                    }
+                }
+                CoreEvent::TrashEmptied(summary)
             }
             other => other,
         })
@@ -1765,5 +2129,64 @@ mod tests {
         assert!(!is_permission_denied_error(&BroomieError::NotFound(
             "missing".to_string()
         )));
+    }
+
+    #[test]
+    fn merge_tcc_fallback_events_combines_live_empty_trash_counts() {
+        let ipc = vec![CoreEvent::TrashEmptied(
+            broomie_recovery::EmptyTrashSummary {
+                dry_run: false,
+                items_removed: 1,
+                bytes_freed: 700,
+                failed_count: 1,
+                errors: vec![broomie_recovery::TrashEmptyError {
+                    path: PathBuf::from("/Users/alice/.Trash"),
+                    error: "Permission denied".to_string(),
+                }],
+                permission_notices: vec![TrashPermissionNotice {
+                    path: PathBuf::from("/Users/alice/.Trash"),
+                    hint: "Full Disk Access required".to_string(),
+                }],
+                trash_roots: vec![PathBuf::from("/Volumes/USB/.Trashes/501")],
+            },
+        )];
+        let local = vec![CoreEvent::TrashEmptied(
+            broomie_recovery::EmptyTrashSummary {
+                dry_run: false,
+                items_removed: 2,
+                bytes_freed: 1_500,
+                failed_count: 0,
+                errors: Vec::new(),
+                permission_notices: Vec::new(),
+                trash_roots: vec![PathBuf::from("/Users/alice/.Trash")],
+            },
+        )];
+
+        let merged = merge_tcc_fallback_events(&ipc, local);
+        match merged.as_slice() {
+            [CoreEvent::TrashEmptied(summary)] => {
+                assert!(!summary.dry_run);
+                assert_eq!(summary.items_removed, 3);
+                assert_eq!(summary.bytes_freed, 2_200);
+                assert_eq!(summary.failed_count, 0);
+                assert!(summary.permission_notices.is_empty());
+                assert_eq!(summary.trash_roots.len(), 2);
+            }
+            other => panic!("unexpected merged events: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn daemon_reports_newer_schema_distinguishes_pre_squash_legacy_from_newer_daemons() {
+        let latest = broomie_storage::LATEST_SCHEMA_VERSION;
+        let legacy_max = broomie_storage::LEGACY_MAX_SCHEMA_VERSION;
+        assert!(!daemon_reports_newer_schema("0.8.0", None));
+        assert!(!daemon_reports_newer_schema("0.8.0", Some(latest)));
+        assert!(!daemon_reports_newer_schema("0.7.0", Some(2)));
+        assert!(!daemon_reports_newer_schema("0.8.0", Some(legacy_max)));
+        assert!(daemon_reports_newer_schema("0.8.0", Some(legacy_max + 1)));
+        assert!(daemon_reports_newer_schema("0.8.1", Some(latest + 1)));
+        assert!(daemon_reports_newer_schema("0.9.0", Some(latest + 1)));
+        assert!(!daemon_reports_newer_schema("0.9.0", Some(latest)));
     }
 }

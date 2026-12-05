@@ -1687,6 +1687,94 @@ fn render_volume_breakdown_card<S: GuiHost>(
                     .color(k.c.text_muted),
             );
         }
+        if let Some(ref btrfs) = bd.btrfs_audit {
+            body = body.child(
+                text(tr(lang, "btrfs.audit_title"))
+                    .font(k.ty.small)
+                    .color(k.c.info.fg),
+            );
+            if let Some(ref meta) = btrfs.metadata {
+                body = body.child(kv_row(
+                    theme,
+                    tr(lang, "btrfs.metadata_alloc"),
+                    format!(
+                        "{} / {} ({:.1}%, {} {} — {})",
+                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.bytes_used),
+                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.total_bytes),
+                        meta.usage_percent(),
+                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.sparse_bytes),
+                        tr(lang, "btrfs.sparse"),
+                        meta.profile_label,
+                    ),
+                    meta.is_bloated(),
+                ));
+                if meta.is_dup {
+                    body = body.child(kv_row(
+                        theme,
+                        tr(lang, "btrfs.metadata_dup_impact"),
+                        format!(
+                            "{} / {} ({}x, {} {})",
+                            broomie_core::analyzer::format_btrfs_binary_bytes(meta.disk_used),
+                            broomie_core::analyzer::format_btrfs_binary_bytes(meta.disk_total),
+                            meta.dup_multiplier,
+                            broomie_core::analyzer::format_btrfs_binary_bytes(
+                                meta.physical_sparse_bytes,
+                            ),
+                            tr(lang, "btrfs.sparse_physical"),
+                        ),
+                        meta.is_bloated(),
+                    ));
+                }
+                if let Some(ref ex) = meta.exclusive_operation {
+                    body = body.child(kv_row(
+                        theme,
+                        tr(lang, "btrfs.balance_status"),
+                        ex.clone(),
+                        meta.has_active_exclusive_operation(),
+                    ));
+                }
+            }
+            if !btrfs.snapper_configs.is_empty() {
+                let cfgs: Vec<String> = btrfs
+                    .snapper_configs
+                    .iter()
+                    .map(|c| format!("{} ({})", c.name, c.subvolume.display()))
+                    .collect();
+                body = body.child(kv_row(
+                    theme,
+                    tr(lang, "btrfs.snapper_configs"),
+                    cfgs.join(", "),
+                    false,
+                ));
+            }
+            if let Some(cnt) = btrfs.accessible_snapshot_count {
+                body = body.child(kv_row(
+                    theme,
+                    tr(lang, "btrfs.snapper_snapshots"),
+                    format!(
+                        "{cnt} ({}: {})",
+                        tr(lang, "btrfs.subvolumes"),
+                        btrfs.btrfs_subvolumes.len()
+                    ),
+                    false,
+                ));
+            } else if btrfs.root_required_for_snapshots {
+                body = body.child(kv_row(
+                    theme,
+                    tr(lang, "btrfs.snapper_snapshots"),
+                    tr(lang, "btrfs.root_required"),
+                    true,
+                ));
+            }
+            for hint in &btrfs.cli_hints {
+                body = body.child(
+                    text(format!("{}: {hint}", tr(lang, "btrfs.root_hint")))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                );
+            }
+        }
         for note in &bd.notes {
             body = body.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
         }

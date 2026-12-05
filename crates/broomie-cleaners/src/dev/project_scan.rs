@@ -78,6 +78,7 @@ const PRUNED_DIRS: &[&str] = &[
     ".mypy_cache",
     ".ruff_cache",
     ".moon",
+    ".nx",
     ".zig-cache",
     "zig-out",
     ".terragrunt-cache",
@@ -106,6 +107,7 @@ const BUILD_PROCESS_NAMES: &[&str] = &[
     "esbuild",
     "webpack",
     "moon",
+    "nx",
     "ng",
     "python",
     "python3",
@@ -523,6 +525,8 @@ fn collect_project_artifacts_with_parallelism(
 
             let mut has_cargo = false;
             let mut has_node = false;
+            let mut has_nx = false;
+            let mut has_turbo = false;
             let mut has_python = false;
             let mut has_jvm = false;
             let mut has_composer = false;
@@ -551,6 +555,17 @@ fn collect_project_artifacts_with_parallelism(
                         }
                         "package.json" => {
                             has_node = true;
+                            manifests.push(child.path());
+                        }
+                        "nx.json" => {
+                            has_nx = true;
+                            manifests.push(child.path());
+                        }
+                        "turbo.json" | "turbo.jsonc" => {
+                            has_turbo = true;
+                            manifests.push(child.path());
+                        }
+                        "moon.yml" => {
                             manifests.push(child.path());
                         }
                         "pyproject.toml" | "requirements.txt" => {
@@ -697,21 +712,51 @@ fn collect_project_artifacts_with_parallelism(
                         ".astro" => "Astro build cache",
                         _ => "Vite cache",
                     });
+                } else if name == ".turbo" && (has_turbo || is_real_dir(&child_path.join("cache")))
+                {
+                    artifact_label = Some("Turborepo cache");
                 } else if (has_node || has_angular)
                     && name == ".angular"
                     && child_path.join("cache").is_dir()
                 {
                     artifact_label = Some("Angular CLI cache");
                     artifact_path_override = Some(child_path.join("cache"));
-                } else if name == ".moon" && child_path.join("cache").is_dir() {
+                } else if name == ".moon" && is_real_dir(&child_path.join("cache")) {
                     artifact_label = Some("Moonrepo build cache");
+                    artifact_risk = RiskLevel::Safe;
                     artifact_path_override = Some(child_path.join("cache"));
-                } else if has_zig && matches!(name.as_str(), ".zig-cache" | "zig-out") {
-                    artifact_label = Some(if name == ".zig-cache" {
-                        "Zig build cache"
+                } else if name == ".nx" {
+                    let _ = has_nx;
+                    for (sub_name, sub_label) in [
+                        ("cache", "Nx build cache"),
+                        ("workspace-data", "Nx workspace data cache"),
+                    ] {
+                        let sub_path = child_path.join(sub_name);
+                        if is_real_dir(&sub_path)
+                            && !is_excluded(&sub_path, &excludes_owned)
+                            && !is_protected_cleaner_target(&sub_path)
+                        {
+                            local_detected.push(DetectedArtifact {
+                                project_dir: artifact_project_dir.clone(),
+                                artifact_path: sub_path,
+                                label: sub_label.to_string(),
+                                risk: RiskLevel::Safe,
+                                manifest_paths: manifests.clone(),
+                                is_rust_target: false,
+                            });
+                        }
+                    }
+                    child.read_children = None;
+                    continue;
+                } else if (has_zig && matches!(name.as_str(), ".zig-cache" | "zig-out"))
+                    || (name == ".zig-cache" && has_zig_cache_signature(&child_path))
+                {
+                    if name == ".zig-cache" {
+                        artifact_label = Some("Zig build cache");
+                        artifact_risk = RiskLevel::Safe;
                     } else {
-                        "Zig build output"
-                    });
+                        artifact_label = Some("Zig build output");
+                    }
                 } else if has_dart && name == ".dart_tool" {
                     artifact_label = Some("Dart/Flutter tool cache");
                 } else if name == ".terragrunt-cache" {
@@ -853,6 +898,14 @@ fn is_real_dir(path: &Path) -> bool {
         .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
 }
 
+fn has_zig_cache_signature(dir: &Path) -> bool {
+    is_real_dir(&dir.join("o"))
+        || is_real_dir(&dir.join("h"))
+        || is_real_dir(&dir.join("z"))
+        || is_real_dir(&dir.join("tmp"))
+        || is_valid_cachedir_tag(&dir.join("CACHEDIR.TAG"))
+}
+
 fn should_prune_dir(path: &Path, name: &str) -> bool {
     if path == Path::new("/mnt") || path.starts_with("/mnt/") {
         return true;
@@ -881,7 +934,9 @@ fn is_workspace_root_dir(dir: &Path) -> bool {
         "package.json",
         "pnpm-workspace.yaml",
         "turbo.json",
+        "turbo.jsonc",
         "nx.json",
+        "moon.yml",
         "go.work",
         "pyproject.toml",
         "pom.xml",
@@ -899,6 +954,7 @@ fn is_workspace_root_dir(dir: &Path) -> bool {
         "CMakeLists.txt",
     ];
     WORKSPACE_MANIFESTS.iter().any(|m| dir.join(m).is_file())
+        || dir.join(".moon").join("workspace.yml").is_file()
 }
 
 fn find_active_build_pids(

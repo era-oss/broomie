@@ -9,8 +9,8 @@ use rune::{Cx, El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, glyphs};
 
 use crate::components::inspector::{
-    copyable_command_box_localized, empty_state, kv_row, metric_tile, neutral_badge, section_card,
-    status_pill,
+    callout_banner, copyable_command_box_localized, empty_state, kv_row, metric_tile,
+    neutral_badge, section_card, status_pill,
 };
 use crate::components::markdown::render_markdown;
 use crate::state::{GuiAction, GuiState, TaskSlot, format_bytes};
@@ -64,10 +64,17 @@ pub fn render<S: GuiHost>(
         .key("update-check-btn"),
     ];
 
+    let bg_work = state.active_background_work_for_update();
+    let has_bg = !bg_work.is_empty();
+
     if update_known {
         hero_actions.push(
             Button::new(tr(lang, "update.apply_btn"))
-                .variant(ButtonVariant::Submit)
+                .variant(if has_bg {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Submit
+                })
                 .control_size(ControlSize::Small)
                 .disabled(busy)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -75,6 +82,21 @@ pub fn render<S: GuiHost>(
                 })
                 .build(k)
                 .key("update-apply-btn"),
+        );
+        hero_actions.push(
+            Button::new(tr(lang, "update.force_btn"))
+                .variant(if has_bg {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .disabled(state.update_applying)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ForceApplyUpdate);
+                })
+                .build(k)
+                .key("update-force-btn"),
         );
     } else {
         hero_actions.push(
@@ -218,6 +240,36 @@ pub fn render<S: GuiHost>(
         .gap(14.0)
         .child(hero_card);
 
+    if has_bg {
+        let mut banner_actions = Vec::new();
+        if update_known && !state.update_applying {
+            banner_actions.push(
+                Button::new(tr(lang, "update.force_btn"))
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ForceApplyUpdate);
+                    })
+                    .build(k)
+                    .key("update-bg-force-btn"),
+            );
+        }
+        content = content.child(callout_banner(
+            theme,
+            "update-bg-running-banner",
+            tr(lang, "update.bg_running_title"),
+            format!(
+                "{}\n• {}",
+                tr(lang, "update.bg_running_desc"),
+                bg_work.join("\n• ")
+            ),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            banner_actions,
+        ));
+    }
+
     if let Some(progress) = &state.update_progress
         && (state.update_applying || progress.stage != UpdateStage::Completed)
     {
@@ -344,7 +396,7 @@ pub fn render<S: GuiHost>(
             ))
             .child(kv_row(
                 theme,
-                "Binary",
+                tr(lang, "update.binary_label"),
                 applied.binary_path.display().to_string(),
                 true,
             ))
@@ -478,20 +530,22 @@ pub fn render<S: GuiHost>(
             ))
             .child(kv_row(
                 theme,
-                "Verification",
+                tr(lang, "update.verification_label"),
                 tr(lang, "update.sha256_verified_note"),
                 false,
             ))
             .child(kv_row(
                 theme,
-                "Release Asset",
+                tr(lang, "update.asset_label"),
                 upd.asset_name.as_deref().unwrap_or("—"),
                 true,
             ))
             .child(kv_row(
                 theme,
-                "SHA-256 Manifest",
-                upd.sha256_url.as_deref().unwrap_or("Not published"),
+                tr(lang, "update.sha256_manifest_label"),
+                upd.sha256_url
+                    .as_deref()
+                    .unwrap_or(tr(lang, "update.not_published")),
                 true,
             ));
 
@@ -512,7 +566,7 @@ pub fn render<S: GuiHost>(
         content = content.child(section_card(
             theme,
             "update-packaging-card",
-            "Verification & Packaging",
+            tr(lang, "update.verification_packaging_title"),
             None,
             None,
             None,

@@ -6,6 +6,7 @@ use broomie_analyzer::find_empty_and_broken;
 use broomie_cleaners::dev::docker::{
     DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
 };
+use broomie_cleaners::fs_util::measure_path;
 use broomie_cleaners::privacy::{
     inspect_file_metadata, scan_os_activity_traces, scrub_file_metadata,
 };
@@ -16,7 +17,6 @@ use broomie_cleaners::{
     scan_android_gradle_inventory, scan_cloud_storage_summary, scan_external_volume,
     scan_git_hygiene, scan_toolchains_inventory, scan_vm_disk_inventory, scan_xcode_inventory,
 };
-use broomie_monitor::OsTimerCommandRunner;
 use broomie_platform::ElevationCredential;
 use broomie_storage::AuditRecord;
 use chrono::Utc;
@@ -25,10 +25,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{DeletionMode, ScanProfile};
 use crate::error::{BroomieError, SafetyError};
-use crate::events::{CleanSummary, CoreEvent, DevInfraInventory, ScanSummary};
+use crate::events::{CleanItemOutcome, CleanSummary, CoreEvent, DevInfraInventory, ScanSummary};
 use crate::hygiene::{
-    hygiene_timer_status, install_hygiene_timer_with_runner, select_hygiene_items,
-    uninstall_hygiene_timer, validate_hygiene_profile_name,
+    HygieneRunRecord, build_dev_cache_sweep_plan, hygiene_timer_status_with_runner,
+    install_hygiene_timer_with_runner, record_hygiene_run, select_hygiene_items,
+    uninstall_hygiene_timer_with_runner, validate_hygiene_profile_name,
 };
 use crate::optimizer::{OptimizationRegistry, OptimizeContext};
 use crate::plan::build_cleanup_plan;
@@ -527,11 +528,31 @@ impl RealCoreBackend {
             )));
         }
 
-        let scan_home_projects = hygiene_profile
-            .categories
-            .contains(&CleanerCategory::DevProject);
+        let mode = hygiene_profile.effective_deletion_mode(dry_run);
+        let is_dev_sweep = hygiene_profile.is_dev_cache_sweep();
+
+        let (scan_categories, scan_home_projects, include_recent_projects) = if is_dev_sweep {
+            (
+                vec![
+                    CleanerCategory::DevGlobal,
+                    CleanerCategory::DevProject,
+                    CleanerCategory::AiAgent,
+                ],
+                true,
+                true,
+            )
+        } else {
+            (
+                hygiene_profile.categories.clone(),
+                hygiene_profile
+                    .categories
+                    .contains(&CleanerCategory::DevProject),
+                false,
+            )
+        };
+
         let filter = ScanFilter {
-            categories: Some(hygiene_profile.categories.clone()),
+            categories: Some(scan_categories),
             only_ids: None,
             include_elevation_locked: false,
         };
@@ -544,23 +565,228 @@ impl RealCoreBackend {
                 excludes: &cfg.excludes,
                 whitelist_domains: &cfg.whitelist_domains,
                 scan_home_projects,
-                include_recent_projects: false,
+                include_recent_projects,
                 progress_tx: None,
             };
             self.registry.scan_all(&ctx, &filter, &cancel).await?
         };
-        let selected = select_hygiene_items(&scanned, &hygiene_profile);
-        let mode = if dry_run || hygiene_profile.dry_run_only {
-            DeletionMode::DryRun
+
+        let mut summary = if is_dev_sweep {
+            let inspector = self.inspector.clone();
+            let paths = self.paths.clone();
+            let guard = self.guard.clone();
+            let cli_runner = self.hygiene_cli_runner.clone();
+            let allow_live_cli = self.allow_live_host_hygiene_cli;
+            let cfg_clone = cfg.clone();
+            let hp_clone = hygiene_profile.clone();
+            let cancel_bg = cancel.clone();
+
+            let plan = tokio::task::spawn_blocking(move || {
+                let procs = inspector.list_processes().unwrap_or_default();
+                build_dev_cache_sweep_plan(
+                    &scanned,
+                    &paths,
+                    &hp_clone,
+                    cfg_clone.idle_days,
+                    &cfg_clone.excludes,
+                    &guard,
+                    &procs,
+                    cli_runner.as_ref(),
+                    allow_live_cli,
+                    &cancel_bg,
+                )
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("dev cache sweep plan join error: {e}")))??;
+
+            let mut file_summary = self
+                .run_clean_with_progress(plan.file_items, mode, false, &events, &cancel)
+                .await?;
+
+            if !plan.cli_steps.is_empty() {
+                let cli_runner = self.hygiene_cli_runner.clone();
+                let storage = self.storage.clone();
+                let session_id = file_summary.session_id.clone();
+                let cancel_bg = cancel.clone();
+                let cli_steps = plan.cli_steps;
+
+                let cli_outcomes = tokio::task::spawn_blocking(move || {
+                    let mut outcomes = Vec::with_capacity(cli_steps.len());
+                    for step in cli_steps {
+                        if cancel_bg.is_cancelled() {
+                            return Err(BroomieError::Cancelled);
+                        }
+                        if let Some(reason) = step.skip_reason {
+                            if let Some(db) = storage.as_deref()
+                                && let Err(err) = db.record_audit(&AuditRecord {
+                                    id: None,
+                                    session_id: session_id.clone(),
+                                    timestamp: Utc::now(),
+                                    cleaner_id: "dev.hygiene_sweep".to_string(),
+                                    path: step.measure_path.to_string_lossy().into_owned(),
+                                    size_bytes: step.estimated_bytes,
+                                    deletion_mode: format!("{mode:?}"),
+                                    risk_level: "Safe".to_string(),
+                                    outcome: "Skipped".to_string(),
+                                    error_msg: Some(reason.clone()),
+                                })
+                            {
+                                tracing::warn!(%err, "failed to record skipped hygiene CLI audit");
+                            }
+                            outcomes.push(CleanItemOutcome {
+                                item_id: step.item_id,
+                                path: step.measure_path,
+                                size_bytes: 0,
+                                outcome: "Skipped".to_string(),
+                                error: Some(reason),
+                            });
+                            continue;
+                        }
+
+                        if mode == DeletionMode::DryRun {
+                            if let Some(db) = storage.as_deref()
+                                && let Err(err) = db.record_audit(&AuditRecord {
+                                    id: None,
+                                    session_id: session_id.clone(),
+                                    timestamp: Utc::now(),
+                                    cleaner_id: "dev.hygiene_sweep".to_string(),
+                                    path: step.measure_path.to_string_lossy().into_owned(),
+                                    size_bytes: step.estimated_bytes,
+                                    deletion_mode: format!("{mode:?}"),
+                                    risk_level: "Safe".to_string(),
+                                    outcome: "DryRun".to_string(),
+                                    error_msg: None,
+                                })
+                            {
+                                tracing::warn!(%err, "failed to record dry-run hygiene CLI audit");
+                            }
+                            outcomes.push(CleanItemOutcome {
+                                item_id: step.item_id,
+                                path: step.measure_path,
+                                size_bytes: step.estimated_bytes,
+                                outcome: "DryRun".to_string(),
+                                error: None,
+                            });
+                            continue;
+                        }
+
+                        let before_bytes =
+                            if std::fs::symlink_metadata(&step.measure_path).is_ok() {
+                                measure_path(&step.measure_path, &cancel_bg)
+                                    .map(|(b, _)| b)
+                                    .unwrap_or(step.estimated_bytes)
+                            } else {
+                                step.estimated_bytes
+                            };
+                        let args_ref: Vec<&str> = step.args.iter().map(String::as_str).collect();
+                        match cli_runner.run(&step.program, &args_ref, &cancel_bg) {
+                            Ok(_) => {
+                                let after_bytes =
+                                    if std::fs::symlink_metadata(&step.measure_path).is_ok() {
+                                        measure_path(&step.measure_path, &cancel_bg)
+                                            .map(|(b, _)| b)
+                                            .unwrap_or(0)
+                                    } else {
+                                        0
+                                    };
+                                let freed = before_bytes.saturating_sub(after_bytes);
+                                if let Some(db) = storage.as_deref()
+                                    && let Err(err) = db.record_audit(&AuditRecord {
+                                        id: None,
+                                        session_id: session_id.clone(),
+                                        timestamp: Utc::now(),
+                                        cleaner_id: "dev.hygiene_sweep".to_string(),
+                                        path: step.measure_path.to_string_lossy().into_owned(),
+                                        size_bytes: freed,
+                                        deletion_mode: format!("{mode:?}"),
+                                        risk_level: "Safe".to_string(),
+                                        outcome: "Deleted".to_string(),
+                                        error_msg: None,
+                                    })
+                                {
+                                    tracing::warn!(%err, "failed to record hygiene CLI audit");
+                                }
+                                outcomes.push(CleanItemOutcome {
+                                    item_id: step.item_id,
+                                    path: step.measure_path,
+                                    size_bytes: freed,
+                                    outcome: "Deleted".to_string(),
+                                    error: None,
+                                });
+                            }
+                            Err(BroomieError::Cancelled) => return Err(BroomieError::Cancelled),
+                            Err(err) => {
+                                let err_msg = err.to_string();
+                                if let Some(db) = storage.as_deref()
+                                    && let Err(aerr) = db.record_audit(&AuditRecord {
+                                        id: None,
+                                        session_id: session_id.clone(),
+                                        timestamp: Utc::now(),
+                                        cleaner_id: "dev.hygiene_sweep".to_string(),
+                                        path: step.measure_path.to_string_lossy().into_owned(),
+                                        size_bytes: 0,
+                                        deletion_mode: format!("{mode:?}"),
+                                        risk_level: "Safe".to_string(),
+                                        outcome: "Failed".to_string(),
+                                        error_msg: Some(err_msg.clone()),
+                                    })
+                                {
+                                    tracing::warn!(%aerr, "failed to record failed hygiene CLI audit");
+                                }
+                                outcomes.push(CleanItemOutcome {
+                                    item_id: step.item_id,
+                                    path: step.measure_path,
+                                    size_bytes: 0,
+                                    outcome: "Failed".to_string(),
+                                    error: Some(err_msg),
+                                });
+                            }
+                        }
+                    }
+                    Ok(outcomes)
+                })
+                .await
+                .map_err(|e| {
+                    BroomieError::Other(format!("dev cache sweep CLI join error: {e}"))
+                })??;
+
+                for outcome in cli_outcomes {
+                    match outcome.outcome.as_str() {
+                        "Skipped" => file_summary.skipped_count += 1,
+                        "Failed" => file_summary.failed_count += 1,
+                        _ => {
+                            file_summary.succeeded_count += 1;
+                            file_summary.freed_bytes =
+                                file_summary.freed_bytes.saturating_add(outcome.size_bytes);
+                        }
+                    }
+                    file_summary.outcomes.push(outcome);
+                }
+            }
+
+            file_summary
         } else {
-            DeletionMode::Trash
+            let selected = select_hygiene_items(&scanned, &hygiene_profile);
+            self.run_clean_with_progress(selected, mode, false, &events, &cancel)
+                .await?
         };
-        let summary = self
-            .run_clean_with_progress(selected, mode, false, &events, &cancel)
-            .await?;
+
         if mode != DeletionMode::DryRun {
             self.invalidate_disk_scan_metrics();
+            let rec = HygieneRunRecord {
+                profile_name: profile_name.clone(),
+                last_run_at: Utc::now().to_rfc3339(),
+                mode,
+                succeeded_count: summary.succeeded_count,
+                skipped_count: summary.skipped_count,
+                failed_count: summary.failed_count,
+                freed_bytes: summary.freed_bytes,
+            };
+            if let Err(err) = record_hygiene_run(&self.paths, &rec) {
+                tracing::warn!(%err, "failed to persist hygiene run timestamp record");
+            }
         }
+        summary.mode = mode;
         Self::emit(
             &events,
             CoreEvent::HygieneProfileCompleted {
@@ -579,9 +805,10 @@ impl RealCoreBackend {
     ) -> Result<(), BroomieError> {
         let profile = self.profile.clone();
         let paths = self.paths.clone();
+        let runner = self.timer_runner.clone();
         let name_for_task = profile_name.clone();
         let status = tokio::task::spawn_blocking(move || {
-            hygiene_timer_status(&profile, &paths, &name_for_task)
+            hygiene_timer_status_with_runner(&profile, &paths, &name_for_task, runner.as_ref())
         })
         .await
         .map_err(|e| BroomieError::Other(format!("hygiene timer status join error: {e}")))??;
@@ -608,18 +835,19 @@ impl RealCoreBackend {
         validate_hygiene_profile_name(&profile_name)?;
         let cfg = self.read_config();
         let hours = match interval_hours {
-            Some(h) => h,
+            Some(h) => h.max(1),
             None => cfg
                 .hygiene_profiles
                 .iter()
                 .find(|p| p.name == profile_name)
-                .map(|p| p.interval_hours)
+                .map(|p| p.interval_hours.max(1))
                 .ok_or_else(|| {
                     BroomieError::NotFound(format!("hygiene profile `{profile_name}` not found"))
                 })?,
         };
         let profile = self.profile.clone();
         let paths = self.paths.clone();
+        let runner = self.timer_runner.clone();
         let name_for_task = profile_name.clone();
         let exe = resolve_cli_exe_or_current();
         let status = tokio::task::spawn_blocking(move || {
@@ -629,11 +857,34 @@ impl RealCoreBackend {
                 &name_for_task,
                 hours,
                 &exe,
-                &OsTimerCommandRunner,
+                runner.as_ref(),
             )
         })
         .await
         .map_err(|e| BroomieError::Other(format!("install hygiene timer join error: {e}")))??;
+
+        {
+            let _save_guard = self.config_save_lock.lock().await;
+            let mut updated_cfg = self.read_config();
+            if let Some(prof) = updated_cfg
+                .hygiene_profiles
+                .iter_mut()
+                .find(|p| p.name == profile_name)
+            {
+                prof.enabled = true;
+                prof.interval_hours = hours;
+                self.write_config(updated_cfg.clone());
+                let paths = self.paths.clone();
+                let save_res = tokio::task::spawn_blocking(move || updated_cfg.save(&paths))
+                    .await
+                    .map_err(|e| BroomieError::Other(format!("save config join error: {e}")))
+                    .and_then(|res| res);
+                if let Err(err) = save_res {
+                    tracing::warn!(%err, "failed to persist enabled hygiene profile config");
+                }
+            }
+        }
+
         Self::emit(
             &events,
             CoreEvent::HygieneTimerUpdated {
@@ -655,12 +906,121 @@ impl RealCoreBackend {
         }
         let profile = self.profile.clone();
         let paths = self.paths.clone();
+        let runner = self.timer_runner.clone();
         let name_for_task = profile_name.clone();
         let status = tokio::task::spawn_blocking(move || {
-            uninstall_hygiene_timer(&profile, &paths, &name_for_task)
+            uninstall_hygiene_timer_with_runner(&profile, &paths, &name_for_task, runner.as_ref())
         })
         .await
         .map_err(|e| BroomieError::Other(format!("uninstall hygiene timer join error: {e}")))??;
+
+        {
+            let _save_guard = self.config_save_lock.lock().await;
+            let mut updated_cfg = self.read_config();
+            if let Some(prof) = updated_cfg
+                .hygiene_profiles
+                .iter_mut()
+                .find(|p| p.name == profile_name)
+            {
+                prof.enabled = false;
+                self.write_config(updated_cfg.clone());
+                let paths = self.paths.clone();
+                let save_res = tokio::task::spawn_blocking(move || updated_cfg.save(&paths))
+                    .await
+                    .map_err(|e| BroomieError::Other(format!("save config join error: {e}")))
+                    .and_then(|res| res);
+                if let Err(err) = save_res {
+                    tracing::warn!(%err, "failed to persist disabled hygiene profile config");
+                }
+            }
+        }
+
+        Self::emit(
+            &events,
+            CoreEvent::HygieneTimerUpdated {
+                profile_name,
+                status,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_set_hygiene_schedule(
+        &self,
+        profile_name: String,
+        enabled: bool,
+        interval_hours: u64,
+        stale_days: Option<u64>,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        validate_hygiene_profile_name(&profile_name)?;
+        let hours = interval_hours.max(1);
+        let resolved_stale = stale_days.map(|d| d.max(1));
+
+        {
+            let cfg = self.read_config();
+            if !cfg.hygiene_profiles.iter().any(|p| p.name == profile_name) {
+                return Err(BroomieError::NotFound(format!(
+                    "hygiene profile `{profile_name}` not found"
+                )));
+            }
+        }
+
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let runner = self.timer_runner.clone();
+        let name_for_task = profile_name.clone();
+        let exe = resolve_cli_exe_or_current();
+        let status = tokio::task::spawn_blocking(move || {
+            if enabled {
+                install_hygiene_timer_with_runner(
+                    &profile,
+                    &paths,
+                    &name_for_task,
+                    hours,
+                    &exe,
+                    runner.as_ref(),
+                )
+            } else {
+                uninstall_hygiene_timer_with_runner(
+                    &profile,
+                    &paths,
+                    &name_for_task,
+                    runner.as_ref(),
+                )
+            }
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("set hygiene schedule join error: {e}")))??;
+
+        let saved_cfg = {
+            let _save_guard = self.config_save_lock.lock().await;
+            let mut updated_cfg = self.read_config();
+            if let Some(prof) = updated_cfg
+                .hygiene_profiles
+                .iter_mut()
+                .find(|p| p.name == profile_name)
+            {
+                prof.enabled = enabled;
+                prof.interval_hours = hours;
+                if let Some(d) = resolved_stale {
+                    prof.stale_days = Some(d);
+                }
+            }
+            let cfg_to_save = updated_cfg.clone();
+            let paths = self.paths.clone();
+            tokio::task::spawn_blocking(move || cfg_to_save.save(&paths))
+                .await
+                .map_err(|e| BroomieError::Other(format!("save config join error: {e}")))??;
+            self.write_config(updated_cfg.clone());
+            updated_cfg
+        };
+
+        Self::emit(&events, CoreEvent::ConfigUpdated(saved_cfg)).await;
         Self::emit(
             &events,
             CoreEvent::HygieneTimerUpdated {
@@ -1153,6 +1513,8 @@ mod tests {
             categories: vec![CleanerCategory::System],
             max_bytes_per_run: None,
             dry_run_only: false,
+            permanent_delete: false,
+            stale_days: None,
         });
         let backend = RealCoreBackend::with_context(profile, paths, cfg, None).expect("backend");
         *backend.last_disk_scan_metrics.lock().expect("metrics lock") =

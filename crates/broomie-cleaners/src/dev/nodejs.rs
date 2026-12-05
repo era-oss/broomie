@@ -1,15 +1,15 @@
 use async_trait::async_trait;
-use broomie_platform::{DevToolchain, PlatformProfile, SupportStatus};
+use broomie_platform::{PlatformProfile, SupportStatus};
 use tokio_util::sync::CancellationToken;
 
 use crate::dev::{DevTargetSpec, scan_dev_targets};
 use crate::error::CleanerError;
-use crate::fs_util::is_program_in_path;
 use crate::traits::{
     CleanItem, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
 
-/// Global Node.js & JS/TS ecosystem cache cleaner (npm, pnpm, yarn, bun, deno, turbo, playwright, cypress).
+/// Global Node.js & JS/TS ecosystem cache cleaner (npm, pnpm, yarn, bun, deno, nx, turbo,
+/// playwright, puppeteer, cypress).
 pub struct NodeDevCleaner;
 
 #[async_trait]
@@ -18,33 +18,15 @@ impl CleanerModule for NodeDevCleaner {
         CleanerMeta {
             id: "dev.nodejs".to_string(),
             name: "Node.js, Bun & Deno Caches".to_string(),
-            description: "npm, pnpm, yarn, bun, Deno, Turborepo, Playwright, and Cypress caches"
+            description: "npm, pnpm, yarn, bun, Deno, Nx, Turborepo, Playwright, Puppeteer, and Cypress caches"
                 .to_string(),
             category: CleanerCategory::DevGlobal,
             risk: RiskLevel::Safe,
         }
     }
 
-    fn support_status(&self, profile: &PlatformProfile) -> SupportStatus {
-        let has_any = [
-            DevToolchain::Node,
-            DevToolchain::Npm,
-            DevToolchain::Pnpm,
-            DevToolchain::Yarn,
-            DevToolchain::Bun,
-        ]
-        .into_iter()
-        .any(|tc| profile.has_toolchain(tc))
-            || is_program_in_path("deno")
-            || is_program_in_path("turbo");
-
-        if has_any {
-            SupportStatus::Supported
-        } else {
-            SupportStatus::Unavailable {
-                reason: "No Node.js/npm/pnpm/yarn/bun/deno toolchain detected in PATH".to_string(),
-            }
-        }
+    fn support_status(&self, _profile: &PlatformProfile) -> SupportStatus {
+        SupportStatus::Supported
     }
 
     async fn scan(
@@ -52,7 +34,7 @@ impl CleanerModule for NodeDevCleaner {
         ctx: &ScanContext<'_>,
         cancel: &CancellationToken,
     ) -> Result<Vec<CleanItem>, CleanerError> {
-        let specs = [
+        let node_specs = [
             DevTargetSpec {
                 label: "npm Cache",
                 env_overrides: &[("npm_config_cache", "")],
@@ -118,6 +100,8 @@ impl CleanerModule for NodeDevCleaner {
                 env_overrides: &[("BUN_INSTALL_CACHE_DIR", "")],
                 templates: &[
                     "~/.bun/install/cache",
+                    "$XDG_CACHE_HOME/.bun/install/cache",
+                    "~/.cache/.bun/install/cache",
                     "$XDG_CACHE_HOME/bun",
                     "~/.cache/bun",
                 ],
@@ -148,6 +132,21 @@ impl CleanerModule for NodeDevCleaner {
                 risk: RiskLevel::Safe,
                 notes: Some("Deno compiled module & dependency cache"),
             },
+        ];
+
+        let mut items = scan_dev_targets(
+            "dev.nodejs",
+            CleanerCategory::DevGlobal,
+            &[
+                "npm", "pnpm", "yarn", "bun", "corepack", "nx", "turbo", "deno",
+            ],
+            &node_specs,
+            ctx,
+            cancel,
+        )
+        .await?;
+
+        let browser_specs = [
             DevTargetSpec {
                 label: "Playwright Browser Binaries",
                 env_overrides: &[("PLAYWRIGHT_BROWSERS_PATH", "")],
@@ -159,6 +158,21 @@ impl CleanerModule for NodeDevCleaner {
                 ],
                 risk: RiskLevel::Moderate,
                 notes: Some("Large browser binaries; re-download via npx playwright install"),
+            },
+            DevTargetSpec {
+                label: "Puppeteer Browser Cache",
+                env_overrides: &[("PUPPETEER_CACHE_DIR", "")],
+                templates: &[
+                    "$XDG_CACHE_HOME/puppeteer",
+                    "~/.cache/puppeteer",
+                    "~/Library/Caches/puppeteer",
+                    "%USERPROFILE%/.cache/puppeteer",
+                    "%LOCALAPPDATA%/puppeteer",
+                ],
+                risk: RiskLevel::Moderate,
+                notes: Some(
+                    "Downloaded Puppeteer headless browser binaries; re-downloaded on demand",
+                ),
             },
             DevTargetSpec {
                 label: "Cypress Binary Cache",
@@ -174,16 +188,24 @@ impl CleanerModule for NodeDevCleaner {
             },
         ];
 
-        scan_dev_targets(
-            "dev.nodejs",
-            CleanerCategory::DevGlobal,
-            &[
-                "npm", "pnpm", "yarn", "bun", "corepack", "nx", "turbo", "deno",
-            ],
-            &specs,
-            ctx,
-            cancel,
-        )
-        .await
+        items.extend(
+            scan_dev_targets(
+                "dev.nodejs",
+                CleanerCategory::DevGlobal,
+                &[
+                    "playwright",
+                    "puppeteer",
+                    "chrome-headless",
+                    "headless_shell",
+                    "cypress",
+                ],
+                &browser_specs,
+                ctx,
+                cancel,
+            )
+            .await?,
+        );
+
+        Ok(items)
     }
 }

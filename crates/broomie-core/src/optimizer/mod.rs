@@ -21,11 +21,13 @@ pub use dns_network::{
 };
 pub use linux::{
     BlockDiscardInfo, BtrfsMountInfo, BtrfsUsageMetrics, DiscardableMountInfo, LuksDiscardFinding,
-    build_fstrim_now_recommendation, detect_vm_hypervisor_from_strings,
-    evaluate_btrfs_snapshot_advisory, has_journald_size_cap, parse_btrfs_mounts_missing_discard,
-    parse_btrfs_usage_bytes, parse_desktop_exec_binary, parse_discardable_mounts,
+    PaccacheDryRunSummary, build_fstrim_now_recommendation, build_paccache_recommendations,
+    detect_vm_hypervisor_from_strings, evaluate_btrfs_metadata_balance,
+    evaluate_btrfs_snapshot_advisory, evaluate_btrfs_snapshot_advisory_with_audit,
+    has_journald_size_cap, parse_btrfs_mounts_missing_discard, parse_btrfs_usage_bytes,
+    parse_btrfs_usage_metadata, parse_desktop_exec_binary, parse_discardable_mounts,
     parse_failed_systemd_units, parse_fstrim_timer_needs_enable, parse_luks_missing_discard,
-    should_recommend_btrfs_balance,
+    parse_paccache_dry_run_output, probe_paccache_dry_run_preview, should_recommend_btrfs_balance,
 };
 pub use macos::{
     MacosVmFstrimTarget, OversizedMacosDb, build_colima_fstrim_recommendations,
@@ -48,9 +50,9 @@ use dns_network::{
     WindowsDnsFlushRule,
 };
 use linux::{
-    BtrfsDiscardRule, BtrfsHealthRule, BtrfsSnapshotsAdvisoryRule, FstrimNowRule, FstrimTimerRule,
-    JournaldCapRule, LinuxBrokenDesktopEntriesRule, LinuxFailedSystemdUnitsRule, LuksDiscardRule,
-    VmDiscardAdvisoryRule,
+    BtrfsDiscardRule, BtrfsHealthRule, BtrfsMetadataBalanceRule, BtrfsSnapshotsAdvisoryRule,
+    FstrimNowRule, FstrimTimerRule, JournaldCapRule, LinuxBrokenDesktopEntriesRule,
+    LinuxFailedSystemdUnitsRule, LuksDiscardRule, PacmanCacheRule, VmDiscardAdvisoryRule,
 };
 use macos::{
     MacosColimaFstrimRule, MacosCorruptPlistsRule, MacosDsStoreNetworkRule,
@@ -213,7 +215,9 @@ impl OptimizationRegistry {
         reg.register(Box::new(LuksDiscardRule));
         reg.register(Box::new(VmDiscardAdvisoryRule));
         reg.register(Box::new(BtrfsHealthRule));
+        reg.register(Box::new(BtrfsMetadataBalanceRule));
         reg.register(Box::new(BtrfsSnapshotsAdvisoryRule));
+        reg.register(Box::new(PacmanCacheRule));
         reg.register(Box::new(JournaldCapRule));
         reg.register(Box::new(LinuxDnsFlushRule));
         reg.register(Box::new(LinuxFailedSystemdUnitsRule));

@@ -6,7 +6,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
-use crate::app::{AppState, StatusLevel};
+use crate::app::{AppState, StatusLevel, TabId};
 use crate::components::widgets::{glyphs, truncate_display};
 use crate::i18n::tr;
 
@@ -124,7 +124,7 @@ pub fn render_toasts(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             toast.message.clone(),
             Style::default().fg(palette.surface_fg()),
         ))];
-        if toast.level == StatusLevel::Error {
+        if toast.level == StatusLevel::Error && state.active_tab != TabId::Logs {
             body_lines.push(Line::from(Span::styled(
                 tr(state.language, "toast.press_9_logs"),
                 palette.muted_style(),

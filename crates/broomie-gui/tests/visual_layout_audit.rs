@@ -402,7 +402,7 @@ async fn error_logs_full_width_and_detail_modal_have_zero_overflows() {
         apply_scene_preset(&mut modal_st, "logs");
         if let Some(first) = modal_st.diagnostic_logs.first_mut() {
             first.detail = Some(
-                "module=broomie_core::safety\nfeature=Cleaner -> CleanItems\npath=/Users/oo00spy00oo/Library/Caches/com.brave.Browser/org.sparkle-project.Sparkle/PersistentDownloads/BJfVLdLVK/Brave Browser 200.62/\nbackend=Daemon".to_string(),
+                "module=broomie_core::safety\nfeature=Cleaner -> CleanItems\npath=/Users/dev/Library/Caches/com.brave.Browser/org.sparkle-project.Sparkle/PersistentDownloads/BJfVLdLVK/Brave Browser 200.62/\nbackend=Daemon".to_string(),
             );
         }
         modal_st.open_log_detail_modal();
@@ -508,12 +508,24 @@ async fn settings_permissions_tab_grant_all_individual_grant_and_refresh() {
     );
     assert!(rt.find("settings-permissions-action-note").is_some());
 
-    // Individual Grant on Touch ID opens Broomie's Touch ID elevation prompt.
+    // Individual Grant on Touch ID opens Confirm Modal first (matching live dispatch),
+    // and confirming opens Broomie's Touch ID elevation prompt.
     let (tidx, tidy) = rt
         .find("settings-perm-grant-touchid-sudo")
         .expect("Touch ID Grant button");
     rt.pointer_down(tidx, tidy);
     rt.pointer_up(tidx, tidy);
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(broomie_gui::GuiConfirmAction::SetTouchId {
+            enabled: true,
+            dry_run: false
+        })
+    ));
+    let (cfx, cfy) = rt.find("confirm-execute-btn").expect("confirm-execute-btn");
+    rt.pointer_down(cfx, cfy);
+    rt.pointer_up(cfx, cfy);
     rt.frame(0.0);
     assert!(matches!(
         rt.state.elevation_prompt.as_ref().map(|p| &p.target),
@@ -1325,7 +1337,7 @@ async fn dashboard_fills_available_width_across_viewports_themes_langs_and_sideb
 }
 
 #[tokio::test]
-async fn wave_c_global_drop_overlay_and_unified_empty_state_zero_overflow_at_960x620() {
+async fn global_drop_overlay_and_unified_empty_state_zero_overflow_at_960x620() {
     use broomie_core::Language;
     use broomie_gui::state::CleanerSubView;
 
@@ -1384,5 +1396,1159 @@ async fn wave_c_global_drop_overlay_and_unified_empty_state_zero_overflow_at_960
         st.config.lang = lang;
         st.settings_draft.lang = lang;
         assert_clean_layout(tag, st, vp, dark);
+    }
+}
+
+#[tokio::test]
+async fn self_update_confirm_modal_is_opaque_bounded_and_scrollable_across_themes_and_viewports() {
+    use broomie_core::{Language, ThemeKind, UpdateCheckResult, UpdateMethod};
+    use broomie_gui::state::{GuiAction, build_apply_update_confirm_modal};
+    use broomie_gui::widgets::GuiHost;
+
+    let base = build_rich_mock_state().await;
+    let long_notes = "\
+## What's Changed in v0.9.0
+
+### Highlights
+- **feat**: Native GPU UI 2.0 across Dashboard, Cleanup, Storage, Recovery, Apps, and Settings ([#241](https://github.com/era-oss/broomie/pull/241))
+- **feat**: One-click verified self-update for `Broomie.app` DMG, Linux `.AppImage`, and Windows `.msi` with automatic SHA-256 verification and atomic rollback ([#248](https://github.com/era-oss/broomie/pull/248))
+- **feat**: 40+ coding agent harnesses monitored in real time with runaway CPU/RAM detection and safe orphan cleanup ([#252](https://github.com/era-oss/broomie/pull/252))
+- **feat**: CoW Vault soft-delete with instant undo and zero-loss reflink deduplication
+
+### Bug Fixes
+- *fix*: Preserve `snake_case_identifiers` and nested bullet lists inside Markdown release notes
+- *fix*: Prevent macOS `/private/var` symlink drift when matching active Git worktrees
+- *fix*: Eliminate `ClearLogs` race condition between live ring buffer and persisted SQLite history
+- *fix*: Improve Windows tray icon lifecycle and MSI sibling CLI packaging
+
+> **Note**: On unsigned macOS builds, run the command below if Gatekeeper prompts on first launch:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Broomie.app
+```
+
+---
+
+### Upgrade Checklist
+1. Automatic **SHA-256** verification before touching existing application files
+2. Atomic swap with backup preservation in case rollback is needed
+3. Clean relaunch into the newly installed version
+4. Existing configuration, schedules, and CoW Vault history remain untouched";
+
+    let release = UpdateCheckResult {
+        current_version: "0.8.0".to_string(),
+        latest_version: "0.9.0".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.9.0".to_string(),
+        asset_name: Some("broomie-gui-v0.9.0-aarch64-apple-darwin.dmg".to_string()),
+        notes_excerpt: Some(long_notes.to_string()),
+        ..Default::default()
+    };
+
+    let cases = [
+        (
+            "dark-1280",
+            ThemeKind::Adaptive,
+            true,
+            (1280.0_f32, 820.0_f32),
+            0.60_f32,
+        ),
+        (
+            "light-1280",
+            ThemeKind::StudioLight,
+            false,
+            (1280.0, 820.0),
+            0.40,
+        ),
+        (
+            "catppuccin-960",
+            ThemeKind::Catppuccin,
+            true,
+            (960.0, 620.0),
+            0.60,
+        ),
+        (
+            "high-contrast-960",
+            ThemeKind::HighContrast,
+            true,
+            (960.0, 620.0),
+            0.70,
+        ),
+        (
+            "tight-960x480",
+            ThemeKind::Adaptive,
+            true,
+            (960.0, 480.0),
+            0.60,
+        ),
+    ];
+
+    for (tag, theme, dark, vp, min_scrim_alpha) in cases {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "settings");
+        st.config.theme = theme;
+        st.settings_draft.theme = theme;
+        st.config.lang = Language::En;
+        st.section = GuiSection::Update;
+        st.settings_tab = SettingsTab::UpdatesAbout;
+        st.update_method = UpdateMethod::MacAppBundle;
+        st.update_check = Some(release.clone());
+        st.confirm_modal = Some(build_apply_update_confirm_modal(
+            Language::En,
+            &release,
+            UpdateMethod::MacAppBundle,
+        ));
+
+        let mut rt = Runtime::new(st, view_gui, vp, Env::new(dark, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let report = audit_runtime_layout(&rt, vp);
+        assert!(
+            report.overflow_elements.is_empty(),
+            "[{tag}] horizontal overflow detected: {:#?}",
+            report.overflow_elements
+        );
+
+        let els = rt.elements();
+        let scrim = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-scrim"))
+            .unwrap_or_else(|| panic!("[{tag}] missing confirm-scrim"));
+        let dialog = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-dialog"))
+            .unwrap_or_else(|| panic!("[{tag}] missing confirm-dialog"));
+        let changelog = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-update-changelog"))
+            .unwrap_or_else(|| panic!("[{tag}] missing confirm-update-changelog"));
+        let scroll = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-update-changelog-scroll"))
+            .unwrap_or_else(|| panic!("[{tag}] missing confirm-update-changelog-scroll"));
+        let md = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-update-changelog-md"))
+            .unwrap_or_else(|| panic!("[{tag}] missing confirm-update-changelog-md"));
+        let cancel_btn = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-cancel-btn"))
+            .unwrap_or_else(|| panic!("[{tag}] missing confirm-cancel-btn"));
+        let exec_btn = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-execute-btn"))
+            .unwrap_or_else(|| panic!("[{tag}] missing confirm-execute-btn"));
+
+        // 1. Opaque modal surface & properly dimmed backdrop scrim.
+        assert!(
+            scrim.fill.a >= min_scrim_alpha,
+            "[{tag}] scrim alpha {:.2} < {min_scrim_alpha:.2}",
+            scrim.fill.a
+        );
+        assert!(
+            (dialog.fill.a - 1.0).abs() < f32::EPSILON && (dialog.opacity - 1.0).abs() < 0.01,
+            "[{tag}] dialog must be fully opaque: fill.a={:.2} opacity={:.2}",
+            dialog.fill.a,
+            dialog.opacity
+        );
+        assert!(
+            dialog.rect[1] >= -1.0 && dialog.rect[1] + dialog.rect[3] <= vp.1 + 1.0,
+            "[{tag}] dialog {:?} must fit inside viewport {vp:?}",
+            dialog.rect
+        );
+
+        // 2. Markdown content MUST live inside the clipping vertical scroll viewport (not as a sibling!).
+        assert!(
+            md.path.starts_with(&format!("{}/", scroll.path)),
+            "[{tag}] markdown must be child of scroll viewport: md={} scroll={}",
+            md.path,
+            scroll.path
+        );
+        assert!(
+            scroll.clips && scroll.scroll_axes == [false, true] && scroll.rect[3] >= 60.0,
+            "[{tag}] scroll viewport must clip & scroll vertically with positive height: clips={} axes={:?} rect={:?}",
+            scroll.clips,
+            scroll.scroll_axes,
+            scroll.rect
+        );
+
+        // 3. Visible changelog region must NEVER spill past its scroll viewport or dialog card.
+        let scroll_bottom = scroll.rect[1] + scroll.rect[3];
+        let changelog_bottom = changelog.rect[1] + changelog.rect[3];
+        let dialog_bottom = dialog.rect[1] + dialog.rect[3];
+        assert!(
+            md.visible[1] + md.visible[3] <= scroll_bottom + 1.5,
+            "[{tag}] visible markdown {:?} spilled past scroll viewport {:?}",
+            md.visible,
+            scroll.rect
+        );
+        assert!(
+            changelog_bottom <= dialog_bottom + 1.0,
+            "[{tag}] changelog card {:?} spilled past dialog {:?}",
+            changelog.rect,
+            dialog.rect
+        );
+
+        // 4. Footer actions must stay cleanly below the changelog and fully inside the dialog & viewport.
+        for (btn_name, btn) in [("cancel", cancel_btn), ("execute", exec_btn)] {
+            assert!(
+                btn.rect[1] >= changelog_bottom - 1.0,
+                "[{tag}] {btn_name} button {:?} overlapped changelog {:?}",
+                btn.rect,
+                changelog.rect
+            );
+            assert!(
+                btn.rect[1] + btn.rect[3] <= dialog_bottom + 1.0
+                    && btn.rect[1] + btn.rect[3] <= vp.1 + 1.0,
+                "[{tag}] {btn_name} button {:?} pushed outside dialog {:?} / viewport {vp:?}",
+                btn.rect,
+                dialog.rect
+            );
+        }
+    }
+
+    // 5. Dynamic opening after frame 0 + mouse wheel scroll inside the changelog viewport.
+    {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "settings");
+        st.section = GuiSection::Update;
+        st.settings_tab = SettingsTab::UpdatesAbout;
+        st.update_method = UpdateMethod::MacAppBundle;
+        st.update_check = Some(release.clone());
+
+        let mut rt = Runtime::new(st, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::ApplyVerifiedUpdate));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let els_before = rt.elements();
+        let dialog = els_before
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-dialog"))
+            .unwrap_or_else(|| panic!("missing dynamically opened confirm-dialog"));
+        assert!((dialog.opacity - 1.0).abs() < 0.01 && (dialog.fill.a - 1.0).abs() < f32::EPSILON);
+
+        let scroll = els_before
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-update-changelog-scroll"))
+            .unwrap_or_else(|| panic!("missing scroll viewport"));
+        let scroll_prefix = format!("{}/", scroll.path);
+        let last_before = els_before
+            .iter()
+            .find(|e| {
+                e.path.starts_with(&scroll_prefix)
+                    && e.text
+                        .as_deref()
+                        .is_some_and(|t| t.contains("Existing configuration"))
+            })
+            .unwrap_or_else(|| panic!("missing last changelog item inside modal scroll"));
+        let y_before = last_before.rect[1];
+
+        let cx = scroll.rect[0] + scroll.rect[2] * 0.5;
+        let cy = scroll.rect[1] + scroll.rect[3] * 0.5;
+        rt.wheel(cx, cy, -240.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let els_after = rt.elements();
+        let last_after = els_after
+            .iter()
+            .find(|e| {
+                e.path.starts_with(&scroll_prefix)
+                    && e.text
+                        .as_deref()
+                        .is_some_and(|t| t.contains("Existing configuration"))
+            })
+            .unwrap_or_else(|| panic!("missing last changelog item after scroll"));
+        assert!(
+            last_after.rect[1] < y_before - 20.0,
+            "wheel scrolling changelog should move bottom item up: before={y_before:.1}, after={:.1}",
+            last_after.rect[1]
+        );
+        assert!(
+            last_after.visible[3] > 0.0,
+            "scrolling down must reveal bottom changelog item: visible={:?}",
+            last_after.visible
+        );
+    }
+}
+
+#[tokio::test]
+async fn shared_modals_nest_scrollable_lists_inside_viewports_and_keep_footers_bounded() {
+    use broomie_core::analyzer::{BasketItem, FileVisualCategory};
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::{DeletionMode, Language};
+    use broomie_gui::state::{GuiConfirmAction, GuiConfirmModal};
+    use std::path::PathBuf;
+
+    let base = build_rich_mock_state().await;
+    let vp = (960.0_f32, 620.0_f32);
+
+    // 1. Command Palette: palette rows must sit inside the clipping scroll viewport.
+    {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "dashboard-dark");
+        st.command_palette.open = true;
+        let mut rt = Runtime::new(st, view_gui, vp, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let els = rt.elements();
+        let modal = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("command-palette-modal"))
+            .unwrap_or_else(|| panic!("missing command-palette-modal"));
+        let list = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("command-palette-list"))
+            .unwrap_or_else(|| panic!("missing command-palette-list"));
+        let row = els
+            .iter()
+            .find(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("palette-row-"))
+            })
+            .unwrap_or_else(|| panic!("missing palette-row-*"));
+        assert!(
+            row.path.starts_with(&format!("{}/", list.path)),
+            "command palette row must be inside scroll viewport: row={} list={}",
+            row.path,
+            list.path
+        );
+        assert!(list.clips && list.scroll_axes == [false, true] && list.rect[3] >= 120.0);
+        assert!(
+            list.rect[1] + list.rect[3] <= modal.rect[1] + modal.rect[3] + 1.0,
+            "command palette list {:?} spilled past modal {:?}",
+            list.rect,
+            modal.rect
+        );
+    }
+
+    // 2. Collector Basket confirmation modal with 25 items: list clipped inside scroll viewport, footer inside dialog.
+    {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "disk");
+        let items: Vec<BasketItem> = (0..25)
+            .map(|i| BasketItem {
+                path: PathBuf::from(format!("/tmp/broomie-staged/item-{i:02}.bin")),
+                size_bytes: 1024 * 1024 * (i as u64 + 1),
+                is_dir: i % 3 == 0,
+                category: FileVisualCategory::SystemOrCache,
+            })
+            .collect();
+        st.confirm_modal = Some(GuiConfirmModal {
+            title: "Clean Staged Collector Basket".to_string(),
+            message: "Review staged items before moving to Trash.".to_string(),
+            is_danger: false,
+            requires_checkbox: false,
+            danger_acknowledged: false,
+            item_count: items.len(),
+            total_bytes: items.iter().map(|i| i.size_bytes).sum(),
+            mode: Some(DeletionMode::Trash),
+            action: GuiConfirmAction::CleanCollectorBasket {
+                items,
+                mode: DeletionMode::Trash,
+            },
+        });
+
+        let mut rt = Runtime::new(st, view_gui, vp, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let els = rt.elements();
+        let dialog = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-dialog"))
+            .unwrap_or_else(|| panic!("missing confirm-dialog"));
+        let list = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-basket-items-list"))
+            .unwrap_or_else(|| panic!("missing confirm-basket-items-list"));
+        let item0 = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-basket-item-0"))
+            .unwrap_or_else(|| panic!("missing confirm-basket-item-0"));
+        let exec_btn = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-execute-btn"))
+            .unwrap_or_else(|| panic!("missing confirm-execute-btn"));
+        assert!(item0.path.starts_with(&format!("{}/", list.path)));
+        assert!(list.clips && list.scroll_axes == [false, true] && list.rect[3] >= 80.0);
+        assert!(exec_btn.rect[1] + exec_btn.rect[3] <= dialog.rect[1] + dialog.rect[3] + 1.0);
+        assert!(dialog.rect[1] + dialog.rect[3] <= vp.1 + 1.0);
+    }
+
+    // 3. Dev Caches confirmation modal with 20 items: list clipped inside scroll viewport, footer inside dialog.
+    {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "dev-caches");
+        st.config.lang = Language::En;
+        let items: Vec<CleanItem> = (0..20)
+            .map(|i| CleanItem {
+                id: format!("dev-{i}"),
+                cleaner_id: "dev.cargo_target".to_string(),
+                category: CleanerCategory::DevProject,
+                label: format!("Cargo Target Cache #{i}"),
+                path: PathBuf::from(format!("/tmp/projects/app-{i}/target")),
+                allowed_root: Some(PathBuf::from("/tmp/projects")),
+                size_bytes: 50 * 1024 * 1024,
+                file_count: 12,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            })
+            .collect();
+        st.confirm_modal = Some(GuiConfirmModal {
+            title: "Confirm Developer Cleanup".to_string(),
+            message: "Clean selected developer build artifacts.".to_string(),
+            is_danger: false,
+            requires_checkbox: false,
+            danger_acknowledged: false,
+            item_count: items.len(),
+            total_bytes: items.iter().map(|i| i.size_bytes).sum(),
+            mode: Some(DeletionMode::Trash),
+            action: GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                items,
+                mode: DeletionMode::Trash,
+            },
+        });
+
+        let mut rt = Runtime::new(st, view_gui, vp, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let els = rt.elements();
+        let dialog = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-dialog"))
+            .unwrap_or_else(|| panic!("missing confirm-dialog"));
+        let list = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-clean-items-list"))
+            .unwrap_or_else(|| panic!("missing confirm-clean-items-list"));
+        let item0 = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-dev-item-0"))
+            .unwrap_or_else(|| panic!("missing confirm-dev-item-0"));
+        let exec_btn = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-execute-btn"))
+            .unwrap_or_else(|| panic!("missing confirm-execute-btn"));
+        assert!(item0.path.starts_with(&format!("{}/", list.path)));
+        assert!(list.clips && list.scroll_axes == [false, true] && list.rect[3] >= 80.0);
+        assert!(exec_btn.rect[1] + exec_btn.rect[3] <= dialog.rect[1] + dialog.rect[3] + 1.0);
+        assert!(dialog.rect[1] + dialog.rect[3] <= vp.1 + 1.0);
+    }
+
+    // 4. Jobs Drawer: scroll container clips & scrolls vertically inside bounded dialog.
+    {
+        let mut st = base.clone();
+        apply_scene_preset(&mut st, "dashboard-dark");
+        st.jobs_drawer_open = true;
+        let mut rt = Runtime::new(st, view_gui, vp, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let els = rt.elements();
+        let dialog = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("jobs-drawer-dialog"))
+            .unwrap_or_else(|| panic!("missing jobs-drawer-dialog"));
+        let scroll = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("jobs-drawer-scroll"))
+            .unwrap_or_else(|| panic!("missing jobs-drawer-scroll"));
+        assert!(scroll.clips && scroll.scroll_axes == [false, true]);
+        assert!(dialog.rect[1] + dialog.rect[3] <= vp.1 + 1.0);
+    }
+}
+
+#[tokio::test]
+async fn self_update_force_update_modals_and_bg_banner_have_zero_overflows_en_vi() {
+    use broomie_core::{
+        BackgroundJobInfo, BackgroundJobState, Language, UpdateCheckResult, UpdateMethod,
+    };
+    use broomie_gui::state::{
+        RunningTaskInfo, TaskSlot, build_apply_update_confirm_modal_with_background,
+    };
+
+    let base = build_rich_mock_state().await;
+    let release = UpdateCheckResult {
+        current_version: "0.8.0".to_string(),
+        latest_version: "0.9.0".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.9.0".to_string(),
+        asset_name: Some("broomie-gui-aarch64-apple-darwin.tar.xz".to_string()),
+        notes_excerpt: Some(
+            "## What's Changed\n\n\
+             - **feat**: Force update when daemon or local scans are busy\n\
+             - *fix*: Clean modal bounds on compact viewports\n\n\
+             ```sh\n\
+             broomie update --apply --force\n\
+             ```"
+            .to_string(),
+        ),
+        ..Default::default()
+    };
+
+    for lang in [Language::En, Language::Vi] {
+        for viewport in [(960.0_f32, 620.0_f32), (960.0_f32, 480.0_f32)] {
+            let mut st = base.clone();
+            apply_scene_preset(&mut st, "settings");
+            st.config.lang = lang;
+            st.section = GuiSection::Update;
+            st.settings_tab = SettingsTab::UpdatesAbout;
+            st.update_method = UpdateMethod::MacAppBundle;
+            st.update_check = Some(release.clone());
+            st.running_tasks.push(RunningTaskInfo {
+                slot: TaskSlot::CleanerScan,
+                label: "Smart Care scan".to_string(),
+                detail: String::new(),
+                total_steps: 1,
+                completed_steps: 0,
+                started_at_ms: 0,
+                progress_fraction: None,
+            });
+            st.background_jobs.push(BackgroundJobInfo {
+                job_id: "job-bg-1".to_string(),
+                label: "Orphan scan".to_string(),
+                state: BackgroundJobState::Running,
+                started_at: chrono::Utc::now(),
+                finished_at: None,
+                event_count: 1,
+                error: None,
+            });
+            let bg_items = st.active_background_work_for_update();
+
+            // 1. Update view with background warning banner + Force Update button.
+            assert_clean_layout(
+                &format!(
+                    "self-update-bg-banner-{lang:?}-{}x{}",
+                    viewport.0, viewport.1
+                ),
+                st.clone(),
+                viewport,
+                true,
+            );
+
+            // 2. Normal Confirm Self-Update modal with bg warning banner & confirm-force-update-btn.
+            let mut st_norm = st.clone();
+            st_norm.confirm_modal = Some(build_apply_update_confirm_modal_with_background(
+                lang,
+                &release,
+                UpdateMethod::MacAppBundle,
+                &bg_items,
+                false,
+            ));
+            let mut rt_norm = Runtime::new(st_norm, view_gui, viewport, Env::new(true, 1.0));
+            rt_norm.frame(0.0);
+            rt_norm.settle_all();
+            rt_norm.frame(0.0);
+            assert_update_modal_geometry(
+                &format!("force-modal-blocked-{lang:?}-{}x{}", viewport.0, viewport.1),
+                &rt_norm,
+                viewport,
+                lang,
+                false,
+            );
+
+            // 3. Direct Force Update modal (EN & VI, 960x620 & 960x480).
+            let mut st_force = st.clone();
+            st_force.confirm_modal = Some(build_apply_update_confirm_modal_with_background(
+                lang,
+                &release,
+                UpdateMethod::MacAppBundle,
+                &bg_items,
+                true,
+            ));
+            let mut rt_force = Runtime::new(st_force, view_gui, viewport, Env::new(true, 1.0));
+            rt_force.frame(0.0);
+            rt_force.settle_all();
+            rt_force.frame(0.0);
+            assert_update_modal_geometry(
+                &format!(
+                    "self-update-force-modal-{lang:?}-{}x{}",
+                    viewport.0, viewport.1
+                ),
+                &rt_force,
+                viewport,
+                lang,
+                true,
+            );
+
+            // 4. DaemonBusy runtime redirect Force Update modal.
+            let mut st_busy = st;
+            st_busy.confirm_modal = Some(broomie_gui::state::build_daemon_busy_force_update_modal(
+                lang,
+                Some(&release),
+                UpdateMethod::MacAppBundle,
+                &bg_items,
+                "Daemon has 2 active job(s)",
+            ));
+            let mut rt_busy = Runtime::new(st_busy, view_gui, viewport, Env::new(true, 1.0));
+            rt_busy.frame(0.0);
+            rt_busy.settle_all();
+            rt_busy.frame(0.0);
+            assert_update_modal_geometry(
+                &format!(
+                    "self-update-daemon-busy-{lang:?}-{}x{}",
+                    viewport.0, viewport.1
+                ),
+                &rt_busy,
+                viewport,
+                lang,
+                true,
+            );
+        }
+    }
+
+    if let Ok(out_dir) = std::env::var("BROOMIE_UPDATE_MODAL_SNAP_DIR") {
+        let out = std::path::PathBuf::from(out_dir);
+        let snap_notes = "\
+## What's Changed in v0.9.0
+
+### Highlights
+- **feat**: Native GPU UI 2.0 across Dashboard, Cleanup, Storage, Recovery, Apps, and Settings ([#241](https://github.com/era-oss/broomie/pull/241))
+- **feat**: One-click verified self-update for `Broomie.app` DMG, Linux `.AppImage`, and Windows `.msi` with automatic SHA-256 verification and atomic rollback ([#248](https://github.com/era-oss/broomie/pull/248))
+- **feat**: 40+ coding agent harnesses monitored in real time with runaway CPU/RAM detection and safe orphan cleanup ([#252](https://github.com/era-oss/broomie/pull/252))
+- **feat**: CoW Vault soft-delete with instant undo and zero-loss reflink deduplication";
+        let mut snap_release = release;
+        snap_release.notes_excerpt = Some(snap_notes.to_string());
+
+        let snap_cases = [
+            (
+                "confirm_update_force_1280x820_dark.png",
+                broomie_core::ThemeKind::Adaptive,
+                true,
+                Language::En,
+                (1280.0_f32, 820.0_f32),
+                true,
+                false,
+            ),
+            (
+                "confirm_update_force_1280x820_light.png",
+                broomie_core::ThemeKind::StudioLight,
+                false,
+                Language::En,
+                (1280.0, 820.0),
+                true,
+                false,
+            ),
+            (
+                "confirm_update_force_1280x820_vi_dark.png",
+                broomie_core::ThemeKind::Adaptive,
+                true,
+                Language::Vi,
+                (1280.0, 820.0),
+                true,
+                false,
+            ),
+            (
+                "confirm_update_force_960x480_dark.png",
+                broomie_core::ThemeKind::Adaptive,
+                true,
+                Language::En,
+                (960.0, 480.0),
+                true,
+                false,
+            ),
+            (
+                "confirm_update_bg_1280x820_dark.png",
+                broomie_core::ThemeKind::Adaptive,
+                true,
+                Language::En,
+                (1280.0, 820.0),
+                false,
+                false,
+            ),
+            (
+                "confirm_update_daemon_busy_960x480_dark.png",
+                broomie_core::ThemeKind::Adaptive,
+                true,
+                Language::En,
+                (960.0, 480.0),
+                true,
+                true,
+            ),
+        ];
+
+        for (file_name, theme, dark, lang, vp, force, daemon_busy) in snap_cases {
+            let mut st = base.clone();
+            apply_scene_preset(&mut st, "settings");
+            st.config.theme = theme;
+            st.settings_draft.theme = theme;
+            st.config.lang = lang;
+            st.settings_draft.lang = lang;
+            st.section = GuiSection::Update;
+            st.settings_tab = SettingsTab::UpdatesAbout;
+            st.update_method = UpdateMethod::MacAppBundle;
+            st.update_check = Some(snap_release.clone());
+            st.running_tasks.push(RunningTaskInfo {
+                slot: TaskSlot::CleanerScan,
+                label: "Smart Care scan".to_string(),
+                detail: String::new(),
+                total_steps: 1,
+                completed_steps: 0,
+                started_at_ms: 0,
+                progress_fraction: None,
+            });
+            st.background_jobs.push(BackgroundJobInfo {
+                job_id: "job-bg-1".to_string(),
+                label: "Orphan scan".to_string(),
+                state: BackgroundJobState::Running,
+                started_at: chrono::Utc::now(),
+                finished_at: None,
+                event_count: 1,
+                error: None,
+            });
+            let bg_items = st.active_background_work_for_update();
+            st.confirm_modal = Some(if daemon_busy {
+                broomie_gui::state::build_daemon_busy_force_update_modal(
+                    lang,
+                    Some(&snap_release),
+                    UpdateMethod::MacAppBundle,
+                    &bg_items,
+                    "Daemon has 2 active job(s)",
+                )
+            } else {
+                build_apply_update_confirm_modal_with_background(
+                    lang,
+                    &snap_release,
+                    UpdateMethod::MacAppBundle,
+                    &bg_items,
+                    force,
+                )
+            });
+            let mut rt = Runtime::new(st, view_gui, vp, Env::new(dark, 1.0));
+            broomie_gui::preview::render_runtime_png_cpu(&mut rt, &out.join(file_name))
+                .expect("render update modal snapshot");
+            assert_update_modal_geometry(file_name, &rt, vp, lang, force);
+        }
+    }
+}
+
+fn assert_update_modal_geometry(
+    tag: &str,
+    rt: &Runtime<broomie_gui::GuiState>,
+    viewport: (f32, f32),
+    lang: broomie_core::Language,
+    is_force: bool,
+) {
+    let rep = audit_runtime_layout(rt, viewport);
+    assert!(
+        rep.overflow_elements.is_empty(),
+        "[{tag}] horizontal overflow: {:#?}",
+        rep.overflow_elements
+    );
+    let els = rt.elements();
+    let dialog = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("confirm-dialog"))
+        .unwrap_or_else(|| panic!("[{tag}] missing confirm-dialog"));
+    let modal_scroll = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("confirm-modal-scroll"))
+        .unwrap_or_else(|| panic!("[{tag}] missing confirm-modal-scroll"));
+    let changelog_scroll = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("confirm-update-changelog-scroll"))
+        .unwrap_or_else(|| panic!("[{tag}] missing confirm-update-changelog-scroll"));
+    let summary_box = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("confirm-summary-box"))
+        .unwrap_or_else(|| panic!("[{tag}] missing confirm-summary-box"));
+    let cancel_btn = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("confirm-cancel-btn"))
+        .unwrap_or_else(|| panic!("[{tag}] missing confirm-cancel-btn"));
+    let exec_btn = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("confirm-execute-btn"))
+        .unwrap_or_else(|| panic!("[{tag}] missing confirm-execute-btn"));
+
+    // 1. Dialog stays bounded inside viewport and body scroll container clips vertically.
+    let dialog_bottom = dialog.rect[1] + dialog.rect[3];
+    assert!(
+        dialog.rect[1] >= -1.0 && dialog_bottom <= viewport.1 + 1.0,
+        "[{tag}] confirm-dialog {:?} spilled past viewport {viewport:?}",
+        dialog.rect
+    );
+    assert!(
+        modal_scroll.clips && modal_scroll.scroll_axes == [false, true],
+        "[{tag}] confirm-modal-scroll must clip vertically: clips={} axes={:?}",
+        modal_scroll.clips,
+        modal_scroll.scroll_axes
+    );
+
+    // 2. Changelog scroll viewport must NEVER collapse to 0px.
+    assert!(
+        changelog_scroll.clips
+            && changelog_scroll.scroll_axes == [false, true]
+            && changelog_scroll.rect[3] >= 80.0,
+        "[{tag}] confirm-update-changelog-scroll collapsed or failed to clip: rect={:?}",
+        changelog_scroll.rect
+    );
+
+    // 3. Footer buttons must NEVER intersect confirm-modal-scroll or visible Items affected box.
+    let modal_scroll_bottom = modal_scroll.rect[1] + modal_scroll.rect[3];
+    let summary_vis_bottom = summary_box.visible[1] + summary_box.visible[3];
+    let mut footer_btns: Vec<(&str, &rune::ElementInfo)> =
+        vec![("cancel", cancel_btn), ("execute", exec_btn)];
+    if !is_force {
+        let force_btn = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("confirm-force-update-btn"))
+            .unwrap_or_else(|| panic!("[{tag}] missing confirm-force-update-btn"));
+        footer_btns.push(("force", force_btn));
+    }
+    for (name, btn) in footer_btns {
+        assert!(
+            btn.rect[1] >= modal_scroll_bottom - 1.0,
+            "[{tag}] {name} button {:?} overlapped confirm-modal-scroll {:?}",
+            btn.rect,
+            modal_scroll.rect
+        );
+        if summary_box.visible[3] > 0.0 {
+            assert!(
+                summary_vis_bottom <= btn.rect[1] + 1.0,
+                "[{tag}] visible confirm-summary-box {:?} collided with {name} button {:?}",
+                summary_box.visible,
+                btn.rect
+            );
+        }
+        assert!(
+            btn.rect[1] + btn.rect[3] <= dialog_bottom + 1.0
+                && btn.rect[1] + btn.rect[3] <= viewport.1 + 1.0,
+            "[{tag}] {name} button {:?} spilled past dialog {:?} / viewport {viewport:?}",
+            btn.rect,
+            dialog.rect
+        );
+    }
+
+    // 4. No false file-destruction danger banner, no TUI [f] hint, and no duplicate force warning.
+    let texts: Vec<&str> = els.iter().filter_map(|e| e.text.as_deref()).collect();
+    let danger_banner = broomie_i18n::tr(lang, "delete_mode.danger_warning");
+    assert!(
+        !texts.iter().any(|t| t.contains(danger_banner)),
+        "[{tag}] false file-destruction danger banner leaked into self-update modal"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("[f]")),
+        "[{tag}] TUI-only [f] hint leaked into GUI modal"
+    );
+    let force_warn = broomie_i18n::tr(lang, "update.force_warning");
+    let force_warn_hits = texts.iter().filter(|t| t.contains(force_warn)).count();
+    if is_force {
+        assert_eq!(
+            force_warn_hits, 1,
+            "[{tag}] expected update.force_warning exactly once, found {force_warn_hits}"
+        );
+    } else {
+        assert_eq!(
+            force_warn_hits, 0,
+            "[{tag}] unexpected update.force_warning on non-force modal"
+        );
+    }
+}
+
+#[tokio::test]
+async fn uninstaller_real_app_icons_audit_dark_and_studio_light() {
+    use std::path::PathBuf;
+
+    use broomie_core::ThemeKind;
+    use broomie_core::analyzer::{AppRemnant, AppSource, InstalledApp, RemnantKind};
+    use broomie_gui::preview::render_runtime_png_cpu;
+    use broomie_gui::state::{AppSortBy, AppsSubView};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Helper: create crisp multi-color fixture PNG/SVG/ICNS/ICO icons so tests work identically
+    // on CI/macOS/Windows while preferring real host Linux icons when available.
+    let write_png = |path: &std::path::Path, bg: [u8; 4], fg: [u8; 4]| {
+        let mut img = image::RgbaImage::from_pixel(64, 64, image::Rgba(bg));
+        for y in 16..48 {
+            for x in 16..48 {
+                let dx = x as i32 - 32;
+                let dy = y as i32 - 32;
+                if dx * dx + dy * dy <= 14 * 14 {
+                    img.put_pixel(x, y, image::Rgba(fg));
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .expect("encode png");
+        std::fs::write(path, &buf).expect("write png");
+        buf
+    };
+
+    let fallback_png_1 = tmp.path().join("browser.png");
+    write_png(&fallback_png_1, [37, 99, 235, 255], [255, 255, 255, 255]);
+    let fallback_png_2 = tmp.path().join("terminal.png");
+    write_png(&fallback_png_2, [24, 24, 27, 255], [56, 189, 248, 255]);
+
+    let fallback_svg_1 = tmp.path().join("btop.svg");
+    std::fs::write(
+        &fallback_svg_1,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="14" fill="#ef4444"/><rect x="14" y="34" width="8" height="16" rx="2" fill="#fff"/><rect x="28" y="22" width="8" height="28" rx="2" fill="#fff"/><rect x="42" y="14" width="8" height="36" rx="2" fill="#fff"/></svg>"##,
+    )
+    .expect("write svg 1");
+
+    let fallback_svg_2 = tmp.path().join("foot.svg");
+    std::fs::write(
+        &fallback_svg_2,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="14" fill="#10b981"/><path d="M18 22l12 10-12 10M34 42h12" stroke="#fff" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
+    )
+    .expect("write svg 2");
+
+    // macOS .icns fixture (PNG chunk `ic07`)
+    let icns_png = write_png(
+        &tmp.path().join("mac_inner.png"),
+        [245, 158, 11, 255],
+        [255, 255, 255, 255],
+    );
+    let icns_path = tmp.path().join("Raycast.icns");
+    {
+        let chunk_len = (8 + icns_png.len()) as u32;
+        let total_len = 8 + chunk_len;
+        let mut icns = Vec::with_capacity(total_len as usize);
+        icns.extend_from_slice(b"icns");
+        icns.extend_from_slice(&total_len.to_be_bytes());
+        icns.extend_from_slice(b"ic07");
+        icns.extend_from_slice(&chunk_len.to_be_bytes());
+        icns.extend_from_slice(&icns_png);
+        std::fs::write(&icns_path, icns).expect("write icns");
+    }
+
+    // Windows .ico fixture (PNG-backed ICO)
+    let ico_png = write_png(
+        &tmp.path().join("win_inner.png"),
+        [139, 92, 246, 255],
+        [255, 255, 255, 255],
+    );
+    let ico_path = tmp.path().join("PowerToys.ico");
+    {
+        let mut ico = Vec::with_capacity(22 + ico_png.len());
+        ico.extend_from_slice(&0u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.push(64);
+        ico.push(64);
+        ico.push(0);
+        ico.push(0);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&(ico_png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&ico_png);
+        std::fs::write(&ico_path, ico).expect("write ico");
+    }
+
+    let prefer_host = |host: &str, fallback: PathBuf| -> PathBuf {
+        let p = PathBuf::from(host);
+        if p.is_file() { p } else { fallback }
+    };
+
+    let chromium_icon = prefer_host(
+        "/usr/share/icons/hicolor/64x64/apps/chromium.png",
+        fallback_png_1,
+    );
+    let ghostty_icon = prefer_host(
+        "/usr/share/icons/hicolor/128x128/apps/com.mitchellh.ghostty.png",
+        fallback_png_2,
+    );
+    let btop_icon = prefer_host(
+        "/usr/share/icons/hicolor/scalable/apps/btop.svg",
+        fallback_svg_1,
+    );
+    let foot_icon = prefer_host(
+        "/usr/share/icons/hicolor/scalable/apps/foot.svg",
+        fallback_svg_2,
+    );
+
+    let apps = vec![
+        InstalledApp {
+            name: "Chromium".to_string(),
+            identifier: "chromium".to_string(),
+            version: Some("134.0.6998".to_string()),
+            install_path: Some(PathBuf::from("/usr/share/applications/chromium.desktop")),
+            estimated_size_bytes: Some(365 * 1024 * 1024),
+            installed_at: chrono::DateTime::from_timestamp(1_738_368_000, 0),
+            source: AppSource::Pacman,
+            icon_path: Some(chromium_icon),
+        },
+        InstalledApp {
+            name: "Ghostty".to_string(),
+            identifier: "com.mitchellh.ghostty".to_string(),
+            version: Some("1.1.3".to_string()),
+            install_path: Some(PathBuf::from(
+                "/usr/share/applications/com.mitchellh.ghostty.desktop",
+            )),
+            estimated_size_bytes: Some(54 * 1024 * 1024),
+            installed_at: chrono::DateTime::from_timestamp(1_739_145_600, 0),
+            source: AppSource::Other,
+            icon_path: Some(ghostty_icon),
+        },
+        InstalledApp {
+            name: "btop++".to_string(),
+            identifier: "btop".to_string(),
+            version: Some("1.4.0".to_string()),
+            install_path: Some(PathBuf::from("/usr/share/applications/btop.desktop")),
+            estimated_size_bytes: Some(4 * 1024 * 1024),
+            installed_at: chrono::DateTime::from_timestamp(1_736_899_200, 0),
+            source: AppSource::Pacman,
+            icon_path: Some(btop_icon),
+        },
+        InstalledApp {
+            name: "Foot Terminal".to_string(),
+            identifier: "foot".to_string(),
+            version: Some("1.21.0".to_string()),
+            install_path: Some(PathBuf::from("/usr/share/applications/foot.desktop")),
+            estimated_size_bytes: Some(3 * 1024 * 1024),
+            installed_at: chrono::DateTime::from_timestamp(1_737_244_800, 0),
+            source: AppSource::Pacman,
+            icon_path: Some(foot_icon),
+        },
+        InstalledApp {
+            name: "Raycast".to_string(),
+            identifier: "com.raycast.macos".to_string(),
+            version: Some("1.92.0".to_string()),
+            install_path: Some(PathBuf::from("/Applications/Raycast.app")),
+            estimated_size_bytes: Some(148 * 1024 * 1024),
+            installed_at: chrono::DateTime::from_timestamp(1_740_009_600, 0),
+            source: AppSource::MacAppBundle,
+            icon_path: Some(icns_path),
+        },
+        InstalledApp {
+            name: "PowerToys".to_string(),
+            identifier: "Microsoft.PowerToys".to_string(),
+            version: Some("0.89.0".to_string()),
+            install_path: Some(PathBuf::from(r"C:\Program Files\PowerToys")),
+            estimated_size_bytes: Some(212 * 1024 * 1024),
+            installed_at: chrono::DateTime::from_timestamp(1_739_577_600, 0),
+            source: AppSource::WindowsUninstall,
+            icon_path: Some(ico_path),
+        },
+        InstalledApp {
+            name: "Ripgrep CLI".to_string(),
+            identifier: "ripgrep".to_string(),
+            version: Some("14.1.1".to_string()),
+            install_path: None,
+            estimated_size_bytes: Some(5 * 1024 * 1024),
+            installed_at: chrono::DateTime::from_timestamp(1_735_689_600, 0),
+            source: AppSource::Pacman,
+            icon_path: None,
+        },
+    ];
+
+    let remnants = vec![
+        AppRemnant {
+            app_name: "Chromium".to_string(),
+            path: PathBuf::from("/home/user/.cache/chromium/Default/Cache"),
+            size_bytes: 184 * 1024 * 1024,
+            kind: RemnantKind::Cache,
+        },
+        AppRemnant {
+            app_name: "Chromium".to_string(),
+            path: PathBuf::from("/home/user/.config/chromium"),
+            size_bytes: 36 * 1024 * 1024,
+            kind: RemnantKind::Config,
+        },
+    ];
+
+    let base = build_rich_mock_state().await;
+    let capture_dir = std::env::var_os("BROOMIE_CAPTURE_APP_ICONS_DIR").map(PathBuf::from);
+
+    for (tag, theme_kind, dark, filename) in [
+        (
+            "apps-icons-dark",
+            ThemeKind::Adaptive,
+            true,
+            "uninstaller_app_icons_dark.png",
+        ),
+        (
+            "apps-icons-studio-light",
+            ThemeKind::StudioLight,
+            false,
+            "uninstaller_app_icons_light.png",
+        ),
+    ] {
+        let mut st = base.clone();
+        st.section = GuiSection::AppsStartup;
+        st.apps_subview = AppsSubView::Uninstaller;
+        st.apps_sort_by = AppSortBy::Name;
+        st.apps_sort_desc = false;
+        st.config.theme = theme_kind;
+        st.settings_draft.theme = theme_kind;
+        st.installed_apps = apps.clone();
+        st.app_remnants = remnants.clone();
+        st.selected_app_id = Some("chromium".to_string());
+        st.widgets.inspector_pane.set_open(true);
+        st.widgets.app_icons.preload_sync(&st.installed_apps);
+
+        let viewport = (1280.0, 820.0);
+        let env = Env {
+            system_dark: dark,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(st, view_gui, viewport, env);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.05);
+
+        // Verify icons in both rows and detail inspector + monogram fallback for Ripgrep CLI.
+        assert!(
+            rt.find("inspector-app-icon").is_some(),
+            "[{tag}] expected real icon in Right App Detail Inspector"
+        );
+        // Sorted by Name ascending: btop++(0), Chromium(1), Foot(2), Ghostty(3), PowerToys(4), Raycast(5), Ripgrep(6)
+        for row_idx in 0..6 {
+            assert!(
+                rt.find(&format!("installed-app-icon-{row_idx}")).is_some(),
+                "[{tag}] expected decoded icon in row {row_idx}"
+            );
+        }
+        assert!(
+            rt.find("installed-app-icon-6").is_none(),
+            "[{tag}] expected Ripgrep CLI row to fall back to monogram"
+        );
+        assert!(
+            rt.find("installed-app-avatar-6").is_some(),
+            "[{tag}] expected monogram avatar for Ripgrep CLI"
+        );
+
+        let report = audit_runtime_layout(&rt, viewport);
+        assert_eq!(report.toolbar_count, 1, "[{tag}] toolbar count");
+        assert_eq!(report.empty_toolbars, 0, "[{tag}] empty toolbars");
+        assert!(
+            report.overflow_elements.is_empty(),
+            "[{tag}] overflow elements: {:#?}",
+            report.overflow_elements
+        );
+        assert!(
+            report.debug_leak_texts.is_empty(),
+            "[{tag}] debug leak texts: {:#?}",
+            report.debug_leak_texts
+        );
+
+        if let Some(ref dir) = capture_dir {
+            let out = dir.join(filename);
+            let (w, h) = render_runtime_png_cpu(&mut rt, &out).expect("capture PNG");
+            assert!(w >= 1280 && h >= 820, "[{tag}] unexpected PNG dims {w}x{h}");
+        }
     }
 }

@@ -1,23 +1,24 @@
-use broomie_core::Language;
 use broomie_core::cleaners::{
-    AgentStorageKind, AndroidGradleKind, CleanItem, CleanerCategory, ContainerRuntimeKind,
-    ProjectActivityStatus, ToolchainStoreKind, VmDiskRuntime, XcodeArtifactKind,
+    AgentStorageKind, AndroidGradleKind, CleanItem, ContainerRuntimeKind, ProjectActivityStatus,
+    ToolchainStoreKind, VmDiskRuntime, XcodeArtifactKind,
 };
+use broomie_core::{DeletionMode, Language};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
 
+use crate::action::Action;
 use crate::app::{
-    AiModelListRow, AppState, DevEcosystem, DevInfraRow, DevSubView, FocusPane, GitHygieneRow,
-    classify_dev_ecosystem,
+    AiModelListRow, AppState, DevEcosystem, DevInfraRow, DevSortBy, DevSubView, FocusPane,
+    GitHygieneRow, classify_dev_ecosystem,
 };
 use crate::components::widgets::{
-    activity_badge, checkbox_span_with, display_width, format_bytes, format_category_label,
-    format_elevation_tool_label, format_method_label, fractional_bar, glyphs,
-    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip, risk_badge,
-    truncate_display,
+    FilterPillSpec, SortBarSpec, activity_badge, checkbox_span_with, display_width, format_bytes,
+    format_category_label, format_elevation_tool_label, format_method_label, fractional_bar,
+    render_filter_and_sort_strip, render_inline_search_bar, render_scrollable_paragraph,
+    render_sort_options_strip, render_subview_strip, risk_badge, truncate_display,
 };
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -71,39 +72,78 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .dev_ecosystem_filter
                 .map(|e| tr(state.language, e.i18n_key()))
                 .unwrap_or_else(|| tr(state.language, "dev.eco.all"));
-            let mode_lbl = state.deletion_mode_short_label(state.cleaner_deletion_mode);
+            let active_mode = state.active_deletion_mode();
+            let mode_lbl = state.deletion_mode_short_label(active_mode);
+            let badge_style = if active_mode == DeletionMode::Shred {
+                palette.pill_danger_style()
+            } else {
+                palette.pill_accent_style()
+            };
             Some(Span::styled(
                 format!(" [f]{eco} [i]{idle}d [W]{sweep} [M]{mode_lbl} "),
-                palette.pill_accent_style(),
+                badge_style,
             ))
         }
-        DevSubView::AiModels => state.ai_models.as_ref().and_then(|inv| {
-            let reclaim = inv
-                .orphan_bytes
-                .saturating_add(inv.duplicate_reclaimable_bytes);
-            (reclaim > 0).then(|| {
-                Span::styled(
-                    format!(" {} ", format_bytes(reclaim)),
+        DevSubView::AiModels => {
+            let mode_lbl = state.deletion_mode_short_label(state.active_deletion_mode());
+            let reclaim = state
+                .ai_models
+                .as_ref()
+                .map(|inv| {
+                    inv.orphan_bytes
+                        .saturating_add(inv.duplicate_reclaimable_bytes)
+                })
+                .unwrap_or(0);
+            if reclaim > 0 {
+                Some(Span::styled(
+                    format!(" {} · [M]{mode_lbl} ", format_bytes(reclaim)),
                     palette.pill_warning_style(),
-                )
-            })
-        }),
-        DevSubView::AgentStorage => state.agent_storage.as_ref().and_then(|rep| {
-            (rep.total_bytes > 0).then(|| {
-                Span::styled(
-                    format!(" {} ", format_bytes(rep.total_bytes)),
+                ))
+            } else {
+                Some(Span::styled(
+                    format!(" [M]{mode_lbl} "),
                     palette.pill_secondary_style(),
-                )
-            })
-        }),
-        DevSubView::GitHygiene => state.git_hygiene.as_ref().and_then(|rep| {
-            (rep.total_orphaned_worktree_bytes > 0).then(|| {
-                Span::styled(
-                    format!(" {} ", format_bytes(rep.total_orphaned_worktree_bytes)),
+                ))
+            }
+        }
+        DevSubView::AgentStorage => {
+            let mode_lbl = state.deletion_mode_short_label(state.active_deletion_mode());
+            let total = state
+                .agent_storage
+                .as_ref()
+                .map(|rep| rep.total_bytes)
+                .unwrap_or(0);
+            if total > 0 {
+                Some(Span::styled(
+                    format!(" {} · [M]{mode_lbl} ", format_bytes(total)),
+                    palette.pill_secondary_style(),
+                ))
+            } else {
+                Some(Span::styled(
+                    format!(" [M]{mode_lbl} "),
+                    palette.pill_secondary_style(),
+                ))
+            }
+        }
+        DevSubView::GitHygiene => {
+            let mode_lbl = state.deletion_mode_short_label(state.active_deletion_mode());
+            let total = state
+                .git_hygiene
+                .as_ref()
+                .map(|rep| rep.total_orphaned_worktree_bytes)
+                .unwrap_or(0);
+            if total > 0 {
+                Some(Span::styled(
+                    format!(" {} · [M]{mode_lbl} ", format_bytes(total)),
                     palette.pill_warning_style(),
-                )
-            })
-        }),
+                ))
+            } else {
+                Some(Span::styled(
+                    format!(" [M]{mode_lbl} "),
+                    palette.pill_secondary_style(),
+                ))
+            }
+        }
         DevSubView::DevInfra => state.dev_infra.as_ref().and_then(|inv| {
             let total = inv
                 .xcode
@@ -180,7 +220,6 @@ fn render_inspector_for_subview(
 
 fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
-    let g = glyphs(state.icon_set);
     let searching = state.search_active || !state.search_input.value().is_empty();
     let total_count = state.dev_total_count();
 
@@ -205,52 +244,10 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         let mut row_map: Vec<Option<usize>> = Vec::new();
         let mut item_to_row: Vec<usize> = vec![0; items_len];
 
-        let global_end = items
-            .iter()
-            .take_while(|i| {
-                matches!(
-                    i.category,
-                    CleanerCategory::DevGlobal | CleanerCategory::AiAgent
-                )
-            })
-            .count();
-
-        let groups = [
-            (tr(state.language, "dev.global"), 0usize, global_end),
-            (tr(state.language, "dev.projects"), global_end, items_len),
-        ];
-
-        for (group_title, start, end) in groups {
-            if end <= start {
-                continue;
-            }
-            let slice = &items[start..end];
-            let group_bytes: u64 = slice
-                .iter()
-                .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-            let header_text = format!(
-                " {} {} — {} {} • {}",
-                g.expanded,
-                group_title,
-                slice.len(),
-                tr(state.language, "dash.items"),
-                format_bytes(group_bytes),
-            );
-            list_items.push(ListItem::new(Line::from(Span::styled(
-                truncate_display(&header_text, inner_w),
-                Style::default()
-                    .fg(palette.accent_secondary)
-                    .bg(palette.surface)
-                    .add_modifier(Modifier::BOLD),
-            ))));
-            row_map.push(None);
-
-            for (local_idx, item) in slice.iter().enumerate() {
-                let item_idx = start + local_idx;
-                item_to_row[item_idx] = list_items.len();
-                row_map.push(Some(item_idx));
-                list_items.push(build_dev_row(item, max_size, content_w, state, &palette));
-            }
+        for (item_idx, item) in items.iter().enumerate() {
+            item_to_row[item_idx] = list_items.len();
+            row_map.push(Some(item_idx));
+            list_items.push(build_dev_row(item, max_size, content_w, state, &palette));
         }
 
         (
@@ -295,7 +292,7 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 
     let detected_ecosystems = state.detected_dev_ecosystems();
-    let body_area = if !detected_ecosystems.is_empty() && inner.height >= 4 {
+    let body_area = if inner.height >= 4 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
@@ -631,44 +628,72 @@ fn render_inspector_pane(
 fn render_dev_ecosystem_strip(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     detected: &[(DevEcosystem, usize, u64)],
     palette: &ThemePalette,
 ) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let mut spans = vec![Span::styled("[f] ", palette.muted_style())];
-    let mut used = 4usize;
-    let max_w = area.width as usize;
-
-    let all_lbl = format!(" {} ", tr(state.language, "dev.filter.all"));
-    let all_style = if state.dev_ecosystem_filter.is_none() {
-        palette.pill_accent_style()
-    } else {
-        palette.muted_style()
-    };
-    used += display_width(&all_lbl) + 1;
-    spans.push(Span::styled(all_lbl, all_style));
-    spans.push(Span::raw(" "));
-
+    let mut filter_specs = vec![FilterPillSpec {
+        label: tr(state.language, "dev.filter.all").to_string(),
+        active: state.dev_ecosystem_filter.is_none(),
+        action: Action::SetDevEcosystemFilter(None),
+    }];
     for &(eco, _count, _bytes) in detected {
-        let lbl = format!(" {} ", tr(state.language, eco.i18n_key()));
-        let w = display_width(&lbl) + 1;
-        let active = state.dev_ecosystem_filter == Some(eco);
-        if used + w > max_w && !active {
-            continue;
-        }
-        let style = if active {
-            palette.pill_accent_style()
-        } else {
-            palette.muted_style()
-        };
-        spans.push(Span::styled(lbl, style));
-        spans.push(Span::raw(" "));
-        used += w;
+        filter_specs.push(FilterPillSpec {
+            label: tr(state.language, eco.i18n_key()).to_string(),
+            active: state.dev_ecosystem_filter == Some(eco),
+            action: Action::SetDevEcosystemFilter(Some(eco)),
+        });
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let sort_spec = SortBarSpec {
+        cycle_key: "o",
+        sort_label: state.dev_sort_by.label(state.language).to_string(),
+        desc: state.dev_sort_desc,
+        cycle_action: Action::CycleDevSort,
+        toggle_dir_action: Action::ToggleDevSortDir,
+    };
+    let mut action_areas = std::mem::take(&mut state.view_action_areas);
+    render_filter_and_sort_strip(
+        frame,
+        area,
+        &filter_specs,
+        sort_spec,
+        state.language,
+        palette,
+        &mut action_areas,
+    );
+    state.view_action_areas = action_areas;
+}
+
+fn render_dev_sort_only_strip(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    palette: &ThemePalette,
+) {
+    let options: Vec<(String, bool, Action)> = DevSortBy::ALL
+        .into_iter()
+        .map(|sort| {
+            (
+                sort.label(state.language).to_string(),
+                sort == state.dev_sort_by,
+                Action::SetDevSort(sort),
+            )
+        })
+        .collect();
+    let mut action_areas = std::mem::take(&mut state.view_action_areas);
+    render_sort_options_strip(
+        frame,
+        area,
+        "o",
+        &options,
+        state.dev_sort_desc,
+        Action::CycleDevSort,
+        Action::ToggleDevSortDir,
+        state.language,
+        palette,
+        &mut action_areas,
+    );
+    state.view_action_areas = action_areas;
 }
 
 fn inspector_block<'a>(
@@ -726,6 +751,17 @@ fn render_ai_models_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         return;
     }
 
+    let body_area = if inner.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_dev_sort_only_strip(frame, chunks[0], state, &palette);
+        chunks[1]
+    } else {
+        inner
+    };
+
     let Some(inv) = &state.ai_models else {
         state.list_body_area = Rect::default();
         state.dev_ai_models_list_state.select(None);
@@ -733,7 +769,7 @@ fn render_ai_models_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             Paragraph::new(tr(state.language, "cleaner.no_scan"))
                 .style(palette.muted_style())
                 .wrap(Wrap { trim: false }),
-            inner,
+            body_area,
         );
         return;
     };
@@ -745,7 +781,7 @@ fn render_ai_models_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             Paragraph::new(tr(state.language, "ai_models.empty"))
                 .style(palette.muted_style())
                 .wrap(Wrap { trim: false }),
-            inner,
+            body_area,
         );
         return;
     }
@@ -819,14 +855,14 @@ fn render_ai_models_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         })
         .collect();
 
-    state.list_body_area = inner;
+    state.list_body_area = body_area;
     let sel = state.ai_model_selected.min(items.len() - 1);
     let mut list_state = std::mem::take(&mut state.dev_ai_models_list_state);
     list_state.select(Some(sel));
     let list = List::new(items)
         .highlight_style(palette.highlight_style())
         .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, inner, &mut list_state);
+    frame.render_stateful_widget(list, body_area, &mut list_state);
     state.dev_ai_models_list_state = list_state;
 }
 
@@ -1020,30 +1056,6 @@ fn render_agent_storage_master(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
         return;
     }
 
-    if state.agent_storage.is_none() {
-        state.list_body_area = Rect::default();
-        state.dev_agent_storage_list_state.select(None);
-        frame.render_widget(
-            Paragraph::new(tr(state.language, "cleaner.no_scan"))
-                .style(palette.muted_style())
-                .wrap(Wrap { trim: false }),
-            inner,
-        );
-        return;
-    }
-
-    if entries.is_empty() {
-        state.list_body_area = Rect::default();
-        state.dev_agent_storage_list_state.select(None);
-        frame.render_widget(
-            Paragraph::new(tr(state.language, "agent_storage.empty"))
-                .style(palette.muted_style())
-                .wrap(Wrap { trim: false }),
-            inner,
-        );
-        return;
-    }
-
     let items: Vec<ListItem<'_>> = entries
         .iter()
         .map(|e| {
@@ -1084,15 +1096,51 @@ fn render_agent_storage_master(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
             ]))
         })
         .collect();
+    let has_entries = !items.is_empty();
 
-    state.list_body_area = inner;
+    let body_area = if inner.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_dev_sort_only_strip(frame, chunks[0], state, &palette);
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if state.agent_storage.is_none() {
+        state.list_body_area = Rect::default();
+        state.dev_agent_storage_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_scan"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            body_area,
+        );
+        return;
+    }
+
+    if !has_entries {
+        state.list_body_area = Rect::default();
+        state.dev_agent_storage_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "agent_storage.empty"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            body_area,
+        );
+        return;
+    }
+
+    state.list_body_area = body_area;
     let sel = state.agent_storage_selected.min(items.len() - 1);
     let mut list_state = std::mem::take(&mut state.dev_agent_storage_list_state);
     list_state.select(Some(sel));
     let list = List::new(items)
         .highlight_style(palette.highlight_style())
         .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, inner, &mut list_state);
+    frame.render_stateful_widget(list, body_area, &mut list_state);
     state.dev_agent_storage_list_state = list_state;
 }
 
@@ -1218,6 +1266,17 @@ fn render_git_hygiene_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         return;
     }
 
+    let body_area = if inner.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_dev_sort_only_strip(frame, chunks[0], state, &palette);
+        chunks[1]
+    } else {
+        inner
+    };
+
     let Some(report) = &state.git_hygiene else {
         state.list_body_area = Rect::default();
         state.dev_git_hygiene_list_state.select(None);
@@ -1225,7 +1284,7 @@ fn render_git_hygiene_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
             Paragraph::new(tr(state.language, "cleaner.no_scan"))
                 .style(palette.muted_style())
                 .wrap(Wrap { trim: false }),
-            inner,
+            body_area,
         );
         return;
     };
@@ -1237,7 +1296,7 @@ fn render_git_hygiene_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
             Paragraph::new(tr(state.language, "git_hygiene.empty"))
                 .style(palette.muted_style())
                 .wrap(Wrap { trim: false }),
-            inner,
+            body_area,
         );
         return;
     }
@@ -1350,14 +1409,14 @@ fn render_git_hygiene_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         })
         .collect();
 
-    state.list_body_area = inner;
+    state.list_body_area = body_area;
     let sel = state.git_hygiene_selected.min(items.len() - 1);
     let mut list_state = std::mem::take(&mut state.dev_git_hygiene_list_state);
     list_state.select(Some(sel));
     let list = List::new(items)
         .highlight_style(palette.highlight_style())
         .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, inner, &mut list_state);
+    frame.render_stateful_widget(list, body_area, &mut list_state);
     state.dev_git_hygiene_list_state = list_state;
 }
 
@@ -1624,6 +1683,17 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         return;
     }
 
+    let body_area = if inner.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        render_dev_sort_only_strip(frame, chunks[0], state, &palette);
+        chunks[1]
+    } else {
+        inner
+    };
+
     let Some(inv) = &state.dev_infra else {
         state.list_body_area = Rect::default();
         state.dev_infra_list_state.select(None);
@@ -1631,7 +1701,7 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             Paragraph::new(tr(state.language, "cleaner.no_scan"))
                 .style(palette.muted_style())
                 .wrap(Wrap { trim: false }),
-            inner,
+            body_area,
         );
         return;
     };
@@ -1643,7 +1713,7 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             Paragraph::new(tr(state.language, "cleaner.no_scan"))
                 .style(palette.muted_style())
                 .wrap(Wrap { trim: false }),
-            inner,
+            body_area,
         );
         return;
     }
@@ -1749,14 +1819,14 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         })
         .collect();
 
-    state.list_body_area = inner;
+    state.list_body_area = body_area;
     let sel = state.dev_infra_selected.min(items.len() - 1);
     let mut list_state = std::mem::take(&mut state.dev_infra_list_state);
     list_state.select(Some(sel));
     let list = List::new(items)
         .highlight_style(palette.highlight_style())
         .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, inner, &mut list_state);
+    frame.render_stateful_widget(list, body_area, &mut list_state);
     state.dev_infra_list_state = list_state;
 }
 

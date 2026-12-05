@@ -445,17 +445,15 @@ pub fn probe_system_permissions(
                 _ => {}
             }
         }
-    } else if has_passwordless_elevation
+    }
+    if has_passwordless_elevation
         && let Some(admin) = snap
             .entries
             .iter_mut()
             .find(|e| e.id == PermissionId::AdminElevation)
     {
         admin.status = PermissionStatus::Granted;
-        admin.detail = match lang {
-            Language::En => "Passwordless sudo/elevation active".to_string(),
-            Language::Vi => "Đã bật nâng quyền không cần mật khẩu".to_string(),
-        };
+        admin.detail = broomie_i18n::tr(lang, "elevation.badge.sudo_active").to_string();
     }
     snap
 }

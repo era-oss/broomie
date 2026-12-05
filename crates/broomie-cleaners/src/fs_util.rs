@@ -1,10 +1,10 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use broomie_platform::ProcessInfo;
+use broomie_platform::{ProcessInfo, StandardPaths};
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use jwalk::WalkDir;
 use tokio::runtime::RuntimeFlavor;
@@ -589,6 +589,913 @@ fn has_segment_chain(segs: &[&str], chain: &[&str]) -> bool {
         return false;
     }
     segs.windows(chain.len()).any(|w| w == chain)
+}
+
+const NON_SECRET_ENV_TEMPLATE_SUFFIXES: &[&str] = &[
+    "example", "sample", "template", "tmpl", "tpl", "dist", "default", "defaults", "schema",
+];
+
+/// Returns `true` if a single path component names a protected credential/secret entry
+/// (`.ssh`, `.gnupg`, `.aws`, `.env`, or `.env.<suffix>`), while allowing non-secret
+/// template/example files such as `.env.example`, `.env.sample`, `.env.template`, `.env.dist`,
+/// `.env.defaults`, `.env.schema`, and compound names like `.env.local.example`.
+pub fn is_protected_credential_or_env_component_name(s: &str) -> bool {
+    if s.eq_ignore_ascii_case(".ssh")
+        || s.eq_ignore_ascii_case(".gnupg")
+        || s.eq_ignore_ascii_case(".aws")
+        || s.eq_ignore_ascii_case(".env")
+    {
+        return true;
+    }
+    if let Some(prefix) = s.get(..5)
+        && prefix.eq_ignore_ascii_case(".env.")
+    {
+        let Some(rest) = s.get(5..) else {
+            return true;
+        };
+        if rest.is_empty() {
+            return true;
+        }
+        let final_ext = rest.rsplit('.').next().unwrap_or(rest);
+        return !NON_SECRET_ENV_TEMPLATE_SUFFIXES
+            .iter()
+            .any(|tpl| final_ext.eq_ignore_ascii_case(tpl));
+    }
+    false
+}
+
+/// Known package-manager, hook-runner, and build-cache directories inside a standard cache root
+/// (`~/.cache/<tool>`, `~/Library/Caches/<tool>`, `%LOCALAPPDATA%/<tool>`) whose nested `.git`
+/// checkouts/repositories are ephemeral cache artifacts rather than user source repositories.
+const KNOWN_CACHE_TOOL_DIRS: &[&str] = &[
+    "prek",
+    "pre-commit",
+    "uv",
+    "pip",
+    "pypoetry",
+    "pipenv",
+    "homebrew",
+    "go-build",
+    "golangci-lint",
+    "cargo",
+    "sccache",
+    "ccache",
+    "zig",
+    "deno",
+    "nix",
+    "mise",
+    "composer",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "node",
+    "nx",
+    "turbo",
+    "bazel",
+    "ruff",
+    "mypy",
+    "gem",
+    "dart",
+    "terraform",
+    "helm",
+    "coursier",
+    "vcpkg",
+    "trivy",
+    "puppeteer",
+    "ms-playwright",
+];
+
+fn is_known_cache_tool_dir(seg: &str) -> bool {
+    KNOWN_CACHE_TOOL_DIRS
+        .iter()
+        .any(|tool| seg.eq_ignore_ascii_case(tool))
+}
+
+/// Returns `true` when `segments[git_idx]` (`.git`) resides strictly inside a recognized
+/// ephemeral dependency checkout, hook-runner cache, or build-cache subtree (e.g.
+/// `.build/checkouts/<dep>/.git`, `DerivedData/.../SourcePackages/checkouts/<dep>/.git`,
+/// `.cargo/git/{checkouts,db}/.../.git`, `prek/repos/<hash>/.git`, `pre-commit/repo.../.git`,
+/// `uv/git-v0/.../.git`, `~/.cache/<known_tool>/<sub...>/.git`, `~/Library/Caches/<known_tool>/<sub...>/.git`,
+/// `Pods/.../.git`, `node_modules/.../.git`) while still returning `false` for user repository
+/// `.git` directories and unowned/arbitrary cache directories.
+pub fn is_ephemeral_cache_git_at<S: AsRef<str>>(segments: &[S], git_idx: usize) -> bool {
+    if git_idx < 2 {
+        return false;
+    }
+    for i in 0..git_idx {
+        let cur = segments[i].as_ref();
+        let next = segments.get(i + 1).map(AsRef::as_ref);
+        let third = segments.get(i + 2).map(AsRef::as_ref);
+
+        // Swift Package Manager: `.build/checkouts/<dep>/.../.git`
+        if cur == ".build"
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("checkouts"))
+            && i + 2 < git_idx
+        {
+            return true;
+        }
+        // Xcode DerivedData / SwiftPM SourcePackages:
+        // `DerivedData/.../SourcePackages/checkouts/<dep>/.../.git` or `SourcePackages/checkouts/<dep>/.../.git`
+        if cur.eq_ignore_ascii_case("SourcePackages")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("checkouts"))
+            && i + 2 < git_idx
+        {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case("DerivedData")
+            && i + 3 < git_idx
+            && segments[i + 1..git_idx].windows(2).any(|w| {
+                w[0].as_ref().eq_ignore_ascii_case("SourcePackages")
+                    && w[1].as_ref().eq_ignore_ascii_case("checkouts")
+            })
+        {
+            return true;
+        }
+        // Cargo git cache: `.cargo/git/{checkouts,db}/<dep>/.../.git` (or `cargo/git/{checkouts,db}/...`)
+        if (cur == ".cargo" || cur.eq_ignore_ascii_case("cargo"))
+            && next == Some("git")
+            && third.is_some_and(|t| t == "checkouts" || t == "db")
+            && i + 3 < git_idx
+        {
+            return true;
+        }
+        // Cargo/Rust build directory: `target/<profile_or_dir>/.../.git` (never `target/.git`)
+        if cur == "target" && i + 1 < git_idx {
+            return true;
+        }
+        // Node.js / CocoaPods / Elixir / Haskell / Dart / Zig / Terragrunt caches
+        if (cur == "node_modules"
+            || cur.eq_ignore_ascii_case("Pods")
+            || cur.eq_ignore_ascii_case("CocoaPods")
+            || cur == "_build"
+            || cur == "deps"
+            || cur == ".stack-work"
+            || cur == "dist-newstyle"
+            || cur == ".dart_tool"
+            || cur == ".zig-cache"
+            || cur == ".terragrunt-cache")
+            && i + 1 < git_idx
+        {
+            return true;
+        }
+        // Python virtualenvs: `.venv/{src,lib,build}/<pkg>/.../.git`
+        if (cur == ".venv" || cur == "venv")
+            && next.is_some_and(|n| matches!(n, "src" | "lib" | "build"))
+            && i + 2 < git_idx
+        {
+            return true;
+        }
+        // Terraform: `.terraform/{modules,providers}/<mod>/.../.git`
+        if cur == ".terraform"
+            && next.is_some_and(|n| matches!(n, "modules" | "providers"))
+            && i + 2 < git_idx
+        {
+            return true;
+        }
+        // Composer vendor: `vendor/<org>/<pkg>/.../.git`
+        if cur == "vendor" && i + 2 < git_idx {
+            return true;
+        }
+        // Go module cache: `pkg/mod/<mod>/.../.git`
+        if cur == "pkg" && next == Some("mod") && i + 2 < git_idx {
+            return true;
+        }
+        // prek hook cache: `prek/repos/<repo>/.../.git` (including custom PREK_HOME named `prek`)
+        if cur.eq_ignore_ascii_case("prek")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("repos"))
+            && i + 2 < git_idx
+        {
+            return true;
+        }
+        // pre-commit hook cache: `pre-commit/repo<id>/.../.git`
+        if cur.eq_ignore_ascii_case("pre-commit")
+            && next.is_some_and(|n| {
+                n.get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("repo"))
+            })
+            && i + 1 < git_idx
+        {
+            return true;
+        }
+        // uv git dependency cache: `uv/git-v0/<sub...>/.../.git`
+        if cur.eq_ignore_ascii_case("uv")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("git-v0"))
+            && i + 2 < git_idx
+        {
+            return true;
+        }
+        // pip VCS/wheel/HTTP cache: `pip/{vcs,wheels,http,http-v2}/<sub...>/.../.git`
+        if cur.eq_ignore_ascii_case("pip")
+            && next.is_some_and(|n| {
+                n.eq_ignore_ascii_case("vcs")
+                    || n.eq_ignore_ascii_case("wheels")
+                    || n.eq_ignore_ascii_case("http")
+                    || n.eq_ignore_ascii_case("http-v2")
+            })
+            && i + 2 < git_idx
+        {
+            return true;
+        }
+        // Dart/Flutter Pub git cache: `.pub-cache/git/<pkg>/.../.git` or `Pub/Cache/git/<pkg>/.../.git`
+        if cur == ".pub-cache"
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("git"))
+            && i + 2 < git_idx
+        {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case("Pub")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("Cache"))
+            && third.is_some_and(|t| t.eq_ignore_ascii_case("git"))
+            && i + 3 < git_idx
+        {
+            return true;
+        }
+        // Composer / mise / Homebrew / npm / bun cache checkouts
+        if (cur.eq_ignore_ascii_case("composer")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("vcs"))
+            && i + 2 < git_idx)
+            || (cur == ".composer"
+                && next.is_some_and(|n| n.eq_ignore_ascii_case("cache"))
+                && i + 2 < git_idx)
+            || (cur.eq_ignore_ascii_case("mise")
+                && next.is_some_and(|n| n.eq_ignore_ascii_case("downloads"))
+                && i + 2 < git_idx)
+            || (cur.eq_ignore_ascii_case("Homebrew")
+                && next.is_some_and(|n| n.eq_ignore_ascii_case("Caches"))
+                && i + 2 < git_idx)
+            || (cur == ".npm" && next == Some("_cacache") && i + 2 < git_idx)
+            || (cur == ".bun"
+                && next == Some("install")
+                && third == Some("cache")
+                && i + 3 < git_idx)
+        {
+            return true;
+        }
+        // Standard cache roots (XDG / macOS / Windows):
+        // - `.cache/<tool>/<sub...>/.../.git` (allows `~/.cache/prek/repos/<hash>/.git`,
+        //   `~/.cache/helm/plugins/.../.git`, `~/.cache/yay/<pkg>/.git`, `~/.cache/uv/.../.git`,
+        //   etc., while STILL protecting top-level `~/.cache/<repo>/.git` where `i + 2 == git_idx`)
+        // - `Library/Caches/<tool>/<sub...>/.../.git` (protects `Library/Caches/<repo>/.git`)
+        // - `AppData/Local/<tool>/Cache/<sub...>/.../.git` or `AppData/Local/<known_tool>/<sub...>/.../.git`
+        if cur == ".cache" && i + 2 < git_idx {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case("Library")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("Caches"))
+            && i + 3 < git_idx
+        {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case("AppData")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("Local"))
+        {
+            if third.is_some_and(is_known_cache_tool_dir) && i + 3 < git_idx {
+                return true;
+            }
+            if segments.get(i + 3).is_some_and(|s| {
+                let s = s.as_ref();
+                s.eq_ignore_ascii_case("Cache") || s.eq_ignore_ascii_case("Caches")
+            }) && i + 4 < git_idx
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `path`'s `.git` segment at `git_idx` (out of `segments`) lies at least
+/// two components inside any configured `ephemeral_cache_roots` (for example custom
+/// `$XDG_CACHE_HOME/<tool>/<sub...>/.git`), never matching `<cache_root>/.git` or
+/// `<cache_root>/<top_level_repo>/.git`.
+pub fn is_ephemeral_cache_git_under_roots<S: AsRef<str>>(
+    segments: &[S],
+    git_idx: usize,
+    ephemeral_cache_roots: &[PathBuf],
+) -> bool {
+    let strip_win = cfg!(windows);
+    for root in ephemeral_cache_roots {
+        let root_segs = normal_path_segments(root, strip_win);
+        if root_segs.is_empty() || root_segs.len() + 1 >= git_idx {
+            continue;
+        }
+        let matches_root = if cfg!(any(target_os = "macos", target_os = "windows")) {
+            root_segs
+                .iter()
+                .zip(segments.iter())
+                .all(|(r, s)| r.eq_ignore_ascii_case(s.as_ref()))
+        } else {
+            root_segs
+                .iter()
+                .zip(segments.iter())
+                .all(|(r, s)| r == s.as_ref())
+        };
+        if matches_root {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `path` contains at least one `.git` component and every `.git` component
+/// resides inside a recognized ephemeral cache checkout subtree.
+pub fn is_ephemeral_cache_git_path(path: &Path) -> bool {
+    is_ephemeral_cache_git_path_with_roots(path, &[])
+}
+
+/// Variant of [`is_ephemeral_cache_git_path`] that also recognizes explicit `ephemeral_cache_roots`
+/// (such as a custom non-`.cache` `$XDG_CACHE_HOME`).
+pub fn is_ephemeral_cache_git_path_with_roots(
+    path: &Path,
+    ephemeral_cache_roots: &[PathBuf],
+) -> bool {
+    let segments = normal_path_segments(path, cfg!(windows));
+    let mut saw_git = false;
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.eq_ignore_ascii_case(".git") {
+            saw_git = true;
+            if !is_ephemeral_cache_git_at(&segments, idx)
+                && !is_ephemeral_cache_git_under_roots(&segments, idx, ephemeral_cache_roots)
+            {
+                return false;
+            }
+        }
+    }
+    saw_git
+}
+
+/// Collects normalized and canonicalized user cache roots (`$XDG_CACHE_HOME`, `~/.cache`,
+/// `~/Library/Caches`) for [`StandardPaths`].
+pub fn collect_ephemeral_cache_roots(paths: &StandardPaths) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for tmpl in ["$XDG_CACHE_HOME", "~/.cache", "~/Library/Caches"] {
+        let Some(raw) = paths.expand_template(tmpl) else {
+            continue;
+        };
+        let norm = normalize_lexical_path(&raw);
+        if !roots.contains(&norm) {
+            roots.push(norm);
+        }
+        if let Ok(canon) = std::fs::canonicalize(&raw)
+            && !roots.contains(&canon)
+        {
+            roots.push(canon);
+        }
+    }
+    roots
+}
+
+fn normal_path_segments(path: &Path, strip_win_trailing: bool) -> Vec<String> {
+    path.components()
+        .filter_map(|comp| match comp {
+            Component::Normal(seg) => {
+                let raw = seg.to_string_lossy();
+                let trimmed = if strip_win_trailing {
+                    raw.trim_end_matches(['.', ' '])
+                } else {
+                    raw.as_ref()
+                };
+                Some(trimmed.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+pub(crate) fn canonicalize_with_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+
+    if !path.components().any(|c| matches!(c, Component::ParentDir)) {
+        let lex = normalize_lexical_path(path);
+        if let Ok(canon) = std::fs::canonicalize(&lex) {
+            return canon;
+        }
+        let mut cur = lex.as_path();
+        let mut tail = Vec::new();
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                tail.push(name.to_os_string());
+            }
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                let mut out = canon_parent;
+                for seg in tail.into_iter().rev() {
+                    out.push(seg);
+                }
+                return normalize_lexical_path(&out);
+            }
+            cur = parent;
+        }
+        return lex;
+    }
+
+    let mut out = PathBuf::new();
+    let mut hit_missing = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !hit_missing {
+                    let parent_candidate = if out.as_os_str().is_empty() {
+                        PathBuf::from("..")
+                    } else {
+                        out.join("..")
+                    };
+                    if let Ok(canon) = std::fs::canonicalize(&parent_candidate) {
+                        out = canon;
+                        continue;
+                    }
+                    hit_missing = true;
+                }
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => {
+                out.push(seg);
+                if !hit_missing {
+                    if let Ok(canon) = std::fs::canonicalize(&out) {
+                        out = canon;
+                    } else {
+                        hit_missing = true;
+                    }
+                }
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn normalize_slashes_lower(path: &Path) -> String {
+    let raw_owned = path.to_string_lossy().replace('\\', "/");
+    let raw = if let Some(rest) = raw_owned
+        .strip_prefix("//?/UNC/")
+        .or_else(|| raw_owned.strip_prefix("//?/unc/"))
+        .or_else(|| raw_owned.strip_prefix("//./UNC/"))
+        .or_else(|| raw_owned.strip_prefix("//./unc/"))
+    {
+        format!("//{rest}")
+    } else if let Some(rest) = raw_owned
+        .strip_prefix("//?/")
+        .or_else(|| raw_owned.strip_prefix("//./"))
+    {
+        rest.to_string()
+    } else {
+        raw_owned
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    let has_leading_slash = raw.starts_with('/');
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = parts.last()
+                    && !last.ends_with(':')
+                {
+                    parts.pop();
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if has_leading_slash {
+        format!("/{joined}").to_ascii_lowercase()
+    } else {
+        joined.to_ascii_lowercase()
+    }
+}
+
+const SCAN_UNIX_PROTECTED_PREFIXES: &[&str] = &[
+    "/bin", "/sbin", "/usr", "/etc", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/System",
+];
+
+const SCAN_WINDOWS_PROTECTED_PREFIXES: &[&str] =
+    &["c:/windows", "c:/program files", "c:/program files (x86)"];
+
+/// Pre-resolved protected root/credential context used by cache scanners to pre-screen
+/// unowned cache directories in a single traversal so cleaners never emit targets that
+/// `SafetyGuard` will reject.
+pub(crate) struct ProtectedScanContext {
+    exact_protected: Vec<PathBuf>,
+    prefix_protected: Vec<PathBuf>,
+    win_prefix_protected: Vec<String>,
+    ephemeral_cache_roots: Vec<PathBuf>,
+    home_norm_lower: Option<String>,
+    canon_home_norm_lower: Option<String>,
+}
+
+impl ProtectedScanContext {
+    pub(crate) fn for_paths(paths: &StandardPaths) -> Self {
+        Self::new_with_roots(Some(&paths.home), collect_ephemeral_cache_roots(paths))
+    }
+
+    fn new_with_roots(home: Option<&Path>, ephemeral_cache_roots: Vec<PathBuf>) -> Self {
+        let mut exact_protected = Vec::new();
+        for raw in [
+            "/",
+            "/tmp",
+            "/var",
+            "/var/tmp",
+            "/private/tmp",
+            "/private/var",
+            "/private/var/tmp",
+        ] {
+            let p = PathBuf::from(raw);
+            if !exact_protected.contains(&p) {
+                exact_protected.push(p.clone());
+            }
+            if let Ok(canon) = std::fs::canonicalize(&p)
+                && !exact_protected.contains(&canon)
+            {
+                exact_protected.push(canon);
+            }
+        }
+
+        let mut prefix_protected = Vec::new();
+        for raw in SCAN_UNIX_PROTECTED_PREFIXES {
+            let p = PathBuf::from(raw);
+            prefix_protected.push(p.clone());
+            if let Ok(canon) = std::fs::canonicalize(&p)
+                && !prefix_protected.contains(&canon)
+            {
+                prefix_protected.push(canon);
+            }
+        }
+
+        let mut home_norm_lower = None;
+        let mut canon_home_norm_lower = None;
+        if let Some(home_raw) = home {
+            let home_norm = normalize_lexical_path(home_raw);
+            let h_lower = normalize_slashes_lower(&home_norm);
+            let canon_home = std::fs::canonicalize(home_raw).ok();
+            canon_home_norm_lower = canon_home
+                .as_ref()
+                .map(|p| normalize_slashes_lower(p))
+                .filter(|s| s != &h_lower);
+            home_norm_lower = Some(h_lower);
+            if !exact_protected.contains(&home_norm) {
+                exact_protected.push(home_norm.clone());
+            }
+            if let Some(ref ch) = canon_home
+                && !exact_protected.contains(ch)
+            {
+                exact_protected.push(ch.clone());
+            }
+            for cred in [".ssh", ".gnupg", ".aws"] {
+                let p = home_norm.join(cred);
+                if !prefix_protected.contains(&p) {
+                    prefix_protected.push(p.clone());
+                }
+                if let Some(ref ch) = canon_home {
+                    let canon_cred = ch.join(cred);
+                    if !prefix_protected.contains(&canon_cred) {
+                        prefix_protected.push(canon_cred);
+                    }
+                }
+                if let Ok(canon) = std::fs::canonicalize(&p)
+                    && !prefix_protected.contains(&canon)
+                {
+                    prefix_protected.push(canon);
+                }
+            }
+        }
+
+        let mut win_prefix_protected: Vec<String> = SCAN_WINDOWS_PROTECTED_PREFIXES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for var in [
+            "WINDIR",
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+        ] {
+            if let Some(val) = std::env::var_os(var) {
+                let norm = normalize_slashes_lower(Path::new(&val));
+                if !norm.is_empty() && !win_prefix_protected.contains(&norm) {
+                    win_prefix_protected.push(norm);
+                }
+            }
+        }
+
+        Self {
+            exact_protected,
+            prefix_protected,
+            win_prefix_protected,
+            ephemeral_cache_roots,
+            home_norm_lower,
+            canon_home_norm_lower,
+        }
+    }
+
+    fn matches_windows_or_case_insensitive_roots(&self, slash_norm: &str) -> bool {
+        for win_prefix in &self.win_prefix_protected {
+            if slash_norm == win_prefix
+                || slash_norm
+                    .strip_prefix(win_prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return true;
+            }
+        }
+        let bytes = slash_norm.as_bytes();
+        if (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            || (bytes.len() == 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'/')
+        {
+            return true;
+        }
+        if cfg!(any(windows, target_os = "macos")) {
+            for home_lower in self
+                .home_norm_lower
+                .as_deref()
+                .into_iter()
+                .chain(self.canon_home_norm_lower.as_deref())
+            {
+                if slash_norm == home_lower {
+                    return true;
+                }
+                for cred in [".ssh", ".gnupg", ".aws"] {
+                    let cred_prefix = format!("{}/{cred}", home_lower.trim_end_matches('/'));
+                    if slash_norm == cred_prefix
+                        || slash_norm
+                            .strip_prefix(&cred_prefix)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn matches_protected_roots(&self, path: &Path) -> bool {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            let path_norm = normalize_slashes_lower(path);
+            if self
+                .exact_protected
+                .iter()
+                .any(|p| normalize_slashes_lower(p) == path_norm)
+            {
+                return true;
+            }
+            return self.prefix_protected.iter().any(|prefix| {
+                let prefix_norm = normalize_slashes_lower(prefix);
+                path_norm == prefix_norm
+                    || path_norm
+                        .strip_prefix(&prefix_norm)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+        }
+        if self.exact_protected.iter().any(|p| p == path) {
+            return true;
+        }
+        self.prefix_protected
+            .iter()
+            .any(|prefix| path == prefix || path.starts_with(prefix))
+    }
+
+    fn is_protected_resolved_path(&self, path: &Path) -> bool {
+        if path.as_os_str().is_empty() {
+            return true;
+        }
+        let slash_norm = normalize_slashes_lower(path);
+        if self.matches_windows_or_case_insensitive_roots(&slash_norm) {
+            return true;
+        }
+        let lex = normalize_lexical_path(path);
+        if self.matches_protected_roots(&lex)
+            || is_protected_cleaner_target(&lex)
+            || normal_path_segments(&lex, cfg!(windows)).iter().any(|seg| {
+                seg.eq_ignore_ascii_case(".git")
+                    || is_protected_credential_or_env_component_name(seg)
+            })
+        {
+            return true;
+        }
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            let canon_slash = normalize_slashes_lower(&canon);
+            if self.matches_windows_or_case_insensitive_roots(&canon_slash)
+                || self.matches_protected_roots(&canon)
+                || is_protected_cleaner_target(&canon)
+                || normal_path_segments(&canon, cfg!(windows))
+                    .iter()
+                    .any(|seg| {
+                        seg.eq_ignore_ascii_case(".git")
+                            || is_protected_credential_or_env_component_name(seg)
+                    })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn symlink_points_to_protected(&self, symlink_path: &Path) -> bool {
+        const MAX_SYMLINK_HOPS: usize = 40;
+        let mut visited = HashSet::new();
+        let mut current = symlink_path.to_path_buf();
+
+        for hop in 0..MAX_SYMLINK_HOPS {
+            if hop > 0 {
+                if self.is_protected_resolved_path(&current) {
+                    return true;
+                }
+                if let Ok(canon) = std::fs::canonicalize(&current) {
+                    return self.is_protected_resolved_path(&canon);
+                }
+            }
+            let visit_key = canonicalize_with_existing_prefix(&current);
+            if hop > 0 && self.is_protected_resolved_path(&visit_key) {
+                return true;
+            }
+            if !visited.insert(visit_key) {
+                // Self-contained symlink cycle inside a cache dir is safe to unlink.
+                return false;
+            }
+
+            let raw_target = match std::fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let Ok(target) = std::fs::read_link(&current) else {
+                        return true;
+                    };
+                    target
+                }
+                Ok(_) | Err(_) => {
+                    return self
+                        .is_protected_resolved_path(&canonicalize_with_existing_prefix(&current));
+                }
+            };
+
+            let combined = if raw_target.is_absolute() {
+                raw_target
+            } else {
+                let parent = current
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                canonicalize_with_existing_prefix(parent).join(raw_target)
+            };
+            current = canonicalize_with_existing_prefix(&combined);
+        }
+
+        // Fail closed if symlink chain exceeds MAX_SYMLINK_HOPS.
+        true
+    }
+}
+
+/// Single-pass non-following measurement for an unowned cache/temp entry that verifies it
+/// contains no sockets, FIFOs, device nodes, protected credentials/env/VCS entries, protected
+/// cleaner targets, or symlinks resolving into protected paths.
+///
+/// Returns `Ok(None)` if the target is missing, a symlink, or contains any unsafe entry so
+/// callers never propose targets that `SafetyGuard` will reject.
+pub(crate) fn measure_dir_if_safe_for_clean(
+    path: &Path,
+    ctx: &ProtectedScanContext,
+    cancel: &CancellationToken,
+) -> Result<Option<(u64, u64)>, CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(None);
+    };
+    let root_ft = meta.file_type();
+    if root_ft.is_symlink() || is_protected_cleaner_target(path) {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if root_ft.is_socket()
+            || root_ft.is_fifo()
+            || root_ft.is_block_device()
+            || root_ft.is_char_device()
+        {
+            return Ok(None);
+        }
+    }
+    if normal_path_segments(path, cfg!(windows)).iter().any(|seg| {
+        seg.eq_ignore_ascii_case(".git") || is_protected_credential_or_env_component_name(seg)
+    }) {
+        return Ok(None);
+    }
+    if !meta.is_dir() {
+        return Ok(Some((meta.len(), 1)));
+    }
+
+    let mut total_bytes: u64 = 0;
+    let mut file_count: u64 = 0;
+
+    for entry_res in serial_walk_dir(path) {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                if err.is_busy() {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "jwalk busy timeout during safe directory measurement"
+                    );
+                    return Err(CleanerError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        err.to_string(),
+                    )));
+                }
+                tracing::debug!(
+                    path = %path.display(),
+                    error = %err,
+                    "skipping unreadable entry during safe directory measurement"
+                );
+                continue;
+            }
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let ft = entry.file_type();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if ft.is_socket() || ft.is_fifo() || ft.is_block_device() || ft.is_char_device() {
+                return Ok(None);
+            }
+        }
+
+        let raw_name = entry.file_name().to_string_lossy();
+        let name = if cfg!(windows) {
+            raw_name.trim_end_matches(['.', ' '])
+        } else {
+            raw_name.as_ref()
+        };
+        if is_protected_credential_or_env_component_name(name) {
+            return Ok(None);
+        }
+        let entry_path = entry.path();
+        if name.eq_ignore_ascii_case(".git")
+            && (ft.is_symlink()
+                || !is_ephemeral_cache_git_path_with_roots(&entry_path, &ctx.ephemeral_cache_roots))
+        {
+            return Ok(None);
+        }
+        if is_protected_cleaner_target(&entry_path) {
+            return Ok(None);
+        }
+        if ft.is_symlink() && ctx.symlink_points_to_protected(&entry_path) {
+            return Ok(None);
+        }
+
+        if ft.is_file() || ft.is_symlink() {
+            file_count += 1;
+            if let Ok(m) = entry.metadata() {
+                total_bytes = total_bytes.saturating_add(m.len());
+            }
+        }
+    }
+
+    Ok(Some((total_bytes, file_count)))
 }
 
 const MAX_EXCLUDE_CACHE_ENTRIES: usize = 64;

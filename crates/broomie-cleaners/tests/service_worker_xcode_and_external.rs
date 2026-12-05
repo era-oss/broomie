@@ -24,7 +24,7 @@ fn fake_profile(os: OsKind) -> PlatformProfile {
     PlatformProfile {
         os,
         arch: "x86_64".to_string(),
-        hostname: "wave2-test-host".to_string(),
+        hostname: "test-host".to_string(),
         is_wsl: false,
         is_container: false,
         desktop_env: None,

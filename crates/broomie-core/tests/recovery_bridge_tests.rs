@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 use broomie_core::daemon::server::is_background_job_allowed;
 use broomie_core::recovery::{
     AuditDeletionRef, AuditUndoSession, ConflictPolicy, DestinationCheck, DiskImageProgress,
-    DiskImageSummary, DriveEntry, DriveInspection, EncryptionStatus, Extent, MediaCategory,
-    PartitionScheme, PreviewKind, PreviewPayload, Recoverability, RecoveryCandidate, RecoveryError,
-    RecoveryExportItemResult, RecoveryExportSummary, RecoveryScanProgress, RecoveryScanSummary,
-    RecoverySourceKind, RecoveryTier, RecoveryTimestamps, ScanMode, SnapshotEntry, SnapshotInfo,
-    SnapshotProvider, TrashItem, TrashPermissionNotice, ValidationLevel, VirtualTreeNode,
+    DiskImageSummary, DriveEntry, DriveInspection, EmptyTrashSummary, EncryptionStatus, Extent,
+    MediaCategory, PartitionScheme, PreviewKind, PreviewPayload, Recoverability, RecoveryCandidate,
+    RecoveryError, RecoveryExportItemResult, RecoveryExportSummary, RecoveryScanProgress,
+    RecoveryScanSummary, RecoverySourceKind, RecoveryTier, RecoveryTimestamps, ScanMode,
+    SnapshotEntry, SnapshotInfo, SnapshotProvider, TrashItem, TrashPermissionNotice,
+    ValidationLevel, VirtualTreeNode,
 };
 use broomie_core::storage::StorageDb;
 use broomie_core::{
@@ -1505,5 +1506,193 @@ fn drive_inspection_permission_notice_roundtrips_with_serde_backward_compatibili
         }
         other => return Err(format!("unexpected event: {other:?}").into()),
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_core_backend_empty_trash_isolated_dry_run_live_audit_and_read_only() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let paths = StandardPaths::for_home(home);
+    assert!(!paths.is_real_home());
+
+    let trash_dir = paths
+        .trash_dirs
+        .first()
+        .cloned()
+        .ok_or("expected synthetic trash_dirs entry")?;
+    let files_dir = trash_dir.join("files");
+    let info_dir = trash_dir.join("info");
+    std::fs::create_dir_all(&files_dir)?;
+    std::fs::create_dir_all(&info_dir)?;
+    std::fs::write(files_dir.join("secret.bin"), vec![0x42u8; 1024])?;
+    std::fs::write(
+        info_dir.join("secret.bin.trashinfo"),
+        "[Trash Info]\nPath=/tmp/secret.bin\n",
+    )?;
+
+    if let Some(parent) = paths.broomie_telemetry_db().parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let db = StorageDb::open(&paths.broomie_telemetry_db())?;
+
+    // 1. Read-only backend must reject live EmptyTrash while allowing dry-run.
+    let ro_backend = RealCoreBackend::with_context(
+        test_profile(),
+        paths.clone(),
+        BroomieConfig::default(),
+        None,
+    )?
+    .with_read_only(true);
+    let ro_err = dispatch(&ro_backend, CoreCommand::EmptyTrash { dry_run: false }).await;
+    assert!(ro_err.is_err());
+    assert!(files_dir.join("secret.bin").exists());
+
+    let ro_dry = dispatch(&ro_backend, CoreCommand::EmptyTrash { dry_run: true }).await?;
+    assert!(matches!(
+        ro_dry.as_slice(),
+        [CoreEvent::TrashEmptied(EmptyTrashSummary {
+            dry_run: true,
+            items_removed: 1,
+            bytes_freed: 1024,
+            failed_count: 0,
+            ..
+        })]
+    ));
+    assert!(files_dir.join("secret.bin").exists());
+
+    // 2. Mutable backend dry-run keeps payload and writes no Emptied audit log.
+    let backend = RealCoreBackend::with_context(
+        test_profile(),
+        paths.clone(),
+        BroomieConfig::default(),
+        Some(db),
+    )?;
+    let dry = dispatch(&backend, CoreCommand::EmptyTrash { dry_run: true }).await?;
+    assert!(matches!(
+        dry.as_slice(),
+        [CoreEvent::TrashEmptied(EmptyTrashSummary {
+            dry_run: true,
+            items_removed: 1,
+            bytes_freed: 1024,
+            failed_count: 0,
+            ..
+        })]
+    ));
+    assert!(files_dir.join("secret.bin").exists());
+
+    // 3. Live EmptyTrash clears isolated trash contents, preserves root dirs, and logs AuditRecord.
+    let live = dispatch(&backend, CoreCommand::EmptyTrash { dry_run: false }).await?;
+    assert!(matches!(
+        live.as_slice(),
+        [CoreEvent::TrashEmptied(EmptyTrashSummary {
+            dry_run: false,
+            items_removed: 1,
+            bytes_freed: 1024,
+            failed_count: 0,
+            ..
+        })]
+    ));
+    assert!(trash_dir.is_dir());
+    assert!(files_dir.is_dir());
+    assert!(info_dir.is_dir());
+    assert!(!files_dir.join("secret.bin").exists());
+    assert!(!info_dir.join("secret.bin.trashinfo").exists());
+
+    let verify_db = StorageDb::open(&paths.broomie_telemetry_db())?;
+    let audits = verify_db.list_audit_logs(10)?;
+    assert!(audits.iter().any(|rec| {
+        rec.cleaner_id == "recovery.empty_trash"
+            && rec.deletion_mode == "Permanent"
+            && rec.outcome == "Emptied"
+            && rec.size_bytes == 1024
+    }));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn mock_core_backend_empty_trash_clears_trash_state_and_enforces_read_only() -> TestResult {
+    let ro_mock = MockCoreBackend::new().with_read_only(true);
+    assert!(
+        dispatch(&ro_mock, CoreCommand::EmptyTrash { dry_run: false })
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        dispatch(&ro_mock, CoreCommand::EmptyTrash { dry_run: true })
+            .await?
+            .as_slice(),
+        [CoreEvent::TrashEmptied(EmptyTrashSummary {
+            dry_run: true,
+            items_removed: 1,
+            bytes_freed: 48_120,
+            failed_count: 0,
+            ..
+        })]
+    ));
+
+    let mock = MockCoreBackend::new();
+    // Dry-run does not clear mock trash.
+    assert!(matches!(
+        dispatch(&mock, CoreCommand::EmptyTrash { dry_run: true })
+            .await?
+            .as_slice(),
+        [CoreEvent::TrashEmptied(EmptyTrashSummary {
+            dry_run: true,
+            items_removed: 1,
+            bytes_freed: 48_120,
+            ..
+        })]
+    ));
+    assert!(matches!(
+        dispatch(&mock, CoreCommand::ScanTrashAndAuditUndo)
+            .await?
+            .as_slice(),
+        [CoreEvent::TrashUndoReady { sessions, items, .. }] if !sessions.is_empty() && !items.is_empty()
+    ));
+
+    // Live EmptyTrash removes mock trash item, logs AuditRecord, and empties subsequent ScanTrashAndAuditUndo.
+    assert!(matches!(
+        dispatch(&mock, CoreCommand::EmptyTrash { dry_run: false })
+            .await?
+            .as_slice(),
+        [CoreEvent::TrashEmptied(EmptyTrashSummary {
+            dry_run: false,
+            items_removed: 1,
+            bytes_freed: 48_120,
+            failed_count: 0,
+            ..
+        })]
+    ));
+    assert!(matches!(
+        dispatch(&mock, CoreCommand::EmptyTrash { dry_run: false })
+            .await?
+            .as_slice(),
+        [CoreEvent::TrashEmptied(EmptyTrashSummary {
+            dry_run: false,
+            items_removed: 0,
+            bytes_freed: 0,
+            ..
+        })]
+    ));
+    assert!(matches!(
+        dispatch(&mock, CoreCommand::ScanTrashAndAuditUndo)
+            .await?
+            .as_slice(),
+        [CoreEvent::TrashUndoReady { sessions, items, .. }] if sessions.is_empty() && items.is_empty()
+    ));
+    assert!(matches!(
+        dispatch(&mock, CoreCommand::ListAuditLogs { limit: 10 })
+            .await?
+            .as_slice(),
+        [CoreEvent::AuditLogsReady(logs)] if logs.iter().any(|r| {
+            r.cleaner_id == "recovery.empty_trash"
+                && r.outcome == "Emptied"
+                && r.size_bytes == 48_120
+        })
+    ));
+
     Ok(())
 }

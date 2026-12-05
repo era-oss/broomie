@@ -789,6 +789,7 @@ async fn run_app_factory_reset(
             estimated_size_bytes: None,
             installed_at: None,
             source: AppSource::Other,
+            icon_path: None,
         });
 
     let reset_events = run_command(

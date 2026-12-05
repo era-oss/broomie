@@ -134,6 +134,12 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "3845da2746
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "3845da27466cc649437e1543cb51b8ec115df99c" }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
 [profile.release]
 strip = "symbols"
 

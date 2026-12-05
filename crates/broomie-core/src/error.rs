@@ -132,7 +132,39 @@ pub enum BroomieError {
         active_mutating_tasks: usize,
     },
 
+    /// Running daemon has active background jobs or mutating tasks blocking non-forced self-update.
+    #[error(
+        "daemon busy with active background work (active_jobs={active_jobs}, active_mutating_tasks={active_mutating_tasks}); use Force Update to stop background work and continue"
+    )]
+    DaemonBusy {
+        active_jobs: usize,
+        active_mutating_tasks: usize,
+    },
+
     /// Catch-all operational error.
     #[error("{0}")]
     Other(String),
+}
+
+impl BroomieError {
+    /// Returns `(active_jobs, active_mutating_tasks)` when this error is [`BroomieError::DaemonBusy`].
+    pub fn daemon_busy_counts(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::DaemonBusy {
+                active_jobs,
+                active_mutating_tasks,
+            } => Some((*active_jobs, *active_mutating_tasks)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this error is [`BroomieError::DaemonBusy`].
+    pub fn is_daemon_busy(&self) -> bool {
+        matches!(self, Self::DaemonBusy { .. })
+    }
+}
+
+/// Returns `true` when a serialized [`CoreEvent::Error`] message came from [`BroomieError::DaemonBusy`].
+pub fn is_daemon_busy_error_message(msg: &str) -> bool {
+    msg.contains("daemon busy with active background work")
 }

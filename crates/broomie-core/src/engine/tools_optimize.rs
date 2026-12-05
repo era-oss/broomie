@@ -3,15 +3,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use broomie_analyzer::{
-    AppRemnant, AppSource, BrowserExtensionInfo, ConfigReference, InstalledApp, MachineBundle,
-    OrphanedAppEntry, OutdatedReport, StartupEntry, UpgradePlan, UpgradePolicy, audit_persistence,
-    audit_privacy_permissions, audit_secret_hygiene, build_windows_reg_backup_command,
-    collect_outdated_packages, diff_machine_bundles, export_machine_bundle,
-    find_app_factory_reset_remnants, find_app_leftovers, find_app_remnants,
+    AppRemnant, AppSource, BrowserExtensionInfo, BtrfsBalanceStatus, ConfigReference, InstalledApp,
+    MachineBundle, OrphanedAppEntry, OutdatedReport, StartupEntry, UpgradePlan, UpgradePolicy,
+    audit_persistence, audit_privacy_permissions, audit_secret_hygiene,
+    build_windows_reg_backup_command, collect_outdated_packages, diff_machine_bundles,
+    export_machine_bundle, find_app_factory_reset_remnants, find_app_leftovers, find_app_remnants,
     find_forced_uninstall_remnants, find_orphaned_app_data, infer_windows_silent_uninstall_plan,
     is_personal_user_data_remnant, list_browser_extensions, list_installed_apps,
-    list_startup_entries, official_uninstaller_warning, plan_universal_upgrades,
-    scan_config_references, set_startup_enabled,
+    list_startup_entries, official_uninstaller_warning, parse_btrfs_balance_status,
+    plan_universal_upgrades, probe_btrfs_volume_audit, scan_config_references, set_startup_enabled,
 };
 use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_platform::{
@@ -28,11 +28,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::autostart::{AutoStartMode, autostart_status, set_autostart};
 use crate::config::{BroomieConfig, DeletionMode};
+use crate::daemon::{
+    DaemonUpdatePrepOutcome, prepare_daemon_for_self_update, resolve_daemon_endpoint,
+};
 use crate::error::{BroomieError, SafetyError};
 use crate::events::{CleanItemOutcome, CleanSummary, CoreEvent, VirusTotalHashVerdict};
 use crate::optimizer::{
     OptimizationAction, OptimizationApplyResult, OptimizationOutcome, OptimizationRecommendation,
-    OptimizationRegistry, OptimizationRisk, OptimizeContext, verify_sqlite_vacuum_safe_at_apply,
+    OptimizationRegistry, OptimizationRisk, OptimizeContext, probe_paccache_dry_run_preview,
+    verify_sqlite_vacuum_safe_at_apply,
 };
 use crate::safety::{
     DEFAULT_CLI_TIMEOUT, ELEVATION_TIMEOUT, ELEVATION_VALIDATE_TIMEOUT, SafetyGuard,
@@ -664,16 +668,47 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    /// Inspects and prepares any running Broomie daemon before applying a self-update.
+    ///
+    /// - `force == false`: stops an idle daemon gracefully, or fails fast with
+    ///   [`BroomieError::DaemonBusy`] when background jobs or mutating tasks are active.
+    /// - `force == true`: cancels daemon jobs and stops/terminates the daemon cleanly.
+    pub async fn prepare_daemon_before_apply_update(
+        &self,
+        force: bool,
+    ) -> Result<DaemonUpdatePrepOutcome, BroomieError> {
+        let endpoint = if let Some(ep) = &self.daemon_endpoint_override {
+            ep.clone()
+        } else if self.probe_daemon_on_update {
+            match resolve_daemon_endpoint(&self.paths) {
+                Ok(ep) => ep,
+                Err(_) => return Ok(DaemonUpdatePrepOutcome::NotRunning),
+            }
+        } else {
+            return Ok(DaemonUpdatePrepOutcome::NotRunning);
+        };
+
+        prepare_daemon_for_self_update(
+            &endpoint,
+            force,
+            Some(self.signaler.as_ref()),
+            Some(self.inspector.as_ref()),
+        )
+        .await
+    }
+
     pub(super) async fn cmd_apply_update(
         &self,
         repo: String,
         target_package: UpdatePackage,
+        force: bool,
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
         if self.read_only {
             return Err(BroomieError::Other("backend is read-only".to_string()));
         }
+        self.prepare_daemon_before_apply_update(force).await?;
         let profile = self.profile.clone();
         let staging_root = self.paths.cache_dir.join("updates");
         let events_bg = events.clone();
@@ -2254,6 +2289,291 @@ fn record_real_optimization_audit(
     Ok(())
 }
 
+/// Verifies that `opt.storage.btrfs_metadata_balance` executes strictly `btrfs balance start -musage=50 /`
+/// (and never an unfiltered `btrfs balance start /` or altered target command).
+pub(crate) fn verify_btrfs_metadata_balance_command(
+    program: &str,
+    args: &[String],
+    requires_elevation: Option<&ElevationPlan>,
+) -> Result<(), String> {
+    let expected = [
+        "balance".to_string(),
+        "start".to_string(),
+        "-musage=50".to_string(),
+        "/".to_string(),
+    ];
+    if program != "btrfs" || args != expected {
+        return Err(format!(
+            "Safety guard rejected non-allowlisted Btrfs balance command `{program} {}`; strictly `btrfs balance start -musage=50 /` is permitted.",
+            args.join(" ")
+        ));
+    }
+    if let Some(plan) = requires_elevation {
+        let Some((target_prog, target_args)) = plan.target_command() else {
+            return Err(
+                "Elevation plan missing target command for Btrfs metadata balance".to_string(),
+            );
+        };
+        if target_prog != "btrfs" || target_args != expected {
+            return Err(format!(
+                "Safety guard rejected non-allowlisted elevated Btrfs command `{target_prog} {}`; strictly `btrfs balance start -musage=50 /` is permitted.",
+                target_args.join(" ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Pure pre-flight collision evaluator for Btrfs balance given `/sys/fs/btrfs/<uuid>/exclusive_operation`
+/// and optional parsed `btrfs balance status /` output.
+pub(crate) fn verify_btrfs_balance_preflight_from_status(
+    exclusive_op: Option<&str>,
+    balance_status: Option<&BtrfsBalanceStatus>,
+) -> Result<(), String> {
+    if let Some(op) = exclusive_op.map(str::trim).filter(|s| !s.is_empty())
+        && !op.eq_ignore_ascii_case("none")
+    {
+        return Err(format!(
+            "Skipped Btrfs metadata balance: exclusive operation already active on / ({op})."
+        ));
+    }
+    match balance_status {
+        Some(BtrfsBalanceStatus::Running { detail }) => Err(format!(
+            "Skipped Btrfs metadata balance: a balance is already running on / ({detail})."
+        )),
+        Some(BtrfsBalanceStatus::Paused { detail }) => Err(format!(
+            "Skipped Btrfs metadata balance: a paused balance exists on / ({detail}); inspect or cancel before retrying."
+        )),
+        _ => Ok(()),
+    }
+}
+
+enum BtrfsPreflightError {
+    Skipped(String),
+    Fatal(BroomieError),
+}
+
+fn validate_elevation_credential(
+    recommendation: &OptimizationRecommendation,
+    cmd_display: &str,
+    credential: &ElevationCredential,
+    elevation_runner: &dyn ElevationRunner,
+    storage: Option<&StorageDb>,
+    cancel: &CancellationToken,
+) -> Result<(), BroomieError> {
+    if let ElevationCredential::Password(pwd) = credential {
+        if pwd.expose().contains(['\0', '\n', '\r']) {
+            let msg = "password cannot contain NUL or newline characters".to_string();
+            record_real_optimization_audit(
+                storage,
+                &recommendation.id,
+                cmd_display,
+                recommendation.risk,
+                "Failed",
+                Some(msg.clone()),
+            )?;
+            return Err(BroomieError::ElevationAuthFailed(msg));
+        }
+        if pwd.is_empty() {
+            if !elevation_runner.has_cached_or_nopasswd_sudo() {
+                // Fail cleanly without invoking `sudo -S -k` so TOCTOU ticket expiry never
+                // triggers a failed PAM password attempt (e.g. `pam_faillock`).
+                let msg = "sudo passwordless session is not active; password required".to_string();
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    cmd_display,
+                    recommendation.risk,
+                    "Failed",
+                    Some(msg.clone()),
+                )?;
+                return Err(BroomieError::ElevationAuthFailed(msg));
+            }
+        } else {
+            let is_cancelled = || cancel.is_cancelled();
+            match elevation_runner.validate_password(pwd, ELEVATION_VALIDATE_TIMEOUT, &is_cancelled)
+            {
+                ElevationExecOutcome::Succeeded => {}
+                ElevationExecOutcome::AuthFailed(msg) => {
+                    record_real_optimization_audit(
+                        storage,
+                        &recommendation.id,
+                        cmd_display,
+                        recommendation.risk,
+                        "Failed",
+                        Some(msg.clone()),
+                    )?;
+                    return Err(BroomieError::ElevationAuthFailed(msg));
+                }
+                ElevationExecOutcome::Failed(msg) => {
+                    if cancel.is_cancelled() {
+                        return Err(BroomieError::Cancelled);
+                    }
+                    record_real_optimization_audit(
+                        storage,
+                        &recommendation.id,
+                        cmd_display,
+                        recommendation.risk,
+                        "Failed",
+                        Some(msg.clone()),
+                    )?;
+                    return Err(BroomieError::Other(msg));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_btrfs_balance_preflight_idle_with_probes(
+    recommendation: &OptimizationRecommendation,
+    cmd_display: &str,
+    privilege: PrivilegeLevel,
+    credential: &ElevationCredential,
+    requires_elevation: Option<&ElevationPlan>,
+    elevation_runner: &dyn ElevationRunner,
+    storage: Option<&StorageDb>,
+    cancel: &CancellationToken,
+    exclusive_op: Option<String>,
+    status_probe: Option<BtrfsBalanceStatus>,
+    credential_validated: &mut bool,
+) -> Result<(), BtrfsPreflightError> {
+    let sysfs_confirmed_idle = exclusive_op
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|op| op.eq_ignore_ascii_case("none"));
+
+    verify_btrfs_balance_preflight_from_status(exclusive_op.as_deref(), status_probe.as_ref())
+        .map_err(BtrfsPreflightError::Skipped)?;
+
+    let needs_elevated_status_check = !sysfs_confirmed_idle
+        && matches!(
+            status_probe,
+            None | Some(BtrfsBalanceStatus::PermissionDenied)
+        );
+    if needs_elevated_status_check
+        && privilege == PrivilegeLevel::User
+        && matches!(credential, ElevationCredential::Password(_))
+        && let Some(base_plan) = requires_elevation
+    {
+        if !*credential_validated {
+            validate_elevation_credential(
+                recommendation,
+                cmd_display,
+                credential,
+                elevation_runner,
+                storage,
+                cancel,
+            )
+            .map_err(BtrfsPreflightError::Fatal)?;
+            *credential_validated = true;
+        }
+        let status_plan = ElevationPlan {
+            tool: base_plan.tool,
+            command: base_plan.command.clone(),
+            args: match base_plan.tool {
+                broomie_platform::ElevationTool::Pkexec | broomie_platform::ElevationTool::Sudo => {
+                    vec![
+                        "btrfs".to_string(),
+                        "balance".to_string(),
+                        "status".to_string(),
+                        "/".to_string(),
+                    ]
+                }
+                _ => base_plan.args.clone(),
+            },
+            description: "Pre-flight check `btrfs balance status /`".to_string(),
+            requires_tty: base_plan.requires_tty,
+            target_program: "btrfs".to_string(),
+            target_args: vec!["balance".to_string(), "status".to_string(), "/".to_string()],
+            supports_password_stdin: base_plan.supports_password_stdin,
+        };
+        let is_cancelled = || cancel.is_cancelled();
+        match elevation_runner.execute(
+            &status_plan,
+            credential,
+            ELEVATION_VALIDATE_TIMEOUT,
+            &is_cancelled,
+        ) {
+            ElevationExecOutcome::Succeeded => {}
+            ElevationExecOutcome::AuthFailed(msg) => {
+                if let Err(err) = record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    cmd_display,
+                    recommendation.risk,
+                    "Failed",
+                    Some(msg.clone()),
+                ) {
+                    return Err(BtrfsPreflightError::Fatal(err));
+                }
+                return Err(BtrfsPreflightError::Fatal(
+                    BroomieError::ElevationAuthFailed(msg),
+                ));
+            }
+            ElevationExecOutcome::Failed(msg) => {
+                if cancel.is_cancelled() {
+                    return Err(BtrfsPreflightError::Fatal(BroomieError::Cancelled));
+                }
+                return Err(BtrfsPreflightError::Skipped(format!(
+                    "Skipped Btrfs metadata balance: pre-flight `btrfs balance status /` reported an active/non-idle status ({msg})."
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_btrfs_balance_preflight_idle(
+    recommendation: &OptimizationRecommendation,
+    cmd_display: &str,
+    privilege: PrivilegeLevel,
+    credential: &ElevationCredential,
+    requires_elevation: Option<&ElevationPlan>,
+    elevation_runner: &dyn ElevationRunner,
+    storage: Option<&StorageDb>,
+    cancel: &CancellationToken,
+    credential_validated: &mut bool,
+) -> Result<(), BtrfsPreflightError> {
+    let audit = probe_btrfs_volume_audit(Some(Path::new("/")));
+    let exclusive_op = audit
+        .as_ref()
+        .and_then(|a| a.metadata.as_ref())
+        .and_then(|m| m.exclusive_operation.clone());
+    let status_probe = broomie_platform::run_command_bounded(
+        "btrfs",
+        &["balance", "status", "/"],
+        &[("LC_ALL", "C")],
+        Duration::from_secs(3),
+        16 * 1024,
+    )
+    .ok()
+    .map(|out| {
+        parse_btrfs_balance_status(
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+            out.status.code(),
+        )
+    });
+
+    check_btrfs_balance_preflight_idle_with_probes(
+        recommendation,
+        cmd_display,
+        privilege,
+        credential,
+        requires_elevation,
+        elevation_runner,
+        storage,
+        cancel,
+        exclusive_op,
+        status_probe,
+        credential_validated,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_optimization_command(
     recommendation: &OptimizationRecommendation,
@@ -2289,6 +2609,23 @@ fn execute_optimization_command(
     let cmd_display = format_optimization_command(program, args);
 
     if dry_run {
+        let detail = if matches!(
+            recommendation.id.as_str(),
+            "opt.system.paccache_keep1" | "opt.system.paccache_uninstalled"
+        ) && program == "paccache"
+        {
+            let uninstalled_only = recommendation.id == "opt.system.paccache_uninstalled";
+            if let Some(preview) = probe_paccache_dry_run_preview(uninstalled_only) {
+                format!(
+                    "Dry-run (`{cmd_display}`): {} candidate package(s), {} reclaimable",
+                    preview.candidate_count, preview.size_display
+                )
+            } else {
+                format!("Dry-run: would execute `{cmd_display}`")
+            }
+        } else {
+            format!("Dry-run: would execute `{cmd_display}`")
+        };
         record_real_optimization_audit(
             storage,
             &recommendation.id,
@@ -2301,7 +2638,7 @@ fn execute_optimization_command(
             id: recommendation.id.clone(),
             title: recommendation.title.clone(),
             outcome: OptimizationOutcome::DryRun,
-            detail: format!("Dry-run: would execute `{cmd_display}`"),
+            detail,
             dry_run: true,
         });
     }
@@ -2323,6 +2660,60 @@ fn execute_optimization_command(
             detail: msg,
             dry_run: false,
         });
+    }
+
+    let mut credential_validated = false;
+    if recommendation.id == "opt.storage.btrfs_metadata_balance" {
+        if let Err(reason) =
+            verify_btrfs_metadata_balance_command(program, args, requires_elevation.as_ref())
+        {
+            record_real_optimization_audit(
+                storage,
+                &recommendation.id,
+                &cmd_display,
+                recommendation.risk,
+                "Failed",
+                Some(reason.clone()),
+            )?;
+            return Ok(OptimizationApplyResult {
+                id: recommendation.id.clone(),
+                title: recommendation.title.clone(),
+                outcome: OptimizationOutcome::Failed,
+                detail: reason,
+                dry_run: false,
+            });
+        }
+        match check_btrfs_balance_preflight_idle(
+            recommendation,
+            &cmd_display,
+            privilege,
+            credential,
+            requires_elevation.as_ref(),
+            elevation_runner,
+            storage,
+            cancel,
+            &mut credential_validated,
+        ) {
+            Ok(()) => {}
+            Err(BtrfsPreflightError::Skipped(skip_reason)) => {
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    &cmd_display,
+                    recommendation.risk,
+                    "Skipped",
+                    Some(skip_reason.clone()),
+                )?;
+                return Ok(OptimizationApplyResult {
+                    id: recommendation.id.clone(),
+                    title: recommendation.title.clone(),
+                    outcome: OptimizationOutcome::Skipped,
+                    detail: skip_reason,
+                    dry_run: false,
+                });
+            }
+            Err(BtrfsPreflightError::Fatal(err)) => return Err(err),
+        }
     }
 
     if (recommendation.id == "opt.macos.sqlite_vacuum"
@@ -2351,55 +2742,15 @@ fn execute_optimization_command(
     if let Some(plan) = requires_elevation
         && privilege == PrivilegeLevel::User
     {
-        if let ElevationCredential::Password(pwd) = credential {
-            if pwd.expose().contains(['\0', '\n', '\r']) {
-                let msg = "password cannot contain NUL or newline characters".to_string();
-                record_real_optimization_audit(
-                    storage,
-                    &recommendation.id,
-                    &cmd_display,
-                    recommendation.risk,
-                    "Failed",
-                    Some(msg.clone()),
-                )?;
-                return Err(BroomieError::ElevationAuthFailed(msg));
-            }
-            let skip_validate = pwd.is_empty() && elevation_runner.has_cached_or_nopasswd_sudo();
-            if !skip_validate {
-                let is_cancelled = || cancel.is_cancelled();
-                match elevation_runner.validate_password(
-                    pwd,
-                    ELEVATION_VALIDATE_TIMEOUT,
-                    &is_cancelled,
-                ) {
-                    ElevationExecOutcome::Succeeded => {}
-                    ElevationExecOutcome::AuthFailed(msg) => {
-                        record_real_optimization_audit(
-                            storage,
-                            &recommendation.id,
-                            &cmd_display,
-                            recommendation.risk,
-                            "Failed",
-                            Some(msg.clone()),
-                        )?;
-                        return Err(BroomieError::ElevationAuthFailed(msg));
-                    }
-                    ElevationExecOutcome::Failed(msg) => {
-                        if cancel.is_cancelled() {
-                            return Err(BroomieError::Cancelled);
-                        }
-                        record_real_optimization_audit(
-                            storage,
-                            &recommendation.id,
-                            &cmd_display,
-                            recommendation.risk,
-                            "Failed",
-                            Some(msg.clone()),
-                        )?;
-                        return Err(BroomieError::Other(msg));
-                    }
-                }
-            }
+        if !credential_validated {
+            validate_elevation_credential(
+                recommendation,
+                &cmd_display,
+                credential,
+                elevation_runner,
+                storage,
+                cancel,
+            )?;
         }
 
         let is_cancelled = || cancel.is_cancelled();
@@ -2538,6 +2889,7 @@ mod tests {
             estimated_size_bytes: Some(1024),
             installed_at: None,
             source: AppSource::WindowsUninstall,
+            icon_path: None,
         };
         let msi_item = build_windows_uninstall_item(&msi_app, &profile, &paths);
         assert!(msi_item.requires_elevation.is_some());
@@ -2554,6 +2906,7 @@ mod tests {
             estimated_size_bytes: None,
             installed_at: None,
             source: AppSource::WindowsUninstall,
+            icon_path: None,
         };
         let uwp_item = build_windows_uninstall_item(&uwp_app, &profile, &paths);
         assert!(uwp_item.requires_elevation.is_none());
@@ -2570,6 +2923,7 @@ mod tests {
             estimated_size_bytes: None,
             installed_at: None,
             source: AppSource::WindowsUninstall,
+            icon_path: None,
         };
         let fallback_item = build_windows_uninstall_item(&generic_app, &profile, &paths);
         assert!(matches!(
@@ -2619,6 +2973,7 @@ mod tests {
             estimated_size_bytes: Some(1024),
             installed_at: None,
             source: AppSource::MacAppBundle,
+            icon_path: None,
         };
         assert!(safari.is_system_app());
 
@@ -2696,5 +3051,211 @@ mod tests {
         assert!(rem_warn.is_none());
         assert_eq!(rem_clean.succeeded_count, 1);
         assert!(!cache_remnant.exists());
+    }
+
+    #[test]
+    fn btrfs_preflight_validates_password_once_before_elevated_status_check() {
+        use crate::{OptimizationCategory, OptimizationSeverity, OptimizationSummary};
+        use broomie_platform::{ElevationPassword, MockElevationRunner};
+
+        let rec = OptimizationRecommendation {
+            id: "opt.storage.btrfs_metadata_balance".to_string(),
+            title: "Balance Btrfs Metadata Chunks".to_string(),
+            category: OptimizationCategory::Filesystem,
+            severity: OptimizationSeverity::Warning,
+            risk: OptimizationRisk::Caution,
+            reversible: false,
+            summary: OptimizationSummary {
+                root_cause: "Sparse Btrfs metadata chunks".to_string(),
+                evidence: vec!["metadata sparse".to_string()],
+                why_it_matters: "Reclaim sparse metadata chunks".to_string(),
+                expected_outcome: "Balance metadata".to_string(),
+                rollback_note: None,
+            },
+            action: OptimizationAction::Command {
+                program: "btrfs".to_string(),
+                args: vec![
+                    "balance".to_string(),
+                    "start".to_string(),
+                    "-musage=50".to_string(),
+                    "/".to_string(),
+                ],
+                requires_elevation: Some(ElevationPlan {
+                    tool: broomie_platform::ElevationTool::Sudo,
+                    command: "sudo".to_string(),
+                    args: vec![
+                        "btrfs".to_string(),
+                        "balance".to_string(),
+                        "start".to_string(),
+                        "-musage=50".to_string(),
+                        "/".to_string(),
+                    ],
+                    description: "Btrfs balance".to_string(),
+                    requires_tty: false,
+                    target_program: "btrfs".to_string(),
+                    target_args: vec![
+                        "balance".to_string(),
+                        "start".to_string(),
+                        "-musage=50".to_string(),
+                        "/".to_string(),
+                    ],
+                    supports_password_stdin: true,
+                }),
+            },
+        };
+        let plan = match &rec.action {
+            OptimizationAction::Command {
+                requires_elevation, ..
+            } => requires_elevation.as_ref().expect("plan"),
+            _ => unreachable!(),
+        };
+        let cancel = CancellationToken::new();
+
+        // 1. Wrong non-empty password fails once in validate_password without touching execute().
+        let runner_wrong = MockElevationRunner::new().with_expected_password("correct-pw");
+        let wrong_cred =
+            ElevationCredential::Password(ElevationPassword::new("wrong-pw".to_string()));
+        let mut validated = false;
+        let res_wrong = check_btrfs_balance_preflight_idle_with_probes(
+            &rec,
+            "btrfs balance start -musage=50 /",
+            PrivilegeLevel::User,
+            &wrong_cred,
+            Some(plan),
+            &runner_wrong,
+            None,
+            &cancel,
+            None,
+            Some(BtrfsBalanceStatus::PermissionDenied),
+            &mut validated,
+        );
+        assert!(matches!(
+            res_wrong,
+            Err(BtrfsPreflightError::Fatal(
+                BroomieError::ElevationAuthFailed(_)
+            ))
+        ));
+        assert!(!validated);
+        assert_eq!(runner_wrong.validate_calls(), 1);
+        assert!(runner_wrong.executed_commands().is_empty());
+
+        // 2. Empty password with no cached/nopasswd sudo fails without invoking validate or execute.
+        let runner_empty = MockElevationRunner::new().with_expected_password("correct-pw");
+        let empty_cred = ElevationCredential::Password(ElevationPassword::new(String::new()));
+        let mut validated_empty = false;
+        let res_empty = check_btrfs_balance_preflight_idle_with_probes(
+            &rec,
+            "btrfs balance start -musage=50 /",
+            PrivilegeLevel::User,
+            &empty_cred,
+            Some(plan),
+            &runner_empty,
+            None,
+            &cancel,
+            None,
+            Some(BtrfsBalanceStatus::PermissionDenied),
+            &mut validated_empty,
+        );
+        assert!(matches!(
+            res_empty,
+            Err(BtrfsPreflightError::Fatal(
+                BroomieError::ElevationAuthFailed(_)
+            ))
+        ));
+        assert_eq!(runner_empty.validate_calls(), 0);
+        assert!(runner_empty.executed_commands().is_empty());
+
+        // 3. Valid password validates once, executes elevated status check, and marks validated=true.
+        let runner_ok = MockElevationRunner::new().with_expected_password("correct-pw");
+        let ok_cred =
+            ElevationCredential::Password(ElevationPassword::new("correct-pw".to_string()));
+        let mut validated_ok = false;
+        let res_ok = check_btrfs_balance_preflight_idle_with_probes(
+            &rec,
+            "btrfs balance start -musage=50 /",
+            PrivilegeLevel::User,
+            &ok_cred,
+            Some(plan),
+            &runner_ok,
+            None,
+            &cancel,
+            None,
+            Some(BtrfsBalanceStatus::PermissionDenied),
+            &mut validated_ok,
+        );
+        assert!(res_ok.is_ok());
+        assert!(validated_ok);
+        assert_eq!(runner_ok.validate_calls(), 1);
+        assert_eq!(runner_ok.executed_commands().len(), 1);
+        assert!(
+            runner_ok.executed_commands()[0]
+                .1
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .ends_with(&["btrfs", "balance", "status", "/"])
+        );
+
+        // 4. AuthFailed returned by elevated status check propagates directly (never swallowed).
+        let runner_auth_exec_fail = MockElevationRunner::new()
+            .with_expected_password("correct-pw")
+            .with_outcome_override(|_| {
+                Some(ElevationExecOutcome::AuthFailed(
+                    "sudo ticket expired".to_string(),
+                ))
+            });
+        let mut validated_exec_fail = false;
+        let res_exec_fail = check_btrfs_balance_preflight_idle_with_probes(
+            &rec,
+            "btrfs balance start -musage=50 /",
+            PrivilegeLevel::User,
+            &ok_cred,
+            Some(plan),
+            &runner_auth_exec_fail,
+            None,
+            &cancel,
+            None,
+            Some(BtrfsBalanceStatus::PermissionDenied),
+            &mut validated_exec_fail,
+        );
+        assert!(matches!(
+            res_exec_fail,
+            Err(BtrfsPreflightError::Fatal(
+                BroomieError::ElevationAuthFailed(_)
+            ))
+        ));
+        assert_eq!(runner_auth_exec_fail.validate_calls(), 1);
+        assert_eq!(runner_auth_exec_fail.executed_commands().len(), 1);
+
+        // 5. End-to-end `execute_optimization_command` with wrong password triggers at most 1 validate call
+        //    (never double `pam_faillock` attempts) and never invokes `execute()`.
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().join("home"));
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+        let sys = broomie_platform::SysProcessBackend::new();
+        let runner_e2e_wrong = MockElevationRunner::new().with_expected_password("correct-pw");
+        let res_e2e_wrong = execute_optimization_command(
+            &rec,
+            false,
+            &wrong_cred,
+            PrivilegeLevel::User,
+            &runner_e2e_wrong,
+            &sys,
+            &guard,
+            None,
+            &cancel,
+        );
+        match res_e2e_wrong {
+            Err(BroomieError::ElevationAuthFailed(_)) => {
+                assert_eq!(runner_e2e_wrong.validate_calls(), 1);
+                assert!(runner_e2e_wrong.executed_commands().is_empty());
+            }
+            Ok(ref skipped) if skipped.outcome == OptimizationOutcome::Skipped => {
+                // Host already has an active/paused Btrfs balance visible unprivileged.
+                assert_eq!(runner_e2e_wrong.validate_calls(), 0);
+                assert!(runner_e2e_wrong.executed_commands().is_empty());
+            }
+            other => panic!("unexpected end-to-end btrfs wrong-pw result: {other:?}"),
+        }
     }
 }

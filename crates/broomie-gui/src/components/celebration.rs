@@ -297,6 +297,19 @@ pub fn render_post_clean_impact_card<S: 'static>(
         );
     }
 
+    if summary.mode == DeletionMode::Trash && summary.freed_bytes > 0 {
+        actions_row = actions_row.child(
+            Button::new(tr(lang, "recovery.trash.empty_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestEmptyTrash);
+                })
+                .build(k)
+                .key(format!("{key}-empty-trash-btn")),
+        );
+    }
+
     actions_row = actions_row
         .child(
             Button::new(tr(lang, "impact.btn_export_markdown"))

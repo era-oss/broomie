@@ -60,7 +60,8 @@ pub use snapshots::{
     parse_vssadmin_output, restore_snapshot_items,
 };
 pub use trash_undo::{
-    DsStorePutBack, MACOS_TRASH_FDA_HINT, correlate_audit_undo_sessions, list_linux_trash_in_dir,
+    DsStorePutBack, MACOS_TRASH_FDA_HINT, correlate_audit_undo_sessions, empty_linux_trash_roots,
+    empty_macos_trash_roots, empty_trash, empty_windows_trash_roots, list_linux_trash_in_dir,
     list_macos_trash_in_dir, list_trash_items, list_windows_trash_in_dir, parse_ds_store,
     parse_trashinfo, parse_windows_recycle_i, restore_trash_items, scan_linux_trash_roots,
     scan_macos_trash_roots, scan_trash_items,

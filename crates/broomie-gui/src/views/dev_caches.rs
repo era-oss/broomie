@@ -23,16 +23,17 @@ use crate::components::celebration::{
     PostCleanImpact, render_post_clean_impact_card, should_show_post_clean_impact,
 };
 use crate::components::inspector::{
-    HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, apply_card_surface,
+    HubTabItem, InteractiveRow, MetricTileSize, SortPillItem, StickyActionDock, apply_card_surface,
     bento_card_hero, callout_banner, copyable_command_box, deletion_mode_bar,
-    hub_tabs_bar_with_badges, kv_row, metric_tile_v2, neutral_badge, risk_badge, section_card,
-    status_pill,
+    dev_deletion_mode_bar, hub_tabs_bar_with_badges, kv_row, metric_tile_v2, neutral_badge,
+    risk_badge, section_card, sort_controls_bar, status_pill,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::cleaner::format_selection_summary;
 use crate::state::{
-    CargoSweepOption, DevCachesSubView, DevEcosystem, DevEcosystemStat, GuiAction, GuiListKind,
-    GuiState, TaskSlot, classify_dev_ecosystem, format_activity, format_bytes,
+    AgentStorageSortBy, AiModelSortBy, CargoSweepOption, DevCachesSubView, DevEcosystem,
+    DevEcosystemStat, DevSortBy, GitHygieneSortBy, GuiAction, GuiListKind, GuiState, TaskSlot,
+    classify_dev_ecosystem, format_activity, format_bytes,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner::{
@@ -786,6 +787,82 @@ fn render_dev_ecosystem_filter_bar<S: GuiHost>(
     chips
 }
 
+fn render_dev_schedule_banner<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let prof = state
+        .ensured_draft_hygiene_profiles()
+        .into_iter()
+        .find(|p| p.is_dev_cache_sweep())
+        .unwrap_or_else(broomie_core::config::default_dev_cache_sweep_profile);
+    let timer = state.hygiene_timers.get(&prof.name);
+    let installed = timer.is_some_and(|t| t.installed);
+    let active = installed || prof.enabled;
+    let cadence = match prof.interval_hours {
+        24 => tr(lang, "hygiene.cadence_daily").to_string(),
+        72 => tr(lang, "hygiene.cadence_every_3d").to_string(),
+        168 => tr(lang, "hygiene.cadence_weekly").to_string(),
+        other => format!("{other}h"),
+    };
+    let status_role = if active { k.c.success } else { k.c.info };
+    let status_text = if active {
+        format!("{cadence} • {}", tr(lang, "hygiene.schedule_active"))
+    } else {
+        format!("{cadence} • {}", tr(lang, "hygiene.schedule_inactive"))
+    };
+
+    apply_card_surface(
+        row()
+            .key("dev-cache-schedule-banner")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(tr(lang, "hygiene.dev_banner_title"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+            )
+            .child(
+                status_pill(
+                    theme,
+                    status_text,
+                    status_role.fg,
+                    status_role.bg,
+                    status_role.border,
+                )
+                .key("dev-schedule-status-pill"),
+            )
+            .child(status_pill(
+                theme,
+                tr(lang, "hygiene.permanent_delete_badge"),
+                k.c.warning.fg,
+                k.c.warning.bg,
+                k.c.warning.border,
+            ))
+            .child(spacer())
+            .child(
+                Button::new(tr(lang, "hygiene.dev_banner_manage"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenDevCacheSweepSchedule);
+                    })
+                    .build(k)
+                    .key("dev-manage-schedule-btn"),
+            ),
+        theme,
+        k.radius.md,
+    )
+}
+
 fn render_dev_caches_tab<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -795,83 +872,112 @@ fn render_dev_caches_tab<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
-    let items = state.filtered_dev_cache_items();
+    let items = state.visual_dev_cache_items();
     let eco_stats = state.dev_ecosystem_counts();
 
     let all_dev_selected = state.are_all_filtered_dev_cache_items_selected();
     let dev_stats = state.dev_cache_selection_stats();
     let dev_summary_text = format_selection_summary(lang, state.scan_summary.is_some(), dev_stats);
 
+    let dev_sort_items: Vec<SortPillItem<'_>> = DevSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortPillItem {
+            label: tr(lang, sort_by.i18n_key()),
+            key: format!("dev-sort-{}", sort_by.key_slug()),
+            active: state.dev_sort_by == sort_by,
+            action: GuiAction::SetDevSortBy(sort_by),
+        })
+        .collect();
+    let dev_sort_bar = sort_controls_bar(
+        theme,
+        lang,
+        "dev-sort-bar",
+        &dev_sort_items,
+        state.dev_sort_desc,
+        "dev-sort-dir-btn",
+        GuiAction::ToggleDevSortDir,
+        dispatch,
+    );
+
     let controls_strip = apply_card_surface(
-        row()
+        col()
             .w_full()
             .min_w(0.0)
             .px(10.0)
             .py(8.0)
-            .gap(8.0)
-            .flex_wrap()
-            .center_y()
-            .child(deletion_mode_bar(
-                theme,
-                lang,
-                state.deletion_mode,
-                dispatch,
-            ))
+            .gap(6.0)
             .child(
-                Button::new(tr(
-                    lang,
-                    if all_dev_selected {
-                        "gui.cleaner.deselect_all"
-                    } else {
-                        "gui.cleaner.select_all"
-                    },
-                ))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .disabled(items.is_empty())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleSelectAllDevCacheItems);
-                })
-                .build(k)
-                .key("dev-select-all-btn"),
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(dev_deletion_mode_bar(
+                        theme,
+                        lang,
+                        state.dev_deletion_mode,
+                        dispatch,
+                    ))
+                    .child(
+                        Button::new(tr(
+                            lang,
+                            if all_dev_selected {
+                                "gui.cleaner.deselect_all"
+                            } else {
+                                "gui.cleaner.select_all"
+                            },
+                        ))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .disabled(items.is_empty())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleSelectAllDevCacheItems);
+                        })
+                        .build(k)
+                        .key("dev-select-all-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "dev.select_safe_stale"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Mini)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SelectSafeStaleDevItems);
+                            })
+                            .build(k)
+                            .key("dev-select-safe-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "gui.cleaner.clear_sel"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .disabled(dev_stats.section_selected_count == 0)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ClearDevCacheSelection);
+                            })
+                            .build(k)
+                            .key("dev-clear-sel-btn"),
+                    )
+                    .child(neutral_badge(theme, dev_summary_text).key("dev-selection-summary"))
+                    .child(spacer())
+                    .child(
+                        Button::new(tr(lang, "report.export"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Mini)
+                            .disabled(state.clean_summary.is_none())
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::PickExportReportPath);
+                            })
+                            .build(k)
+                            .key("dev-export-report-btn"),
+                    ),
             )
-            .child(
-                Button::new(tr(lang, "dev.select_safe_stale"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SelectSafeStaleDevItems);
-                    })
-                    .build(k)
-                    .key("dev-select-safe-btn"),
-            )
-            .child(
-                Button::new(tr(lang, "gui.cleaner.clear_sel"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Mini)
-                    .disabled(dev_stats.section_selected_count == 0)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ClearDevCacheSelection);
-                    })
-                    .build(k)
-                    .key("dev-clear-sel-btn"),
-            )
-            .child(neutral_badge(theme, dev_summary_text).key("dev-selection-summary"))
-            .child(spacer())
-            .child(
-                Button::new(tr(lang, "report.export"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Mini)
-                    .disabled(state.clean_summary.is_none())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::PickExportReportPath);
-                    })
-                    .build(k)
-                    .key("dev-export-report-btn"),
-            ),
+            .child(dev_sort_bar),
         theme,
         k.radius.md,
     );
+
+    let schedule_banner = render_dev_schedule_banner(state, theme, dispatch);
 
     let toolbar = col()
         .key("dev-caches-summary")
@@ -886,12 +992,13 @@ fn render_dev_caches_tab<S: GuiHost>(
             layer,
             dispatch,
         ))
+        .child(schedule_banner)
         .child(controls_strip);
 
     let is_scanning = state
         .visible_running_tasks()
         .iter()
-        .any(|t| matches!(t.slot, TaskSlot::CleanerScan));
+        .any(|t| matches!(t.slot, TaskSlot::DevScan));
 
     let mut list_col = col().w_full().min_w(0.0).min_h(0.0).gap(10.0);
     if let Some(impact) = render_dev_post_clean_impact(state, theme, lang, reduced_motion, dispatch)
@@ -976,17 +1083,17 @@ fn render_dev_caches_tab<S: GuiHost>(
         }
     }
 
-    let is_danger_mode = matches!(
-        state.deletion_mode,
-        DeletionMode::Permanent | DeletionMode::Shred
-    );
+    let is_danger_mode = state.dev_deletion_mode == DeletionMode::Shred;
     let selected_count_label = match lang {
         Language::En => format!("{} selected", dev_stats.section_selected_count),
         Language::Vi => format!("{} đã chọn", dev_stats.section_selected_count),
     };
     let mode_role = if is_danger_mode {
         k.c.danger
-    } else if state.deletion_mode == DeletionMode::DryRun {
+    } else if matches!(
+        state.dev_deletion_mode,
+        DeletionMode::DryRun | DeletionMode::Permanent
+    ) {
         k.c.info
     } else {
         k.c.success
@@ -1012,7 +1119,7 @@ fn render_dev_caches_tab<S: GuiHost>(
         )
         .center(status_pill(
             theme,
-            localized_deletion_mode(lang, state.deletion_mode),
+            localized_deletion_mode(lang, state.dev_deletion_mode),
             mode_role.fg,
             mode_role.bg,
             mode_role.border,
@@ -1074,10 +1181,10 @@ fn render_ai_models_tab<S: GuiHost>(
         .gap(8.0)
         .flex_wrap()
         .center_y()
-        .child(deletion_mode_bar(
+        .child(dev_deletion_mode_bar(
             theme,
             lang,
-            state.deletion_mode,
+            state.dev_deletion_mode,
             dispatch,
         ))
         .child(
@@ -1365,8 +1472,29 @@ fn render_ai_models_tab<S: GuiHost>(
         ));
     }
 
-    let mut models_col = col().w_full().min_w(0.0).gap(4.0);
-    for (idx, m) in inv.models.iter().enumerate() {
+    let ai_sort_items: Vec<SortPillItem<'_>> = AiModelSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortPillItem {
+            label: tr(lang, sort_by.i18n_key()),
+            key: format!("ai-models-sort-{}", sort_by.key_slug()),
+            active: state.ai_model_sort_by == sort_by,
+            action: GuiAction::SetAiModelSortBy(sort_by),
+        })
+        .collect();
+    let ai_sort_bar = sort_controls_bar(
+        theme,
+        lang,
+        "ai-models-sort-bar",
+        &ai_sort_items,
+        state.ai_model_sort_desc,
+        "ai-models-sort-dir-btn",
+        GuiAction::ToggleAiModelSortDir,
+        dispatch,
+    );
+
+    let sorted_models = state.sorted_ai_models();
+    let mut models_col = col().w_full().min_w(0.0).gap(6.0).child(ai_sort_bar);
+    for (idx, m) in sorted_models.iter().enumerate() {
         let rt_name = m.runtime.display_name();
         let rt_color = theme.ecosystem_color_by_key(rt_name);
         let id_inspect = m.id.clone();
@@ -1470,9 +1598,10 @@ fn render_ai_models_tab<S: GuiHost>(
         models_col,
     ));
 
-    if !inv.orphan_blobs.is_empty() {
+    let sorted_orphans = state.sorted_ai_orphan_blobs();
+    if !sorted_orphans.is_empty() {
         let mut orphan_col = col().w_full().min_w(0.0).gap(4.0);
-        for (idx, o) in inv.orphan_blobs.iter().enumerate() {
+        for (idx, o) in sorted_orphans.iter().enumerate() {
             let id_inspect = o.id.clone();
             let inspected = state.selected_dev_item_id.as_deref() == Some(o.id.as_str());
             let body = col()
@@ -1615,10 +1744,10 @@ fn render_agent_storage_tab<S: GuiHost>(
         .gap(8.0)
         .flex_wrap()
         .center_y()
-        .child(deletion_mode_bar(
+        .child(dev_deletion_mode_bar(
             theme,
             lang,
-            state.deletion_mode,
+            state.dev_deletion_mode,
             dispatch,
         ))
         .child(
@@ -1750,8 +1879,29 @@ fn render_agent_storage_tab<S: GuiHost>(
         );
     }
 
-    let mut entries_col = col().w_full().min_w(0.0).gap(5.0);
-    for (idx, entry) in report.entries.iter().enumerate() {
+    let agent_sort_items: Vec<SortPillItem<'_>> = AgentStorageSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortPillItem {
+            label: tr(lang, sort_by.i18n_key()),
+            key: format!("agent-storage-sort-{}", sort_by.key_slug()),
+            active: state.agent_storage_sort_by == sort_by,
+            action: GuiAction::SetAgentStorageSortBy(sort_by),
+        })
+        .collect();
+    let agent_sort_bar = sort_controls_bar(
+        theme,
+        lang,
+        "agent-storage-sort-bar",
+        &agent_sort_items,
+        state.agent_storage_sort_desc,
+        "agent-storage-sort-dir-btn",
+        GuiAction::ToggleAgentStorageSortDir,
+        dispatch,
+    );
+
+    let sorted_entries = state.sorted_agent_storage_entries();
+    let mut entries_col = col().w_full().min_w(0.0).gap(6.0).child(agent_sort_bar);
+    for (idx, entry) in sorted_entries.iter().enumerate() {
         let id = entry.id.clone();
         let id_inspect = entry.id.clone();
         let selected = state.selected_agent_storage_ids.contains(&id);
@@ -1951,7 +2101,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
         .child(deletion_mode_bar(
             theme,
             lang,
-            state.deletion_mode,
+            state.git_worktree_deletion_mode,
             dispatch,
         ))
         .child(
@@ -2087,9 +2237,41 @@ fn render_git_hygiene_tab<S: GuiHost>(
         ));
     }
 
-    if !report.worktrees.is_empty() {
+    let git_sort_items: Vec<SortPillItem<'_>> = GitHygieneSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortPillItem {
+            label: tr(lang, sort_by.i18n_key()),
+            key: format!("git-hygiene-sort-{}", sort_by.key_slug()),
+            active: state.git_hygiene_sort_by == sort_by,
+            action: GuiAction::SetGitHygieneSortBy(sort_by),
+        })
+        .collect();
+    let git_sort_bar = sort_controls_bar(
+        theme,
+        lang,
+        "git-hygiene-sort-bar",
+        &git_sort_items,
+        state.git_hygiene_sort_desc,
+        "git-hygiene-sort-dir-btn",
+        GuiAction::ToggleGitHygieneSortDir,
+        dispatch,
+    );
+    out = out.child(apply_card_surface(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(7.0)
+            .center_y()
+            .child(git_sort_bar),
+        theme,
+        k.radius.md,
+    ));
+
+    let sorted_worktrees = state.sorted_git_worktrees();
+    if !sorted_worktrees.is_empty() {
         let mut wt_col = col().w_full().min_w(0.0).gap(5.0);
-        for (idx, wt) in report.worktrees.iter().enumerate() {
+        for (idx, wt) in sorted_worktrees.iter().enumerate() {
             let wt_id = wt.clean_item_id();
             let wt_id_inspect = wt_id.clone();
             let is_primary = wt.is_primary_worktree();
@@ -2305,9 +2487,10 @@ fn render_git_hygiene_tab<S: GuiHost>(
         ));
     }
 
-    if !report.repos.is_empty() {
+    let sorted_repos = state.sorted_git_repos();
+    if !sorted_repos.is_empty() {
         let mut repo_col = col().w_full().min_w(0.0).gap(6.0);
-        for (idx, repo) in report.repos.iter().enumerate() {
+        for (idx, repo) in sorted_repos.iter().enumerate() {
             let mut top = row()
                 .w_full()
                 .min_w(0.0)
@@ -2997,9 +3180,15 @@ fn render_dev_group<S: GuiHost>(
                     k.c.info.border,
                 )
             } else {
+                let method_key = match state.dev_deletion_mode {
+                    DeletionMode::Permanent => "delete_mode.permanent",
+                    DeletionMode::Shred => "delete_mode.shred",
+                    DeletionMode::DryRun => "delete_mode.dry_run",
+                    DeletionMode::Trash => "dev.method.trash",
+                };
                 status_pill(
                     theme,
-                    tr(lang, "dev.method.trash"),
+                    tr(lang, method_key),
                     k.c.text_muted,
                     k.c.layer_01,
                     k.c.border_weak,

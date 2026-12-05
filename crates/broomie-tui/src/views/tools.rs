@@ -17,17 +17,20 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Cell, List, ListItem, Paragraph, Row, Table, Wrap,
 };
 
+use crate::action::Action;
 use crate::app::permissions::{PermissionRequirement, PermissionStatus};
 use crate::app::{
-    AppSortBy, AppState, FocusPane, SETTINGS_COUNT, ToolsSubView, UpgradeManagerFilter, clamp_index,
+    AppSortBy, AppState, FocusPane, OrphanConfidenceFilter, SETTINGS_COUNT, ToolsSubView,
+    UpgradeManagerFilter, clamp_index,
 };
 use crate::components::widgets::{
-    display_width, format_app_source_label, format_autostart_backend_label,
-    format_autostart_mode_label, format_bytes, format_default_autostart_backend_label,
-    format_optimization_category_label, format_optimization_risk_label,
-    format_optimization_severity_tag, format_profile_label, format_remnant_kind_label,
-    format_startup_backend_label, glyphs, icon_set_name, render_inline_search_bar,
-    render_scrollable_paragraph, render_subview_strip, truncate_display,
+    FilterPillSpec, SortBarSpec, display_width, format_app_source_label,
+    format_autostart_backend_label, format_autostart_mode_label, format_bytes,
+    format_default_autostart_backend_label, format_optimization_category_label,
+    format_optimization_risk_label, format_optimization_severity_tag, format_profile_label,
+    format_remnant_kind_label, format_startup_backend_label, glyphs, icon_set_name,
+    render_filter_and_sort_strip, render_inline_search_bar, render_scrollable_paragraph,
+    render_subview_strip, truncate_display,
 };
 use crate::i18n::{language_name, tr};
 use crate::theme::theme_name;
@@ -1708,6 +1711,24 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 ),
             },
         ),
+        simple_row(
+            tr(state.language, "elevation.pref.label"),
+            state
+                .elevation_preference_label(state.config.elevation_preference)
+                .to_string(),
+        ),
+        simple_row(
+            tr(state.language, "elevation.session.label"),
+            if state.has_cached_session_elevation_password() {
+                format!(
+                    "{} ([Enter/K] {})",
+                    tr(state.language, "elevation.session.active"),
+                    tr(state.language, "elevation.session.lock_btn")
+                )
+            } else {
+                tr(state.language, "elevation.session.inactive").to_string()
+            },
+        ),
     ];
     debug_assert_eq!(items.len(), SETTINGS_COUNT);
 
@@ -1838,6 +1859,66 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 ]));
             }
         }
+
+        let pref_label = state.elevation_preference_label(state.config.elevation_preference);
+        let pref_desc = state.elevation_preference_description(state.config.elevation_preference);
+        let elev_insert_idx = if selected_idx + 2 >= SETTINGS_COUNT {
+            0
+        } else {
+            detail_lines.len()
+        };
+        let mut elev_lines = vec![Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "elevation.pref.label")),
+                palette.title_style(),
+            ),
+            Span::styled(format!(" {pref_label} "), palette.pill_accent_style()),
+            Span::styled(format!(" · {pref_desc}"), palette.muted_style()),
+        ])];
+        if state.profile.supports_password_elevation() {
+            let (sudo_text, sudo_style) = if state.passwordless_elevation_active {
+                (
+                    tr(state.language, "elevation.badge.sudo_active"),
+                    palette.pill_success_style(),
+                )
+            } else {
+                (
+                    tr(state.language, "elevation.permissions.pref_status_inactive"),
+                    palette.muted_style(),
+                )
+            };
+            elev_lines.push(Line::from(vec![
+                Span::styled(format!(" {sudo_text} "), sudo_style),
+                Span::styled(
+                    format!(" · {}", state.elevation_platform_hint()),
+                    palette.muted_style(),
+                ),
+            ]));
+            if state.has_cached_session_elevation_password() {
+                elev_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(
+                            " ✓ {} ",
+                            tr(state.language, "elevation.badge.session_cached")
+                        ),
+                        palette.pill_success_style(),
+                    ),
+                    Span::styled(
+                        format!(
+                            " · [K] {}",
+                            tr(state.language, "elevation.session.lock_btn")
+                        ),
+                        Style::default().fg(palette.warning),
+                    ),
+                ]));
+            }
+        } else {
+            elev_lines.push(Line::from(Span::styled(
+                state.elevation_platform_hint(),
+                palette.muted_style(),
+            )));
+        }
+        detail_lines.splice(elev_insert_idx..elev_insert_idx, elev_lines);
 
         if let Some(status) = &state.daemon_status_info {
             let sentinel_lbl = if status.sentinel_embedded {
@@ -2244,6 +2325,23 @@ fn render_optimize_inspector(
                 tr(state.language, "opt.apply_hint"),
                 Style::default().fg(palette.success),
             )));
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "opt.dry_run_hint"),
+                Style::default().fg(palette.info),
+            )));
+            if rec.id == "opt.storage.btrfs_metadata_balance" {
+                lines.push(Line::from(Span::styled(
+                    tr(state.language, "opt.btrfs_metadata_balance.explain"),
+                    Style::default().fg(palette.warning),
+                )));
+            } else if rec.id == "opt.system.paccache_keep1"
+                || rec.id == "opt.system.paccache_uninstalled"
+            {
+                lines.push(Line::from(Span::styled(
+                    tr(state.language, "opt.paccache.explain"),
+                    Style::default().fg(palette.info),
+                )));
+            }
         }
         OptimizationAction::Advisory {
             manual_steps,
@@ -3680,6 +3778,49 @@ fn format_upgrade_filter_label(filter: &UpgradeManagerFilter, lang: Language) ->
     }
 }
 
+fn hygiene_profile_title(lang: Language, profile_name: &str) -> String {
+    match profile_name {
+        "daily-safe" => tr(lang, "hygiene.profile_daily_safe").to_string(),
+        "weekly-dev" => tr(lang, "hygiene.profile_weekly_dev").to_string(),
+        "privacy-safe" => tr(lang, "hygiene.profile_privacy_safe").to_string(),
+        "dev-cache-sweep" => tr(lang, "hygiene.profile_dev_cache_sweep").to_string(),
+        _ => profile_name.to_string(),
+    }
+}
+
+fn hygiene_cadence_label(lang: Language, interval_hours: u64) -> String {
+    match interval_hours {
+        24 => tr(lang, "hygiene.cadence_daily").to_string(),
+        72 => tr(lang, "hygiene.cadence_every_3d").to_string(),
+        168 => tr(lang, "hygiene.cadence_weekly").to_string(),
+        other => format!("{other}h"),
+    }
+}
+
+fn format_hygiene_timestamp(raw: Option<&str>, fallback: &str) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ts) => {
+            if ts.len() >= 16 && ts.contains('T') {
+                format!("{} UTC", ts[..16].replace('T', " "))
+            } else {
+                ts.to_string()
+            }
+        }
+        None => fallback.to_string(),
+    }
+}
+
+fn hygiene_step_label(lang: Language, step_id: &str) -> &'static str {
+    match step_id {
+        "mise_prune" => tr(lang, "hygiene.step_mise"),
+        "go_clean_cache" => tr(lang, "hygiene.step_go"),
+        "cargo_sweep" => tr(lang, "hygiene.step_cargo"),
+        "zig_moon_caches" => tr(lang, "hygiene.step_zig_moon"),
+        "agent_scratch_and_global" => tr(lang, "hygiene.step_agent_global"),
+        _ => tr(lang, "hygiene.included_steps"),
+    }
+}
+
 fn append_optimize_extra_sections(
     lines: &mut Vec<Line<'static>>,
     state: &AppState,
@@ -3687,44 +3828,166 @@ fn append_optimize_extra_sections(
 ) {
     let lang = state.language;
     let profiles = state.hygiene_profiles_list();
-    let active_prof = profiles.get(clamp_index(state.hygiene_profile_selected, profiles.len()));
+    let total = profiles.len();
+    let sel_idx = clamp_index(state.hygiene_profile_selected, total);
+    let active_prof = profiles.get(sel_idx);
 
-    lines.push(Line::from(Span::styled(
-        match lang {
-            Language::En => "Auto-Hygiene Profiles & Scheduled Timers",
-            Language::Vi => "Hồ sơ Tự động dọn & Hẹn giờ nền",
-        },
-        palette.title_style(),
-    )));
+    lines.push(Line::from(vec![
+        Span::styled(
+            match lang {
+                Language::En => "Auto-Hygiene Profiles & Scheduled Timers",
+                Language::Vi => "Hồ sơ Tự động dọn & Hẹn giờ nền",
+            },
+            palette.title_style(),
+        ),
+        Span::styled(
+            format!("  [{}/{}]", sel_idx + usize::from(total > 0), total),
+            palette.muted_style(),
+        ),
+    ]));
     if let Some(prof) = active_prof {
         let timer = state.hygiene_timer_statuses.get(&prof.name);
-        let timer_lbl = match timer {
-            Some(t) if t.installed => match lang {
-                Language::En => format!("Timer ON ({})", t.backend),
-                Language::Vi => format!("Hẹn giờ BẬT ({})", t.backend),
-            },
-            _ => match lang {
-                Language::En => "Timer OFF".to_string(),
-                Language::Vi => "Hẹn giờ TẮT".to_string(),
-            },
+        let title = hygiene_profile_title(lang, &prof.name);
+        let perm = prof.uses_permanent_delete();
+        let mode_badge = if perm {
+            Span::styled(
+                format!("[{}]", tr(lang, "hygiene.permanent_delete_badge")),
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                format!("[{}]", tr(lang, "recovery.mode_trash")),
+                Style::default().fg(palette.info),
+            )
         };
         lines.push(Line::from(vec![
             Span::styled(
-                format!("  {} ", prof.name),
+                format!("  {title} "),
                 Style::default()
                     .fg(palette.accent)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::styled(format!("({})", prof.name), palette.muted_style()),
+        ]));
+
+        let (timer_lbl, timer_style) = match timer {
+            Some(t) if t.installed && t.active == Some(true) => (
+                format!("{} ({})", tr(lang, "hygiene.schedule_active"), t.backend),
+                Style::default().fg(palette.success),
+            ),
+            Some(t) if t.installed => (
+                match lang {
+                    Language::En => format!("Timer ON ({})", t.backend),
+                    Language::Vi => format!("Hẹn giờ BẬT ({})", t.backend),
+                },
+                Style::default().fg(palette.success),
+            ),
+            _ => (
+                match lang {
+                    Language::En => "Timer OFF".to_string(),
+                    Language::Vi => "Hẹn giờ TẮT".to_string(),
+                },
+                palette.muted_style(),
+            ),
+        };
+        let cadence_lbl = hygiene_cadence_label(lang, prof.interval_hours);
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            mode_badge,
             Span::styled(
-                format!("({}h · {timer_lbl})", prof.interval_hours),
+                format!(" · {cadence_lbl} · "),
                 Style::default().fg(palette.info),
             ),
+            Span::styled(timer_lbl, timer_style),
         ]));
+
+        let last_ts = timer
+            .and_then(|t| t.last_run_at.as_deref())
+            .or_else(|| state.hygiene_last_runs.get(&prof.name).map(String::as_str));
+        let next_ts = timer
+            .filter(|t| t.installed)
+            .and_then(|t| t.next_run_at.as_deref());
+        let last_lbl = format_hygiene_timestamp(last_ts, tr(lang, "hygiene.never_run"));
+        let next_lbl = format_hygiene_timestamp(next_ts, tr(lang, "hygiene.not_scheduled"));
+        lines.push(Line::from(vec![Span::styled(
+            format!(
+                "  {}: {last_lbl} · {}: {next_lbl}",
+                tr(lang, "hygiene.last_run"),
+                tr(lang, "hygiene.next_run")
+            ),
+            palette.muted_style(),
+        )]));
+
+        if prof.is_dev_cache_sweep() {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", tr(lang, "hygiene.permanent_delete_note")),
+                Style::default().fg(palette.warning),
+            )));
+            let step_rows: Vec<(String, Option<bool>)> = if state.dev_sweep_steps.is_empty() {
+                [
+                    "mise_prune",
+                    "go_clean_cache",
+                    "cargo_sweep",
+                    "zig_moon_caches",
+                    "agent_scratch_and_global",
+                ]
+                .into_iter()
+                .map(|id| (id.to_string(), None))
+                .collect()
+            } else {
+                state
+                    .dev_sweep_steps
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.id.clone(),
+                            s.tool_program.as_ref().map(|_| s.tool_available),
+                        )
+                    })
+                    .collect()
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {} ({} · {}d):",
+                    tr(lang, "hygiene.included_steps"),
+                    tr(lang, "hygiene.stale_days_label"),
+                    prof.effective_stale_days(state.config.idle_days)
+                ),
+                Style::default().fg(palette.info),
+            )));
+            for (step_id, tool_ready) in step_rows {
+                let mut row = vec![Span::styled(
+                    format!("    • {}", hygiene_step_label(lang, &step_id)),
+                    Style::default().fg(palette.fg),
+                )];
+                if let Some(ready) = tool_ready {
+                    let (badge, style) = if ready {
+                        (
+                            format!(" [{}]", tr(lang, "hygiene.tool_ready")),
+                            Style::default().fg(palette.success),
+                        )
+                    } else {
+                        (
+                            format!(" [{}]", tr(lang, "hygiene.tool_skipped")),
+                            palette.muted_style(),
+                        )
+                    };
+                    row.push(Span::styled(badge, style));
+                }
+                lines.push(Line::from(row));
+            }
+        }
     }
     lines.push(Line::from(Span::styled(
         match lang {
-            Language::En => "[g] Cycle Profile · [p] Run Live · [P] Dry-Run · [n] Toggle Timer",
-            Language::Vi => "[g] Đổi hồ sơ · [p] Chạy thật · [P] Chạy thử · [n] Bật/tắt hẹn giờ",
+            Language::En => {
+                "[g] Cycle Profile · [G] Cadence · [p] Run Live · [P] Dry-Run · [n] Toggle Timer"
+            }
+            Language::Vi => {
+                "[g] Đổi hồ sơ · [G] Chu kỳ · [p] Chạy thật · [P] Chạy thử · [n] Bật/tắt hẹn giờ"
+            }
         },
         Style::default().fg(palette.info),
     )));
@@ -3911,11 +4174,54 @@ fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         return;
     }
 
-    let content_area = if searching && inner.height >= 2 {
+    let mut content_area = if inner.height >= 4 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(inner);
+        let filter_specs: Vec<FilterPillSpec> = [
+            OrphanConfidenceFilter::All,
+            OrphanConfidenceFilter::High,
+            OrphanConfidenceFilter::Medium,
+            OrphanConfidenceFilter::Low,
+        ]
+        .into_iter()
+        .map(|conf| FilterPillSpec {
+            label: conf.label(lang).to_string(),
+            active: conf == state.orphan_confidence_filter,
+            action: Action::SetOrphanConfidenceFilter(conf),
+        })
+        .collect();
+        let sort_spec = SortBarSpec {
+            cycle_key: "o",
+            sort_label: state.orphan_sort_by.label(lang).to_string(),
+            desc: state.orphan_sort_desc,
+            cycle_action: Action::CycleOrphanSort,
+            toggle_dir_action: Action::ToggleOrphanSortDir,
+        };
+        drop(filtered);
+        let mut action_areas = std::mem::take(&mut state.view_action_areas);
+        render_filter_and_sort_strip(
+            frame,
+            chunks[0],
+            &filter_specs,
+            sort_spec,
+            lang,
+            &palette,
+            &mut action_areas,
+        );
+        state.view_action_areas = action_areas;
+        chunks[1]
+    } else {
+        drop(filtered);
+        inner
+    };
+
+    if searching && content_area.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(content_area);
         render_inline_search_bar(
             frame,
             chunks[0],
@@ -3927,10 +4233,8 @@ fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             lang,
             &palette,
         );
-        chunks[1]
-    } else {
-        inner
-    };
+        content_area = chunks[1];
+    }
 
     if row_count == 0 {
         state.list_body_area = Rect::default();
@@ -3946,6 +4250,8 @@ fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         );
         return;
     }
+
+    let filtered = state.filtered_orphaned_app_data();
 
     let table_rows: Vec<Row<'_>> = filtered
         .iter()
@@ -4552,6 +4858,36 @@ fn render_permissions_inspector(
                 format!("URL: {url}"),
                 palette.muted_style(),
             )));
+        }
+        if entry.id == crate::app::permissions::PermissionId::AdminElevation {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(lang, "elevation.pref.label")),
+                    palette.title_style(),
+                ),
+                Span::styled(
+                    state.elevation_preference_label(state.config.elevation_preference),
+                    Style::default().fg(palette.accent),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                state.elevation_platform_hint(),
+                palette.muted_style(),
+            )));
+            if state.has_cached_session_elevation_password() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("✓ {}", tr(lang, "elevation.badge.session_cached")),
+                    Style::default()
+                        .fg(palette.success)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(Span::styled(
+                    format!("[x / K] {}", tr(lang, "elevation.session.lock_btn")),
+                    Style::default().fg(palette.warning),
+                )));
+            }
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(

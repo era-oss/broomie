@@ -2074,7 +2074,7 @@ fn build_minimal_ogg() -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Wave B Regression Tests (BUG-07, BUG-08, BUG-09, Snapshots & Verbatim Paths)
+// Regression Tests: Filesystem Parsers, Large Carving, Snapshots & Verbatim Paths (BUG-07..09)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2821,7 +2821,7 @@ Creation Time: 12/3/2026 2:30:00 PM
 }
 
 // ---------------------------------------------------------------------------
-// Wave C Performance & Correctness Regression Tests (PERF-01, PERF-02, Preview)
+// Performance & Correctness Regression Tests: Carver, Imager, MFT & Preview (PERF-01, PERF-02)
 // ---------------------------------------------------------------------------
 
 struct CountingReadSource {

@@ -16,7 +16,7 @@ use crate::components::inspector::{
 };
 use crate::state::{
     FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionId, RecoveryInspectorTarget,
-    format_bytes,
+    TaskSlot, format_bytes,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -379,6 +379,66 @@ pub(super) fn render_trash_undo<S: GuiHost>(
         trash_dest_check_ref,
     );
 
+    let trash_count = rec.trash_items.len();
+    let trash_total_bytes: u64 = rec
+        .trash_items
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+    let emptying_trash = state
+        .visible_running_tasks()
+        .iter()
+        .any(|t| t.slot == TaskSlot::RecoveryEmptyTrash);
+    let empty_label = if trash_count > 0 {
+        format!(
+            "{} ({} · {})",
+            tr(lang, "recovery.trash.empty_btn"),
+            trash_count,
+            format_bytes(trash_total_bytes)
+        )
+    } else {
+        tr(lang, "recovery.trash.empty_btn").to_string()
+    };
+    let mut trash_header_actions: Vec<El> = Vec::new();
+    if let Some(emptied) = &rec.last_empty_trash_summary {
+        let role = if emptied.failed_count > 0 {
+            k.c.warning
+        } else if emptied.dry_run {
+            k.c.info
+        } else {
+            k.c.success
+        };
+        trash_header_actions.push(
+            status_pill(
+                theme,
+                tr(lang, "recovery.trash.empty_last_summary")
+                    .replace("{count}", &emptied.items_removed.to_string())
+                    .replace("{size}", &format_bytes(emptied.bytes_freed)),
+                role.fg,
+                role.bg,
+                role.border,
+            )
+            .key("recovery-trash-last-empty-pill"),
+        );
+    }
+    trash_header_actions.push(
+        neutral_badge(
+            theme,
+            format!("{trash_count} · {}", format_bytes(trash_total_bytes)),
+        )
+        .key("recovery-trash-stats-pill"),
+    );
+    trash_header_actions.push(
+        Button::new(empty_label)
+            .variant(ButtonVariant::Danger)
+            .control_size(ControlSize::Small)
+            .disabled(rec.trash_items.is_empty() || state.backend_read_only || emptying_trash)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RequestEmptyTrash);
+            })
+            .build(k)
+            .key("recovery-trash-empty-btn"),
+    );
+
     let trash_card = bento_card(
         theme,
         "recovery-trash-card",
@@ -386,7 +446,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
         None,
         None,
         None,
-        vec![],
+        trash_header_actions,
         col()
             .w_full()
             .min_w(0.0)

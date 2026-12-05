@@ -319,6 +319,9 @@ fn read_windows_uninstall_hive(
                 .map(|kb| u64::from(kb).saturating_mul(1024));
             let installed_at = query_windows_registry_string(app_key, "InstallDate")
                 .and_then(|raw| parse_windows_install_date(&raw));
+            let icon_path = query_windows_registry_string(app_key, "DisplayIcon")
+                .as_deref()
+                .and_then(parse_windows_display_icon_path);
             out.push(InstalledApp {
                 name: display_name,
                 identifier: key_name,
@@ -327,6 +330,7 @@ fn read_windows_uninstall_hive(
                 estimated_size_bytes,
                 installed_at,
                 source: AppSource::WindowsUninstall,
+                icon_path,
             });
         }
 
@@ -342,13 +346,57 @@ fn read_windows_uninstall_hive(
     }
 }
 
+/// Parses a Windows Uninstall Registry `DisplayIcon` string (e.g.
+/// `"C:\Program Files\App\icon.ico",0` or `C:\App\app.exe,-101`) into a clean icon/executable
+/// [`PathBuf`], expanding `%ENV%` references, unquoting, stripping trailing `,index` suffixes,
+/// and ignoring generic Windows system launchers such as `msiexec.exe`.
+pub fn parse_windows_display_icon_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let expanded = expand_windows_env_vars(trimmed);
+    let expanded = expanded.trim();
+    if expanded.is_empty() {
+        return None;
+    }
+
+    let candidate = if let Some(rest) = expanded.strip_prefix('"') {
+        rest.split('"').next().map(str::trim).unwrap_or_default()
+    } else if let Some((head, tail)) = expanded.rsplit_once(',')
+        && tail.trim().parse::<i32>().is_ok()
+    {
+        head.trim().trim_matches('"')
+    } else {
+        expanded.trim_matches('"')
+    };
+
+    if candidate.is_empty() || is_windows_system_launcher(candidate) {
+        return None;
+    }
+
+    let lower = candidate.to_ascii_lowercase();
+    let has_path_sep =
+        candidate.contains('\\') || candidate.contains('/') || candidate.contains(':');
+    let has_icon_ext = lower.ends_with(".ico")
+        || lower.ends_with(".png")
+        || lower.ends_with(".bmp")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".dll");
+
+    if has_path_sep || has_icon_ext {
+        Some(PathBuf::from(candidate))
+    } else {
+        None
+    }
+}
+
 fn is_windows_system_launcher(candidate: &str) -> bool {
     // Ignore generic Windows system launchers where the launcher path itself exists system-wide.
     let lower = candidate.to_ascii_lowercase();
-    let file_name = Path::new(&lower)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&lower);
+    let file_name = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
     matches!(
         file_name,
         "msiexec.exe"

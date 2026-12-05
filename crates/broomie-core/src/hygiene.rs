@@ -1,11 +1,25 @@
+use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use broomie_cleaners::{CleanItem, ProjectActivityStatus, RiskLevel};
+use broomie_cleaners::fs_util::{is_excluded, matching_process_pids, measure_path};
+use broomie_cleaners::{
+    CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
+    cargo_sweep_items_for_target_with_cancel,
+};
 use broomie_monitor::{OsTimerCommandRunner, TimerCommandRunner, TimerStatus};
-use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
+use broomie_platform::{OsKind, PlatformProfile, ProcessInfo, StandardPaths};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
-pub use crate::config::{HygieneProfile, default_hygiene_profiles};
+pub use crate::config::{
+    DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS, DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS,
+    DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode, HYGIENE_CADENCE_HOURS, HygieneProfile,
+    default_dev_cache_sweep_profile, default_hygiene_profiles,
+};
 use crate::error::BroomieError;
+use crate::safety::SafetyGuard;
 
 const MAX_PROFILE_NAME_LEN: usize = 32;
 
@@ -309,6 +323,11 @@ pub fn install_hygiene_timer_with_runner(
                 unit_path: Some(timer_path),
                 interval_minutes,
                 detail: format!("Installed and enabled {timer_name} every {hours}h"),
+                active: Some(true),
+                last_run_at: load_hygiene_run(paths, profile_name).map(|r| r.last_run_at),
+                next_run_at: Some(
+                    (Utc::now() + ChronoDuration::hours(hours.min(8760) as i64)).to_rfc3339(),
+                ),
             })
         }
         OsKind::MacOs { .. } => {
@@ -332,6 +351,11 @@ pub fn install_hygiene_timer_with_runner(
                     "Installed LaunchAgent {} every {hours}h",
                     launchd_label(profile_name)
                 ),
+                active: Some(true),
+                last_run_at: load_hygiene_run(paths, profile_name).map(|r| r.last_run_at),
+                next_run_at: Some(
+                    (Utc::now() + ChronoDuration::hours(hours.min(8760) as i64)).to_rfc3339(),
+                ),
             })
         }
         OsKind::Windows { .. } => {
@@ -352,6 +376,11 @@ pub fn install_hygiene_timer_with_runner(
                 detail: format!(
                     "Scheduled task {} every {hours}h",
                     windows_task_name(profile_name)
+                ),
+                active: Some(true),
+                last_run_at: load_hygiene_run(paths, profile_name).map(|r| r.last_run_at),
+                next_run_at: Some(
+                    (Utc::now() + ChronoDuration::hours(hours.min(8760) as i64)).to_rfc3339(),
                 ),
             })
         }
@@ -406,6 +435,9 @@ pub fn uninstall_hygiene_timer_with_runner(
                 unit_path: Some(timer_path),
                 interval_minutes: None,
                 detail: format!("Removed {timer_name} and {service_name}"),
+                active: Some(false),
+                last_run_at: load_hygiene_run(paths, profile_name).map(|r| r.last_run_at),
+                next_run_at: None,
             })
         }
         OsKind::MacOs { .. } => {
@@ -427,6 +459,9 @@ pub fn uninstall_hygiene_timer_with_runner(
                     "Unloaded and removed LaunchAgent {}",
                     launchd_label(profile_name)
                 ),
+                active: Some(false),
+                last_run_at: load_hygiene_run(paths, profile_name).map(|r| r.last_run_at),
+                next_run_at: None,
             })
         }
         OsKind::Windows { .. } => {
@@ -445,6 +480,9 @@ pub fn uninstall_hygiene_timer_with_runner(
                 unit_path: None,
                 interval_minutes: None,
                 detail,
+                active: Some(false),
+                last_run_at: load_hygiene_run(paths, profile_name).map(|r| r.last_run_at),
+                next_run_at: None,
             })
         }
     }
@@ -489,6 +527,160 @@ fn parse_launchd_hygiene_interval_minutes(content: &str) -> Option<u64> {
     Some((secs / 60).max(1))
 }
 
+/// Persisted execution summary for a completed live auto-hygiene run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HygieneRunRecord {
+    pub profile_name: String,
+    pub last_run_at: String,
+    pub mode: DeletionMode,
+    pub succeeded_count: usize,
+    pub skipped_count: usize,
+    pub failed_count: usize,
+    pub freed_bytes: u64,
+}
+
+fn hygiene_run_record_path(
+    paths: &StandardPaths,
+    profile_name: &str,
+) -> Result<PathBuf, BroomieError> {
+    validate_hygiene_profile_name(profile_name)?;
+    Ok(paths
+        .data_dir
+        .join("hygiene-runs")
+        .join(format!("{profile_name}.json")))
+}
+
+/// Atomically persists the most recent live hygiene run record under `paths.data_dir/hygiene-runs/`.
+pub fn record_hygiene_run(
+    paths: &StandardPaths,
+    record: &HygieneRunRecord,
+) -> Result<(), BroomieError> {
+    let record_path = hygiene_run_record_path(paths, &record.profile_name)?;
+    let parent = record_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let serialized = serde_json::to_string_pretty(record)
+        .map_err(|e| BroomieError::Other(format!("failed to serialize hygiene run record: {e}")))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(serialized.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&record_path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Loads the most recent persisted live hygiene run record for `profile_name`, if present.
+pub fn load_hygiene_run(paths: &StandardPaths, profile_name: &str) -> Option<HygieneRunRecord> {
+    let record_path = hygiene_run_record_path(paths, profile_name).ok()?;
+    let raw = std::fs::read_to_string(record_path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Computes an estimated next-run RFC-3339 timestamp from `last_run_at` + `interval_minutes`.
+pub fn estimate_next_run_rfc3339(
+    last_run_at: Option<&str>,
+    interval_minutes: Option<u64>,
+) -> Option<String> {
+    let mins = interval_minutes?;
+    let last_raw = last_run_at?;
+    let dt = DateTime::parse_from_rfc3339(last_raw).ok()?;
+    let bounded_mins = mins.clamp(1, 365 * 24 * 60) as i64;
+    Some((dt.with_timezone(&Utc) + ChronoDuration::minutes(bounded_mins)).to_rfc3339())
+}
+
+fn normalize_non_empty_scheduler_ts(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("n/a")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed == "0"
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Parses `systemctl --user show <timer> --property=ActiveState,UnitFileState,NextElapseUSecRealtime,LastTriggerUSec`.
+pub fn parse_systemd_show_output(raw: &str) -> (Option<bool>, Option<String>, Option<String>) {
+    let mut active_state: Option<bool> = None;
+    let mut unit_enabled: Option<bool> = None;
+    let mut next_run: Option<String> = None;
+    let mut last_run: Option<String> = None;
+
+    for line in raw.lines() {
+        let Some((key, val)) = line.trim().split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "ActiveState" => {
+                let lower = val.trim().to_ascii_lowercase();
+                active_state = Some(matches!(lower.as_str(), "active" | "waiting" | "running"));
+            }
+            "UnitFileState" => {
+                let lower = val.trim().to_ascii_lowercase();
+                if lower == "enabled" {
+                    unit_enabled = Some(true);
+                } else if lower == "disabled" {
+                    unit_enabled = Some(false);
+                }
+            }
+            "NextElapseUSecRealtime" => {
+                next_run = normalize_non_empty_scheduler_ts(val);
+            }
+            "LastTriggerUSec" => {
+                last_run = normalize_non_empty_scheduler_ts(val);
+            }
+            _ => {}
+        }
+    }
+
+    let active = match (active_state, unit_enabled) {
+        (Some(a), Some(e)) => Some(a || e),
+        (Some(a), None) => Some(a),
+        (None, Some(e)) => Some(e),
+        (None, None) => None,
+    };
+    (active, next_run, last_run)
+}
+
+/// Parses `schtasks /Query /TN <task> /FO LIST /V` output into `(active, next_run_at, last_run_at)`.
+pub fn parse_schtasks_query_list(raw: &str) -> (Option<bool>, Option<String>, Option<String>) {
+    let mut active: Option<bool> = None;
+    let mut next_run: Option<String> = None;
+    let mut last_run: Option<String> = None;
+
+    for line in raw.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key_norm = key.trim().to_ascii_lowercase();
+        let val_norm = val.trim();
+        match key_norm.as_str() {
+            "status" | "scheduled task state" => {
+                let lower = val_norm.to_ascii_lowercase();
+                if lower.contains("disabled") {
+                    active = Some(false);
+                } else if lower.contains("ready")
+                    || lower.contains("running")
+                    || lower.contains("enabled")
+                {
+                    active = Some(true);
+                }
+            }
+            "next run time" => {
+                next_run = normalize_non_empty_scheduler_ts(val_norm);
+            }
+            "last run time" => {
+                last_run = normalize_non_empty_scheduler_ts(val_norm);
+            }
+            _ => {}
+        }
+    }
+    (active, next_run, last_run)
+}
+
 /// Inspects OS timer installation status for the named auto-hygiene profile without mutating state.
 pub fn hygiene_timer_status(
     profile: &PlatformProfile,
@@ -505,21 +697,73 @@ pub fn hygiene_timer_status_with_runner(
     profile_name: &str,
     runner: &dyn TimerCommandRunner,
 ) -> Result<TimerStatus, BroomieError> {
+    hygiene_timer_status_inner(profile, paths, profile_name, runner, paths.is_real_home())
+}
+
+/// Inspects OS timer status with explicit control over whether live OS scheduler query commands
+/// (`systemctl --user show`, `launchctl list`, `schtasks /Query`) are invoked via `runner`.
+pub fn hygiene_timer_status_with_live_query(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    profile_name: &str,
+    runner: &dyn TimerCommandRunner,
+    query_live_scheduler: bool,
+) -> Result<TimerStatus, BroomieError> {
+    hygiene_timer_status_inner(profile, paths, profile_name, runner, query_live_scheduler)
+}
+
+fn hygiene_timer_status_inner(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    profile_name: &str,
+    runner: &dyn TimerCommandRunner,
+    query_live_scheduler: bool,
+) -> Result<TimerStatus, BroomieError> {
     validate_hygiene_profile_name(profile_name)?;
+    let recorded = load_hygiene_run(paths, profile_name);
+    let recorded_last_run = recorded.as_ref().map(|r| r.last_run_at.clone());
 
     match &profile.os {
         OsKind::Linux(_) => {
-            let timer_path = systemd_user_dir(paths).join(systemd_timer_name(profile_name));
+            let timer_name = systemd_timer_name(profile_name);
+            let timer_path = systemd_user_dir(paths).join(&timer_name);
             if timer_path.is_file() {
                 let interval = std::fs::read_to_string(&timer_path)
                     .ok()
                     .and_then(|c| parse_systemd_hygiene_interval_minutes(&c));
+                let (mut active, mut next_run_at, mut scheduler_last_run) =
+                    (Some(true), None, None);
+                if query_live_scheduler
+                    && let Ok(out) = runner.run(
+                        "systemctl",
+                        &[
+                            "--user",
+                            "show",
+                            &timer_name,
+                            "--property=ActiveState,UnitFileState,NextElapseUSecRealtime,LastTriggerUSec",
+                        ],
+                    )
+                {
+                    let (parsed_active, parsed_next, parsed_last) = parse_systemd_show_output(&out);
+                    if let Some(a) = parsed_active {
+                        active = Some(a);
+                    }
+                    next_run_at = parsed_next;
+                    scheduler_last_run = parsed_last;
+                }
+                let last_run_at = recorded_last_run.or(scheduler_last_run);
+                if next_run_at.is_none() {
+                    next_run_at = estimate_next_run_rfc3339(last_run_at.as_deref(), interval);
+                }
                 Ok(TimerStatus {
                     installed: true,
                     backend: "systemd-user".to_string(),
                     unit_path: Some(timer_path),
                     interval_minutes: interval,
                     detail: format!("systemd --user hygiene timer `{profile_name}` installed"),
+                    active,
+                    last_run_at,
+                    next_run_at,
                 })
             } else {
                 Ok(TimerStatus {
@@ -528,21 +772,34 @@ pub fn hygiene_timer_status_with_runner(
                     unit_path: Some(timer_path),
                     interval_minutes: None,
                     detail: format!("systemd --user hygiene timer `{profile_name}` not installed"),
+                    active: Some(false),
+                    last_run_at: recorded_last_run,
+                    next_run_at: None,
                 })
             }
         }
         OsKind::MacOs { .. } => {
             let plist_path = launchd_plist_path(paths, profile_name);
+            let label = launchd_label(profile_name);
             if plist_path.is_file() {
                 let interval = std::fs::read_to_string(&plist_path)
                     .ok()
                     .and_then(|c| parse_launchd_hygiene_interval_minutes(&c));
+                let active = if query_live_scheduler {
+                    Some(runner.run("launchctl", &["list", &label]).is_ok())
+                } else {
+                    Some(true)
+                };
+                let next_run_at = estimate_next_run_rfc3339(recorded_last_run.as_deref(), interval);
                 Ok(TimerStatus {
                     installed: true,
                     backend: "launchd".to_string(),
                     unit_path: Some(plist_path),
                     interval_minutes: interval,
-                    detail: format!("LaunchAgent {} installed", launchd_label(profile_name)),
+                    detail: format!("LaunchAgent {label} installed"),
+                    active,
+                    last_run_at: recorded_last_run,
+                    next_run_at,
                 })
             } else {
                 Ok(TimerStatus {
@@ -550,32 +807,40 @@ pub fn hygiene_timer_status_with_runner(
                     backend: "launchd".to_string(),
                     unit_path: Some(plist_path),
                     interval_minutes: None,
-                    detail: format!("LaunchAgent {} not installed", launchd_label(profile_name)),
+                    detail: format!("LaunchAgent {label} not installed"),
+                    active: Some(false),
+                    last_run_at: recorded_last_run,
+                    next_run_at: None,
                 })
             }
         }
         OsKind::Windows { .. } => {
             let task_name = windows_task_name(profile_name);
-            #[cfg(target_os = "windows")]
+            if (cfg!(target_os = "windows") || query_live_scheduler)
+                && let Ok(out) = runner.run(
+                    "schtasks",
+                    &["/Query", "/TN", &task_name, "/FO", "LIST", "/V"],
+                )
             {
-                if let Ok(out) = runner.run("schtasks", &["/Query", "/TN", &task_name]) {
-                    return Ok(TimerStatus {
-                        installed: true,
-                        backend: "windows-task-scheduler".to_string(),
-                        unit_path: None,
-                        interval_minutes: None,
-                        detail: if out.is_empty() {
-                            format!("Scheduled task {task_name} present")
-                        } else {
-                            out.lines()
-                                .next()
-                                .unwrap_or("Scheduled task present")
-                                .to_string()
-                        },
-                    });
-                }
+                let (active, next_run_at, scheduler_last_run) = parse_schtasks_query_list(&out);
+                return Ok(TimerStatus {
+                    installed: true,
+                    backend: "windows-task-scheduler".to_string(),
+                    unit_path: None,
+                    interval_minutes: None,
+                    detail: if out.is_empty() {
+                        format!("Scheduled task {task_name} present")
+                    } else {
+                        out.lines()
+                            .next()
+                            .unwrap_or("Scheduled task present")
+                            .to_string()
+                    },
+                    active: active.or(Some(true)),
+                    last_run_at: recorded_last_run.or(scheduler_last_run),
+                    next_run_at,
+                });
             }
-            let _ = runner;
             Ok(TimerStatus {
                 installed: false,
                 backend: "windows-task-scheduler".to_string(),
@@ -584,9 +849,423 @@ pub fn hygiene_timer_status_with_runner(
                 detail: format!(
                     "Scheduled task {task_name} not installed (verify with `schtasks /Query /TN {task_name}`)"
                 ),
+                active: Some(false),
+                last_run_at: recorded_last_run,
+                next_run_at: None,
             })
         }
     }
+}
+
+/// Abstraction for probing/running optional developer maintenance CLI tools during scheduled
+/// Dev Cache Sweep (mockable in tests without mutating host toolchains).
+pub trait HygieneCliRunner: Send + Sync {
+    /// Returns `true` if `program` is installed on PATH / enriched toolchain dirs.
+    fn is_available(&self, program: &str) -> bool;
+
+    /// Executes `program` with `args` and returns captured stdout on success.
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<String, BroomieError>;
+}
+
+/// Live OS implementation of [`HygieneCliRunner`] using enriched PATH lookup and bounded execution.
+#[derive(Debug, Default)]
+pub struct OsHygieneCliRunner;
+
+impl HygieneCliRunner for OsHygieneCliRunner {
+    fn is_available(&self, program: &str) -> bool {
+        broomie_platform::find_executable_in_enriched_path(program).is_some()
+    }
+
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<String, BroomieError> {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        crate::safety::run_bounded_cli_command(
+            program,
+            &owned,
+            crate::safety::DEFAULT_CLI_TIMEOUT,
+            None,
+            cancel,
+        )
+    }
+}
+
+/// Metadata describing an included step in the `dev-cache-sweep` scheduled profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevCacheSweepStepInfo {
+    pub id: String,
+    pub command_hint: Option<String>,
+    pub tool_program: Option<String>,
+    pub tool_available: bool,
+}
+
+/// Returns the ordered maintenance steps executed by `dev-cache-sweep` on this host.
+pub fn inspect_dev_cache_sweep_steps(stale_days: u64) -> Vec<DevCacheSweepStepInfo> {
+    inspect_dev_cache_sweep_steps_with_runner(stale_days, &OsHygieneCliRunner)
+}
+
+/// Dependency-injected variant of [`inspect_dev_cache_sweep_steps`] for testing.
+pub fn inspect_dev_cache_sweep_steps_with_runner(
+    stale_days: u64,
+    runner: &dyn HygieneCliRunner,
+) -> Vec<DevCacheSweepStepInfo> {
+    let days = stale_days.max(1);
+    vec![
+        DevCacheSweepStepInfo {
+            id: "mise_prune".to_string(),
+            command_hint: Some("mise prune -y".to_string()),
+            tool_program: Some("mise".to_string()),
+            tool_available: runner.is_available("mise"),
+        },
+        DevCacheSweepStepInfo {
+            id: "go_clean_cache".to_string(),
+            command_hint: Some("go clean -cache".to_string()),
+            tool_program: Some("go".to_string()),
+            tool_available: runner.is_available("go"),
+        },
+        DevCacheSweepStepInfo {
+            id: "cargo_sweep".to_string(),
+            command_hint: Some(format!("cargo sweep --time {days}")),
+            tool_program: Some("cargo".to_string()),
+            tool_available: true,
+        },
+        DevCacheSweepStepInfo {
+            id: "zig_moon_caches".to_string(),
+            command_hint: None,
+            tool_program: None,
+            tool_available: true,
+        },
+        DevCacheSweepStepInfo {
+            id: "agent_scratch_and_global".to_string(),
+            command_hint: None,
+            tool_program: None,
+            tool_available: true,
+        },
+    ]
+}
+
+/// A concrete optional CLI command step planned for `dev-cache-sweep`.
+#[derive(Debug, Clone)]
+pub struct DevCacheSweepCliStep {
+    pub item_id: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub measure_path: PathBuf,
+    pub estimated_bytes: u64,
+    pub skip_reason: Option<String>,
+}
+
+/// Combined execution plan for `dev-cache-sweep`: optional CLI commands + permanent file targets.
+#[derive(Debug, Clone, Default)]
+pub struct DevCacheSweepPlan {
+    pub cli_steps: Vec<DevCacheSweepCliStep>,
+    pub file_items: Vec<CleanItem>,
+}
+
+fn resolve_first_existing_dir(paths: &StandardPaths, templates: &[&str]) -> Option<PathBuf> {
+    for tmpl in templates {
+        if let Some(p) = paths.expand_template(tmpl)
+            && std::fs::symlink_metadata(&p).is_ok()
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn resolve_env_dir_if_scoped(var: &str, subpath: &str, paths: &StandardPaths) -> Option<PathBuf> {
+    let raw = std::env::var_os(var)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = if subpath.is_empty() {
+        PathBuf::from(raw)
+    } else {
+        PathBuf::from(raw).join(subpath)
+    };
+    if !candidate.is_absolute() {
+        return None;
+    }
+    if !paths.is_real_home() && !candidate.starts_with(&paths.home) {
+        return None;
+    }
+    std::fs::symlink_metadata(&candidate)
+        .ok()
+        .map(|_| candidate)
+}
+
+fn is_dev_sweep_excluded(path: &Path, excludes: &[String]) -> bool {
+    if is_excluded(path, excludes) {
+        return true;
+    }
+    let path_str = path.to_string_lossy();
+    excludes.iter().any(|pattern| {
+        let trimmed = pattern.trim();
+        !trimmed.is_empty() && (path.starts_with(Path::new(trimmed)) || path_str.contains(trimmed))
+    })
+}
+
+fn item_idle_days(item: &CleanItem) -> Option<u64> {
+    match item.activity {
+        Some(ProjectActivityStatus::Stale { idle_days })
+        | Some(ProjectActivityStatus::Recent { idle_days }) => Some(idle_days),
+        Some(ProjectActivityStatus::Active { .. }) | None => None,
+    }
+}
+
+fn artifact_age_days(path: &Path, now: std::time::SystemTime) -> Option<u64> {
+    let root_meta = std::fs::symlink_metadata(path).ok()?;
+    let mut latest = root_meta.modified().ok()?;
+    if root_meta.is_dir()
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
+        for entry in entries.flatten().take(64) {
+            if let Ok(meta) = std::fs::symlink_metadata(entry.path())
+                && meta.is_file()
+                && let Ok(mtime) = meta.modified()
+                && mtime > latest
+            {
+                latest = mtime;
+            }
+        }
+    }
+    now.duration_since(latest)
+        .ok()
+        .map(|d| d.as_secs() / 86_400)
+}
+
+fn is_dev_sweep_project_cache(item: &CleanItem) -> bool {
+    if item.cleaner_id != "dev.projects" {
+        return false;
+    }
+    item.path.file_name().and_then(|n| n.to_str()) == Some(".zig-cache")
+        || item.path.ends_with(".moon/cache")
+        || item.path.ends_with(".nx/cache")
+        || item.path.ends_with(".nx/workspace-data")
+}
+
+/// Builds a safety-guarded [`DevCacheSweepPlan`] from pre-scanned developer/agent items.
+///
+/// Enforces:
+/// - Always `FileDelete` targets only (never deletes source code, `.git`, `.env`, `sessions.db`,
+///   `brain/*/*.md`, or active PIDs)
+/// - Optional CLI steps (`mise prune -y`, `go clean -cache`) gracefully skipped when absent from
+///   PATH, active, or running inside an isolated test home without an injected CLI runner
+/// - Native `cargo sweep` across discovered Rust `target/` trees older than `stale_days`
+/// - Stale project `.zig-cache` / `.moon/cache` / `.nx/{cache,workspace-data}` (`>= stale_days`)
+/// - Safe global dev caches and stale AI agent scratch (`brain/*/scratch` > 24h)
+#[allow(clippy::too_many_arguments)]
+pub fn build_dev_cache_sweep_plan(
+    scanned: &[CleanItem],
+    paths: &StandardPaths,
+    hygiene_profile: &HygieneProfile,
+    fallback_idle_days: u64,
+    excludes: &[String],
+    guard: &SafetyGuard,
+    procs: &[ProcessInfo],
+    cli_runner: &dyn HygieneCliRunner,
+    allow_live_cli: bool,
+    cancel: &CancellationToken,
+) -> Result<DevCacheSweepPlan, BroomieError> {
+    let stale_days = hygiene_profile.effective_stale_days(fallback_idle_days);
+    let now = std::time::SystemTime::now();
+
+    // 1. Optional `mise prune -y` step
+    let mise_measure_path = resolve_env_dir_if_scoped("MISE_DATA_DIR", "installs", paths)
+        .or_else(|| {
+            resolve_first_existing_dir(
+                paths,
+                &[
+                    "$XDG_DATA_HOME/mise/installs",
+                    "~/.local/share/mise/installs",
+                    "$XDG_DATA_HOME/mise",
+                    "~/.local/share/mise",
+                ],
+            )
+        })
+        .unwrap_or_else(|| paths.home.join(".local/share/mise"));
+    let mise_active = matching_process_pids(procs, &["mise".to_string()]);
+    let mise_available = cli_runner.is_available("mise");
+    let mise_skip_reason = if !mise_available {
+        Some("Tool `mise` not installed on PATH; skipped".to_string())
+    } else if !allow_live_cli {
+        Some("Skipped `mise prune -y` in isolated non-home test environment".to_string())
+    } else if !mise_active.is_empty() {
+        Some(format!(
+            "Active `mise` process running (PIDs: {:?}); skipped",
+            mise_active
+        ))
+    } else {
+        None
+    };
+    let mise_will_run = mise_skip_reason.is_none();
+
+    // 2. Optional `go clean -cache` step
+    let go_measure_path = resolve_env_dir_if_scoped("GOCACHE", "", paths)
+        .or_else(|| {
+            resolve_first_existing_dir(
+                paths,
+                &[
+                    "$XDG_CACHE_HOME/go-build",
+                    "~/.cache/go-build",
+                    "~/Library/Caches/go-build",
+                    "%LOCALAPPDATA%/go-build",
+                ],
+            )
+        })
+        .unwrap_or_else(|| paths.cache_dir.join("go-build"));
+    let go_active = matching_process_pids(procs, &["go".to_string(), "gopls".to_string()]);
+    let go_available = cli_runner.is_available("go");
+    let go_skip_reason = if !go_available {
+        Some("Tool `go` not installed on PATH; skipped".to_string())
+    } else if !allow_live_cli {
+        Some("Skipped `go clean -cache` in isolated non-home test environment".to_string())
+    } else if !go_active.is_empty() {
+        Some(format!(
+            "Active `go` process running (PIDs: {:?}); skipped",
+            go_active
+        ))
+    } else {
+        None
+    };
+    let go_will_run = go_skip_reason.is_none();
+    let go_estimated_bytes = if std::fs::symlink_metadata(&go_measure_path).is_ok() {
+        measure_path(&go_measure_path, cancel)
+            .map(|(b, _)| b)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let cli_steps = vec![
+        DevCacheSweepCliStep {
+            item_id: "dev_sweep.mise_prune".to_string(),
+            program: "mise".to_string(),
+            args: vec!["prune".to_string(), "-y".to_string()],
+            measure_path: mise_measure_path,
+            estimated_bytes: 0,
+            skip_reason: mise_skip_reason,
+        },
+        DevCacheSweepCliStep {
+            item_id: "dev_sweep.go_clean_cache".to_string(),
+            program: "go".to_string(),
+            args: vec!["clean".to_string(), "-cache".to_string()],
+            measure_path: go_measure_path.clone(),
+            estimated_bytes: go_estimated_bytes,
+            skip_reason: go_skip_reason,
+        },
+    ];
+
+    // 3. Collect FileDelete targets + Rust project roots for native cargo sweep.
+    let mut candidate_items = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut rust_roots: Vec<PathBuf> = Vec::new();
+    let mut seen_rust_roots: HashSet<PathBuf> = HashSet::new();
+
+    for item in scanned {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if item.requires_elevation.is_some()
+            || !item.active_pids.is_empty()
+            || matches!(item.activity, Some(ProjectActivityStatus::Active { .. }))
+        {
+            continue;
+        }
+        if guard.is_protected_path(&item.path) || is_dev_sweep_excluded(&item.path, excludes) {
+            continue;
+        }
+
+        match item.category {
+            CleanerCategory::DevProject => {
+                if item.cleaner_id == "dev.projects"
+                    && item.path.file_name().and_then(|n| n.to_str()) == Some("target")
+                    && let Some(project_root) = item.path.parent()
+                    && std::fs::symlink_metadata(project_root.join("Cargo.toml"))
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                    && seen_rust_roots.insert(project_root.to_path_buf())
+                {
+                    rust_roots.push(project_root.to_path_buf());
+                    continue;
+                }
+                if is_dev_sweep_project_cache(item)
+                    && matches!(item.method, CleanMethod::FileDelete)
+                    && artifact_age_days(&item.path, now)
+                        .or_else(|| item_idle_days(item))
+                        .is_some_and(|days| days >= stale_days)
+                    && seen_paths.insert(item.path.clone())
+                {
+                    candidate_items.push(item.clone());
+                }
+            }
+            CleanerCategory::DevGlobal => {
+                if item.risk != RiskLevel::Safe || !matches!(item.method, CleanMethod::FileDelete) {
+                    continue;
+                }
+                if item.cleaner_id == "dev.mise" && mise_will_run && item.id.contains("install:") {
+                    continue;
+                }
+                if item.cleaner_id == "dev.go" && go_will_run && item.path == go_measure_path {
+                    continue;
+                }
+                if seen_paths.insert(item.path.clone()) {
+                    candidate_items.push(item.clone());
+                }
+            }
+            CleanerCategory::AiAgent => {
+                if item.risk != RiskLevel::Safe || !matches!(item.method, CleanMethod::FileDelete) {
+                    continue;
+                }
+                if seen_paths.insert(item.path.clone()) {
+                    candidate_items.push(item.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for rust_root in rust_roots {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let sweep_items = cargo_sweep_items_for_target_with_cancel(&rust_root, stale_days, cancel)
+            .map_err(|e| BroomieError::Other(e.to_string()))?;
+        for sweep_item in sweep_items {
+            if guard.is_protected_path(&sweep_item.path)
+                || is_dev_sweep_excluded(&sweep_item.path, excludes)
+                || !seen_paths.insert(sweep_item.path.clone())
+            {
+                continue;
+            }
+            candidate_items.push(sweep_item);
+        }
+    }
+
+    // Apply optional byte budget cap if configured on the profile.
+    let mut file_items = Vec::new();
+    let mut accumulated_bytes = 0u64;
+    for item in candidate_items {
+        if let Some(cap) = hygiene_profile.max_bytes_per_run
+            && accumulated_bytes.saturating_add(item.size_bytes) > cap
+        {
+            continue;
+        }
+        accumulated_bytes = accumulated_bytes.saturating_add(item.size_bytes);
+        file_items.push(item);
+    }
+
+    Ok(DevCacheSweepPlan {
+        cli_steps,
+        file_items,
+    })
 }
 
 #[cfg(test)]
@@ -690,5 +1369,187 @@ mod tests {
             &StubRunner::with_err("ERROR: Access is denied."),
         );
         assert!(denied.is_err(), "non-missing errors must still propagate");
+    }
+
+    struct MapTimerRunner {
+        outputs: std::collections::HashMap<String, String>,
+    }
+
+    impl TimerCommandRunner for MapTimerRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, MonitorError> {
+            let key = format!("{program} {}", args.join(" "));
+            Ok(self.outputs.get(&key).cloned().unwrap_or_default())
+        }
+    }
+
+    struct StubHygieneCli {
+        available: Vec<&'static str>,
+    }
+
+    impl HygieneCliRunner for StubHygieneCli {
+        fn is_available(&self, program: &str) -> bool {
+            self.available.contains(&program)
+        }
+
+        fn run(
+            &self,
+            _program: &str,
+            _args: &[&str],
+            _cancel: &CancellationToken,
+        ) -> Result<String, BroomieError> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn parses_systemd_and_schtasks_timer_metadata_and_persists_last_run() {
+        let systemd_raw = "\
+ActiveState=active\n\
+UnitFileState=enabled\n\
+NextElapseUSecRealtime=Mon 2026-12-07 10:00:00 UTC\n\
+LastTriggerUSec=n/a\n";
+        let (active, next_run, last_run) = parse_systemd_show_output(systemd_raw);
+        assert_eq!(active, Some(true));
+        assert_eq!(next_run.as_deref(), Some("Mon 2026-12-07 10:00:00 UTC"));
+        assert_eq!(last_run, None);
+
+        let sch_raw = "\
+TaskName:                             \\BroomieHygiene-dev-cache-sweep\n\
+Next Run Time:                        12/8/2026 9:00:00 AM\n\
+Last Run Time:                        12/5/2026 9:00:00 AM\n\
+Status:                               Ready\n";
+        let (s_active, s_next, s_last) = parse_schtasks_query_list(sch_raw);
+        assert_eq!(s_active, Some(true));
+        assert_eq!(s_next.as_deref(), Some("12/8/2026 9:00:00 AM"));
+        assert_eq!(s_last.as_deref(), Some("12/5/2026 9:00:00 AM"));
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let linux_prof = PlatformProfile {
+            os: OsKind::Linux(broomie_platform::LinuxDistro::Arch),
+            arch: "x86_64".to_string(),
+            hostname: "hyg-unit".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        install_hygiene_timer_with_runner(
+            &linux_prof,
+            &paths,
+            DEV_CACHE_SWEEP_PROFILE_NAME,
+            72,
+            Path::new("/usr/bin/broomie"),
+            &StubRunner::ok(),
+        )
+        .expect("install timer");
+
+        record_hygiene_run(
+            &paths,
+            &HygieneRunRecord {
+                profile_name: DEV_CACHE_SWEEP_PROFILE_NAME.to_string(),
+                last_run_at: "2026-12-05T10:00:00Z".to_string(),
+                mode: DeletionMode::Permanent,
+                succeeded_count: 4,
+                skipped_count: 1,
+                failed_count: 0,
+                freed_bytes: 1_048_576,
+            },
+        )
+        .expect("record run");
+
+        let mut outputs = std::collections::HashMap::new();
+        outputs.insert(
+            "systemctl --user show broomie-hygiene-dev-cache-sweep.timer --property=ActiveState,UnitFileState,NextElapseUSecRealtime,LastTriggerUSec".to_string(),
+            systemd_raw.to_string(),
+        );
+        let status = hygiene_timer_status_with_live_query(
+            &linux_prof,
+            &paths,
+            DEV_CACHE_SWEEP_PROFILE_NAME,
+            &MapTimerRunner { outputs },
+            true,
+        )
+        .expect("timer status");
+        assert!(status.installed);
+        assert_eq!(status.active, Some(true));
+        assert_eq!(status.interval_minutes, Some(72 * 60));
+        assert_eq!(status.last_run_at.as_deref(), Some("2026-12-05T10:00:00Z"));
+        assert_eq!(
+            status.next_run_at.as_deref(),
+            Some("Mon 2026-12-07 10:00:00 UTC")
+        );
+    }
+
+    #[test]
+    fn inspect_dev_cache_sweep_steps_and_legacy_config_migration() {
+        let steps = inspect_dev_cache_sweep_steps_with_runner(
+            7,
+            &StubHygieneCli {
+                available: vec!["mise"],
+            },
+        );
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0].id, "mise_prune");
+        assert_eq!(steps[0].command_hint.as_deref(), Some("mise prune -y"));
+        assert!(steps[0].tool_available);
+        assert_eq!(steps[1].id, "go_clean_cache");
+        assert_eq!(steps[1].command_hint.as_deref(), Some("go clean -cache"));
+        assert!(!steps[1].tool_available);
+        assert_eq!(
+            steps[2].command_hint.as_deref(),
+            Some("cargo sweep --time 7")
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.toml");
+        let legacy_toml = r#"
+idle_days = 14
+
+[[hygiene_profiles]]
+name = "daily-safe"
+description = "Daily safe"
+enabled = true
+interval_hours = 24
+categories = ["System", "Browser", "App"]
+dry_run_only = false
+
+[[hygiene_profiles]]
+name = "weekly-dev"
+description = "Weekly dev"
+enabled = false
+interval_hours = 168
+categories = ["DevGlobal", "DevProject", "AiAgent"]
+dry_run_only = false
+
+[[hygiene_profiles]]
+name = "privacy-safe"
+description = "Privacy safe"
+enabled = false
+interval_hours = 168
+categories = ["Privacy", "Browser"]
+dry_run_only = false
+"#;
+        std::fs::write(&cfg_path, legacy_toml).expect("write legacy config");
+        let migrated = crate::config::BroomieConfig::load_from(&cfg_path).expect("load legacy");
+        assert_eq!(migrated.hygiene_profiles.len(), 4);
+        assert!(migrated.hygiene_profiles[0].enabled);
+        let sweep = migrated
+            .hygiene_profiles
+            .iter()
+            .find(|p| p.name == DEV_CACHE_SWEEP_PROFILE_NAME)
+            .expect("migrated dev-cache-sweep");
+        assert!(!sweep.enabled);
+        assert_eq!(sweep.interval_hours, 72);
+        assert!(sweep.permanent_delete);
+        assert_eq!(sweep.stale_days, Some(7));
+        assert_eq!(
+            sweep.effective_deletion_mode(false),
+            DeletionMode::Permanent
+        );
+        assert_eq!(sweep.effective_deletion_mode(true), DeletionMode::DryRun);
     }
 }

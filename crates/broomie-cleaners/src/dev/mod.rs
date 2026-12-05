@@ -23,19 +23,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, expand_glob_path_with_cancel, is_excluded, is_protected_cleaner_target,
-    list_processes_blocking_safe, make_item_id, matching_process_pids, measure_path,
-    run_blocking_scan,
+    ProtectedScanContext, emit_progress, expand_glob_path_with_cancel, is_excluded,
+    is_protected_cleaner_target, list_processes_blocking_safe, make_item_id, matching_process_pids,
+    measure_dir_if_safe_for_clean, run_blocking_scan,
 };
 use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel, ScanContext};
 
 pub use agent_storage::{
-    ANTIGRAVITY_RECORDING_STALE_DAYS, AgentStorageCleaner, AgentStorageEntry, AgentStorageKind,
-    AgentStorageReport, CLAUDE_TRANSCRIPT_STALE_DAYS, CODEX_LOGS_SQLITE_ADVISORY_BYTES,
-    CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES, OPENCODE_GIANT_SNAPSHOT_BYTES,
-    agent_storage_to_clean_items, agent_storage_to_clean_items_with_inspector,
-    is_valid_sqlite_file, scan_agent_storage, scan_agent_storage_with_inspector,
-    scan_agent_storage_with_root,
+    ANTIGRAVITY_CLI_SCRATCH_STALE_HOURS, ANTIGRAVITY_RECORDING_STALE_DAYS, AgentStorageCleaner,
+    AgentStorageEntry, AgentStorageKind, AgentStorageReport, CLAUDE_TRANSCRIPT_STALE_DAYS,
+    CODEX_LOGS_SQLITE_ADVISORY_BYTES, CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES,
+    OPENCODE_GIANT_SNAPSHOT_BYTES, agent_storage_to_clean_items,
+    agent_storage_to_clean_items_with_inspector, is_valid_sqlite_file, scan_agent_storage,
+    scan_agent_storage_with_inspector, scan_agent_storage_with_root,
 };
 pub use ai_dev::AiDevCleaner;
 pub use ai_models::{
@@ -179,6 +179,7 @@ pub(crate) async fn scan_dev_targets(
     let cancel_bg = cancel.clone();
 
     let (items, total_files, total_bytes) = run_blocking_scan(move || {
+        let protected_ctx = ProtectedScanContext::for_paths(&paths);
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         let mut total_files = 0u64;
@@ -211,7 +212,11 @@ pub(crate) async fn scan_dev_targets(
                     continue;
                 }
 
-                let (size_bytes, file_count) = measure_path(&path, &cancel_bg)?;
+                let Some((size_bytes, file_count)) =
+                    measure_dir_if_safe_for_clean(&path, &protected_ctx, &cancel_bg)?
+                else {
+                    continue;
+                };
                 if size_bytes == 0 && file_count == 0 {
                     continue;
                 }

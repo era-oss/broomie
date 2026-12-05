@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    MIN_TEMP_ENTRY_AGE, emit_progress, is_excluded, is_protected_cleaner_target, is_real_dir,
-    is_temp_entry_aged_at_least, make_item_id, measure_path, run_blocking_scan,
+    MIN_TEMP_ENTRY_AGE, ProtectedScanContext, emit_progress, is_excluded,
+    is_protected_cleaner_target, is_real_dir, is_temp_entry_aged_at_least, make_item_id,
+    measure_dir_if_safe_for_clean, measure_path, run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -615,6 +616,7 @@ impl CleanerModule for WindowsSystemCleaner {
         let cancel_bg = cancel.clone();
 
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
+            let protected_ctx = ProtectedScanContext::for_paths(&paths);
             let candidates = collect_windows_candidates(&profile, &paths);
             let mut items = Vec::new();
             let mut total_files = 0u64;
@@ -631,7 +633,16 @@ impl CleanerModule for WindowsSystemCleaner {
                     continue;
                 }
 
-                let (size_bytes, file_count) = measure_path(&cand.path, &cancel_bg)?;
+                let (size_bytes, file_count) = if matches!(cand.method, CleanMethod::FileDelete) {
+                    let Some(measured) =
+                        measure_dir_if_safe_for_clean(&cand.path, &protected_ctx, &cancel_bg)?
+                    else {
+                        continue;
+                    };
+                    measured
+                } else {
+                    measure_path(&cand.path, &cancel_bg)?
+                };
                 let permission_gated =
                     cand.requires_elevation.is_some() && std::fs::read_dir(&cand.path).is_err();
 

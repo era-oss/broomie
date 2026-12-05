@@ -110,6 +110,7 @@ fn orphaned_app_data_scores_confidence_preserves_allowlist_and_installed_sibling
             estimated_size_bytes: None,
             installed_at: None,
             source: AppSource::MacAppBundle,
+            icon_path: None,
         },
         InstalledApp {
             name: "Acme Editor".to_string(),
@@ -119,6 +120,7 @@ fn orphaned_app_data_scores_confidence_preserves_allowlist_and_installed_sibling
             estimated_size_bytes: None,
             installed_at: None,
             source: AppSource::MacAppBundle,
+            icon_path: None,
         },
     ];
     write_bytes(

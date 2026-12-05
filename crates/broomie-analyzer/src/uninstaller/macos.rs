@@ -183,6 +183,7 @@ pub fn parse_brew_versions(output: &str) -> Vec<InstalledApp> {
             estimated_size_bytes: None,
             installed_at: None,
             source: AppSource::Brew,
+            icon_path: None,
         });
     }
     apps
@@ -228,6 +229,7 @@ fn collect_macos_app_bundles_depth(
         }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             let installed_at = path_install_timestamp(&path);
+            let icon_path = resolve_macos_bundle_icon_path(None, &path);
             out.push(InstalledApp {
                 name: stem.to_string(),
                 identifier: stem.to_string(),
@@ -236,6 +238,7 @@ fn collect_macos_app_bundles_depth(
                 estimated_size_bytes: None,
                 installed_at,
                 source: AppSource::MacAppBundle,
+                icon_path,
             });
         }
     }
@@ -331,6 +334,110 @@ fn resolve_macos_localized_bundle_name(bundle_path: &Path) -> Option<String> {
     None
 }
 
+/// Resolves the best-effort icon path inside a macOS `.app` bundle's `Contents/Resources/`
+/// directory from XML `Info.plist` (`CFBundleIconFile`, `CFBundleIconName`, or `CFBundleIcons`
+/// primary icon), with a lightweight `AppIcon.icns` / `app.icns` fallback.
+pub fn resolve_macos_bundle_icon_path(
+    info_plist_xml: Option<&str>,
+    bundle_path: &Path,
+) -> Option<PathBuf> {
+    let resources_dir = bundle_path.join("Contents").join("Resources");
+    if !resources_dir.is_dir() {
+        return None;
+    }
+
+    let mut candidates: Vec<String> = Vec::with_capacity(5);
+    if let Some(xml) = info_plist_xml {
+        if let Some(icon_file) = extract_plist_string(xml, "CFBundleIconFile") {
+            candidates.push(icon_file);
+        }
+        if let Some(icon_name) = extract_plist_string(xml, "CFBundleIconName")
+            && !candidates.contains(&icon_name)
+        {
+            candidates.push(icon_name);
+        }
+        if let Some(primary) = extract_plist_primary_icon_file(xml)
+            && !candidates.contains(&primary)
+        {
+            candidates.push(primary);
+        }
+    }
+    for fallback in ["AppIcon", "app"] {
+        if !candidates.iter().any(|c| c.eq_ignore_ascii_case(fallback)) {
+            candidates.push(fallback.to_string());
+        }
+    }
+
+    for candidate in &candidates {
+        if let Some(found) = resolve_macos_resource_icon(&resources_dir, candidate) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_macos_resource_icon(resources_dir: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    if rel.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+
+    let ext_lower = rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if matches!(
+        ext_lower.as_deref(),
+        Some("icns" | "png" | "jpg" | "jpeg" | "webp" | "svg")
+    ) {
+        let exact = resources_dir.join(rel);
+        return exact.is_file().then_some(exact);
+    }
+
+    for suffix in ["icns", "png"] {
+        let with_ext = resources_dir.join(format!("{trimmed}.{suffix}"));
+        if with_ext.is_file() {
+            return Some(with_ext);
+        }
+    }
+
+    let exact = resources_dir.join(rel);
+    exact.is_file().then_some(exact)
+}
+
+fn extract_plist_primary_icon_file(content: &str) -> Option<String> {
+    let primary_tag = "<key>CFBundlePrimaryIcon</key>";
+    let start = content.find(primary_tag)? + primary_tag.len();
+    let rest = &content[start..];
+    let scope_end = rest.find("</dict>").unwrap_or(rest.len());
+    let dict = &rest[..scope_end];
+
+    if let Some(name) = extract_plist_string(dict, "CFBundleIconName") {
+        return Some(name);
+    }
+    let files_tag = "<key>CFBundleIconFiles</key>";
+    let files_start = dict.find(files_tag)? + files_tag.len();
+    let after_key = skip_plist_ws_and_comments(&dict[files_start..]);
+    let arr_body = after_key.strip_prefix("<array>")?;
+    let arr_end = arr_body.find("</array>")?;
+    let arr = &arr_body[..arr_end];
+    let str_open = arr.find("<string>")? + "<string>".len();
+    let str_close = arr[str_open..].find("</string>")?;
+    let val = arr[str_open..str_open + str_close].trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
 /// Parses a macOS XML `Info.plist` into an [`InstalledApp`].
 pub fn parse_macos_info_plist(content: &str, bundle_path: &Path) -> Option<InstalledApp> {
     let bundle_name = extract_plist_string(content, "CFBundleDisplayName")
@@ -344,6 +451,7 @@ pub fn parse_macos_info_plist(content: &str, bundle_path: &Path) -> Option<Insta
         extract_plist_string(content, "CFBundleIdentifier").unwrap_or_else(|| bundle_name.clone());
     let version = extract_plist_string(content, "CFBundleShortVersionString")
         .or_else(|| extract_plist_string(content, "CFBundleVersion"));
+    let icon_path = resolve_macos_bundle_icon_path(Some(content), bundle_path);
 
     Some(InstalledApp {
         name: bundle_name,
@@ -353,6 +461,7 @@ pub fn parse_macos_info_plist(content: &str, bundle_path: &Path) -> Option<Insta
         estimated_size_bytes: None,
         installed_at: path_install_timestamp(bundle_path),
         source: AppSource::MacAppBundle,
+        icon_path,
     })
 }
 

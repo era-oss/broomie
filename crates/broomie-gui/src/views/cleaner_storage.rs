@@ -17,11 +17,11 @@ use rune_kit::{
 };
 
 use crate::components::inspector::{
-    InteractiveRow, MetricTileSize, callout_banner, h_divider, metric_tile_v2, neutral_badge,
-    risk_badge, section_card, status_pill,
+    InteractiveRow, MetricTileSize, SortPillItem, callout_banner, h_divider, metric_tile_v2,
+    neutral_badge, risk_badge, section_card, sort_controls_bar, status_pill,
 };
 use crate::state::{
-    DomainFilterMode, DomainSortBy, GuiAction, GuiListKind, GuiState, format_bytes,
+    CloudSortBy, DomainFilterMode, DomainSortBy, GuiAction, GuiListKind, GuiState, format_bytes,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner::{empty_state_card, outcome_subtitle_color, render_clean_outcome_badge};
@@ -760,7 +760,32 @@ fn render_cloud_items_section<S: GuiHost>(
             .key("cloud-clean-btn"),
         );
 
-    let mut section = col().w_full().min_w(0.0).gap(8.0).child(action_bar);
+    let cloud_sort_items: Vec<SortPillItem<'_>> = CloudSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortPillItem {
+            label: tr(lang, sort_by.i18n_key()),
+            key: format!("cloud-sort-{}", sort_by.key_slug()),
+            active: state.cloud_sort_by == sort_by,
+            action: GuiAction::SetCloudSortBy(sort_by),
+        })
+        .collect();
+    let cloud_sort_bar = sort_controls_bar(
+        theme,
+        lang,
+        "cloud-sort-bar",
+        &cloud_sort_items,
+        state.cloud_sort_desc,
+        "cloud-sort-dir-btn",
+        GuiAction::ToggleCloudSortDir,
+        dispatch,
+    );
+
+    let mut section = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(action_bar)
+        .child(cloud_sort_bar);
 
     if filtered.is_empty() {
         return section.child(empty_state_card(
@@ -1183,29 +1208,25 @@ fn render_browser_domains_body<S: GuiHost>(
         ));
     }
 
-    let mut sort_pills = row()
-        .key("browser-domain-sort-pills")
-        .shrink()
-        .min_w(0.0)
-        .gap(4.0)
-        .center_y()
-        .flex_wrap();
-    for sort in DomainSortBy::ALL {
-        let slug = match sort {
-            DomainSortBy::SizeDesc => "size",
-            DomainSortBy::CookiesDesc => "cookies",
-            DomainSortBy::NameAsc => "name",
-        };
-        sort_pills = sort_pills.child(filter_pill(
-            theme,
-            format!("browser-domain-sort-{slug}"),
-            tr(lang, sort.i18n_key()),
-            state.domain_sort_by == sort,
-            move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SetDomainSortBy(sort));
-            },
-        ));
-    }
+    let domain_sort_items: Vec<SortPillItem<'_>> = DomainSortBy::ALL
+        .iter()
+        .map(|&sort| SortPillItem {
+            label: tr(lang, sort.i18n_key()),
+            key: format!("browser-domain-sort-{}", sort.key_slug()),
+            active: state.domain_sort_by == sort,
+            action: GuiAction::SetDomainSortBy(sort),
+        })
+        .collect();
+    let sort_pills = sort_controls_bar(
+        theme,
+        lang,
+        "browser-domain-sort-pills",
+        &domain_sort_items,
+        state.domain_sort_desc,
+        "browser-domain-sort-dir-btn",
+        GuiAction::ToggleDomainSortDir,
+        dispatch,
+    );
 
     let mut controls_col = col().w_full().min_w(0.0).gap(8.0).child(
         row()

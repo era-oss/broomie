@@ -9,7 +9,7 @@ use rune::{
 };
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Keybind,
-    Menu, MenuItem, Progress, RollingText, ScrollBar, TextInput, glyphs,
+    Menu, MenuItem, Progress, RollingText, ScrollBar, ScrollBarStyle, TextInput, glyphs,
 };
 
 use crate::components::inspector::{
@@ -18,9 +18,9 @@ use crate::components::inspector::{
 use crate::components::markdown::render_markdown_compact;
 use crate::state::{
     CommandPaletteAction, CommandPaletteEntry, GuiAction, GuiConfirmAction, GuiHub, GuiSection,
-    GuiState, PermissionId, PermissionStatus, format_app_source, format_bytes,
-    format_deletion_mode, format_elapsed_secs, format_elevation_plan_command, format_remnant_kind,
-    format_runtime_mode_badge, now_epoch_ms,
+    GuiState, GuiToastLevel, PermissionId, PermissionStatus, format_app_source, format_bytes,
+    format_deletion_mode_localized, format_elapsed_secs, format_elevation_plan_command,
+    format_remnant_kind, format_runtime_mode_badge, now_epoch_ms,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -96,6 +96,10 @@ fn build_field_menu<S: 'static>(
     let _ = menu.build(kit, layer);
 }
 
+fn modal_scroll_style(k: &rune_kit::Kit) -> ScrollBarStyle {
+    ScrollBarStyle::from_kit(k).always_visible()
+}
+
 fn mount_confirm_modal<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -109,26 +113,86 @@ fn mount_confirm_modal<S: GuiHost>(
     };
     let k = &theme.kit;
 
-    let mut body = col()
-        .key("confirm-modal")
-        .w_full()
-        .px(16.0)
-        .pb(16.0)
-        .gap(12.0);
+    let is_uninstall_review = matches!(modal.action, GuiConfirmAction::UninstallApp { .. })
+        && state.uninstall_review.is_some();
+    let is_basket_confirm = matches!(modal.action, GuiConfirmAction::CleanCollectorBasket { .. });
+    let update_modal = matches!(modal.action, GuiConfirmAction::ApplyUpdate { .. });
+    let update_force = matches!(modal.action, GuiConfirmAction::ApplyUpdate { force: true });
+    let update_bg_work = if update_modal {
+        state.active_background_work_for_update()
+    } else {
+        Vec::new()
+    };
+    let update_has_bg = !update_bg_work.is_empty();
+    let update_changelog_notes = if update_modal {
+        state
+            .update_check
+            .as_ref()
+            .and_then(|u| u.notes_excerpt.as_deref())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+    } else {
+        None
+    };
+    let update_needs_outer_scroll = update_modal && (update_has_bg || update_force);
+    let has_inner_scroll = is_uninstall_review
+        || (update_changelog_notes.is_some() && !update_needs_outer_scroll)
+        || is_basket_confirm
+        || matches!(
+            &modal.action,
+            GuiConfirmAction::CleanGitWorktrees { items, .. } if !items.is_empty()
+        )
+        || matches!(
+            &modal.action,
+            GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                items,
+                ..
+            } if !items.is_empty()
+        );
 
-    let show_destructive_mode_banner = modal.is_danger
-        && (modal.mode.is_none()
-            || matches!(
-                modal.mode,
-                Some(DeletionMode::Permanent | DeletionMode::Shred)
+    let mut content = if has_inner_scroll {
+        col().w_full().min_w(0.0).shrink().min_h(0.0).gap(12.0)
+    } else {
+        col().w_full().min_w(0.0).gap(12.0)
+    };
+
+    let is_dev_caches_permanent = matches!(
+        &modal.action,
+        GuiConfirmAction::CleanItems {
+            section: GuiSection::DevCaches,
+            mode: DeletionMode::Permanent,
+            ..
+        }
+    ) || matches!(
+        &modal.action,
+        GuiConfirmAction::RunHygieneProfile { .. } if modal.mode == Some(DeletionMode::Permanent)
+    );
+    let show_destructive_mode_banner = (!is_dev_caches_permanent
+        && modal.is_danger
+        && matches!(
+            modal.mode,
+            Some(DeletionMode::Permanent | DeletionMode::Shred)
+        ))
+        || (modal.is_danger
+            && modal.mode.is_none()
+            && matches!(
+                modal.action,
+                GuiConfirmAction::DeleteRecoverySession { .. }
+                    | GuiConfirmAction::DeleteInstallTrace { .. }
+                    | GuiConfirmAction::DeleteDiskSnapshot { .. }
+                    | GuiConfirmAction::PruneVaultExpired
+                    | GuiConfirmAction::EmptyTrash
             ));
     if show_destructive_mode_banner {
-        let warning_key = if modal.mode == Some(DeletionMode::Shred) {
+        let warning_key = if matches!(modal.action, GuiConfirmAction::EmptyTrash) {
+            "recovery.trash.empty_danger_warning"
+        } else if modal.mode == Some(DeletionMode::Shred) {
             "delete_mode.shred_warning"
         } else {
             "delete_mode.danger_warning"
         };
-        body = body.child(
+        content = content.child(
             row()
                 .w_full()
                 .padding(10.0)
@@ -144,10 +208,30 @@ fn mount_confirm_modal<S: GuiHost>(
                         .w_full(),
                 ),
         );
+    } else if is_dev_caches_permanent {
+        let hint_key = if matches!(&modal.action, GuiConfirmAction::RunHygieneProfile { .. }) {
+            "hygiene.permanent_delete_note"
+        } else {
+            "delete_mode.dev_permanent_hint"
+        };
+        content = content.child(
+            row()
+                .key("confirm-dev-permanent-hint")
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.info.bg)
+                .border(1.0, k.c.info.border)
+                .child(
+                    text(tr(lang, hint_key))
+                        .font(k.ty.small_medium)
+                        .color(k.c.info.fg)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
     }
-
-    let is_uninstall_review = matches!(modal.action, GuiConfirmAction::UninstallApp { .. })
-        && state.uninstall_review.is_some();
 
     if let (GuiConfirmAction::UninstallApp { remnants_only, .. }, Some(review)) =
         (&modal.action, &state.uninstall_review)
@@ -158,7 +242,7 @@ fn mount_confirm_modal<S: GuiHost>(
                 .as_deref()
                 .map(|r| format!(" ({r})"))
                 .unwrap_or_default();
-            body = body.child(callout_banner(
+            content = content.child(callout_banner(
                 theme,
                 "confirm-system-app-warning",
                 format!(
@@ -180,7 +264,7 @@ fn mount_confirm_modal<S: GuiHost>(
         }
 
         if let Some(official_warn) = &review.official_warning {
-            body = body.child(callout_banner(
+            content = content.child(callout_banner(
                 theme,
                 "confirm-official-uninstaller-warning",
                 tr(lang, "gui.apps.official_uninstaller_warning_title"),
@@ -253,7 +337,7 @@ fn mount_confirm_modal<S: GuiHost>(
                     .truncate(),
             );
         }
-        body = body.child(app_card);
+        content = content.child(app_card);
 
         let (selected_cnt, selected_bytes) = review.selected_leftover_totals();
         let total_leftovers = review.leftovers.len();
@@ -263,6 +347,8 @@ fn mount_confirm_modal<S: GuiHost>(
             .key("confirm-uninstall-leftovers")
             .w_full()
             .min_w(0.0)
+            .shrink()
+            .min_h(0.0)
             .padding(10.0)
             .gap(8.0)
             .radius(k.radius.sm)
@@ -345,12 +431,14 @@ fn mount_confirm_modal<S: GuiHost>(
                 .key("confirm-leftovers-list")
                 .w_full()
                 .min_w(0.0)
-                .gap(4.0)
+                .shrink()
+                .min_h(0.0)
                 .max_h(210.0)
+                .pr(12.0)
+                .gap(4.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
-                })
-                .scroll_bar(k);
+                });
             for (idx, choice) in review.leftovers.iter().enumerate() {
                 let mut meta_row = row()
                     .w_full()
@@ -419,13 +507,13 @@ fn mount_confirm_modal<S: GuiHost>(
                         .child(text(size_str).font(k.ty.mono).color(k.c.text_accent)),
                 );
             }
-            leftovers_box = leftovers_box.child(list_col);
+            leftovers_box = leftovers_box.child(list_col.scroll_bar_styled(modal_scroll_style(k)));
         }
-        body = body.child(leftovers_box);
+        content = content.child(leftovers_box);
     }
 
     if !is_uninstall_review {
-        body = body.child(
+        content = content.child(
             text(&modal.message)
                 .font(k.ty.body)
                 .color(k.c.text_base)
@@ -434,46 +522,112 @@ fn mount_confirm_modal<S: GuiHost>(
         );
     }
 
-    let update_changelog_notes = if matches!(modal.action, GuiConfirmAction::ApplyUpdate) {
-        state
-            .update_check
-            .as_ref()
-            .and_then(|u| u.notes_excerpt.as_deref())
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-    } else {
-        None
-    };
-    if let Some(notes) = update_changelog_notes {
-        body = body.child(
-            col()
-                .key("confirm-update-changelog")
+    if let Some((badge_level, badge_text)) = state.confirm_modal_elevation_badge() {
+        let (fg, bg, border) = match badge_level {
+            GuiToastLevel::Success => (k.c.success.fg, k.c.success.bg, k.c.success.border),
+            GuiToastLevel::Info => (k.c.info.fg, k.c.info.bg, k.c.info.border),
+            _ => (k.c.warning.fg, k.c.warning.bg, k.c.warning.border),
+        };
+        let label = if badge_level == GuiToastLevel::Success {
+            format!("✓ {badge_text}")
+        } else {
+            badge_text.to_string()
+        };
+        content = content.child(
+            row()
+                .key("confirm-elevation-badge")
                 .w_full()
                 .min_w(0.0)
-                .padding(10.0)
+                .padding(8.0)
                 .gap(8.0)
+                .center_y()
                 .radius(k.radius.sm)
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_muted)
+                .fill(bg)
+                .border(1.0, border)
+                .child(
+                    text(label)
+                        .font(k.ty.small_medium)
+                        .color(fg)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
+    }
+
+    if update_modal && (update_has_bg || update_force) {
+        let (fg, bg, border) = if update_force {
+            (k.c.danger.fg, k.c.danger.bg, k.c.danger.border)
+        } else {
+            (k.c.warning.fg, k.c.warning.bg, k.c.warning.border)
+        };
+        let title_key = if update_has_bg {
+            "update.bg_running_title"
+        } else {
+            "update.force_btn"
+        };
+        let hint_key = if update_force {
+            "update.force_warning"
+        } else {
+            "update.gui_bg_pause_hint"
+        };
+        let body_text = if update_has_bg {
+            format!("{}\n• {}", tr(lang, hint_key), update_bg_work.join("\n• "))
+        } else {
+            tr(lang, hint_key).to_string()
+        };
+        content = content.child(callout_banner(
+            theme,
+            "confirm-update-bg-warning",
+            tr(lang, title_key),
+            body_text,
+            fg,
+            bg,
+            border,
+            Vec::new(),
+        ));
+    }
+
+    if let Some(notes) = update_changelog_notes {
+        let mut changelog_card = col()
+            .key("confirm-update-changelog")
+            .w_full()
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(8.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted);
+        if !update_needs_outer_scroll {
+            changelog_card = changelog_card.shrink().min_h(0.0);
+        }
+        let mut changelog_scroll = col()
+            .key("confirm-update-changelog-scroll")
+            .w_full()
+            .min_w(0.0)
+            .pr(12.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        changelog_scroll = if update_needs_outer_scroll {
+            changelog_scroll.min_h(96.0).max_h(160.0)
+        } else {
+            changelog_scroll.shrink().min_h(0.0).max_h(280.0)
+        };
+        content = content.child(
+            changelog_card
                 .child(
                     text(tr(lang, "update.release_notes"))
                         .font(k.ty.small_medium)
                         .color(k.c.text_muted),
                 )
                 .child(
-                    col()
-                        .w_full()
-                        .min_w(0.0)
-                        .max_h(220.0)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .scroll_bar(k)
+                    changelog_scroll
                         .child(render_markdown_compact(
                             theme,
                             "confirm-update-changelog-md",
                             notes,
-                        )),
+                        ))
+                        .scroll_bar_styled(modal_scroll_style(k)),
                 ),
         );
     }
@@ -507,7 +661,7 @@ fn mount_confirm_modal<S: GuiHost>(
         } else {
             tr(lang, "disk.hidden_insight_cli_note")
         };
-        body = body.child(
+        content = content.child(
             col()
                 .key("confirm-insight-details")
                 .w_full()
@@ -567,12 +721,14 @@ fn mount_confirm_modal<S: GuiHost>(
             .key("confirm-basket-items-list")
             .w_full()
             .min_w(0.0)
-            .gap(4.0)
+            .shrink()
+            .min_h(0.0)
             .max_h(210.0)
+            .pr(12.0)
+            .gap(4.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
-            })
-            .scroll_bar(k);
+            });
         for (idx, item) in items.iter().enumerate() {
             let kind_label = match (lang, item.is_dir) {
                 (Language::En, true) => "Folder",
@@ -608,17 +764,19 @@ fn mount_confirm_modal<S: GuiHost>(
                     ),
             );
         }
-        body = body.child(
+        content = content.child(
             col()
                 .key("confirm-basket-items-box")
                 .w_full()
                 .min_w(0.0)
+                .shrink()
+                .min_h(0.0)
                 .padding(10.0)
                 .gap(8.0)
                 .radius(k.radius.sm)
                 .fill(k.c.layer_02)
                 .border(1.0, k.c.border_muted)
-                .child(basket_list),
+                .child(basket_list.scroll_bar_styled(modal_scroll_style(k))),
         );
     }
 
@@ -630,7 +788,7 @@ fn mount_confirm_modal<S: GuiHost>(
     } = &modal.action
     {
         if !dirty_names.is_empty() {
-            body = body.child(callout_banner(
+            content = content.child(callout_banner(
                 theme,
                 "confirm-dirty-worktree-warning",
                 tr(lang, "git_hygiene.badge_dirty"),
@@ -646,7 +804,7 @@ fn mount_confirm_modal<S: GuiHost>(
             ));
         }
         if !unmerged_names.is_empty() {
-            body = body.child(callout_banner(
+            content = content.child(callout_banner(
                 theme,
                 "confirm-unmerged-worktree-warning",
                 tr(lang, "git_hygiene.badge_unmerged"),
@@ -707,21 +865,31 @@ fn mount_confirm_modal<S: GuiHost>(
                         ),
                 );
             }
-            body = body.child(
+            content = content.child(
                 col()
-                    .key("confirm-worktree-list")
                     .w_full()
                     .min_w(0.0)
-                    .max_h(190.0)
+                    .shrink()
+                    .min_h(0.0)
                     .padding(8.0)
                     .radius(k.radius.sm)
                     .fill(k.c.layer_02)
                     .border(1.0, k.c.border_muted)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .scroll_bar(k)
-                    .child(list),
+                    .child(
+                        col()
+                            .key("confirm-worktree-list")
+                            .w_full()
+                            .min_w(0.0)
+                            .shrink()
+                            .min_h(0.0)
+                            .max_h(190.0)
+                            .pr(12.0)
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            })
+                            .child(list)
+                            .scroll_bar_styled(modal_scroll_style(k)),
+                    ),
             );
         }
     } else if let GuiConfirmAction::CleanItems {
@@ -783,26 +951,37 @@ fn mount_confirm_modal<S: GuiHost>(
                     .color(k.c.text_muted),
             );
         }
-        body = body.child(
+        content = content.child(
             col()
-                .key("confirm-clean-items-list")
                 .w_full()
                 .min_w(0.0)
-                .max_h(190.0)
+                .shrink()
+                .min_h(0.0)
                 .padding(8.0)
                 .radius(k.radius.sm)
                 .fill(k.c.layer_02)
                 .border(1.0, k.c.border_muted)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_bar(k)
-                .child(list),
+                .child(
+                    col()
+                        .key("confirm-clean-items-list")
+                        .w_full()
+                        .min_w(0.0)
+                        .shrink()
+                        .min_h(0.0)
+                        .max_h(190.0)
+                        .pr(12.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(list)
+                        .scroll_bar_styled(modal_scroll_style(k)),
+                ),
         );
     }
 
     if modal.item_count > 0 || modal.total_bytes > 0 || modal.mode.is_some() {
         let mut summary_box = col()
+            .key("confirm-summary-box")
             .w_full()
             .padding(10.0)
             .gap(6.0)
@@ -855,17 +1034,22 @@ fn mount_confirm_modal<S: GuiHost>(
             summary_box = summary_box.child(kv_row(
                 theme,
                 tr(lang, "gui.modal.confirm_mode"),
-                format_deletion_mode(mode),
+                format_deletion_mode_localized(lang, mode),
                 false,
             ));
         }
-        body = body.child(summary_box);
+        content = content.child(summary_box);
     }
 
     if modal.requires_checkbox {
-        body = body.child(
+        let checkbox_key = if matches!(modal.action, GuiConfirmAction::EmptyTrash) {
+            "recovery.trash.empty_confirm_checkbox"
+        } else {
+            "delete_mode.confirm_checkbox"
+        };
+        content = content.child(
             Checkbox::new(modal.danger_acknowledged)
-                .label(tr(lang, "delete_mode.confirm_checkbox"))
+                .label(tr(lang, checkbox_key))
                 .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                     let next = !s
                         .gui()
@@ -890,12 +1074,20 @@ fn mount_confirm_modal<S: GuiHost>(
                     }
                 ) && r.selected_leftover_totals().0 == 0)
         });
-    let can_execute =
-        (!modal.requires_checkbox || modal.danger_acknowledged) && !uninstall_blocked_by_scan;
+    let normal_update_blocked = update_modal && !update_force && update_has_bg;
+    let can_execute = (!modal.requires_checkbox || modal.danger_acknowledged)
+        && !uninstall_blocked_by_scan
+        && !normal_update_blocked;
     let exec_label = if is_uninstall_review {
         tr(lang, "gui.apps.uninstall_confirm_btn")
+    } else if matches!(modal.action, GuiConfirmAction::EmptyTrash) {
+        tr(lang, "recovery.trash.empty_btn_danger")
+    } else if update_force {
+        tr(lang, "update.force_btn")
     } else if modal.is_danger {
         tr(lang, "gui.modal.btn_execute_danger")
+    } else if is_dev_caches_permanent {
+        tr(lang, "delete_mode.dev_clean_btn")
     } else {
         tr(lang, "gui.modal.btn_run")
     };
@@ -920,19 +1112,69 @@ fn mount_confirm_modal<S: GuiHost>(
         .build(k)
         .key("confirm-cancel-btn");
 
-    body = body.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .justify_end()
-            .child(cancel_btn)
-            .child(exec_btn),
-    );
+    let mut footer = row()
+        .key("confirm-modal-footer")
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .child(cancel_btn)
+        .child(exec_btn);
+    if update_modal && !update_force && update_has_bg {
+        footer = footer.child(
+            Button::new(tr(lang, "update.force_btn"))
+                .variant(ButtonVariant::Danger)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ConfirmForceUpdate);
+                })
+                .build(k)
+                .key("confirm-force-update-btn"),
+        );
+    }
 
-    let is_basket_confirm = matches!(modal.action, GuiConfirmAction::CleanCollectorBasket { .. });
-    let dialog_width = if is_uninstall_review {
+    let main_region = if has_inner_scroll {
+        content
+    } else if update_needs_outer_scroll {
+        col()
+            .key("confirm-modal-scroll")
+            .w_full()
+            .min_w(0.0)
+            .shrink()
+            .min_h(0.0)
+            .pr(10.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(content)
+            .scroll_bar_styled(modal_scroll_style(k))
+    } else {
+        col()
+            .key("confirm-modal-scroll")
+            .w_full()
+            .min_w(0.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(content)
+            .scroll_bar(k)
+    };
+
+    let body = col()
+        .key("confirm-modal")
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
+        .px(16.0)
+        .pb(16.0)
+        .gap(12.0)
+        .child(main_region)
+        .child(footer);
+
+    let dialog_width = if is_uninstall_review || update_changelog_notes.is_some() {
         580.0
-    } else if update_changelog_notes.is_some() || is_basket_confirm {
+    } else if is_basket_confirm {
         560.0
     } else {
         500.0
@@ -962,12 +1204,7 @@ fn mount_elevation_modal<S: GuiHost>(
     };
     let k = &theme.kit;
 
-    let mut body = col()
-        .key("elevation-modal")
-        .w_full()
-        .px(16.0)
-        .pb(16.0)
-        .gap(10.0);
+    let mut content = col().w_full().min_w(0.0).gap(10.0);
 
     // Summary of what needs elevation
     let (target_summary, cmd_preview) = if let Some(rec) = &prompt.optimization {
@@ -1044,7 +1281,7 @@ fn mount_elevation_modal<S: GuiHost>(
         }
     };
 
-    body = body.child(kv_row(
+    content = content.child(kv_row(
         theme,
         tr(lang, "modal.elevate_target"),
         target_summary,
@@ -1052,7 +1289,7 @@ fn mount_elevation_modal<S: GuiHost>(
     ));
 
     if !cmd_preview.is_empty() {
-        body = body.child(copyable_command_box_localized(
+        content = content.child(copyable_command_box_localized(
             theme,
             lang,
             "elevation-copy-cmd",
@@ -1075,9 +1312,9 @@ fn mount_elevation_modal<S: GuiHost>(
             })
             .build(k)
             .key("elevation-password-input");
-        body = body.child(pw_input);
+        content = content.child(pw_input);
     } else {
-        body = body.child(
+        content = content.child(
             text(tr(lang, "modal.elevate_no_pwd_note"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
@@ -1092,7 +1329,7 @@ fn mount_elevation_modal<S: GuiHost>(
             tr(lang, "gui.elevate.attempt"),
             prompt.attempts
         );
-        body = body.child(
+        content = content.child(
             row()
                 .key("elevation-error")
                 .role("alert")
@@ -1156,7 +1393,29 @@ fn mount_elevation_modal<S: GuiHost>(
         );
     }
 
-    body = body.child(btn_row);
+    let body = col()
+        .key("elevation-modal")
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
+        .px(16.0)
+        .pb(16.0)
+        .gap(10.0)
+        .child(
+            col()
+                .key("elevation-modal-scroll")
+                .w_full()
+                .min_w(0.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(content)
+                .scroll_bar(k),
+        )
+        .child(btn_row);
 
     Dialog::new("elevation", tr(lang, "gui.elevate.title"))
         .open(true)
@@ -1239,6 +1498,34 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
             action: CommandPaletteAction::CleanSafeItems,
         },
         CommandPaletteEntry {
+            id: "act:empty-trash".to_string(),
+            label: tr(lang, "gui.palette.empty_trash").to_string(),
+            category: act_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::EmptyTrash,
+        },
+        CommandPaletteEntry {
+            id: "act:dev-sweep-toggle".to_string(),
+            label: tr(lang, "hygiene.palette_toggle").to_string(),
+            category: act_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::ToggleDevCacheSweepSchedule,
+        },
+        CommandPaletteEntry {
+            id: "act:dev-sweep-run".to_string(),
+            label: tr(lang, "hygiene.palette_run").to_string(),
+            category: act_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::RunDevCacheSweepNow,
+        },
+        CommandPaletteEntry {
+            id: "act:dev-sweep-dry".to_string(),
+            label: tr(lang, "hygiene.palette_dry").to_string(),
+            category: act_cat.clone(),
+            shortcut: None,
+            action: CommandPaletteAction::DryRunDevCacheSweep,
+        },
+        CommandPaletteEntry {
             id: "act:toggle-dry-run".to_string(),
             label: tr(lang, "gui.palette.toggle_dry_run").to_string(),
             category: act_cat.clone(),
@@ -1290,7 +1577,7 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
         CommandPaletteEntry {
             id: "act:boot".to_string(),
             label: tr(lang, "telemetry.boot.title").to_string(),
-            category: act_cat,
+            category: act_cat.clone(),
             shortcut: None,
             action: CommandPaletteAction::ProfileBootTime,
         },
@@ -1380,6 +1667,13 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
             category: help_cat,
             shortcut: None,
             action: CommandPaletteAction::OpenOnboarding,
+        },
+        CommandPaletteEntry {
+            id: "security:lock_admin_session".to_string(),
+            label: tr(lang, "elevation.session.lock_btn").to_string(),
+            category: act_cat,
+            shortcut: None,
+            action: CommandPaletteAction::ClearSessionElevationPassword,
         },
     ]);
     entries
@@ -1495,12 +1789,15 @@ fn mount_command_palette<S: GuiHost>(
     let mut rows_col = col()
         .key("command-palette-list")
         .w_full()
-        .gap(4.0)
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
         .max_h(340.0)
+        .pr(12.0)
+        .gap(4.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        })
-        .scroll_bar(k);
+        });
     if entries.is_empty() {
         rows_col = rows_col.child(
             text(tr(lang, "gui.palette.no_results"))
@@ -1596,7 +1893,7 @@ fn mount_command_palette<S: GuiHost>(
                 .child(Keybind::new(&["Esc"]).build(k)),
         )
         .child(search_box)
-        .child(rows_col)
+        .child(rows_col.scroll_bar_styled(modal_scroll_style(k)))
         .modal(true, |s: &mut S| {
             s.gui_mut().command_palette.open = false;
             s.gui_mut().command_palette.query.clear();
@@ -1738,10 +2035,32 @@ fn mount_shortcuts_modal<S: GuiHost>(
     let body = col()
         .key("shortcuts-cheatsheet-modal")
         .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
         .px(16.0)
         .pb(16.0)
         .gap(12.0)
-        .child(row().w_full().gap(10.0).child(left_col).child(right_col))
+        .child(
+            col()
+                .key("shortcuts-cheatsheet-scroll")
+                .w_full()
+                .min_w(0.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(10.0)
+                        .child(left_col)
+                        .child(right_col),
+                )
+                .scroll_bar(k),
+        )
         .child(
             row().w_full().justify_end().child(
                 Button::new(tr(lang, "impact.btn_dismiss"))
@@ -2105,11 +2424,26 @@ fn mount_onboarding_modal<S: GuiHost>(
     let body = col()
         .key("onboarding-modal")
         .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
         .px(16.0)
         .pb(16.0)
         .gap(14.0)
         .child(step_pills)
-        .child(step_body)
+        .child(
+            col()
+                .key("onboarding-modal-scroll")
+                .w_full()
+                .min_w(0.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(step_body)
+                .scroll_bar(k),
+        )
         .child(footer);
 
     let (dm_radius, dm_padding, dm_title) = k
@@ -2208,6 +2542,9 @@ fn mount_jobs_drawer<S: GuiHost>(
     let mut body = col()
         .key("jobs-drawer-modal")
         .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
         .px(16.0)
         .pb(16.0)
         .gap(10.0);
@@ -2494,13 +2831,19 @@ fn mount_jobs_drawer<S: GuiHost>(
     }
 
     body = body.child(
-        el().w_full()
+        col()
+            .key("jobs-drawer-scroll")
+            .w_full()
             .min_w(0.0)
+            .shrink()
+            .min_h(0.0)
             .max_h(360.0)
+            .pr(12.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(jobs_list),
+            .child(jobs_list)
+            .scroll_bar_styled(modal_scroll_style(k)),
     );
 
     body = body.child(

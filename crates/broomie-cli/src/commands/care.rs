@@ -5,8 +5,9 @@ use broomie_core::monitor::{
     SmartCareContextEvaluation, SmartCareDeferReason, SystemHealthScore, TimerStatus,
 };
 use broomie_core::{
-    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, HygieneProfile,
-    SmartCareApplyResult, SmartCareReport, install_hygiene_timer, uninstall_hygiene_timer,
+    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode,
+    DevCacheSweepStepInfo, HygieneProfile, SmartCareApplyResult, SmartCareReport,
+    inspect_dev_cache_sweep_steps,
 };
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
@@ -93,7 +94,16 @@ pub async fn run_care(
     write_care_apply_human(out, &output)
 }
 
-/// Runs `broomie hygiene <list|run|install-timer|uninstall-timer>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HygieneStatusOutput {
+    pub profile: HygieneProfile,
+    pub deletion_mode: String,
+    pub timer: TimerStatus,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub steps: Vec<DevCacheSweepStepInfo>,
+}
+
+/// Runs `broomie hygiene <list|run|install-timer|uninstall-timer|status>`.
 pub async fn run_hygiene(
     args: HygieneArgs,
     backend: &Arc<dyn CoreBackend>,
@@ -137,6 +147,7 @@ pub async fn run_hygiene(
         HygieneSubcommand::InstallTimer {
             profile,
             interval_hours,
+            stale_days,
             json,
         } => {
             let profiles = backend.config().hygiene_profiles;
@@ -151,22 +162,82 @@ pub async fn run_hygiene(
                     "unknown hygiene profile '{profile}'; valid configured profiles: {available}"
                 )
             })?;
-            let hours = interval_hours.unwrap_or(matched.interval_hours);
-            let status =
-                install_hygiene_timer(&backend.profile(), &backend.paths(), &profile, hours)
-                    .map_err(miette::Report::new)?;
+            let hours = interval_hours.unwrap_or(matched.interval_hours).max(1);
+            let events = run_command(
+                backend,
+                CoreCommand::SetHygieneSchedule {
+                    profile_name: profile.clone(),
+                    enabled: true,
+                    interval_hours: hours,
+                    stale_days,
+                },
+            )
+            .await?;
+            let status = extract_hygiene_timer_updated(events)?;
             if json {
                 return write_json(out, &status);
             }
             write_hygiene_timer_human(out, &profile, &status)
         }
         HygieneSubcommand::UninstallTimer { profile, json } => {
-            let status = uninstall_hygiene_timer(&backend.profile(), &backend.paths(), &profile)
-                .map_err(miette::Report::new)?;
+            let events = run_command(
+                backend,
+                CoreCommand::UninstallHygieneTimer {
+                    profile_name: profile.clone(),
+                },
+            )
+            .await?;
+            let status = extract_hygiene_timer_updated(events)?;
             if json {
                 return write_json(out, &status);
             }
             write_hygiene_timer_human(out, &profile, &status)
+        }
+        HygieneSubcommand::Status { profile, json } => {
+            let cfg = backend.config();
+            let matched = cfg
+                .hygiene_profiles
+                .iter()
+                .find(|p| p.name == profile)
+                .cloned()
+                .ok_or_else(|| {
+                    let valid_names: Vec<&str> = cfg
+                        .hygiene_profiles
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect();
+                    let available = if valid_names.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        valid_names.join(", ")
+                    };
+                    miette!(
+                        "unknown hygiene profile '{profile}'; valid configured profiles: {available}"
+                    )
+                })?;
+            let events = run_command(
+                backend,
+                CoreCommand::HygieneTimerStatus {
+                    profile_name: profile.clone(),
+                },
+            )
+            .await?;
+            let timer = extract_hygiene_timer_updated(events)?;
+            let steps = if matched.name == DEV_CACHE_SWEEP_PROFILE_NAME {
+                inspect_dev_cache_sweep_steps(matched.effective_stale_days(cfg.idle_days))
+            } else {
+                Vec::new()
+            };
+            let output = HygieneStatusOutput {
+                deletion_mode: format!("{:?}", matched.effective_deletion_mode(false)),
+                profile: matched,
+                timer,
+                steps,
+            };
+            if json {
+                return write_json(out, &output);
+            }
+            write_hygiene_status_human(out, &output)
         }
     }
 }
@@ -318,6 +389,16 @@ fn extract_hygiene_completed(events: Vec<CoreEvent>) -> miette::Result<(String, 
         .ok_or_else(|| miette!("backend did not emit HygieneProfileCompleted event"))
 }
 
+fn extract_hygiene_timer_updated(events: Vec<CoreEvent>) -> miette::Result<TimerStatus> {
+    events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::HygieneTimerUpdated { status, .. } => Some(status),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit HygieneTimerUpdated event"))
+}
+
 fn format_health(health: Option<&SystemHealthScore>) -> String {
     match health {
         Some(h) => format!("{}/100 ({:?})", h.score, h.grade),
@@ -453,8 +534,8 @@ fn write_hygiene_list_human(
 
     writeln!(
         out,
-        "{:<16} {:<7} {:>8}  {:<12} {:>10}  CATEGORIES",
-        "NAME", "ENABLED", "INTERVAL", "DRY_RUN_ONLY", "MAX_BYTES"
+        "{:<16} {:<7} {:>8}  {:<10} {:<12} {:>10}  CATEGORIES",
+        "NAME", "ENABLED", "INTERVAL", "MODE", "DRY_RUN_ONLY", "MAX_BYTES"
     )
     .into_diagnostic()?;
     for p in profiles {
@@ -462,6 +543,7 @@ fn write_hygiene_list_human(
             .max_bytes_per_run
             .map(format_bytes)
             .unwrap_or_else(|| "unlimited".to_string());
+        let mode_lbl = format!("{:?}", p.effective_deletion_mode(false));
         let cats = p
             .categories
             .iter()
@@ -470,10 +552,11 @@ fn write_hygiene_list_human(
             .join(", ");
         writeln!(
             out,
-            "{} {:<7} {:>7}h  {:<12} {:>10}  {}",
+            "{} {:<7} {:>7}h  {:<10} {:<12} {:>10}  {}",
             pad_display(&p.name, 16),
             p.enabled,
             p.interval_hours,
+            mode_lbl,
             p.dry_run_only,
             max_bytes,
             cats
@@ -504,13 +587,19 @@ fn write_hygiene_run_human(out: &mut dyn Write, output: &HygieneRunOutput) -> mi
 
     writeln!(out, "{:<10} {:>10} {:<30} PATH", "OUTCOME", "SIZE", "ID").into_diagnostic()?;
     for o in &s.outcomes {
+        let note = o
+            .error
+            .as_deref()
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
         writeln!(
             out,
-            "{:<10} {:>10} {:<30} {}",
+            "{:<10} {:>10} {:<30} {}{}",
             o.outcome,
             format_bytes(o.size_bytes),
             truncate(&o.item_id, 30),
-            o.path.display()
+            o.path.display(),
+            note
         )
         .into_diagnostic()?;
     }
@@ -524,13 +613,49 @@ fn write_hygiene_timer_human(
 ) -> miette::Result<()> {
     writeln!(out, "Auto-Hygiene Timer Status ({profile_name})").into_diagnostic()?;
     writeln!(out, "  Installed: {}", status.installed).into_diagnostic()?;
+    if let Some(active) = status.active {
+        writeln!(out, "  Active:    {active}").into_diagnostic()?;
+    }
     writeln!(out, "  Backend:   {}", status.backend).into_diagnostic()?;
     if let Some(mins) = status.interval_minutes {
         writeln!(out, "  Interval:  {}h ({mins}m)", mins / 60).into_diagnostic()?;
+    }
+    if let Some(last) = &status.last_run_at {
+        writeln!(out, "  Last Run:  {last}").into_diagnostic()?;
+    }
+    if let Some(next) = &status.next_run_at {
+        writeln!(out, "  Next Run:  {next}").into_diagnostic()?;
     }
     if let Some(unit) = &status.unit_path {
         writeln!(out, "  Unit Path: {}", unit.display()).into_diagnostic()?;
     }
     writeln!(out, "  Detail:    {}", status.detail).into_diagnostic()?;
+    Ok(())
+}
+
+fn write_hygiene_status_human(
+    out: &mut dyn Write,
+    status: &HygieneStatusOutput,
+) -> miette::Result<()> {
+    writeln!(out, "Auto-Hygiene Profile Status ({})", status.profile.name).into_diagnostic()?;
+    writeln!(out, "  Enabled:       {}", status.profile.enabled).into_diagnostic()?;
+    writeln!(out, "  Cadence:       {}h", status.profile.interval_hours).into_diagnostic()?;
+    writeln!(out, "  Deletion Mode: {}", status.deletion_mode).into_diagnostic()?;
+    if let Some(days) = status.profile.stale_days {
+        writeln!(out, "  Stale Window:  {days}d").into_diagnostic()?;
+    }
+    write_hygiene_timer_human(out, &status.profile.name, &status.timer)?;
+    if !status.steps.is_empty() {
+        writeln!(out, "  Included Steps ({}):", status.steps.len()).into_diagnostic()?;
+        for step in &status.steps {
+            let avail = if step.tool_available {
+                "ready"
+            } else {
+                "tool absent (skips safely)"
+            };
+            let cmd = step.command_hint.as_deref().unwrap_or("native scan");
+            writeln!(out, "    - {} [{cmd}] ({avail})", step.id).into_diagnostic()?;
+        }
+    }
     Ok(())
 }

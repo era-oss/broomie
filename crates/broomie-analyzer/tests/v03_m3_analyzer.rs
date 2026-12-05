@@ -392,6 +392,7 @@ fn f09_windows_silent_uninstall_plans_detect_all_frameworks_and_reg_backup() {
         estimated_size_bytes: None,
         installed_at: None,
         source: AppSource::WindowsUninstall,
+        icon_path: None,
     };
     let msi_plan = infer_windows_silent_uninstall_plan(&msi_app).unwrap();
     assert_eq!(msi_plan.framework, "MSI");
@@ -416,6 +417,7 @@ fn f09_windows_silent_uninstall_plans_detect_all_frameworks_and_reg_backup() {
         estimated_size_bytes: None,
         installed_at: None,
         source: AppSource::WindowsUninstall,
+        icon_path: None,
     };
     let inno_plan = infer_windows_silent_uninstall_plan(&inno_app).unwrap();
     assert_eq!(inno_plan.framework, "Inno Setup");
@@ -474,6 +476,7 @@ fn f09_windows_silent_uninstall_plans_detect_all_frameworks_and_reg_backup() {
         estimated_size_bytes: None,
         installed_at: None,
         source: AppSource::WindowsUninstall,
+        icon_path: None,
     };
     let msix_plan = infer_windows_silent_uninstall_plan(&msix_app).unwrap();
     assert!(msix_plan.is_uwp_msix);
@@ -547,6 +550,7 @@ fn f09_forced_uninstall_and_app_factory_reset_remnants() {
         estimated_size_bytes: None,
         installed_at: None,
         source: AppSource::MacAppBundle,
+        icon_path: None,
     };
 
     // Factory reset: ONLY Preferences/Caches/State/SavedState, NEVER binary/bundle/docs/sqlite/LaunchAgent

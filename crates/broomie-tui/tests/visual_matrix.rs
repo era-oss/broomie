@@ -114,9 +114,21 @@ async fn run_effects(
     effects: Vec<TuiEffect>,
 ) -> Vec<Result<(), broomie_core::BroomieError>> {
     let mut results = Vec::new();
-    for effect in effects {
-        if let TuiEffect::DispatchCore(cmd) = effect {
-            results.push(dispatch_into_state(backend, state, cmd).await);
+    let mut queue = std::collections::VecDeque::from(effects);
+    while let Some(effect) = queue.pop_front() {
+        match effect {
+            TuiEffect::DispatchCore(cmd) => {
+                results.push(dispatch_into_state(backend, state, cmd).await);
+            }
+            TuiEffect::ProbePasswordlessElevation { probe_gen } => {
+                let active = backend.has_passwordless_elevation();
+                state.apply_passwordless_probe_result(probe_gen, active);
+            }
+            TuiEffect::ResolveElevationAfterConfirm(modal) => {
+                let active = backend.has_passwordless_elevation();
+                queue.extend(state.apply_elevation_confirm_resolution(*modal, active));
+            }
+            _ => {}
         }
     }
     results
@@ -825,7 +837,12 @@ async fn phase_d_optimize_flow_consent_elevation_retry_and_advisory() {
     assert_eq!(act_enter, Action::EnterItem);
     let eff = state.apply_action(act_enter);
     assert!(
-        eff.is_empty(),
+        !eff.iter().any(|e| matches!(
+            e,
+            TuiEffect::DispatchCore(_)
+                | TuiEffect::RunElevated { .. }
+                | TuiEffect::RunElevatedCore(_)
+        )),
         "Enter must open ConfirmModal, never execute directly"
     );
     let confirm = state.confirm_modal.as_ref().expect("ConfirmModal opened");
@@ -835,12 +852,14 @@ async fn phase_d_optimize_flow_consent_elevation_retry_and_advisory() {
     ));
     assert!(confirm.message.contains("fstrim -av"));
 
-    // Confirm -> opens ElevationModal with ElevationTarget::Optimize
+    // Confirm resolves async live check -> opens ElevationModal when sudo -n is inactive
     let eff_confirm = state.apply_action(Action::Confirm);
-    assert!(
-        eff_confirm.is_empty(),
-        "Elevated rule must open ElevationModal first"
-    );
+    assert!(matches!(
+        eff_confirm.as_slice(),
+        [TuiEffect::ResolveElevationAfterConfirm(_)]
+    ));
+    let resolve_res = run_effects(&backend, &mut state, eff_confirm).await;
+    assert!(resolve_res.is_empty());
     let modal = state
         .elevation_modal
         .as_ref()
@@ -1006,7 +1025,7 @@ async fn phase_d_system_health_score_displays_across_dashboard_monitor_and_hud()
 }
 
 #[tokio::test]
-async fn wave3_visual_compact_monitor_hw_net_and_vi_localization_matrix() {
+async fn visual_compact_monitor_hw_net_and_vi_localization_matrix() {
     let (_backend, mut state) = populated_state_with(Arc::new(MockCoreBackend::new())).await;
 
     // 1. 80x24 Monitor HW/Net detail toggle in EN and VI

@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use broomie_core::recovery::{
     AuditUndoSession, BadSectorHeatmap, DdrescueOptions, DdrescuePhase, DdrescueSummary,
-    DiskImageSummary, DriveEntry, DriveInspection, EncryptionStatus, LostPartitionCandidate,
-    LostPartitionReport, LostPartitionStatus, MediaCategory, Mp4RepairReport, PartitionConfidence,
-    PartitionDiscoverySource, PartitionScheme, Recoverability, RecoveryCandidate,
-    RecoveryExportSummary, RecoveryScanConfig, RecoveryScanSummary, RecoverySourceKind,
-    ScanCategories, SnapshotEntry, SnapshotInfo, SnapshotProvider, TrashItem,
-    TrashPermissionNotice, VirtualTreeNode, supported_carving_format_count,
+    DiskImageSummary, DriveEntry, DriveInspection, EmptyTrashSummary, EncryptionStatus,
+    LostPartitionCandidate, LostPartitionReport, LostPartitionStatus, MediaCategory,
+    Mp4RepairReport, PartitionConfidence, PartitionDiscoverySource, PartitionScheme,
+    Recoverability, RecoveryCandidate, RecoveryExportSummary, RecoveryScanConfig,
+    RecoveryScanSummary, RecoverySourceKind, ScanCategories, SnapshotEntry, SnapshotInfo,
+    SnapshotProvider, TrashItem, TrashPermissionNotice, VirtualTreeNode,
+    supported_carving_format_count,
 };
-use broomie_core::{CoreBackend, CoreCommand, CoreEvent, RecoverySessionSummary};
+use broomie_core::{CoreBackend, CoreCommand, CoreEvent, DeletionMode, RecoverySessionSummary};
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
@@ -406,6 +407,16 @@ fn extract_export_completed(events: Vec<CoreEvent>) -> miette::Result<RecoveryEx
         .ok_or_else(|| miette!("backend did not emit RecoveryExportCompleted event"))
 }
 
+fn extract_trash_emptied(events: Vec<CoreEvent>) -> miette::Result<EmptyTrashSummary> {
+    events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::TrashEmptied(summary) => Some(summary),
+            _ => None,
+        })
+        .ok_or_else(|| miette!("backend did not emit TrashEmptied event"))
+}
+
 async fn run_undo(
     args: RecoverUndoArgs,
     backend: &Arc<dyn CoreBackend>,
@@ -491,6 +502,27 @@ async fn run_trash(
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    if args.empty {
+        if !args.dry_run && !args.yes {
+            let prompt = "Permanently empty OS Trash / Recycle Bin? This permanently deletes all trashed items and cannot be undone.";
+            if !confirm.confirm_destructive(prompt, DeletionMode::Permanent)? {
+                return Err(miette!("empty trash aborted by user"));
+            }
+        }
+        let events = run_command(
+            backend,
+            CoreCommand::EmptyTrash {
+                dry_run: args.dry_run,
+            },
+        )
+        .await?;
+        let summary = extract_trash_emptied(events)?;
+        if args.json {
+            return write_json(out, &summary);
+        }
+        return write_empty_trash_summary_human(out, &summary);
+    }
+
     if !args.restore.is_empty() {
         let dest_dir = args.dest.map(resolve_cwd_path).transpose()?;
         if !args.dry_run && !args.yes {
@@ -1667,6 +1699,39 @@ fn write_mp4_repair_human(out: &mut dyn Write, report: &Mp4RepairReport) -> miet
     .into_diagnostic()?;
     for note in &report.notes {
         writeln!(out, "  Note: {note}").into_diagnostic()?;
+    }
+    Ok(())
+}
+
+fn write_empty_trash_summary_human(
+    out: &mut dyn Write,
+    summary: &EmptyTrashSummary,
+) -> miette::Result<()> {
+    for notice in &summary.permission_notices {
+        writeln!(out, "Notice ({}): {}", notice.path.display(), notice.hint).into_diagnostic()?;
+    }
+    if summary.dry_run {
+        writeln!(
+            out,
+            "Dry-run: would permanently delete {} item(s) from OS Trash ({}).",
+            summary.items_removed,
+            format_bytes(summary.bytes_freed)
+        )
+        .into_diagnostic()?;
+    } else if summary.items_removed == 0 && summary.failed_count == 0 {
+        writeln!(out, "OS Trash is already empty.").into_diagnostic()?;
+    } else {
+        writeln!(
+            out,
+            "Emptied OS Trash: {} item(s) permanently deleted ({} freed, {} failed).",
+            summary.items_removed,
+            format_bytes(summary.bytes_freed),
+            summary.failed_count
+        )
+        .into_diagnostic()?;
+    }
+    for err in &summary.errors {
+        writeln!(out, "  ERROR {}: {}", err.path.display(), err.error).into_diagnostic()?;
     }
     Ok(())
 }

@@ -29,16 +29,16 @@ use crate::components::celebration::{
     PostCleanImpact, render_post_clean_impact_card, should_show_post_clean_impact,
 };
 use crate::components::inspector::{
-    HubTabItem, InteractiveRow, StickyActionDock, apply_card_surface, copyable_command_box,
-    deletion_mode_bar, hub_tabs_bar_with_badges, kv_row, neutral_badge, risk_badge, section_card,
-    status_pill, unified_empty_state,
+    HubTabItem, InteractiveRow, SortPillItem, StickyActionDock, apply_card_surface, callout_banner,
+    copyable_command_box, deletion_mode_bar, hub_tabs_bar_with_badges, kv_row, neutral_badge,
+    risk_badge, section_card, sort_controls_bar, status_pill, unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::cleaner::{format_selection_summary, is_user_cache_clean_item};
 use crate::state::{
-    CleanerCategoryFilter, CleanerSubView, FilePickTarget, FolderPickTarget, GuiAction,
-    GuiListKind, GuiState, GuiToastLevel, RiskFilter, TaskSlot, format_bytes,
-    format_cleaner_category, format_scan_profile, now_epoch_ms,
+    CleanerCategoryFilter, CleanerSortBy, CleanerSubView, ExternalSortBy, FilePickTarget,
+    FolderPickTarget, GuiAction, GuiListKind, GuiState, GuiToastLevel, RiskFilter, TaskSlot,
+    format_bytes, format_cleaner_category, format_scan_profile, now_epoch_ms,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner_storage::{
@@ -384,18 +384,8 @@ pub fn render<S: GuiHost>(
         CleanerSubView::CachesJunk | CleanerSubView::UserCache => {}
     }
 
-    // Filtered items for Caches & Junk or User Cache
-    let items: Vec<&CleanItem> = if effective_subview == CleanerSubView::UserCache
-        && state.cleaner_category_filter != CleanerCategoryFilter::UserCache
-    {
-        state
-            .filtered_cleaner_items()
-            .into_iter()
-            .filter(|it| is_user_cache_clean_item(it))
-            .collect()
-    } else {
-        state.filtered_cleaner_items()
-    };
+    // Filtered & sorted items for Caches & Junk or User Cache
+    let items: Vec<&CleanItem> = state.filtered_cleaner_items();
 
     let all_visible_selected = state.are_all_filtered_cleaner_items_selected();
     let stats = state.cleaner_selection_stats();
@@ -456,6 +446,17 @@ pub fn render<S: GuiHost>(
                 })
                 .build(k)
                 .key("cleaner-export-report-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "recovery.trash.empty_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(state.backend_read_only)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestEmptyTrash);
+                })
+                .build(k)
+                .key("cleaner-empty-trash-btn"),
         );
 
     let selection_controls = row()
@@ -505,6 +506,26 @@ pub fn render<S: GuiHost>(
         )
         .child(neutral_badge(theme, summary_text).key("cleaner-selection-summary"));
 
+    let cleaner_sort_items: Vec<SortPillItem<'_>> = CleanerSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortPillItem {
+            label: tr(lang, sort_by.i18n_key()),
+            key: format!("cleaner-sort-{}", sort_by.key_slug()),
+            active: state.cleaner_sort_by == sort_by,
+            action: GuiAction::SetCleanerSortBy(sort_by),
+        })
+        .collect();
+    let cleaner_sort_bar = sort_controls_bar(
+        theme,
+        lang,
+        "cleaner-sort-bar",
+        &cleaner_sort_items,
+        state.cleaner_sort_desc,
+        "cleaner-sort-dir-btn",
+        GuiAction::ToggleCleanerSortDir,
+        dispatch,
+    );
+
     let mut tier2_inner = col().w_full().min_w(0.0).px(10.0).py(8.0).gap(6.0);
     if effective_subview == CleanerSubView::CachesJunk {
         tier2_inner = tier2_inner.child(hub_tabs_bar_with_badges(
@@ -530,7 +551,8 @@ pub fn render<S: GuiHost>(
             lang,
             state.deletion_mode,
             dispatch,
-        ));
+        ))
+        .child(cleaner_sort_bar);
 
     let tier2_bar = apply_card_surface(tier2_inner, theme, k.radius.md);
 
@@ -758,6 +780,32 @@ pub fn render<S: GuiHost>(
 
     if let Some(banner) = render_post_clean_banner(state, theme, dispatch) {
         root_col = root_col.child(banner);
+    }
+
+    if state.post_clean_trash_pending_bytes > 0 {
+        let pending_msg = tr(lang, "cleaner.trash_pending_notice").replace(
+            "{size}",
+            &format_bytes(state.post_clean_trash_pending_bytes),
+        );
+        let empty_cta = Button::new(tr(lang, "cleaner.trash_pending_empty_cta"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Mini)
+            .disabled(state.backend_read_only)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RequestEmptyTrash);
+            })
+            .build(k)
+            .key("cleaner-trash-pending-empty-btn");
+        root_col = root_col.child(callout_banner(
+            theme,
+            "cleaner-trash-pending-banner",
+            tr(lang, "delete_mode.trash"),
+            pending_msg,
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            vec![empty_cta],
+        ));
     }
 
     if let Some(impact) = render_cleaner_impact_card(state, theme, lang, reduced_motion, dispatch) {
@@ -2137,6 +2185,26 @@ fn render_external_volume<S: GuiHost>(
         .build(k)
         .key("external-clean-btn");
 
+    let ext_sort_items: Vec<SortPillItem<'_>> = ExternalSortBy::ALL
+        .iter()
+        .map(|&sort_by| SortPillItem {
+            label: tr(lang, sort_by.i18n_key()),
+            key: format!("external-sort-{}", sort_by.key_slug()),
+            active: state.external_sort_by == sort_by,
+            action: GuiAction::SetExternalSortBy(sort_by),
+        })
+        .collect();
+    let ext_sort_bar = sort_controls_bar(
+        theme,
+        lang,
+        "external-sort-bar",
+        &ext_sort_items,
+        state.external_sort_desc,
+        "external-sort-dir-btn",
+        GuiAction::ToggleExternalSortDir,
+        dispatch,
+    );
+
     let mut ext_list = col().w_full().min_h(0.0).gap(8.0);
     if let Some(banner) = render_post_clean_banner(state, theme, dispatch) {
         ext_list = ext_list.child(banner);
@@ -2156,6 +2224,7 @@ fn render_external_volume<S: GuiHost>(
             .fill(k.c.layer_02)
             .border(1.0, k.c.border_weak)
             .child(select_all_ext_btn)
+            .child(ext_sort_bar)
             .child(spacer())
             .child(
                 text(match lang {
@@ -2175,7 +2244,8 @@ fn render_external_volume<S: GuiHost>(
                 .color(k.c.text_base),
             ),
     );
-    if state.external_items.is_empty() {
+    let sorted_ext = state.sorted_external_items();
+    if sorted_ext.is_empty() {
         let pick_cta = Button::new(tr(lang, "external.pick_volume"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
@@ -2198,16 +2268,17 @@ fn render_external_volume<S: GuiHost>(
             Some(pick_cta),
         ));
     } else {
-        let max_bytes = state
-            .external_items
+        let max_bytes = sorted_ext
             .iter()
             .map(|i| i.size_bytes)
             .max()
             .unwrap_or(1)
             .max(1);
-        for (idx, item) in state.external_items.iter().enumerate() {
+        for (idx, item) in sorted_ext.iter().enumerate() {
             let id = item.id.clone();
+            let id_inspect = item.id.clone();
             let selected = state.selected_external_ids.contains(&id);
+            let inspected = state.selected_cleaner_item_id.as_deref() == Some(item.id.as_str());
             let ratio = (item.size_bytes as f32 / max_bytes as f32).clamp(0.0, 1.0);
             let outcome = state.cleaner_item_outcome(&item.id);
             let mut title_row = row()
@@ -2235,17 +2306,43 @@ fn render_external_volume<S: GuiHost>(
                     outcome_subtitle_color(theme, o),
                 )
             } else {
-                (item.path.display().to_string(), k.c.text_muted)
+                (
+                    match lang {
+                        Language::En => {
+                            format!("{} file(s) · {}", item.file_count, item.path.display())
+                        }
+                        Language::Vi => {
+                            format!("{} tệp · {}", item.file_count, item.path.display())
+                        }
+                    },
+                    k.c.text_muted,
+                )
             };
-            let body = col().w_full().min_w(0.0).gap(2.0).child(title_row).child(
-                text(sub)
-                    .font(theme.ty_mono_path)
-                    .color(sub_col)
-                    .truncate()
-                    .w_full(),
-            );
+            let body = col()
+                .key(format!("external-item-{idx}"))
+                .role("button")
+                .label(format!(
+                    "{} ({}) — {}",
+                    item.label,
+                    format_bytes(item.size_bytes),
+                    item.path.display()
+                ))
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::InspectCleanerItem(id_inspect.clone()));
+                })
+                .child(title_row)
+                .child(
+                    text(sub)
+                        .font(theme.ty_mono_path)
+                        .color(sub_col)
+                        .truncate()
+                        .w_full(),
+                );
             let row_el = InteractiveRow::new(format!("external-item-row-{idx}"), &item.label, body)
-                .selected(selected)
+                .selected(inspected || selected)
                 .padding(10.0, 8.0)
                 .leading(
                     Checkbox::new(selected)
@@ -2254,7 +2351,8 @@ fn render_external_volume<S: GuiHost>(
                         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ToggleExternalItem(id.clone()));
                         })
-                        .build(k),
+                        .build(k)
+                        .key(format!("external-item-check-{idx}")),
                 )
                 .trailing(
                     col()

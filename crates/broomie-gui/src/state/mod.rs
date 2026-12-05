@@ -35,8 +35,9 @@ use broomie_core::monitor::{
     SmartHealthGrade, SmartPredictiveReport, SmartTrendDelta, TimerStatus,
 };
 use broomie_core::platform::{
-    CloudProvider, DevToolchain, ElevationPlan, LinuxDistro, OsKind, PackageManager,
-    PlatformProfile, PrivilegeLevel, TrustStatus, VolumeSanitizationProfile,
+    CloudProvider, DevToolchain, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro,
+    OsKind, PackageManager, PlatformProfile, PrivilegeLevel, TrustStatus,
+    VolumeSanitizationProfile,
 };
 use broomie_core::recovery::{
     EncryptionStatus, PartitionScheme, Recoverability, SnapshotProvider, ValidationLevel,
@@ -49,13 +50,14 @@ use broomie_core::{
     AutoStartBackend, AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo,
     BackgroundJobInfo, BackgroundJobState, BroomieConfig, CleanItemOutcome, CleanSummary,
     CleanupPlan, CoreBackend, CoreEvent, DaemonStatusInfo, DeletionMode, DevInfraInventory,
-    DiagnosticEntry, DiagnosticLevel, HiddenSpaceInsightCleanResult, InstallPackaging, Language,
-    OptimizationApplyResult, OptimizationCategory, OptimizationOutcome, OptimizationRecommendation,
-    OptimizationReport, OptimizationRisk, OptimizationSeverity, ScanProfile, ScanSummary,
-    SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult, SmartCareReport, ThemeKind,
-    TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult, UpdateCheckResult, UpdateMethod,
-    UpdateProgress, UpdateStage, VirusTotalHashVerdict, detect_install_packaging,
-    detect_update_install_target, load_logs_cleared_after,
+    DiagnosticEntry, DiagnosticLevel, ElevationPreference, HiddenSpaceInsightCleanResult,
+    InstallPackaging, Language, OptimizationAction, OptimizationApplyResult, OptimizationCategory,
+    OptimizationOutcome, OptimizationRecommendation, OptimizationReport, OptimizationRisk,
+    OptimizationSeverity, ScanProfile, ScanSummary, SlimCandidate, SlimExecutionOutcome,
+    SmartCareApplyResult, SmartCareReport, ThemeKind, TouchIdStatus, UniversalUpgradeApplyResult,
+    UpdateApplyResult, UpdateCheckResult, UpdateMethod, UpdateProgress, UpdateStage,
+    VirusTotalHashVerdict, detect_install_packaging, detect_update_install_target,
+    load_logs_cleared_after,
 };
 use broomie_i18n::tr;
 use chrono::{DateTime, Utc};
@@ -64,9 +66,10 @@ use serde::{Deserialize, Serialize};
 pub use actions::{FilePickTarget, FolderPickTarget, GuiAction};
 pub use agents::FlatAgentRow;
 pub use cleaner::{
-    CargoSweepOption, CleanerCategoryFilter, CleanerSubView, DevCachesSubView, DevCleanItemMeta,
-    DevEcosystem, DevEcosystemStat, DomainFilterMode, DomainSortBy, DomainStorageStats, RiskFilter,
-    classify_dev_ecosystem,
+    AgentStorageSortBy, AiModelSortBy, CargoSweepOption, CleanerCategoryFilter, CleanerSortBy,
+    CleanerSubView, CloudSortBy, DevCachesSubView, DevCleanItemMeta, DevEcosystem,
+    DevEcosystemStat, DevSortBy, DomainFilterMode, DomainSortBy, DomainStorageStats,
+    ExternalSortBy, GitHygieneSortBy, RiskFilter, classify_dev_ecosystem,
 };
 pub use disk::{
     AgeThresholdFilter, BasketPathStatus, DiskSubView, DupesMode, GUI_LARGE_FILE_THRESHOLDS_MB,
@@ -76,8 +79,10 @@ pub use modals::{
     CommandPaletteAction, CommandPaletteEntry, CommandPaletteState, ElevationTarget,
     GuiCleanAction, GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiOptimizeAction,
     GuiOptimizeConfirmOutcome, GuiToast, GuiToastLevel, UninstallLeftoverChoice,
-    UninstallReviewState, build_apply_update_confirm_modal, build_clean_items_confirm_modal,
-    build_smart_care_confirm_modal,
+    UninstallReviewState, build_apply_update_confirm_modal,
+    build_apply_update_confirm_modal_with_background, build_clean_items_confirm_modal,
+    build_daemon_busy_force_update_modal, build_empty_trash_confirm_modal,
+    build_run_hygiene_confirm_modal, build_smart_care_confirm_modal, build_touchid_confirm_modal,
 };
 pub use monitor::{MONITOR_HISTORY_CAP, ProcessSort};
 pub use permissions::{
@@ -92,8 +97,8 @@ pub use recovery::{
     media_category_label, parse_ddrescue_size_bytes, recoverability_filter_key,
 };
 pub use tools::{
-    AppSortBy, AppsSubView, OptimizeSubView, RemnantConfidenceFilter, is_package_pinned,
-    recompute_upgrade_plan_counts,
+    AppSortBy, AppsSubView, OptimizeSubView, OrphanSortBy, RemnantConfidenceFilter,
+    is_package_pinned, recompute_upgrade_plan_counts,
 };
 
 const MAX_ACTIVE_TOASTS: usize = 6;
@@ -340,7 +345,7 @@ impl MonitorSubView {
     }
 }
 
-/// Chart series identifier inside Monitor for hover tooltips and Wave B telemetry cards.
+/// Chart series identifier inside Monitor for hover tooltips and telemetry cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorChartKind {
     Cpu,
@@ -501,8 +506,23 @@ pub struct GuiState {
 
     // Deletion safety & Modals
     pub deletion_mode: DeletionMode,
+    /// Dedicated deletion mode for Developer Cleanup (`DevCaches`, `AiModels`, `AgentStorage`),
+    /// defaulting to `Permanent` so regenerable dev caches free space immediately.
+    pub dev_deletion_mode: DeletionMode,
+    /// Dedicated deletion mode for Git Worktree hygiene, defaulting conservatively to `Trash`.
+    pub git_worktree_deletion_mode: DeletionMode,
+    /// Bytes moved into OS Trash by recent live Trash-mode cleans that have not yet been emptied.
+    pub post_clean_trash_pending_bytes: u64,
+    /// Triggers auto-reload of Recovery Trash & metrics after emptying Trash.
+    pub recovery_trash_reload_needed: bool,
     pub confirm_modal: Option<GuiConfirmModal>,
     pub elevation_prompt: Option<GuiElevationPrompt>,
+    pub passwordless_elevation_active: bool,
+    pub elevation_probe_gen: u64,
+    pub pending_passwordless_fallback: Option<GuiElevationPrompt>,
+    pub session_elevation_password: Option<ElevationPassword>,
+    pub pending_elevation_password: Option<ElevationPassword>,
+    pub pending_cached_elevation_fallback: Option<GuiElevationPrompt>,
 
     // Cleaner & Dev Caches
     pub scan_summary: Option<ScanSummary>,
@@ -514,6 +534,8 @@ pub struct GuiState {
     pub cleaner_category_filter: CleanerCategoryFilter,
     pub cleaner_risk_filter: RiskFilter,
     pub cleaner_admin_only: bool,
+    pub cleaner_sort_by: CleanerSortBy,
+    pub cleaner_sort_desc: bool,
     pub post_clean_impact_dismissed: bool,
     pub last_health_score_before_clean: Option<u8>,
     pub dev_idle_days: u64,
@@ -524,21 +546,34 @@ pub struct GuiState {
     pub selected_external_ids: BTreeSet<String>,
     pub external_total_bytes: u64,
     pub external_scan_duration_ms: Option<u64>,
+    pub external_sort_by: ExternalSortBy,
+    pub external_sort_desc: bool,
     pub cloud_storage: Option<CloudStorageSummary>,
     pub cloud_search_query: String,
     pub cloud_provider_filter: Option<CloudProvider>,
+    pub cloud_sort_by: CloudSortBy,
+    pub cloud_sort_desc: bool,
     pub selected_cleaner_item_id: Option<String>,
     pub browser_domains: Vec<DomainStorageEntry>,
     pub domain_search_query: String,
     pub domain_filter_mode: DomainFilterMode,
     pub domain_browser_filter: Option<String>,
     pub domain_sort_by: DomainSortBy,
+    pub domain_sort_desc: bool,
     pub selected_browser_domains: BTreeSet<String>,
     pub selected_browser_domain: Option<String>,
 
     // v0.4.0 Dev, Persistence, Privacy & Plan State
     pub dev_caches_subview: DevCachesSubView,
     pub dev_ecosystem_filter: DevEcosystem,
+    pub dev_sort_by: DevSortBy,
+    pub dev_sort_desc: bool,
+    pub ai_model_sort_by: AiModelSortBy,
+    pub ai_model_sort_desc: bool,
+    pub agent_storage_sort_by: AgentStorageSortBy,
+    pub agent_storage_sort_desc: bool,
+    pub git_hygiene_sort_by: GitHygieneSortBy,
+    pub git_hygiene_sort_desc: bool,
     pub selected_dev_item_id: Option<String>,
     pub dev_settings_popover_open: bool,
     pub ai_models: Option<AiModelInventory>,
@@ -683,6 +718,11 @@ pub struct GuiState {
     pub last_uninstall_refs: Option<(String, Vec<ConfigReference>, Option<String>)>,
     pub orphaned_app_data: Vec<OrphanedAppEntry>,
     pub orphan_confidence_filter: Option<RemnantConfidenceFilter>,
+    pub orphan_kind_filter: Option<broomie_core::analyzer::RemnantKind>,
+    pub orphan_search_query: String,
+    pub orphan_sort_by: OrphanSortBy,
+    pub orphan_sort_desc: bool,
+    pub selected_orphan_id: Option<String>,
     pub selected_orphan_ids: BTreeSet<String>,
     pub outdated_report: Option<OutdatedReport>,
     pub outdated_manager_filter: Option<String>,
@@ -707,6 +747,8 @@ pub struct GuiState {
     pub pending_opt_confirm: Option<OptimizationRecommendation>,
     pub last_opt_result: Option<OptimizationApplyResult>,
     pub hygiene_timers: BTreeMap<String, TimerStatus>,
+    pub hygiene_last_runs: BTreeMap<String, String>,
+    pub dev_sweep_steps: Vec<broomie_core::DevCacheSweepStepInfo>,
     pub touchid_status: Option<TouchIdStatus>,
     pub last_touchid_detail: Option<String>,
     pub permissions_snapshot: SystemPermissionsSnapshot,
@@ -729,6 +771,8 @@ pub struct GuiState {
     pub update_progress: Option<UpdateProgress>,
     /// When `true`, the next `UpdateCheckReady` with an update opens the confirm dialog.
     pub update_prompt_after_check: bool,
+    /// When `true`, the next `UpdateCheckReady` with an update opens Force Update confirmation.
+    pub update_force_after_check: bool,
 
     // Data Recovery & Disk Imaging
     pub recovery: RecoveryState,
@@ -810,8 +854,18 @@ impl GuiState {
             daemon_status: None,
             background_jobs: Vec::new(),
             deletion_mode: DeletionMode::Trash,
+            dev_deletion_mode: DeletionMode::Permanent,
+            git_worktree_deletion_mode: DeletionMode::Trash,
+            post_clean_trash_pending_bytes: 0,
+            recovery_trash_reload_needed: false,
             confirm_modal: None,
             elevation_prompt: None,
+            passwordless_elevation_active: false,
+            elevation_probe_gen: 0,
+            pending_passwordless_fallback: None,
+            session_elevation_password: None,
+            pending_elevation_password: None,
+            pending_cached_elevation_fallback: None,
             scan_summary: None,
             clean_summary: None,
             cleaner_item_outcomes: BTreeMap::new(),
@@ -821,6 +875,8 @@ impl GuiState {
             cleaner_category_filter: CleanerCategoryFilter::All,
             cleaner_risk_filter: RiskFilter::All,
             cleaner_admin_only: false,
+            cleaner_sort_by: CleanerSortBy::default(),
+            cleaner_sort_desc: CleanerSortBy::default().default_desc(),
             post_clean_impact_dismissed: false,
             last_health_score_before_clean: None,
             dev_idle_days,
@@ -831,19 +887,32 @@ impl GuiState {
             selected_external_ids: BTreeSet::new(),
             external_total_bytes: 0,
             external_scan_duration_ms: None,
+            external_sort_by: ExternalSortBy::default(),
+            external_sort_desc: ExternalSortBy::default().default_desc(),
             cloud_storage: None,
             cloud_search_query: String::new(),
             cloud_provider_filter: None,
+            cloud_sort_by: CloudSortBy::default(),
+            cloud_sort_desc: CloudSortBy::default().default_desc(),
             selected_cleaner_item_id: None,
             browser_domains: Vec::new(),
             domain_search_query: String::new(),
             domain_filter_mode: DomainFilterMode::default(),
             domain_browser_filter: None,
             domain_sort_by: DomainSortBy::default(),
+            domain_sort_desc: DomainSortBy::default().default_desc(),
             selected_browser_domains: BTreeSet::new(),
             selected_browser_domain: None,
             dev_caches_subview: DevCachesSubView::DevCaches,
             dev_ecosystem_filter: DevEcosystem::All,
+            dev_sort_by: DevSortBy::default(),
+            dev_sort_desc: DevSortBy::default().default_desc(),
+            ai_model_sort_by: AiModelSortBy::default(),
+            ai_model_sort_desc: AiModelSortBy::default().default_desc(),
+            agent_storage_sort_by: AgentStorageSortBy::default(),
+            agent_storage_sort_desc: AgentStorageSortBy::default().default_desc(),
+            git_hygiene_sort_by: GitHygieneSortBy::default(),
+            git_hygiene_sort_desc: GitHygieneSortBy::default().default_desc(),
             selected_dev_item_id: None,
             dev_settings_popover_open: false,
             ai_models: None,
@@ -976,6 +1045,11 @@ impl GuiState {
             last_uninstall_refs: None,
             orphaned_app_data: Vec::new(),
             orphan_confidence_filter: None,
+            orphan_kind_filter: None,
+            orphan_search_query: String::new(),
+            orphan_sort_by: OrphanSortBy::Confidence,
+            orphan_sort_desc: true,
+            selected_orphan_id: None,
             selected_orphan_ids: BTreeSet::new(),
             outdated_report: None,
             outdated_manager_filter: None,
@@ -998,6 +1072,8 @@ impl GuiState {
             pending_opt_confirm: None,
             last_opt_result: None,
             hygiene_timers: BTreeMap::new(),
+            hygiene_last_runs: BTreeMap::new(),
+            dev_sweep_steps: Vec::new(),
             touchid_status: None,
             last_touchid_detail: None,
             permissions_snapshot,
@@ -1015,6 +1091,7 @@ impl GuiState {
             update_method,
             update_progress: None,
             update_prompt_after_check: false,
+            update_force_after_check: false,
             recovery: RecoveryState::default(),
             install_baseline: None,
             install_diff_report: None,
@@ -1094,6 +1171,322 @@ impl GuiState {
         }
     }
 
+    /// Returns the active [`ElevationPreference`], honoring unsaved draft edits when dirty.
+    pub fn active_elevation_preference(&self) -> ElevationPreference {
+        if self.settings_dirty {
+            self.settings_draft.elevation_preference
+        } else {
+            self.config.elevation_preference
+        }
+    }
+
+    /// Localized short label for an [`ElevationPreference`] option.
+    pub fn elevation_preference_label(&self, pref: ElevationPreference) -> &'static str {
+        let lang = self.active_lang();
+        match pref {
+            ElevationPreference::Auto => tr(lang, "elevation.pref.auto"),
+            ElevationPreference::InAppPassword => tr(lang, "elevation.pref.in_app"),
+            ElevationPreference::NativePrompt => tr(lang, "elevation.pref.native"),
+        }
+    }
+
+    /// Localized description for an [`ElevationPreference`] option.
+    pub fn elevation_preference_description(&self, pref: ElevationPreference) -> &'static str {
+        let lang = self.active_lang();
+        match pref {
+            ElevationPreference::Auto => tr(lang, "elevation.pref.auto_desc"),
+            ElevationPreference::InAppPassword => tr(lang, "elevation.pref.in_app_desc"),
+            ElevationPreference::NativePrompt => tr(lang, "elevation.pref.native_desc"),
+        }
+    }
+
+    /// Platform-specific native authentication guidance shown in Settings & Permissions.
+    pub fn elevation_platform_hint(&self) -> &'static str {
+        let lang = self.active_lang();
+        match &self.profile.os {
+            OsKind::Windows { .. } => tr(lang, "elevation.hint.windows"),
+            OsKind::MacOs { .. } => {
+                if self.touchid_status.as_ref().is_some_and(|t| t.enabled) {
+                    tr(lang, "elevation.hint.macos_touchid")
+                } else {
+                    tr(lang, "elevation.hint.macos")
+                }
+            }
+            OsKind::Linux(_) => {
+                if self
+                    .profile
+                    .elevation_tools
+                    .contains(&ElevationTool::Pkexec)
+                {
+                    tr(lang, "elevation.hint.linux_polkit")
+                } else {
+                    tr(lang, "elevation.hint.linux_sudo_only")
+                }
+            }
+        }
+    }
+
+    fn elevation_badge_for_authenticated_op(&self) -> (GuiToastLevel, &'static str) {
+        let lang = self.active_lang();
+        let pref = self.active_elevation_preference();
+        if pref == ElevationPreference::NativePrompt || !self.profile.supports_password_elevation()
+        {
+            (
+                GuiToastLevel::Info,
+                tr(lang, "elevation.badge.native_ready"),
+            )
+        } else if self.passwordless_elevation_active {
+            (
+                GuiToastLevel::Success,
+                tr(lang, "elevation.badge.sudo_active"),
+            )
+        } else if self.session_elevation_password.is_some() {
+            (
+                GuiToastLevel::Success,
+                tr(lang, "elevation.badge.session_cached"),
+            )
+        } else {
+            (
+                GuiToastLevel::Warn,
+                tr(lang, "elevation.badge.password_prompt"),
+            )
+        }
+    }
+
+    /// Returns the subtle status badge shown in the Confirm Modal for elevated actions.
+    pub fn confirm_modal_elevation_badge(&self) -> Option<(GuiToastLevel, &'static str)> {
+        let modal = self.confirm_modal.as_ref()?;
+        if !modal
+            .action
+            .requires_elevation(&self.profile, &self.slim_candidates)
+        {
+            return None;
+        }
+        Some(self.elevation_badge_for_authenticated_op())
+    }
+
+    /// Returns the subtle status badge shown in the Optimization inline confirm box when elevated.
+    pub fn optimization_confirm_elevation_badge(
+        &self,
+        rec: &OptimizationRecommendation,
+    ) -> Option<(GuiToastLevel, &'static str)> {
+        if self.profile.privilege != PrivilegeLevel::User {
+            return None;
+        }
+        let OptimizationAction::Command {
+            requires_elevation: Some(_),
+            ..
+        } = &rec.action
+        else {
+            return None;
+        };
+        Some(self.elevation_badge_for_authenticated_op())
+    }
+
+    /// Builds a [`GuiElevationPrompt`] when `action` requires elevation, or `None` otherwise.
+    pub fn build_elevation_prompt_for_confirm(
+        &self,
+        action: &GuiConfirmAction,
+    ) -> Option<GuiElevationPrompt> {
+        if self.profile.privilege != PrivilegeLevel::User
+            || !action.requires_elevation(&self.profile, &self.slim_candidates)
+        {
+            return None;
+        }
+        match action {
+            GuiConfirmAction::CleanItems { items, mode, .. }
+            | GuiConfirmAction::CleanGitWorktrees { items, mode, .. }
+            | GuiConfirmAction::CleanMediaDuplicates { items, mode }
+            | GuiConfirmAction::CleanExactDuplicates { items, mode }
+            | GuiConfirmAction::CleanHygiene { items, mode }
+            | GuiConfirmAction::CleanBrokenFiles { items, mode }
+            | GuiConfirmAction::CleanOrphans { items, mode }
+            | GuiConfirmAction::CleanExternalVolume { items, mode } => {
+                if *mode == DeletionMode::DryRun {
+                    return None;
+                }
+                let elevated_items: Vec<(CleanItem, ElevationPlan)> = items
+                    .iter()
+                    .filter_map(|item| {
+                        item.requires_elevation
+                            .as_ref()
+                            .map(|plan| (item.clone(), plan.clone()))
+                    })
+                    .collect();
+                if elevated_items.is_empty() {
+                    return None;
+                }
+                let password_supported = self.profile.supports_password_elevation()
+                    && elevated_items
+                        .iter()
+                        .all(|(_, plan)| plan.sudo_stdin_command().is_some());
+                Some(GuiElevationPrompt {
+                    target: ElevationTarget::CleanBatch {
+                        items: items.clone(),
+                        elevated_items: elevated_items.clone(),
+                        mode: *mode,
+                    },
+                    items: items.clone(),
+                    elevated_items,
+                    optimization: None,
+                    mode: Some(*mode),
+                    password_supported,
+                    error: None,
+                    attempts: 0,
+                    submitting: false,
+                })
+            }
+            GuiConfirmAction::ApplyOptimization {
+                recommendation,
+                dry_run: false,
+            } => {
+                let OptimizationAction::Command {
+                    requires_elevation: Some(plan),
+                    ..
+                } = &recommendation.action
+                else {
+                    return None;
+                };
+                let password_supported = self.profile.supports_password_elevation()
+                    && plan.sudo_stdin_command().is_some();
+                Some(GuiElevationPrompt {
+                    target: ElevationTarget::Optimize(recommendation.clone()),
+                    items: Vec::new(),
+                    elevated_items: Vec::new(),
+                    optimization: Some((**recommendation).clone()),
+                    mode: None,
+                    password_supported,
+                    error: None,
+                    attempts: 0,
+                    submitting: false,
+                })
+            }
+            GuiConfirmAction::SetTouchId {
+                enabled,
+                dry_run: false,
+            } => {
+                if !matches!(self.profile.os, OsKind::MacOs { .. }) {
+                    return None;
+                }
+                Some(GuiElevationPrompt {
+                    target: ElevationTarget::TouchId {
+                        enabled: *enabled,
+                        dry_run: false,
+                    },
+                    items: Vec::new(),
+                    elevated_items: Vec::new(),
+                    optimization: None,
+                    mode: None,
+                    password_supported: self.profile.supports_password_elevation(),
+                    error: None,
+                    attempts: 0,
+                    submitting: false,
+                })
+            }
+            GuiConfirmAction::SlimUniversalApps {
+                paths,
+                dry_run: false,
+            } => Some(GuiElevationPrompt {
+                target: ElevationTarget::Slim {
+                    paths: paths.clone(),
+                    dry_run: false,
+                },
+                items: Vec::new(),
+                elevated_items: Vec::new(),
+                optimization: None,
+                mode: None,
+                password_supported: self.profile.supports_password_elevation(),
+                error: None,
+                attempts: 0,
+                submitting: false,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Clears any buffered TOCTOU password fallback prompt.
+    pub fn clear_pending_passwordless_fallback(&mut self) {
+        self.pending_passwordless_fallback = None;
+    }
+
+    /// Returns `true` when an administrator password is cached in memory for this session.
+    #[must_use]
+    pub fn has_cached_session_elevation_password(&self) -> bool {
+        self.session_elevation_password.is_some()
+    }
+
+    /// Returns a zeroizing clone of the in-memory session elevation password, if cached.
+    #[must_use]
+    pub fn cached_session_elevation_password(&self) -> Option<ElevationPassword> {
+        self.session_elevation_password.clone()
+    }
+
+    pub(crate) fn clear_pending_elevation_password_only(&mut self) {
+        if let Some(mut pending) = self.pending_elevation_password.take() {
+            pending.clear();
+        }
+    }
+
+    /// Clears any in-flight pending elevation password and cached-fallback prompt.
+    pub fn clear_pending_elevation_auth(&mut self) {
+        self.clear_pending_elevation_password_only();
+        self.pending_cached_elevation_fallback = None;
+    }
+
+    /// Zeroizes and clears the in-memory cached session elevation password and pending auth state.
+    pub fn clear_session_elevation_password(&mut self) {
+        if let Some(mut cached) = self.session_elevation_password.take() {
+            cached.clear();
+        }
+        self.clear_pending_elevation_auth();
+    }
+
+    pub(crate) fn promote_pending_elevation_password(&mut self) {
+        if let Some(pwd) = self.pending_elevation_password.take() {
+            if let Some(mut prev) = self.session_elevation_password.take() {
+                prev.clear();
+            }
+            if !pwd.is_empty() {
+                self.session_elevation_password = Some(pwd);
+            }
+        }
+    }
+
+    /// Opens [`Self::elevation_prompt`] when a non-interactive `sudo -n` dispatch hits auth failure.
+    pub fn try_open_passwordless_fallback(&mut self, msg: &str) -> bool {
+        let Some(mut fallback) = self.pending_passwordless_fallback.take() else {
+            return false;
+        };
+        self.passwordless_elevation_active = false;
+        fallback.submitting = false;
+        fallback.attempts = fallback.attempts.saturating_add(1);
+        fallback.error = Some(format!(
+            "{} ({msg})",
+            tr(self.active_lang(), "elevation.fallback.sudo_expired")
+        ));
+        self.elevation_prompt = Some(fallback);
+        true
+    }
+
+    /// Opens [`Self::elevation_prompt`] when a cached session password fails auth mid-session.
+    pub fn try_open_cached_elevation_fallback(&mut self, msg: &str) -> bool {
+        let Some(mut fallback) = self.pending_cached_elevation_fallback.take() else {
+            return false;
+        };
+        if let Some(mut cached) = self.session_elevation_password.take() {
+            cached.clear();
+        }
+        self.clear_pending_elevation_password_only();
+        fallback.submitting = false;
+        fallback.attempts = fallback.attempts.saturating_add(1);
+        fallback.error = Some(format!(
+            "{} ({msg})",
+            tr(self.active_lang(), "elevation.fallback.cached_failed")
+        ));
+        self.elevation_prompt = Some(fallback);
+        true
+    }
+
     /// Applies a single [`CoreEvent`] emitted by [`CoreBackend::execute`] to this state.
     pub fn apply_event(&mut self, event: CoreEvent) {
         match event {
@@ -1141,14 +1534,31 @@ impl GuiState {
                 );
             }
             CoreEvent::CleanCompleted(summary) => {
+                self.clear_pending_passwordless_fallback();
+                self.pending_cached_elevation_fallback = None;
+                if matches!(summary.mode, DeletionMode::Permanent | DeletionMode::Shred)
+                    && summary.failed_count == 0
+                    && summary.succeeded_count > 0
+                {
+                    self.promote_pending_elevation_password();
+                } else {
+                    self.clear_pending_elevation_password_only();
+                }
                 self.apply_basket_clean_completed(&summary);
                 self.apply_clean_completed_event(summary);
             }
             CoreEvent::ElevationAuthFailed(msg) => {
+                if let Some(mut cached) = self.session_elevation_password.take() {
+                    cached.clear();
+                }
+                self.clear_pending_elevation_password_only();
                 if let Some(prompt) = &mut self.elevation_prompt {
+                    self.pending_cached_elevation_fallback = None;
                     prompt.submitting = false;
                     prompt.attempts = prompt.attempts.saturating_add(1);
                     prompt.error = Some(msg.clone());
+                } else if !self.try_open_passwordless_fallback(&msg) {
+                    self.try_open_cached_elevation_fallback(&msg);
                 }
                 let entry = self.make_diagnostic(
                     DiagnosticLevel::Warn,
@@ -1251,6 +1661,8 @@ impl GuiState {
                     config.idle_days,
                     format_scan_profile(config.default_profile)
                 );
+                let mut config = config;
+                config.ensure_builtin_hygiene_profiles();
                 let from_settings_save = std::mem::take(&mut self.settings_save_pending);
                 self.config = config.clone();
                 if from_settings_save || !self.settings_dirty {
@@ -1261,7 +1673,20 @@ impl GuiState {
                     self.settings_draft.pinned_packages = config.pinned_packages.clone();
                     self.settings_draft.whitelist_domains = config.whitelist_domains.clone();
                     self.settings_draft.onboarding_completed = config.onboarding_completed;
+                    for builtin in &config.hygiene_profiles {
+                        if let Some(existing) = self
+                            .settings_draft
+                            .hygiene_profiles
+                            .iter_mut()
+                            .find(|p| p.name == builtin.name)
+                        {
+                            *existing = builtin.clone();
+                        } else {
+                            self.settings_draft.hygiene_profiles.push(builtin.clone());
+                        }
+                    }
                 }
+                self.refresh_dev_sweep_steps();
                 for entry in &mut self.browser_domains {
                     entry.is_allowlisted = self
                         .config
@@ -1616,6 +2041,16 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::OptimizationApplied(res) => {
+                self.clear_pending_passwordless_fallback();
+                self.pending_cached_elevation_fallback = None;
+                if matches!(
+                    res.outcome,
+                    OptimizationOutcome::Applied | OptimizationOutcome::Unchanged
+                ) {
+                    self.promote_pending_elevation_password();
+                } else {
+                    self.clear_pending_elevation_password_only();
+                }
                 self.pending_opt_confirm = None;
                 self.elevation_prompt = None;
                 match res.outcome {
@@ -1718,6 +2153,14 @@ impl GuiState {
                     if res.clean_summary.succeeded_count > 0 {
                         self.recovery.loaded_once = false;
                     }
+                    if res.clean_summary.mode == DeletionMode::Trash
+                        && res.clean_summary.freed_bytes > 0
+                    {
+                        self.post_clean_trash_pending_bytes = self
+                            .post_clean_trash_pending_bytes
+                            .saturating_add(res.clean_summary.freed_bytes);
+                        self.recovery_trash_reload_needed = true;
+                    }
                     self.prune_cleaned_outcomes(&res.clean_summary);
                     self.post_clean_impact_dismissed = false;
                     if self.last_health_score_before_clean.is_none() {
@@ -1803,6 +2246,8 @@ impl GuiState {
                     if summary.succeeded_count > 0 {
                         self.recovery.loaded_once = false;
                     }
+                    self.hygiene_last_runs
+                        .insert(profile_name.clone(), chrono::Utc::now().to_rfc3339());
                     self.prune_cleaned_outcomes(&summary);
                 }
                 if summary.failed_count > 0 {
@@ -1855,6 +2300,11 @@ impl GuiState {
                 );
                 let present: BTreeSet<String> = entries.iter().map(|e| e.id.clone()).collect();
                 self.selected_orphan_ids.retain(|id| present.contains(id));
+                if let Some(sel) = &self.selected_orphan_id
+                    && !present.contains(sel)
+                {
+                    self.selected_orphan_id = None;
+                }
                 self.orphaned_app_data = entries;
                 self.busy = false;
             }
@@ -1946,6 +2396,10 @@ impl GuiState {
                     "Hygiene timer '{profile_name}' ({}): {}",
                     status.backend, status.detail
                 );
+                if let Some(last) = &status.last_run_at {
+                    self.hygiene_last_runs
+                        .insert(profile_name.clone(), last.clone());
+                }
                 self.hygiene_timers.insert(profile_name, status);
                 self.busy = false;
             }
@@ -1992,14 +2446,20 @@ impl GuiState {
                     format!("Up to date (v{})", res.current_version)
                 };
                 let lang = self.active_lang();
-                if std::mem::take(&mut self.update_prompt_after_check) {
+                let force_after = std::mem::take(&mut self.update_force_after_check);
+                let prompt_after = std::mem::take(&mut self.update_prompt_after_check);
+                if force_after || prompt_after {
                     if res.update_available {
                         if !self.update_applying && self.confirm_modal.is_none() {
-                            self.confirm_modal = Some(build_apply_update_confirm_modal(
-                                lang,
-                                &res,
-                                self.update_method,
-                            ));
+                            let bg_items = self.active_background_work_for_update();
+                            self.confirm_modal =
+                                Some(build_apply_update_confirm_modal_with_background(
+                                    lang,
+                                    &res,
+                                    self.update_method,
+                                    &bg_items,
+                                    force_after,
+                                ));
                         }
                     } else {
                         self.push_toast(
@@ -2071,6 +2531,13 @@ impl GuiState {
                 dry_run,
                 detail,
             } => {
+                self.clear_pending_passwordless_fallback();
+                self.pending_cached_elevation_fallback = None;
+                if !dry_run {
+                    self.promote_pending_elevation_password();
+                } else {
+                    self.clear_pending_elevation_password_only();
+                }
                 self.elevation_prompt = None;
                 let tag = if dry_run { " (dry-run)" } else { "" };
                 self.status_message = format!("Touch ID{tag}: {detail}");
@@ -2100,6 +2567,17 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::SlimApplied(outcomes) => {
+                self.clear_pending_passwordless_fallback();
+                self.pending_cached_elevation_fallback = None;
+                if !outcomes.is_empty()
+                    && outcomes
+                        .iter()
+                        .any(|o| o.error.is_none() && o.binaries_slimmed > 0)
+                {
+                    self.promote_pending_elevation_password();
+                } else {
+                    self.clear_pending_elevation_password_only();
+                }
                 self.elevation_prompt = None;
                 let succeeded = outcomes.iter().filter(|o| o.error.is_none()).count();
                 let failed = outcomes.iter().filter(|o| o.error.is_some()).count();
@@ -2140,6 +2618,11 @@ impl GuiState {
                 self.recovery.audit_undo_sessions = sessions;
                 self.recovery.trash_items = items;
                 self.recovery.trash_permission_notices = permission_notices;
+                if self.recovery.trash_items.is_empty()
+                    && self.recovery.trash_permission_notices.is_empty()
+                {
+                    self.post_clean_trash_pending_bytes = 0;
+                }
                 self.recovery.loaded_once = true;
                 self.busy = false;
             }
@@ -3225,6 +3708,8 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::Error(msg) => {
+                self.clear_pending_passwordless_fallback();
+                self.clear_pending_elevation_auth();
                 if let Some(prompt) = &mut self.elevation_prompt
                     && prompt.submitting
                 {
@@ -3241,6 +3726,7 @@ impl GuiState {
                 self.update_applying = false;
                 self.update_progress = None;
                 self.update_prompt_after_check = false;
+                self.update_force_after_check = false;
                 self.smart_care_scanning = false;
                 self.smart_care_applying = false;
                 self.smart_care_auto_prompt_after_scan = false;
@@ -3253,15 +3739,99 @@ impl GuiState {
                     "section={:?}\nbackend={:?}",
                     self.section, self.runtime_info.mode
                 ));
+                let is_daemon_busy = broomie_core::is_daemon_busy_error_message(&msg);
                 let entry = self.make_diagnostic(
-                    DiagnosticLevel::Error,
+                    if is_daemon_busy {
+                        DiagnosticLevel::Warn
+                    } else {
+                        DiagnosticLevel::Error
+                    },
                     "broomie_gui::core",
                     msg.clone(),
                     detail,
                 );
                 self.push_diagnostic(entry, true);
-                self.status_message = format!("Error: {msg}");
+                if is_daemon_busy {
+                    let lang = self.active_lang();
+                    let bg_items = self.active_background_work_for_update();
+                    self.confirm_modal = Some(build_daemon_busy_force_update_modal(
+                        lang,
+                        self.update_check.as_ref(),
+                        self.update_method,
+                        &bg_items,
+                        &msg,
+                    ));
+                    self.status_message = tr(lang, "update.daemon_busy_redirect").to_string();
+                } else {
+                    self.status_message = format!("Error: {msg}");
+                }
                 self.busy = false;
+            }
+            CoreEvent::TrashEmptied(summary) => {
+                self.busy = false;
+                let lang = self.active_lang();
+                let count_str = summary.items_removed.to_string();
+                let size_str = format_bytes(summary.bytes_freed);
+                let failed_str = summary.failed_count.to_string();
+
+                let (level, toast_msg) = if summary.dry_run {
+                    (
+                        GuiToastLevel::Info,
+                        broomie_i18n::tr(lang, "recovery.trash.empty_dry_run_toast")
+                            .replace("{count}", &count_str)
+                            .replace("{size}", &size_str),
+                    )
+                } else {
+                    self.disk_rescan_needed = true;
+                    self.large_files_scanned_root = None;
+                    self.recovery_trash_reload_needed = true;
+                    self.recovery.loaded_once = false;
+                    self.recovery.trash_permission_notices = summary.permission_notices.clone();
+                    if summary.failed_count == 0 {
+                        self.recovery.trash_items.clear();
+                        self.recovery.selected_trash_ids.clear();
+                        self.recovery.audit_undo_sessions.clear();
+                        self.post_clean_trash_pending_bytes = 0;
+                        if summary.items_removed == 0 && summary.bytes_freed == 0 {
+                            (
+                                GuiToastLevel::Info,
+                                broomie_i18n::tr(lang, "recovery.trash.empty_already").to_string(),
+                            )
+                        } else {
+                            (
+                                GuiToastLevel::Success,
+                                broomie_i18n::tr(lang, "recovery.trash.emptied_toast")
+                                    .replace("{count}", &count_str)
+                                    .replace("{size}", &size_str),
+                            )
+                        }
+                    } else if summary.items_removed > 0 {
+                        self.post_clean_trash_pending_bytes = self
+                            .post_clean_trash_pending_bytes
+                            .saturating_sub(summary.bytes_freed);
+                        (
+                            GuiToastLevel::Warn,
+                            broomie_i18n::tr(lang, "recovery.trash.empty_partial_toast")
+                                .replace("{count}", &count_str)
+                                .replace("{size}", &size_str)
+                                .replace("{failed}", &failed_str),
+                        )
+                    } else {
+                        (
+                            GuiToastLevel::Error,
+                            broomie_i18n::tr(lang, "recovery.trash.empty_failed_toast")
+                                .replace("{failed}", &failed_str),
+                        )
+                    }
+                };
+                self.recovery.last_empty_trash_summary = Some(summary);
+                self.status_message = toast_msg.clone();
+                self.push_toast(
+                    level,
+                    broomie_i18n::tr(lang, "recovery.trash.empty_btn"),
+                    toast_msg,
+                    None,
+                );
             }
         }
     }
@@ -3302,6 +3872,7 @@ impl GuiState {
 
     /// Closes any active elevation prompt without authenticating.
     pub fn cancel_elevation_prompt(&mut self) {
+        self.clear_pending_elevation_auth();
         self.elevation_prompt = None;
     }
 
@@ -3661,6 +4232,16 @@ pub fn format_deletion_mode(mode: DeletionMode) -> &'static str {
     }
 }
 
+/// Formats a [`DeletionMode`] into a localized label via `broomie-i18n`.
+pub fn format_deletion_mode_localized(lang: Language, mode: DeletionMode) -> &'static str {
+    match mode {
+        DeletionMode::DryRun => tr(lang, "delete_mode.dry_run"),
+        DeletionMode::Trash => tr(lang, "delete_mode.trash"),
+        DeletionMode::Permanent => tr(lang, "delete_mode.permanent"),
+        DeletionMode::Shred => tr(lang, "delete_mode.shred"),
+    }
+}
+
 /// Formats a [`ThemeKind`] into its `broomie-i18n` key.
 pub fn theme_i18n_key(theme: ThemeKind) -> &'static str {
     match theme {
@@ -3887,6 +4468,50 @@ pub fn format_remnant_kind(kind: broomie_core::analyzer::RemnantKind) -> &'stati
     }
 }
 
+/// Formats a [`broomie_core::analyzer::RemnantKind`] into a localized short badge label.
+pub fn format_remnant_kind_localized(
+    lang: Language,
+    kind: broomie_core::analyzer::RemnantKind,
+) -> &'static str {
+    match (lang, kind) {
+        (Language::En, broomie_core::analyzer::RemnantKind::Config) => "Config",
+        (Language::Vi, broomie_core::analyzer::RemnantKind::Config) => "Cấu hình",
+        (Language::En, broomie_core::analyzer::RemnantKind::Cache) => "Cache",
+        (Language::Vi, broomie_core::analyzer::RemnantKind::Cache) => "Bộ nhớ đệm",
+        (Language::En, broomie_core::analyzer::RemnantKind::Data) => "Data",
+        (Language::Vi, broomie_core::analyzer::RemnantKind::Data) => "Dữ liệu",
+        (Language::En, broomie_core::analyzer::RemnantKind::Log) => "Log",
+        (Language::Vi, broomie_core::analyzer::RemnantKind::Log) => "Nhật ký",
+        (Language::En, broomie_core::analyzer::RemnantKind::LaunchAgent) => "LaunchAgent",
+        (Language::Vi, broomie_core::analyzer::RemnantKind::LaunchAgent) => "Tác nhân nền",
+    }
+}
+
+/// Formats a [`broomie_core::analyzer::RemnantKind`] into a localized descriptive category label.
+pub fn format_remnant_kind_detail(
+    lang: Language,
+    kind: broomie_core::analyzer::RemnantKind,
+) -> &'static str {
+    match (lang, kind) {
+        (Language::En, broomie_core::analyzer::RemnantKind::Config) => {
+            "Preferences & Configuration"
+        }
+        (Language::Vi, broomie_core::analyzer::RemnantKind::Config) => "Tùy chọn & Cấu hình",
+        (Language::En, broomie_core::analyzer::RemnantKind::Cache) => "Application Cache",
+        (Language::Vi, broomie_core::analyzer::RemnantKind::Cache) => "Bộ nhớ đệm ứng dụng",
+        (Language::En, broomie_core::analyzer::RemnantKind::Data) => "Application Data & Support",
+        (Language::Vi, broomie_core::analyzer::RemnantKind::Data) => "Dữ liệu & Hỗ trợ ứng dụng",
+        (Language::En, broomie_core::analyzer::RemnantKind::Log) => "Diagnostic Logs",
+        (Language::Vi, broomie_core::analyzer::RemnantKind::Log) => "Nhật ký chẩn đoán",
+        (Language::En, broomie_core::analyzer::RemnantKind::LaunchAgent) => {
+            "Background Launch Agent"
+        }
+        (Language::Vi, broomie_core::analyzer::RemnantKind::LaunchAgent) => {
+            "Tác nhân nền khởi chạy"
+        }
+    }
+}
+
 /// Formats a [`broomie_core::analyzer::RemnantConfidence`] into a human-readable label.
 pub fn format_remnant_confidence(
     confidence: broomie_core::analyzer::RemnantConfidence,
@@ -3896,6 +4521,133 @@ pub fn format_remnant_confidence(
         broomie_core::analyzer::RemnantConfidence::Medium => "Medium",
         broomie_core::analyzer::RemnantConfidence::High => "High",
     }
+}
+
+/// Formats a [`broomie_core::analyzer::RemnantConfidence`] into a localized badge label.
+pub fn format_remnant_confidence_localized(
+    lang: Language,
+    confidence: broomie_core::analyzer::RemnantConfidence,
+) -> &'static str {
+    match (lang, confidence) {
+        (Language::En, broomie_core::analyzer::RemnantConfidence::Low) => "Low",
+        (Language::Vi, broomie_core::analyzer::RemnantConfidence::Low) => "Thấp",
+        (Language::En, broomie_core::analyzer::RemnantConfidence::Medium) => "Medium",
+        (Language::Vi, broomie_core::analyzer::RemnantConfidence::Medium) => "Trung bình",
+        (Language::En, broomie_core::analyzer::RemnantConfidence::High) => "High",
+        (Language::Vi, broomie_core::analyzer::RemnantConfidence::High) => "Cao",
+    }
+}
+
+/// Abbreviates `/Users/<name>/...` or `/home/<name>/...` prefixes to `~/...` for readable subtitles.
+pub fn abbreviate_home_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    for prefix in ["/Users/", "/home/"] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            if let Some(slash) = rest.find('/') {
+                return format!("~{}", &rest[slash..]);
+            }
+            return "~".to_string();
+        }
+    }
+    raw.into_owned()
+}
+
+/// Extracts a concise human-readable location bucket (e.g. `~/Library/Application Support`) for a path.
+pub fn orphan_location_root(path: &std::path::Path) -> String {
+    let abbrev = abbreviate_home_path(path);
+    let known_roots = [
+        "~/Library/Application Support",
+        "~/Library/Containers",
+        "~/Library/Group Containers",
+        "~/Library/Preferences",
+        "~/Library/Caches",
+        "~/Library/Logs",
+        "~/Library/LaunchAgents",
+        "~/Library/Saved Application State",
+        "~/Library/WebKit",
+        "~/Library/HTTPStorages",
+        "~/.config",
+        "~/.cache",
+        "~/.local/share",
+        "~/.local/state",
+        "/Library/Application Support",
+        "/Library/Preferences",
+        "/Library/Caches",
+        "/Library/LaunchAgents",
+        "/Library/LaunchDaemons",
+    ];
+    for root in known_roots {
+        if abbrev == root || abbrev.starts_with(&format!("{root}/")) {
+            return root.to_string();
+        }
+    }
+    path.parent().map(abbreviate_home_path).unwrap_or(abbrev)
+}
+
+/// Formats an inferred orphan app identifier (including reverse-DNS bundle IDs) into a crisp display title.
+pub fn friendly_orphan_title(app_guess: &str) -> String {
+    friendly_orphan_title_localized(Language::En, app_guess)
+}
+
+/// Formats an inferred orphan app identifier (including reverse-DNS bundle IDs) into a crisp
+/// localized display title, translating the empty fallback in EN/VI.
+pub fn friendly_orphan_title_localized(lang: Language, app_guess: &str) -> String {
+    let trimmed = app_guess.trim();
+    if trimmed.is_empty() {
+        return tr(lang, "gui.apps.orphans_unknown_app").to_string();
+    }
+    let parts: Vec<&str> = trimmed.split('.').filter(|p| !p.is_empty()).collect();
+    let is_rdns_tld = parts.first().is_some_and(|first| {
+        matches!(
+            first.to_ascii_lowercase().as_str(),
+            "com"
+                | "org"
+                | "net"
+                | "io"
+                | "app"
+                | "dev"
+                | "us"
+                | "co"
+                | "me"
+                | "uk"
+                | "de"
+                | "fr"
+                | "jp"
+                | "cn"
+                | "ai"
+                | "tv"
+                | "gg"
+                | "ch"
+                | "eu"
+        )
+    });
+    if parts.len() >= 3 && is_rdns_tld {
+        let mut words: Vec<String> = Vec::new();
+        for part in &parts[1..] {
+            if words
+                .last()
+                .is_some_and(|prev| prev.eq_ignore_ascii_case(part))
+            {
+                continue;
+            }
+            let has_upper = part.chars().any(|c| c.is_ascii_uppercase());
+            if has_upper {
+                words.push((*part).to_string());
+            } else {
+                let mut chars = part.chars();
+                let mut cap = String::with_capacity(part.len());
+                if let Some(first) = chars.next() {
+                    cap.push(first.to_ascii_uppercase());
+                    cap.push_str(chars.as_str());
+                }
+                words.push(cap);
+            }
+        }
+        if !words.is_empty() {
+            return words.join(" ");
+        }
+    }
+    trimmed.to_string()
 }
 
 /// Formats a byte count into human-readable IEC units.
@@ -4305,6 +5057,7 @@ pub enum TaskSlot {
     RecoveryImage,
     RecoveryPreview,
     RecoveryExport,
+    RecoveryEmptyTrash,
     Agents,
     Radar,
     Apps,
@@ -4346,6 +5099,7 @@ impl TaskSlot {
             Self::RecoveryImage => "recovery-image",
             Self::RecoveryPreview => "recovery-preview",
             Self::RecoveryExport => "recovery-export",
+            Self::RecoveryEmptyTrash => "recovery-empty-trash",
             Self::Agents => "agents",
             Self::Radar => "radar",
             Self::Apps => "apps",
@@ -4409,6 +5163,8 @@ impl TaskSlot {
             (Self::RecoveryPreview, Language::Vi) => "Xem trước tệp khôi phục",
             (Self::RecoveryExport, Language::En) => "Recovery Export / Restore",
             (Self::RecoveryExport, Language::Vi) => "Xuất / Khôi phục tệp",
+            (Self::RecoveryEmptyTrash, Language::En) => "Empty OS Trash",
+            (Self::RecoveryEmptyTrash, Language::Vi) => "Dọn Thùng rác hệ thống",
             (Self::Agents, Language::En) => "Coding Agents Scan",
             (Self::Agents, Language::Vi) => "Quét Coding Agents",
             (Self::Radar, Language::En) => "Junk Radar & Audit",
@@ -4463,6 +5219,37 @@ pub fn format_elapsed_secs(elapsed_secs: u64) -> String {
 }
 
 impl GuiState {
+    /// Returns the deletion mode active for the current `DevCaches` subview.
+    pub fn active_dev_deletion_mode(&self) -> DeletionMode {
+        if self.dev_caches_subview == DevCachesSubView::GitHygiene {
+            self.git_worktree_deletion_mode
+        } else {
+            self.dev_deletion_mode
+        }
+    }
+
+    /// Returns the deletion mode scoped to the active section (`DevCaches` vs global cleanup).
+    pub fn active_deletion_mode(&self) -> DeletionMode {
+        if self.section == GuiSection::DevCaches {
+            self.active_dev_deletion_mode()
+        } else {
+            self.deletion_mode
+        }
+    }
+
+    /// Updates the deletion mode for the active section/subview without overwriting peer scopes.
+    pub fn set_active_deletion_mode(&mut self, mode: DeletionMode) {
+        if self.section == GuiSection::DevCaches {
+            if self.dev_caches_subview == DevCachesSubView::GitHygiene {
+                self.git_worktree_deletion_mode = mode;
+            } else {
+                self.dev_deletion_mode = mode;
+            }
+        } else {
+            self.deletion_mode = mode;
+        }
+    }
+
     /// Returns active user/section tasks currently running (excluding silent `MonitorTick` polls).
     pub fn visible_running_tasks(&self) -> Vec<&RunningTaskInfo> {
         self.running_tasks
@@ -4479,6 +5266,119 @@ impl GuiState {
             .filter(|j| j.state == BackgroundJobState::Running)
             .count();
         running_daemon_jobs + self.visible_running_tasks().len()
+    }
+
+    /// Returns human-readable descriptions of active non-update background tasks or running daemon
+    /// jobs that block a normal (non-forced) self-update.
+    pub fn active_background_work_for_update(&self) -> Vec<String> {
+        let lang = self.active_lang();
+        let mut items = Vec::new();
+        let local_tasks: Vec<&RunningTaskInfo> = self
+            .visible_running_tasks()
+            .into_iter()
+            .filter(|t| t.slot != TaskSlot::Update)
+            .collect();
+        if !local_tasks.is_empty() {
+            let preview: Vec<&str> = local_tasks
+                .iter()
+                .take(2)
+                .map(|t| t.label.as_str())
+                .collect();
+            let suffix = if local_tasks.len() > 2 {
+                format!(", +{}", local_tasks.len() - 2)
+            } else {
+                String::new()
+            };
+            items.push(format!(
+                "{} ({}: {}{})",
+                tr(lang, "update.bg_local_tasks"),
+                local_tasks.len(),
+                preview.join(", "),
+                suffix,
+            ));
+        }
+
+        let running_jobs: Vec<&BackgroundJobInfo> = self
+            .background_jobs
+            .iter()
+            .filter(|j| j.state == BackgroundJobState::Running)
+            .collect();
+        if !running_jobs.is_empty() {
+            let preview: Vec<&str> = running_jobs
+                .iter()
+                .take(2)
+                .map(|j| j.label.as_str())
+                .collect();
+            let suffix = if running_jobs.len() > 2 {
+                format!(", +{}", running_jobs.len() - 2)
+            } else {
+                String::new()
+            };
+            items.push(format!(
+                "{} ({}: {}{})",
+                tr(lang, "update.bg_daemon_jobs"),
+                running_jobs.len(),
+                preview.join(", "),
+                suffix,
+            ));
+        } else {
+            let daemon_active_jobs = match (&self.daemon_status, &self.runtime_info.mode) {
+                (Some(info), _) if info.active_jobs > 0 => info.active_jobs,
+                (_, BackendMode::Daemon { active_jobs, .. }) if *active_jobs > 0 => *active_jobs,
+                _ => 0,
+            };
+            if daemon_active_jobs > 0 {
+                items.push(format!(
+                    "{} ({daemon_active_jobs})",
+                    tr(lang, "update.bg_daemon_jobs")
+                ));
+            }
+        }
+        items
+    }
+}
+
+impl Drop for GuiState {
+    fn drop(&mut self) {
+        self.clear_session_elevation_password();
+        self.clear_pending_passwordless_fallback();
+    }
+}
+
+impl GuiState {
+    /// Returns configured hygiene profiles, backfilling any missing built-in profiles such as
+    /// `dev-cache-sweep` from older config files.
+    pub fn ensured_hygiene_profiles(&self) -> Vec<broomie_core::config::HygieneProfile> {
+        let mut profiles = self.config.hygiene_profiles.clone();
+        for builtin in broomie_core::config::default_hygiene_profiles() {
+            if !profiles.iter().any(|p| p.name == builtin.name) {
+                profiles.push(builtin);
+            }
+        }
+        profiles
+    }
+
+    /// Returns editable draft hygiene profiles, backfilling missing built-in profiles without
+    /// altering card order.
+    pub fn ensured_draft_hygiene_profiles(&self) -> Vec<broomie_core::config::HygieneProfile> {
+        let mut profiles = self.settings_draft.hygiene_profiles.clone();
+        for builtin in broomie_core::config::default_hygiene_profiles() {
+            if !profiles.iter().any(|p| p.name == builtin.name) {
+                profiles.push(builtin);
+            }
+        }
+        profiles
+    }
+
+    /// Refreshes the cached `dev-cache-sweep` step/tool availability summary outside `render()`.
+    pub fn refresh_dev_sweep_steps(&mut self) {
+        let stale_days = self
+            .ensured_draft_hygiene_profiles()
+            .into_iter()
+            .find(|p| p.is_dev_cache_sweep())
+            .map(|p| p.effective_stale_days(self.config.idle_days))
+            .unwrap_or(broomie_core::DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS);
+        self.dev_sweep_steps = broomie_core::inspect_dev_cache_sweep_steps(stale_days);
     }
 }
 
@@ -4498,4 +5398,164 @@ pub fn next_autostart_toggle_target(state: &GuiState) -> (bool, AutoStartMode) {
         _ => state.selected_autostart_mode,
     };
     (next_enabled, mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_core::cleaners::{CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::platform::{ElevationPlan, ElevationTool, PlatformProfile, PrivilegeLevel};
+    use broomie_core::{
+        CoreBackend, MockCoreBackend, OptimizationAction, OptimizationCategory,
+        OptimizationRecommendation, OptimizationRisk, OptimizationSeverity, OptimizationSummary,
+    };
+
+    fn unix_user_profile(backend: &MockCoreBackend, has_pkexec: bool) -> PlatformProfile {
+        let mut profile = backend.profile();
+        profile.privilege = PrivilegeLevel::User;
+        profile.elevation_tools = if has_pkexec {
+            vec![ElevationTool::Pkexec, ElevationTool::Sudo]
+        } else {
+            vec![ElevationTool::Sudo]
+        };
+        profile
+    }
+
+    fn elevated_clean_item(profile: &PlatformProfile) -> CleanItem {
+        let plan = ElevationPlan::for_command(
+            profile,
+            "journalctl",
+            &["--vacuum-size=64M"],
+            "Vacuum system journal",
+        )
+        .expect("elevation plan");
+        CleanItem {
+            id: "elev-test-1".to_string(),
+            cleaner_id: "system.journal".to_string(),
+            label: "System journal".to_string(),
+            path: PathBuf::from("/var/log/journal"),
+            allowed_root: None,
+            size_bytes: 1024 * 1024,
+            file_count: 2,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Moderate,
+            method: CleanMethod::CliCommand {
+                program: "journalctl".to_string(),
+                args: vec!["--vacuum-size=64M".to_string()],
+            },
+            selected_by_default: true,
+            requires_elevation: Some(plan),
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn elevation_prompt_fallback_and_badges_respect_preference_and_platform() {
+        let backend = MockCoreBackend::new();
+        let pkexec_profile = unix_user_profile(&backend, true);
+        let sudo_only_profile = unix_user_profile(&backend, false);
+        let mut gui = GuiState::new(pkexec_profile.clone(), backend.config());
+
+        // DryRun or non-elevated actions must not trigger elevation prompt.
+        let elev_item = elevated_clean_item(&pkexec_profile);
+        let dry_action = GuiConfirmAction::CleanItems {
+            section: GuiSection::Cleaner,
+            items: vec![elev_item.clone()],
+            mode: DeletionMode::DryRun,
+        };
+        assert!(
+            gui.build_elevation_prompt_for_confirm(&dry_action)
+                .is_none()
+        );
+
+        let trash_action = GuiConfirmAction::CleanItems {
+            section: GuiSection::Cleaner,
+            items: vec![elev_item.clone()],
+            mode: DeletionMode::Trash,
+        };
+        let prompt = gui
+            .build_elevation_prompt_for_confirm(&trash_action)
+            .expect("elevated confirm action produces prompt");
+        assert!(prompt.password_supported);
+        assert!(!prompt.native_prompt_requires_tty(&gui.profile));
+
+        // Linux sudo-only item (no pkexec) detects TTY requirement cleanly.
+        let tty_action = GuiConfirmAction::CleanItems {
+            section: GuiSection::Cleaner,
+            items: vec![elevated_clean_item(&sudo_only_profile)],
+            mode: DeletionMode::Trash,
+        };
+        let tty_prompt = gui
+            .build_elevation_prompt_for_confirm(&tty_action)
+            .expect("tty prompt");
+        assert!(tty_prompt.native_prompt_requires_tty(&sudo_only_profile));
+
+        // Confirm modal & optimization confirm badges reflect active sudo -n vs NativePrompt.
+        gui.passwordless_elevation_active = true;
+        gui.confirm_modal = Some(build_clean_items_confirm_modal(
+            Language::En,
+            vec![elev_item.clone()],
+            DeletionMode::Trash,
+            trash_action.clone(),
+        ));
+        let (lvl, badge) = gui
+            .confirm_modal_elevation_badge()
+            .expect("elevated confirm badge");
+        assert_eq!(lvl, GuiToastLevel::Success);
+        assert!(badge.contains("sudo"));
+
+        gui.settings_draft.elevation_preference = ElevationPreference::NativePrompt;
+        gui.settings_dirty = true;
+        let (lvl_nat, badge_nat) = gui
+            .confirm_modal_elevation_badge()
+            .expect("native preference badge");
+        assert_eq!(lvl_nat, GuiToastLevel::Info);
+        assert_eq!(badge_nat, tr(Language::En, "elevation.badge.native_ready"));
+
+        // Optimization confirm badge tracks elevated Command recommendations.
+        gui.settings_dirty = false;
+        let opt_rec = OptimizationRecommendation {
+            id: "opt-elev".to_string(),
+            title: "Flush DNS".to_string(),
+            category: OptimizationCategory::System,
+            severity: OptimizationSeverity::Info,
+            risk: OptimizationRisk::Moderate,
+            summary: OptimizationSummary {
+                root_cause: "Stale DNS cache".to_string(),
+                evidence: Vec::new(),
+                why_it_matters: "Clear stale lookups".to_string(),
+                expected_outcome: "Flushes systemd-resolved cache".to_string(),
+                rollback_note: None,
+            },
+            action: OptimizationAction::Command {
+                program: "resolvectl".to_string(),
+                args: vec!["flush-caches".to_string()],
+                requires_elevation: elev_item.requires_elevation.clone(),
+            },
+            reversible: false,
+        };
+        assert_eq!(
+            gui.optimization_confirm_elevation_badge(&opt_rec)
+                .map(|(l, _)| l),
+            Some(GuiToastLevel::Success)
+        );
+        gui.pending_opt_confirm = Some(opt_rec);
+
+        // TOCTOU fallback opens elevation_prompt once with incremented attempts and error message.
+        gui.pending_passwordless_fallback = Some(prompt);
+        assert!(gui.try_open_passwordless_fallback("sudo: a password is required"));
+        assert!(!gui.passwordless_elevation_active);
+        let opened = gui.elevation_prompt.as_ref().expect("fallback opened");
+        assert_eq!(opened.attempts, 1);
+        assert!(!opened.submitting);
+        assert!(
+            opened
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("sudo: a password is required"))
+        );
+        assert!(!gui.try_open_passwordless_fallback("duplicate"));
+    }
 }

@@ -2028,12 +2028,93 @@ async fn hygiene_list_and_run_json_and_human() {
     ])
     .expect("parse positional hygiene run");
     let mut out_pos = Vec::new();
-    execute_cli(cli_pos, backend, &mut out_pos)
+    execute_cli(cli_pos, backend.clone(), &mut out_pos)
         .await
         .expect("hygiene run positional");
     let val_pos: serde_json::Value = serde_json::from_slice(&out_pos).expect("valid json");
     assert_eq!(val_pos["profile_name"], "weekly-dev");
     assert_eq!(val_pos["mode"], "DryRun");
+
+    // 4. `dev-cache-sweep` appears in list, installs/enables schedule, reports status, runs Permanent, and uninstalls cleanly
+    let sweep_item = arr
+        .iter()
+        .find(|p| p["name"] == "dev-cache-sweep")
+        .expect("dev-cache-sweep present");
+    assert_eq!(sweep_item["interval_hours"], 72);
+    assert_eq!(sweep_item["permanent_delete"], true);
+    assert_eq!(sweep_item["stale_days"], 7);
+
+    let cli_install = Cli::try_parse_from([
+        "broomie",
+        "hygiene",
+        "install-timer",
+        "--profile",
+        "dev-cache-sweep",
+        "--interval-hours",
+        "24",
+        "--stale-days",
+        "3",
+        "--json",
+    ])
+    .expect("parse install-timer");
+    let mut out_install = Vec::new();
+    execute_cli(cli_install, backend.clone(), &mut out_install)
+        .await
+        .expect("install-timer");
+    let val_install: serde_json::Value = serde_json::from_slice(&out_install).expect("json");
+    assert_eq!(val_install["installed"], true);
+    assert_eq!(val_install["active"], true);
+    assert_eq!(val_install["interval_minutes"], 24 * 60);
+
+    let cli_status = Cli::try_parse_from([
+        "broomie",
+        "hygiene",
+        "status",
+        "--profile",
+        "dev-cache-sweep",
+        "--json",
+    ])
+    .expect("parse hygiene status");
+    let mut out_status = Vec::new();
+    execute_cli(cli_status, backend.clone(), &mut out_status)
+        .await
+        .expect("hygiene status");
+    let val_status: serde_json::Value = serde_json::from_slice(&out_status).expect("json");
+    assert_eq!(val_status["profile"]["name"], "dev-cache-sweep");
+    assert_eq!(val_status["profile"]["enabled"], true);
+    assert_eq!(val_status["profile"]["interval_hours"], 24);
+    assert_eq!(val_status["profile"]["stale_days"], 3);
+    assert_eq!(val_status["deletion_mode"], "Permanent");
+    assert_eq!(val_status["timer"]["installed"], true);
+    assert_eq!(val_status["steps"].as_array().map(Vec::len), Some(5));
+
+    let cli_live_sweep =
+        Cli::try_parse_from(["broomie", "hygiene", "run", "dev-cache-sweep", "--json"])
+            .expect("parse live dev-cache-sweep");
+    let mut out_sweep = Vec::new();
+    execute_cli(cli_live_sweep, backend.clone(), &mut out_sweep)
+        .await
+        .expect("live dev-cache-sweep");
+    let val_sweep: serde_json::Value = serde_json::from_slice(&out_sweep).expect("json");
+    assert_eq!(val_sweep["profile_name"], "dev-cache-sweep");
+    assert_eq!(val_sweep["mode"], "Permanent");
+    assert!(val_sweep["succeeded_count"].as_u64().unwrap_or(0) >= 2);
+
+    let cli_uninstall = Cli::try_parse_from([
+        "broomie",
+        "hygiene",
+        "uninstall-timer",
+        "--profile",
+        "dev-cache-sweep",
+        "--json",
+    ])
+    .expect("parse uninstall-timer");
+    let mut out_uninstall = Vec::new();
+    execute_cli(cli_uninstall, backend, &mut out_uninstall)
+        .await
+        .expect("uninstall-timer");
+    let val_uninstall: serde_json::Value = serde_json::from_slice(&out_uninstall).expect("json");
+    assert_eq!(val_uninstall["installed"], false);
 }
 
 #[tokio::test]
@@ -2973,7 +3054,7 @@ async fn m3_sentinel_run_parses_prints_banner_and_stops_on_cancel() {
 }
 
 #[tokio::test]
-async fn wave3_update_check_apply_conflict_and_confirmation_cancellation() {
+async fn cli_update_check_apply_conflict_and_confirmation_cancellation() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     // 1. Flag parsing: --check vs --apply, and conflict detection
@@ -3139,7 +3220,423 @@ async fn wave3_update_check_apply_conflict_and_confirmation_cancellation() {
 }
 
 #[tokio::test]
-async fn wave3_hygiene_install_timer_rejects_unknown_profile() {
+async fn cli_update_apply_refuses_busy_daemon_and_force_overrides() {
+    use broomie_core::platform::{PlatformProfile, StandardPaths};
+    use broomie_core::{
+        BackgroundJobInfo, BroomieConfig, CoreBackend, CoreCommand, CoreEvent, DaemonControl,
+        DaemonStatusInfo,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+    struct BusyCtrl {
+        forced: AtomicBool,
+    }
+
+    impl DaemonControl for BusyCtrl {
+        fn daemon_status<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> BoxFut<'async_trait, Result<DaemonStatusInfo, BroomieError>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(BroomieError::Other("unused".to_string())) })
+        }
+
+        fn list_background_jobs<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> BoxFut<'async_trait, Result<Vec<BackgroundJobInfo>, BroomieError>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn submit_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _label: String,
+            _cmd: CoreCommand,
+        ) -> BoxFut<'async_trait, Result<BackgroundJobInfo, BroomieError>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(BroomieError::Other("unused".to_string())) })
+        }
+
+        fn attach_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _job_id: String,
+            _events: mpsc::Sender<CoreEvent>,
+            _cancel: CancellationToken,
+        ) -> BoxFut<'async_trait, Result<BackgroundJobInfo, BroomieError>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(BroomieError::Other("unused".to_string())) })
+        }
+
+        fn cancel_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _job_id: String,
+        ) -> BoxFut<'async_trait, Result<bool, BroomieError>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn request_shutdown<'life0, 'async_trait>(
+            &'life0 self,
+            _graceful: bool,
+            force: bool,
+        ) -> BoxFut<'async_trait, Result<(bool, String), BroomieError>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                if !force {
+                    Ok((
+                        false,
+                        "refusing graceful shutdown while 1 background job(s) are active"
+                            .to_string(),
+                    ))
+                } else {
+                    self.forced.store(true, Ordering::SeqCst);
+                    Ok((true, "daemon shutting down".to_string()))
+                }
+            })
+        }
+    }
+
+    struct DaemonMockBackend {
+        inner: Arc<dyn CoreBackend>,
+        ctrl: Arc<BusyCtrl>,
+    }
+
+    impl CoreBackend for DaemonMockBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> BoxFut<'async_trait, Result<(), BroomieError>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.execute(cmd, events, cancel)
+        }
+        fn profile(&self) -> PlatformProfile {
+            self.inner.profile()
+        }
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+        fn paths(&self) -> StandardPaths {
+            self.inner.paths()
+        }
+        fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
+            Some(self.ctrl.clone())
+        }
+    }
+
+    let ctrl = Arc::new(BusyCtrl {
+        forced: AtomicBool::new(false),
+    });
+    let backend: Arc<dyn CoreBackend> = Arc::new(DaemonMockBackend {
+        inner: mock_backend(),
+        ctrl: Arc::clone(&ctrl),
+    });
+    let sample_info = broomie_core::UpdateCheckInfo {
+        current_version: "0.8.0".to_string(),
+        latest_version: "0.9.0".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.9.0".to_string(),
+        ..Default::default()
+    };
+
+    // 1. Without --force, --apply fails cleanly when daemon reports active background jobs.
+    let cli_no_force = Cli::try_parse_from(["broomie", "update", "--apply", "-y"]).expect("parse");
+    let Commands::Update(args_no_force) = cli_no_force.command.expect("cmd") else {
+        panic!("expected Update");
+    };
+    let info1 = sample_info.clone();
+    let mut out1 = Vec::new();
+    let err = crate::commands::status::run_update_with_handlers(
+        args_no_force,
+        &backend,
+        &ConfirmPolicy::RefuseNonInteractive,
+        Some(PathBuf::from("/tmp/broomie-bin")),
+        move |_, _, _| Ok(info1),
+        move |_, _| unreachable!("apply must not run when busy daemon refuses"),
+        &mut out1,
+    )
+    .await
+    .expect_err("busy daemon must refuse non-forced update");
+    assert!(
+        err.to_string().contains("--force"),
+        "unexpected error: {err}"
+    );
+    assert!(!ctrl.forced.load(Ordering::SeqCst));
+
+    // 2. With --force, --apply force-stops the busy daemon and proceeds.
+    let cli_force =
+        Cli::try_parse_from(["broomie", "update", "--apply", "--force", "-y"]).expect("parse");
+    let Commands::Update(args_force) = cli_force.command.expect("cmd") else {
+        panic!("expected Update");
+    };
+    let info2 = sample_info;
+    let mut out2 = Vec::new();
+    crate::commands::status::run_update_with_handlers(
+        args_force,
+        &backend,
+        &ConfirmPolicy::RefuseNonInteractive,
+        Some(PathBuf::from("/tmp/broomie-bin")),
+        move |_, _, _| Ok(info2),
+        move |info, exe| {
+            Ok(broomie_core::UpdateApplyResult {
+                previous_version: info.current_version.clone(),
+                new_version: info.latest_version.clone(),
+                binary_path: exe.to_path_buf(),
+                sha256_verified: "abcd".repeat(16),
+                backup_path: None,
+                method: broomie_core::UpdateMethod::BinarySwap,
+                restart_required: true,
+                relaunch_path: None,
+                pending_installer: None,
+            })
+        },
+        &mut out2,
+    )
+    .await
+    .expect("--apply --force must succeed");
+    assert!(ctrl.forced.load(Ordering::SeqCst));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_connected_daemon_update_waits_for_exit_and_terminates_stubborn_daemon_pid() {
+    use broomie_core::daemon::protocol::{read_frame, write_frame};
+    use broomie_core::daemon::transport::DaemonListener;
+    use broomie_core::platform::{
+        PlatformProfile, ProcessInspector, StandardPaths, SysProcessBackend,
+    };
+    use broomie_core::storage::LATEST_SCHEMA_VERSION;
+    use broomie_core::{
+        BroomieConfig, ClientFrame, ClientKind, CoreBackend, DAEMON_PROTOCOL_VERSION,
+        DaemonEndpoint, DaemonStatusInfo, ServerFrame, build_id, connect_existing,
+    };
+    use tokio::io::BufReader;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let sock_dir = tmp.path().join("sock");
+    broomie_core::ensure_secure_socket_dir(&sock_dir).expect("mkdir secure sock");
+    let ep = DaemonEndpoint {
+        socket_path: sock_dir.join("daemon.sock"),
+        lock_path: sock_dir.join("daemon.lock"),
+    };
+
+    // Spawn a real stubborn child process to play the lingering daemon PID whose socket
+    // closes on DaemonShutdown while the OS process itself stays alive until signaled.
+    let mut stubborn_child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn sleep");
+    let child_pid = stubborn_child.id();
+
+    let mut listener = DaemonListener::bind(&ep).await.expect("bind");
+    let ep_srv = ep.clone();
+    let home_srv = home.clone();
+    let srv_shutdown = CancellationToken::new();
+    let srv_shutdown_loop = srv_shutdown.clone();
+    let srv_task = tokio::spawn(async move {
+        let mut conn_handles = Vec::new();
+        loop {
+            let stream = tokio::select! {
+                _ = srv_shutdown_loop.cancelled() => break,
+                accept_res = listener.accept() => match accept_res {
+                    Ok(s) => s,
+                    Err(_) => break,
+                },
+            };
+            let ep_conn = ep_srv.clone();
+            let home_conn = home_srv.clone();
+            let sd_conn = srv_shutdown_loop.clone();
+            conn_handles.push(tokio::spawn(async move {
+                let (read_half, mut write_half) = tokio::io::split(stream);
+                let mut reader = BufReader::new(read_half);
+                let Ok(Some(_hello)) = read_frame::<_, ClientFrame>(&mut reader).await else {
+                    return;
+                };
+                if write_frame(
+                    &mut write_half,
+                    &ServerFrame::Welcome {
+                        protocol_version: DAEMON_PROTOCOL_VERSION,
+                        binary_version: env!("CARGO_PKG_VERSION").to_string(),
+                        build_id: build_id().to_string(),
+                        storage_schema_version: Some(LATEST_SCHEMA_VERSION),
+                        pid: child_pid,
+                        uptime_secs: 10,
+                        persistent: true,
+                        idle_timeout_secs: None,
+                        active_jobs: 1,
+                        active_mutating_tasks: 0,
+                        socket_path: ep_conn.socket_path.display().to_string(),
+                        profile: Box::new(PlatformProfile::detect()),
+                        config: Box::new(BroomieConfig::default()),
+                        paths: Box::new(StandardPaths::for_home(home_conn)),
+                        passwordless_elevation: false,
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+
+                loop {
+                    let frame = tokio::select! {
+                        _ = sd_conn.cancelled() => break,
+                        res = read_frame::<_, ClientFrame>(&mut reader) => match res {
+                            Ok(Some(f)) => f,
+                            _ => break,
+                        },
+                    };
+                    match frame {
+                        ClientFrame::DaemonStatus { req_id } => {
+                            drop(
+                                write_frame(
+                                    &mut write_half,
+                                    &ServerFrame::Status {
+                                        req_id,
+                                        status: DaemonStatusInfo {
+                                            pid: child_pid,
+                                            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+                                            build_id: build_id().to_string(),
+                                            protocol_version: DAEMON_PROTOCOL_VERSION,
+                                            uptime_secs: 10,
+                                            persistent: true,
+                                            idle_timeout_secs: None,
+                                            connected_clients: 1,
+                                            active_commands: 0,
+                                            active_jobs: 1,
+                                            total_jobs: 1,
+                                            sentinel_embedded: false,
+                                            socket_path: ep_conn.socket_path.display().to_string(),
+                                            warm_telemetry_ready: true,
+                                        },
+                                    },
+                                )
+                                .await,
+                            );
+                        }
+                        ClientFrame::DaemonShutdown {
+                            req_id,
+                            graceful: _,
+                            force,
+                        } => {
+                            assert!(force);
+                            drop(
+                                write_frame(
+                                    &mut write_half,
+                                    &ServerFrame::ShutdownAck {
+                                        req_id,
+                                        accepted: true,
+                                        reason: "force stopping".to_string(),
+                                    },
+                                )
+                                .await,
+                            );
+                            sd_conn.cancel();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }));
+        }
+        listener.cleanup();
+        drop(listener);
+        for h in conn_handles {
+            drop(h.await);
+        }
+    });
+
+    let backend_conn = connect_existing(&ep, ClientKind::Cli)
+        .await
+        .expect("connect")
+        .expect("running");
+    let backend: Arc<dyn CoreBackend> = Arc::new(backend_conn);
+
+    let sample_info = broomie_core::UpdateCheckInfo {
+        current_version: "0.8.0".to_string(),
+        latest_version: "0.9.0".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.9.0".to_string(),
+        ..Default::default()
+    };
+
+    let cli_force =
+        Cli::try_parse_from(["broomie", "update", "--apply", "--force", "-y"]).expect("parse");
+    let Commands::Update(args_force) = cli_force.command.expect("cmd") else {
+        panic!("expected Update");
+    };
+
+    let ep_check = ep.clone();
+    let mut out = Vec::new();
+    let res = crate::commands::status::run_update_with_handlers(
+        args_force,
+        &backend,
+        &ConfirmPolicy::RefuseNonInteractive,
+        Some(PathBuf::from("/tmp/broomie-bin")),
+        move |_, _, _| Ok(sample_info),
+        move |info, exe| {
+            assert!(
+                !ep_check.socket_path.exists(),
+                "daemon socket must be closed before binary swap"
+            );
+            Ok(broomie_core::UpdateApplyResult {
+                previous_version: info.current_version.clone(),
+                new_version: info.latest_version.clone(),
+                binary_path: exe.to_path_buf(),
+                sha256_verified: "abcd".repeat(16),
+                backup_path: None,
+                method: broomie_core::UpdateMethod::BinarySwap,
+                restart_required: true,
+                relaunch_path: None,
+                pending_installer: None,
+            })
+        },
+        &mut out,
+    )
+    .await;
+    res.expect("connected daemon --force update must succeed");
+    srv_task.await.expect("server task finished");
+
+    let wait_status = stubborn_child.wait().expect("reap stubborn child");
+    assert!(
+        !wait_status.success(),
+        "stubborn daemon child must have been terminated by signal, got: {wait_status:?}"
+    );
+    let sys = SysProcessBackend::new();
+    assert!(!sys.is_process_alive(child_pid));
+}
+
+#[tokio::test]
+async fn cli_hygiene_install_timer_rejects_unknown_profile() {
     let backend = mock_backend();
     let cli = Cli::try_parse_from([
         "broomie",
@@ -3161,7 +3658,7 @@ async fn wave3_hygiene_install_timer_rejects_unknown_profile() {
 }
 
 #[tokio::test]
-async fn wave3_slim_password_stdin_retry_and_outcome_status() {
+async fn cli_slim_password_stdin_retry_and_outcome_status() {
     // 1. --apply --password-stdin without -y fails immediately
     let backend = mock_backend();
     let cli_no_yes =
@@ -3377,7 +3874,7 @@ async fn wave3_slim_password_stdin_retry_and_outcome_status() {
 }
 
 #[tokio::test]
-async fn wave3_dupes_media_requirements_and_help_text() {
+async fn cli_dupes_media_requirements_and_help_text() {
     use clap::CommandFactory;
 
     // Help text accurately mentions --media, --broken-files, and --bad-extensions
@@ -3444,7 +3941,7 @@ async fn wave3_dupes_media_requirements_and_help_text() {
 }
 
 #[tokio::test]
-async fn wave3_status_degrades_secondary_probes_gracefully() {
+async fn cli_status_degrades_secondary_probes_gracefully() {
     struct FailingSecondaryProbesBackend {
         inner: MockCoreBackend,
     }
@@ -3517,7 +4014,7 @@ async fn wave3_status_degrades_secondary_probes_gracefully() {
 }
 
 #[tokio::test]
-async fn wave3_uninstall_nonexistent_exits_cleanly_without_prompt() {
+async fn cli_uninstall_nonexistent_exits_cleanly_without_prompt() {
     let backend = mock_backend();
 
     let cli_human =
@@ -3551,7 +4048,7 @@ async fn wave3_uninstall_nonexistent_exits_cleanly_without_prompt() {
 }
 
 #[tokio::test]
-async fn wave3_sentinel_run_zero_watch_dirs_surfaces_clear_error() {
+async fn cli_sentinel_run_zero_watch_dirs_surfaces_clear_error() {
     let backend = mock_backend();
     let cancel = CancellationToken::new();
     let mut out = Vec::new();
@@ -4298,6 +4795,58 @@ async fn recover_mock_execution_all_subcommands_json_and_human() {
     let tr_val: serde_json::Value =
         serde_json::from_slice(&out_tr).unwrap_or_else(|e| panic!("tr json: {e}"));
     assert_eq!(tr_val["succeeded"], 1);
+
+    // 2b. trash --empty requires confirmation in non-interactive mode, works with --dry-run / --yes
+    let cli_trash_empty_no_yes = Cli::try_parse_from(["broomie", "recover", "trash", "--empty"])
+        .unwrap_or_else(|e| panic!("parse trash empty: {e}"));
+    let mut out_te_refused = Vec::new();
+    let refused = execute_cli_with_confirm(
+        cli_trash_empty_no_yes,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_te_refused,
+    )
+    .await;
+    assert!(refused.is_err());
+
+    let cli_trash_empty_dry = Cli::try_parse_from([
+        "broomie",
+        "recover",
+        "trash",
+        "--empty",
+        "--dry-run",
+        "--json",
+    ])
+    .unwrap_or_else(|e| panic!("parse trash empty dry: {e}"));
+    let mut out_te_dry = Vec::new();
+    execute_cli_with_confirm(
+        cli_trash_empty_dry,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_te_dry,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("trash empty dry: {e}"));
+    let te_dry_val: serde_json::Value =
+        serde_json::from_slice(&out_te_dry).unwrap_or_else(|e| panic!("te dry json: {e}"));
+    assert_eq!(te_dry_val["dry_run"], true);
+    assert_eq!(te_dry_val["items_removed"], 1);
+    assert_eq!(te_dry_val["bytes_freed"], 48_120);
+
+    let cli_trash_empty_yes =
+        Cli::try_parse_from(["broomie", "recover", "trash", "--empty", "--yes"])
+            .unwrap_or_else(|e| panic!("parse trash empty yes: {e}"));
+    let mut out_te_human = Vec::new();
+    execute_cli_with_confirm(
+        cli_trash_empty_yes,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_te_human,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("trash empty yes: {e}"));
+    let te_human_txt = String::from_utf8(out_te_human).unwrap_or_else(|e| panic!("utf8: {e}"));
+    assert!(te_human_txt.contains("Emptied OS Trash: 1 item(s) permanently deleted"));
 
     // 3. snapshots list / browse / restore
     let cli_snaps = Cli::try_parse_from(["broomie", "recover", "snapshots", "list", "--json"])
@@ -8347,4 +8896,128 @@ fn v0_6_0_coding_agents_security_and_dev_parity_formatters() {
         .expect("write_dev_infra_human");
     let infra_text = String::from_utf8(infra_out).expect("utf8");
     assert!(infra_text.contains("Detected 2 agent sandbox container(s)"));
+}
+
+#[test]
+fn cli_analyze_btrfs_audit_and_optimize_paccache_dry_run_helpers() {
+    use broomie_core::PaccacheDryRunSummary;
+    use broomie_core::analyzer::btrfs::{
+        BtrfsMetadataAllocation, BtrfsMountEntry, BtrfsVolumeAudit, SnapperConfigSummary,
+    };
+    use broomie_core::analyzer::{VolumeSpaceBreakdown, scan_disk_tree};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("sample.bin"), vec![1u8; 512]).unwrap();
+    let cancel = CancellationToken::new();
+    let tree = scan_disk_tree(tmp.path(), None, &cancel).expect("scan tree");
+
+    let gib = 1024_u64 * 1024 * 1024;
+    let btrfs_audit = BtrfsVolumeAudit {
+        mounts: vec![BtrfsMountEntry {
+            device: "/dev/mapper/root".to_string(),
+            mount_point: PathBuf::from("/"),
+            subvol: Some("/@".to_string()),
+            options: "rw,compress=zstd:3".to_string(),
+        }],
+        metadata: Some(BtrfsMetadataAllocation {
+            uuid: "aaaa-bbbb".to_string(),
+            mount_point: PathBuf::from("/"),
+            profile_label: "DUP".to_string(),
+            is_dup: true,
+            dup_multiplier: 2,
+            bytes_used: 18 * gib,
+            total_bytes: 28 * gib,
+            disk_used: 36 * gib,
+            disk_total: 56 * gib,
+            sparse_bytes: 10 * gib,
+            physical_sparse_bytes: 20 * gib,
+            data_bytes_used: None,
+            data_total_bytes: None,
+            exclusive_operation: Some("none".to_string()),
+        }),
+        snapper_configs: vec![SnapperConfigSummary {
+            name: "root".to_string(),
+            subvolume: PathBuf::from("/"),
+            fstype: "btrfs".to_string(),
+            number_limit: Some("5".to_string()),
+            timeline_create: true,
+        }],
+        snapper_snapshots: Vec::new(),
+        btrfs_subvolumes: Vec::new(),
+        accessible_snapshot_count: None,
+        root_required_for_snapshots: true,
+        cli_hints: vec!["sudo snapper -c root list".to_string()],
+    };
+
+    let analyze_out = crate::commands::analyze::AnalyzeOutput {
+        root: tmp.path().to_path_buf(),
+        disk_tree: tree,
+        large_files: Vec::new(),
+        hidden_space_insights: Vec::new(),
+        volume_breakdown: Some(VolumeSpaceBreakdown {
+            mount_point: PathBuf::from("/"),
+            filesystem: "btrfs".to_string(),
+            total_bytes: 500 * gib,
+            used_bytes: 200 * gib,
+            available_bytes: 300 * gib,
+            scanned_bytes: 150 * gib,
+            purgeable_bytes: 0,
+            apfs_local_snapshots_bytes: 0,
+            apfs_snapshots: Vec::new(),
+            container_other_volumes_bytes: 0,
+            unreadable_or_hidden_bytes: 0,
+            cloud_placeholder_apparent_bytes: 0,
+            btrfs_audit: Some(btrfs_audit),
+            notes: Vec::new(),
+        }),
+        color_by: None,
+        colored_entries: Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    crate::commands::analyze::write_analyze_human(&mut out, &analyze_out, 5, 1024 * 1024)
+        .expect("write_analyze_human");
+    let rendered = String::from_utf8(out).expect("utf8");
+    assert!(rendered.contains("Btrfs & Snapper Audit:"));
+    assert!(rendered.contains("Metadata (DUP):"));
+    assert!(rendered.contains("Physical Impact (DUP 2x):"));
+    assert!(rendered.contains("Snapper Configs: root (/)"));
+    assert!(rendered.contains("sudo snapper -c root list"));
+
+    let dry_preview = PaccacheDryRunSummary {
+        candidate_count: 124,
+        reclaimable_bytes: 2_308_544_921,
+        size_display: "2.15 GiB".to_string(),
+    };
+    let keep1_detail = crate::commands::optimize::format_optimize_dry_run_detail(
+        "opt.system.paccache_keep1",
+        &[],
+        "paccache -rk1",
+        Some(&dry_preview),
+    );
+    assert!(keep1_detail.contains("paccache -dk1"));
+    assert!(keep1_detail.contains("no sudo"));
+    assert!(keep1_detail.contains("124 candidate(s), 2.15 GiB reclaimable"));
+
+    let fallback_detail = crate::commands::optimize::format_optimize_dry_run_detail(
+        "opt.system.paccache_uninstalled",
+        &[
+            "Read-only preview (`paccache -duk0`): 7 candidate(s), 42.0 MiB reclaimable"
+                .to_string(),
+        ],
+        "paccache -ruk0",
+        None,
+    );
+    assert!(fallback_detail.contains("-duk0"));
+    assert!(fallback_detail.contains("7 candidate(s)"));
+
+    let btrfs_detail = crate::commands::optimize::format_optimize_dry_run_detail(
+        "opt.storage.btrfs_metadata_balance",
+        &[],
+        "btrfs balance start -musage=50 /",
+        None,
+    );
+    assert!(btrfs_detail.contains("manual-only"));
+    assert!(btrfs_detail.contains("btrfs balance start -musage=50 /"));
+    assert!(btrfs_detail.contains("btrfs balance status /"));
 }

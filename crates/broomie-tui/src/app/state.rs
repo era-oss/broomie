@@ -19,8 +19,8 @@ use broomie_core::cleaners::dev::docker::{
 };
 use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, OsTraceEntry};
 use broomie_core::cleaners::{
-    AgentStorageEntry, AgentStorageReport, AiModelInventory, CleanItem, CleanMethod,
-    CleanerCategory, CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry,
+    AgentStorageEntry, AgentStorageKind, AgentStorageReport, AiModelInventory, CleanItem,
+    CleanMethod, CleanerCategory, CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry,
     GitHygieneReport, RiskLevel,
 };
 use broomie_core::monitor::{
@@ -31,14 +31,14 @@ use broomie_core::monitor::{
     compute_health_score_with_hardware,
 };
 use broomie_core::platform::{
-    ElevationPlan, ElevationTool, PlatformProfile, StandardPaths, TrustStatus,
-    VolumeSanitizationProfile,
+    ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, OsKind, PlatformProfile,
+    PrivilegeLevel, StandardPaths, TrustStatus, VolumeSanitizationProfile,
 };
 use broomie_core::recovery::{
     AuditUndoSession, ConflictPolicy, DdrescueOptions, DdrescueProgress, DdrescueSummary,
     DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection,
-    LostPartitionCandidate, LostPartitionReport, MediaCategory, Mp4RepairReport, PreviewPayload,
-    Recoverability, RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress,
+    EmptyTrashSummary, LostPartitionCandidate, LostPartitionReport, MediaCategory, Mp4RepairReport,
+    PreviewPayload, Recoverability, RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress,
     RecoveryScanSummary, ScanCategories, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem,
     TrashPermissionNotice, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome,
     VirtualTreeNode,
@@ -48,13 +48,14 @@ use broomie_core::storage::{
     SentinelEventRecord, SpaceReclaimedAnalytics, VaultEntryRecord,
 };
 use broomie_core::{
-    AutoStartStatus, BackendMode, BackendRuntimeInfo, BackgroundJobInfo, BroomieConfig,
-    CleanSummary, CleanupPlan, CoreCommand, DaemonStatusInfo, DeletionMode, DevInfraInventory,
-    DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin, HiddenSpaceInsightAction,
-    IconSet, Language, OptimizationRecommendation, OptimizationReport, RecoverySessionSummary,
-    ResolvedSupportedAgent, ScanSummary, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult,
-    SmartCareReport, ThemeKind, TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult,
-    UpdateCheckResult, VirusTotalHashVerdict, clean_item_from_hygiene_path,
+    AutoStartStatus, BackendMode, BackendRuntimeInfo, BackgroundJobInfo, BackgroundJobState,
+    BroomieConfig, CleanSummary, CleanupPlan, CoreCommand, DaemonStatusInfo, DeletionMode,
+    DevInfraInventory, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin,
+    ElevationPreference, HiddenSpaceInsightAction, IconSet, Language, OptimizationAction,
+    OptimizationRecommendation, OptimizationReport, RecoverySessionSummary, ResolvedSupportedAgent,
+    ScanSummary, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult, SmartCareReport,
+    ThemeKind, TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult, UpdateCheckResult,
+    UpdatePackage, VirusTotalHashVerdict, build_slim_execution_plan, clean_item_from_hygiene_path,
     load_logs_cleared_after, resolve_supported_coding_agents,
 };
 use chrono::{DateTime, Utc};
@@ -63,7 +64,7 @@ use ratatui::widgets::{ListState, TableState};
 use throbber_widgets_tui::ThrobberState;
 use tui_input::Input;
 use tui_tree_widget::TreeState;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::action::Action;
 use crate::app::permissions::{PermissionId, SystemPermissionsSnapshot};
@@ -79,7 +80,7 @@ pub const LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
 pub(super) const MAX_DIAGNOSTIC_LOGS: usize = 500;
 
 /// Number of settings entries in `8: Tools -> Settings`.
-pub const SETTINGS_COUNT: usize = 33;
+pub const SETTINGS_COUNT: usize = 35;
 
 /// Number of interactive Quick Actions on `1: Dashboard`.
 pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
@@ -201,6 +202,214 @@ pub enum AppSortBy {
     Source,
 }
 
+/// Sort field for Standard Cleanup (`Items`, `OS Traces`, `External Volume`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CleanupSortBy {
+    #[default]
+    Size,
+    Name,
+    Risk,
+    Category,
+}
+
+impl CleanupSortBy {
+    pub const ALL: [Self; 4] = [Self::Size, Self::Name, Self::Risk, Self::Category];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Size => Self::Name,
+            Self::Name => Self::Risk,
+            Self::Risk => Self::Category,
+            Self::Category => Self::Size,
+        }
+    }
+
+    pub const fn default_desc(self) -> bool {
+        matches!(self, Self::Size)
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Size, Language::En) => "Size",
+            (Self::Size, Language::Vi) => "Dung lượng",
+            (Self::Name, Language::En) => "Name",
+            (Self::Name, Language::Vi) => "Tên",
+            (Self::Risk, Language::En) => "Risk",
+            (Self::Risk, Language::Vi) => "Rủi ro",
+            (Self::Category, Language::En) => "Category",
+            (Self::Category, Language::Vi) => "Nhóm",
+        }
+    }
+
+    pub const fn label_for_os_traces(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Category, Language::En) => "Kind",
+            (Self::Category, Language::Vi) => "Loại",
+            _ => self.label(lang),
+        }
+    }
+}
+
+/// Sort field for `[2] Cleaner -> Domain Privacy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DomainSortBy {
+    #[default]
+    Size,
+    Domain,
+    Browser,
+    Cookies,
+}
+
+impl DomainSortBy {
+    pub const ALL: [Self; 4] = [Self::Size, Self::Domain, Self::Browser, Self::Cookies];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Size => Self::Domain,
+            Self::Domain => Self::Browser,
+            Self::Browser => Self::Cookies,
+            Self::Cookies => Self::Size,
+        }
+    }
+
+    pub const fn default_desc(self) -> bool {
+        matches!(self, Self::Size | Self::Cookies)
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Size, Language::En) => "Size",
+            (Self::Size, Language::Vi) => "Dung lượng",
+            (Self::Domain, Language::En) => "Domain",
+            (Self::Domain, Language::Vi) => "Tên miền",
+            (Self::Browser, Language::En) => "Browser",
+            (Self::Browser, Language::Vi) => "Trình duyệt",
+            (Self::Cookies, Language::En) => "Cookies",
+            (Self::Cookies, Language::Vi) => "Cookie",
+        }
+    }
+}
+
+/// Sort field for `[2] Cleaner -> Cloud Storage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloudSortBy {
+    #[default]
+    Size,
+    Name,
+    Provider,
+    Status,
+}
+
+impl CloudSortBy {
+    pub const ALL: [Self; 4] = [Self::Size, Self::Name, Self::Provider, Self::Status];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Size => Self::Name,
+            Self::Name => Self::Provider,
+            Self::Provider => Self::Status,
+            Self::Status => Self::Size,
+        }
+    }
+
+    pub const fn default_desc(self) -> bool {
+        matches!(self, Self::Size)
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Size, Language::En) => "Size",
+            (Self::Size, Language::Vi) => "Dung lượng",
+            (Self::Name, Language::En) => "Name",
+            (Self::Name, Language::Vi) => "Tên",
+            (Self::Provider, Language::En) => "Provider",
+            (Self::Provider, Language::Vi) => "Nhà cung cấp",
+            (Self::Status, Language::En) => "Status",
+            (Self::Status, Language::Vi) => "Trạng thái",
+        }
+    }
+}
+
+/// Sort field for `[3] Developer Cleanup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DevSortBy {
+    #[default]
+    Size,
+    Name,
+    Risk,
+    Ecosystem,
+}
+
+impl DevSortBy {
+    pub const ALL: [Self; 4] = [Self::Size, Self::Name, Self::Risk, Self::Ecosystem];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Size => Self::Name,
+            Self::Name => Self::Risk,
+            Self::Risk => Self::Ecosystem,
+            Self::Ecosystem => Self::Size,
+        }
+    }
+
+    pub const fn default_desc(self) -> bool {
+        matches!(self, Self::Size)
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Size, Language::En) => "Size",
+            (Self::Size, Language::Vi) => "Dung lượng",
+            (Self::Name, Language::En) => "Name",
+            (Self::Name, Language::Vi) => "Tên",
+            (Self::Risk, Language::En) => "Risk",
+            (Self::Risk, Language::Vi) => "Rủi ro",
+            (Self::Ecosystem, Language::En) => "Ecosystem",
+            (Self::Ecosystem, Language::Vi) => "Hệ sinh thái",
+        }
+    }
+}
+
+/// Sort field for `[8] Tools -> Orphans` (Orphaned App Data).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OrphanSortBy {
+    #[default]
+    Size,
+    Confidence,
+    Name,
+    Kind,
+}
+
+impl OrphanSortBy {
+    pub const ALL: [Self; 4] = [Self::Size, Self::Confidence, Self::Name, Self::Kind];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Size => Self::Confidence,
+            Self::Confidence => Self::Name,
+            Self::Name => Self::Kind,
+            Self::Kind => Self::Size,
+        }
+    }
+
+    pub const fn default_desc(self) -> bool {
+        matches!(self, Self::Size | Self::Confidence)
+    }
+
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Size, Language::En) => "Size",
+            (Self::Size, Language::Vi) => "Dung lượng",
+            (Self::Confidence, Language::En) => "Confidence",
+            (Self::Confidence, Language::Vi) => "Độ tin cậy",
+            (Self::Name, Language::En) => "Name",
+            (Self::Name, Language::Vi) => "Tên",
+            (Self::Kind, Language::En) => "Kind",
+            (Self::Kind, Language::Vi) => "Loại",
+        }
+    }
+}
+
 /// Active subview within Tab `[5] Monitor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MonitorSubView {
@@ -245,10 +454,12 @@ pub enum ConfirmAction {
     ApplyOptimization(Box<OptimizationRecommendation>),
     ApplySmartCareSafe,
     ApplyUpdate,
+    ForceApplyUpdate,
     RecoveryUndoSession {
         session_id: String,
         item_ids: Vec<String>,
     },
+    RecoveryEmptyTrash,
     RecoveryRestoreTrash {
         item_ids: Vec<String>,
         dest_dir: Option<PathBuf>,
@@ -390,7 +601,9 @@ impl PartialEq for ConfirmAction {
             | (Self::CleanLargeFiles, Self::CleanLargeFiles)
             | (Self::CleanDuplicatesAndHygiene, Self::CleanDuplicatesAndHygiene)
             | (Self::ApplySmartCareSafe, Self::ApplySmartCareSafe)
-            | (Self::ApplyUpdate, Self::ApplyUpdate) => true,
+            | (Self::ApplyUpdate, Self::ApplyUpdate)
+            | (Self::ForceApplyUpdate, Self::ForceApplyUpdate)
+            | (Self::RecoveryEmptyTrash, Self::RecoveryEmptyTrash) => true,
             (Self::ReapAgent(a), Self::ReapAgent(b)) => a == b,
             (
                 Self::UninstallApp {
@@ -1470,10 +1683,49 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             action: Action::SelectTab(TabId::Update),
         },
         PaletteCommand {
+            id: "update.force",
+            label: tr(lang, "update.force_btn"),
+            hint: "F",
+            action: Action::ForceUpdate,
+        },
+        PaletteCommand {
             id: "tab.recovery",
             label: tr(lang, "recovery.title"),
             hint: "R",
             action: Action::SelectTab(TabId::Recovery),
+        },
+        PaletteCommand {
+            id: "recovery.empty_trash",
+            label: match lang {
+                Language::En => "Empty OS Trash / Recycle Bin",
+                Language::Vi => "Dọn sạch Thùng rác HĐH",
+            },
+            hint: "E",
+            action: Action::RecoveryEmptyTrash,
+        },
+        PaletteCommand {
+            id: "logs.copy_selected",
+            label: match lang {
+                Language::En => "Copy Selected Diagnostic Report",
+                Language::Vi => "Chép báo cáo chẩn đoán đã chọn",
+            },
+            hint: "y",
+            action: Action::CopyBugReport,
+        },
+        PaletteCommand {
+            id: "logs.copy_all",
+            label: match lang {
+                Language::En => "Copy All Visible Diagnostic Logs",
+                Language::Vi => "Chép tất cả nhật ký đang hiển thị",
+            },
+            hint: "Y",
+            action: Action::CopyAllBugReports,
+        },
+        PaletteCommand {
+            id: "logs.save_report",
+            label: tr(lang, "logs.save_report"),
+            hint: "e",
+            action: Action::SaveDiagnosticReport,
         },
         PaletteCommand {
             id: "logs.clear",
@@ -1516,6 +1768,24 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             label: tr(lang, "palette.config_save"),
             hint: "S",
             action: Action::SaveConfig,
+        },
+        PaletteCommand {
+            id: "hygiene.dev_sweep_toggle",
+            label: tr(lang, "hygiene.palette_toggle"),
+            hint: "n",
+            action: Action::ToggleDevCacheSweepSchedule,
+        },
+        PaletteCommand {
+            id: "hygiene.dev_sweep_run",
+            label: tr(lang, "hygiene.palette_run"),
+            hint: "p",
+            action: Action::RunDevCacheSweep { dry_run: false },
+        },
+        PaletteCommand {
+            id: "hygiene.dev_sweep_dry",
+            label: tr(lang, "hygiene.palette_dry"),
+            hint: "P",
+            action: Action::RunDevCacheSweep { dry_run: true },
         },
         PaletteCommand {
             id: "ui.theme",
@@ -1594,6 +1864,80 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             label: tr(lang, "privacy.os_traces"),
             hint: "x",
             action: Action::ScanOsTraces,
+        },
+        PaletteCommand {
+            id: "cleaner.sort_cycle",
+            label: match lang {
+                Language::En => "Cleaner: Cycle Sort (Size / Name / Risk / Category)",
+                Language::Vi => "Dọn dẹp: Đổi sắp xếp (Dung lượng / Tên / Rủi ro / Nhóm)",
+            },
+            hint: "o",
+            action: Action::CycleCleanupSort,
+        },
+        PaletteCommand {
+            id: "cleaner.sort_dir",
+            label: match lang {
+                Language::En => "Cleaner: Toggle Sort Direction (Asc/Desc)",
+                Language::Vi => "Dọn dẹp: Đổi chiều sắp xếp (Tăng/Giảm)",
+            },
+            hint: "O",
+            action: Action::ToggleCleanupSortDir,
+        },
+        PaletteCommand {
+            id: "cleaner.sort_size",
+            label: match lang {
+                Language::En => "Cleaner: Sort by Size (Largest First)",
+                Language::Vi => "Dọn dẹp: Sắp xếp theo Dung lượng (Lớn nhất trước)",
+            },
+            hint: "",
+            action: Action::SortCleanupBySize,
+        },
+        PaletteCommand {
+            id: "dev.sort_cycle",
+            label: match lang {
+                Language::En => "Developer Cleanup: Cycle Sort (Size / Name / Risk / Ecosystem)",
+                Language::Vi => "Dọn dẹp Developer: Đổi sắp xếp (Dung lượng / Tên / Rủi ro / Hệ)",
+            },
+            hint: "o",
+            action: Action::CycleDevSort,
+        },
+        PaletteCommand {
+            id: "dev.sort_dir",
+            label: match lang {
+                Language::En => "Developer Cleanup: Toggle Sort Direction (Asc/Desc)",
+                Language::Vi => "Dọn dẹp Developer: Đổi chiều sắp xếp (Tăng/Giảm)",
+            },
+            hint: "O",
+            action: Action::ToggleDevSortDir,
+        },
+        PaletteCommand {
+            id: "dev.sort_size",
+            label: match lang {
+                Language::En => "Developer Cleanup: Sort by Size (Largest First)",
+                Language::Vi => "Dọn dẹp Developer: Sắp xếp theo Dung lượng (Lớn nhất trước)",
+            },
+            hint: "",
+            action: Action::SetDevSort(DevSortBy::Size),
+        },
+        PaletteCommand {
+            id: "orphans.sort_cycle",
+            label: match lang {
+                Language::En => "Orphaned App Data: Cycle Sort (Size / Confidence / Name / Kind)",
+                Language::Vi => {
+                    "Dữ liệu mồ côi: Đổi sắp xếp (Dung lượng / Độ tin cậy / Tên / Loại)"
+                }
+            },
+            hint: "o",
+            action: Action::CycleOrphanSort,
+        },
+        PaletteCommand {
+            id: "orphans.sort_dir",
+            label: match lang {
+                Language::En => "Orphaned App Data: Toggle Sort Direction (Asc/Desc)",
+                Language::Vi => "Dữ liệu mồ côi: Đổi chiều sắp xếp (Tăng/Giảm)",
+            },
+            hint: "O",
+            action: Action::ToggleOrphanSortDir,
         },
         PaletteCommand {
             id: "ai.models",
@@ -1809,6 +2153,12 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             label: tr(lang, "recovery.mp4_repair.title"),
             hint: "M",
             action: Action::RecoveryRepairMp4,
+        },
+        PaletteCommand {
+            id: "elevation.lock_session",
+            label: tr(lang, "elevation.session.lock_btn"),
+            hint: "K",
+            action: Action::ClearSessionElevationPassword,
         },
     ]
 }
@@ -2255,13 +2605,22 @@ pub enum TuiEffect {
     ExportCleanupPlanJson(PathBuf),
     VerifyCleanupPlanJson(PathBuf),
     RefreshDaemonJobs,
+    SilentRefreshDaemonJobs,
     CancelDaemonJob(String),
     ShutdownDaemon {
         graceful: bool,
     },
+    PrepareAndApplyForceUpdate {
+        repo: String,
+        target_package: UpdatePackage,
+    },
     ProbeSystemPermissions {
         probe_user_folders: bool,
     },
+    ProbePasswordlessElevation {
+        probe_gen: u64,
+    },
+    ResolveElevationAfterConfirm(Box<ElevationModal>),
     GrantSystemPermission(PermissionId),
     Quit,
 }
@@ -2315,6 +2674,7 @@ pub(super) enum BusyOp {
     UpdateCheck,
     UpdateApply,
     RecoveryTrash,
+    RecoveryEmptyTrash,
     RecoverySnapshots,
     RecoverySnapshotBrowse,
     RecoveryDrives,
@@ -2444,8 +2804,20 @@ pub struct AppState {
     pub external_volume_list_state: ListState,
     pub cleaner_subview: CleanerSubView,
     pub cleaner_category_filter: CleanerCategoryFilter,
+    pub cleaner_sort_by: CleanupSortBy,
+    pub cleaner_sort_desc: bool,
+    pub os_trace_sort_by: CleanupSortBy,
+    pub os_trace_sort_desc: bool,
     pub domain_filter_mode: DomainFilterMode,
+    pub domain_sort_by: DomainSortBy,
+    pub domain_sort_desc: bool,
+    pub cloud_sort_by: CloudSortBy,
+    pub cloud_sort_desc: bool,
+    pub external_sort_by: CleanupSortBy,
+    pub external_sort_desc: bool,
     pub cleaner_deletion_mode: DeletionMode,
+    pub dev_deletion_mode: DeletionMode,
+    pub git_worktree_deletion_mode: DeletionMode,
     pub cleaner_idle_days_override: Option<u64>,
     pub include_recent_projects: bool,
     pub cargo_sweep_option: CargoSweepOption,
@@ -2454,6 +2826,8 @@ pub struct AppState {
     pub last_plan_verification: Option<String>,
     pub dev_subview: DevSubView,
     pub dev_ecosystem_filter: Option<DevEcosystem>,
+    pub dev_sort_by: DevSortBy,
+    pub dev_sort_desc: bool,
     pub selected_worktree_ids: BTreeSet<String>,
     pub ai_models: Option<AiModelInventory>,
     pub agent_storage: Option<AgentStorageReport>,
@@ -2494,6 +2868,7 @@ pub struct AppState {
     pub secret_selected: usize,
     pub privacy_selected: usize,
     pub last_clean_summary: Option<CleanSummary>,
+    pub post_clean_trash_pending_bytes: u64,
 
     pub disk_root: PathBuf,
     pub disk_tree: Option<DiskTreeNode>,
@@ -2505,6 +2880,7 @@ pub struct AppState {
     pub(super) pending_basket_clean_refresh: bool,
     pub basket_refresh_needed: bool,
     pub apps_reload_needed: bool,
+    pub trash_reload_needed: bool,
     pub hidden_space_insights: Vec<HiddenSpaceInsight>,
     pub disk_breadcrumb: Vec<String>,
     pub disk_breadcrumb_areas: Vec<(usize, Rect)>,
@@ -2557,6 +2933,8 @@ pub struct AppState {
     pub orphaned_app_data: Vec<OrphanedAppEntry>,
     pub selected_orphan_ids: HashSet<String>,
     pub orphan_confidence_filter: OrphanConfidenceFilter,
+    pub orphan_sort_by: OrphanSortBy,
+    pub orphan_sort_desc: bool,
     pub orphan_selected: usize,
     pub extension_filter: ExtensionFilter,
     pub extension_selected: usize,
@@ -2570,6 +2948,8 @@ pub struct AppState {
     pub machine_bundle_diff: Option<MachineBundleDiff>,
     pub hygiene_profile_selected: usize,
     pub hygiene_timer_statuses: HashMap<String, TimerStatus>,
+    pub hygiene_last_runs: HashMap<String, String>,
+    pub dev_sweep_steps: Vec<broomie_core::DevCacheSweepStepInfo>,
     pub last_hygiene_summary: Option<(String, CleanSummary)>,
     pub touchid_status: Option<TouchIdStatus>,
     pub last_touchid_detail: Option<String>,
@@ -2597,17 +2977,21 @@ pub struct AppState {
     pub log_filter: LogFilter,
     pub log_session_filter: LogSessionFilter,
     pub logs_cleared_after: Option<DateTime<Utc>>,
+    pub last_saved_diagnostic_report_path: Option<PathBuf>,
     pub logs_selected: usize,
     pub unread_error_count: usize,
     pub update_check: Option<UpdateCheckResult>,
     pub last_update_apply: Option<UpdateApplyResult>,
     pub update_notified: bool,
     pub update_cooldown_notice: bool,
+    pub update_force_after_check: bool,
     pub toasts: Vec<ToastNotification>,
     pub toast_areas: Vec<(u64, Rect)>,
 
     pub tab_bar_areas: Vec<(TabId, Rect)>,
     pub subview_bar_areas: Vec<(usize, Rect)>,
+    pub logs_action_areas: Vec<(Action, Rect)>,
+    pub view_action_areas: Vec<(Action, Rect)>,
     pub list_body_area: Rect,
     pub content_area: Rect,
 
@@ -2650,6 +3034,8 @@ pub struct AppState {
     pub recovery_undo_sessions: Vec<AuditUndoSession>,
     pub recovery_trash_items: Vec<TrashItem>,
     pub recovery_trash_permission_notices: Vec<TrashPermissionNotice>,
+    pub recovery_trash_scanned: bool,
+    pub recovery_last_empty_trash: Option<EmptyTrashSummary>,
     pub recovery_trash_selected: usize,
     pub recovery_selected_trash_ids: HashSet<String>,
     pub recovery_snapshots: Vec<SnapshotInfo>,
@@ -2734,6 +3120,12 @@ pub struct AppState {
     pub(super) sentinel_toggle_pending: bool,
     pub(super) auto_start_toggle_pending: bool,
     pub(super) update_manual_recheck: bool,
+    pub passwordless_elevation_active: bool,
+    pub passwordless_probe_gen: u64,
+    pub pending_passwordless_fallback: Option<ElevationModal>,
+    pub(crate) session_elevation_password: Option<ElevationPassword>,
+    pub(crate) pending_elevation_password: Option<ElevationPassword>,
+    pub pending_cached_elevation_fallback: Option<ElevationModal>,
     pub(super) next_toast_id: u64,
     pub selection_dirty: bool,
     pub selection_clamp_runs: u64,
@@ -2822,8 +3214,20 @@ impl AppState {
             external_volume_list_state: ListState::default(),
             cleaner_subview: CleanerSubView::Items,
             cleaner_category_filter: CleanerCategoryFilter::All,
+            cleaner_sort_by: CleanupSortBy::Size,
+            cleaner_sort_desc: true,
+            os_trace_sort_by: CleanupSortBy::Size,
+            os_trace_sort_desc: true,
             domain_filter_mode: DomainFilterMode::All,
+            domain_sort_by: DomainSortBy::Size,
+            domain_sort_desc: true,
+            cloud_sort_by: CloudSortBy::Size,
+            cloud_sort_desc: true,
+            external_sort_by: CleanupSortBy::Size,
+            external_sort_desc: true,
             cleaner_deletion_mode: DeletionMode::Trash,
+            dev_deletion_mode: DeletionMode::Permanent,
+            git_worktree_deletion_mode: DeletionMode::Trash,
             cleaner_idle_days_override: None,
             include_recent_projects: false,
             cargo_sweep_option: CargoSweepOption::default(),
@@ -2832,6 +3236,8 @@ impl AppState {
             last_plan_verification: None,
             dev_subview: DevSubView::Caches,
             dev_ecosystem_filter: None,
+            dev_sort_by: DevSortBy::Size,
+            dev_sort_desc: true,
             selected_worktree_ids: BTreeSet::new(),
             ai_models: None,
             agent_storage: None,
@@ -2872,6 +3278,7 @@ impl AppState {
             secret_selected: 0,
             privacy_selected: 0,
             last_clean_summary: None,
+            post_clean_trash_pending_bytes: 0,
             disk_root,
             disk_tree: None,
             disk_scanned_root: None,
@@ -2882,6 +3289,7 @@ impl AppState {
             pending_basket_clean_refresh: false,
             basket_refresh_needed: false,
             apps_reload_needed: false,
+            trash_reload_needed: false,
             hidden_space_insights: Vec::new(),
             disk_breadcrumb: Vec::new(),
             disk_breadcrumb_areas: Vec::new(),
@@ -2932,6 +3340,8 @@ impl AppState {
             orphaned_app_data: Vec::new(),
             selected_orphan_ids: HashSet::new(),
             orphan_confidence_filter: OrphanConfidenceFilter::All,
+            orphan_sort_by: OrphanSortBy::Size,
+            orphan_sort_desc: true,
             orphan_selected: 0,
             extension_filter: ExtensionFilter::All,
             extension_selected: 0,
@@ -2945,6 +3355,8 @@ impl AppState {
             machine_bundle_diff: None,
             hygiene_profile_selected: 0,
             hygiene_timer_statuses: HashMap::new(),
+            hygiene_last_runs: HashMap::new(),
+            dev_sweep_steps: Vec::new(),
             last_hygiene_summary: None,
             touchid_status: None,
             last_touchid_detail: None,
@@ -2971,16 +3383,20 @@ impl AppState {
             log_filter: LogFilter::default(),
             log_session_filter: LogSessionFilter::default(),
             logs_cleared_after,
+            last_saved_diagnostic_report_path: None,
             logs_selected: 0,
             unread_error_count: 0,
             update_check: None,
             last_update_apply: None,
             update_notified: false,
             update_cooldown_notice: false,
+            update_force_after_check: false,
             toasts: Vec::new(),
             toast_areas: Vec::new(),
             tab_bar_areas: Vec::new(),
             subview_bar_areas: Vec::new(),
+            logs_action_areas: Vec::new(),
+            view_action_areas: Vec::new(),
             list_body_area: Rect::default(),
             content_area: Rect::default(),
             cleaner_list_state: ListState::default(),
@@ -3021,6 +3437,8 @@ impl AppState {
             recovery_undo_sessions: Vec::new(),
             recovery_trash_items: Vec::new(),
             recovery_trash_permission_notices: Vec::new(),
+            recovery_trash_scanned: false,
+            recovery_last_empty_trash: None,
             recovery_trash_selected: 0,
             recovery_selected_trash_ids: HashSet::new(),
             recovery_snapshots: Vec::new(),
@@ -3102,6 +3520,12 @@ impl AppState {
             sentinel_toggle_pending: false,
             auto_start_toggle_pending: false,
             update_manual_recheck: false,
+            passwordless_elevation_active: false,
+            passwordless_probe_gen: 0,
+            pending_passwordless_fallback: None,
+            session_elevation_password: None,
+            pending_elevation_password: None,
+            pending_cached_elevation_fallback: None,
             next_toast_id: 1,
             selection_dirty: false,
             selection_clamp_runs: 0,
@@ -3343,10 +3767,11 @@ impl AppState {
     }
 
     /// Returns diagnostic entries matching the active [`LogFilter`] and `/` search query (newest-first).
-    /// Returns OS traces matching the active inline search query.
+    /// Returns OS traces matching the active inline search query, sorted by `os_trace_sort_by`.
     pub fn filtered_os_traces(&self) -> Vec<&OsTraceEntry> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
-        self.os_traces
+        let mut traces: Vec<&OsTraceEntry> = self
+            .os_traces
             .iter()
             .filter(|e| {
                 needle.is_empty()
@@ -3357,66 +3782,194 @@ impl AppState {
                         .contains(&needle)
                     || e.note.to_ascii_lowercase().contains(&needle)
             })
-            .collect()
+            .collect();
+        let desc = self.os_trace_sort_desc;
+        traces.sort_by(|a, b| {
+            let primary = match self.os_trace_sort_by {
+                CleanupSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                CleanupSortBy::Name => cmp_dir(
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase()),
+                    desc,
+                ),
+                CleanupSortBy::Risk => {
+                    // Safe items sort before audit-only items when ascending.
+                    let ra = u8::from(!a.safe_to_clean);
+                    let rb = u8::from(!b.safe_to_clean);
+                    cmp_dir(ra.cmp(&rb), desc)
+                }
+                CleanupSortBy::Category => {
+                    let ka = os_trace_kind_label(a.kind, self.language);
+                    let kb = os_trace_kind_label(b.kind, self.language);
+                    cmp_dir(ka.cmp(kb), desc)
+                }
+            };
+            primary
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        traces
     }
 
-    /// Returns flattened selectable rows for `DevSubView::AiModels` matching search query.
+    /// Returns flattened selectable rows for `DevSubView::AiModels` matching search query and sorted by `dev_sort_by`.
     pub fn ai_model_rows(&self) -> Vec<AiModelListRow> {
         let Some(inv) = &self.ai_models else {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let desc = self.dev_sort_desc;
         let mut rows = Vec::new();
-        for (idx, c) in inv.duplicate_clusters.iter().enumerate() {
-            if needle.is_empty()
-                || c.sha256_or_key.to_ascii_lowercase().contains(&needle)
-                || c.entries.iter().any(|e| {
-                    e.model_name.to_ascii_lowercase().contains(&needle)
-                        || e.runtime
-                            .display_name()
-                            .to_ascii_lowercase()
-                            .contains(&needle)
+
+        let mut cluster_indices: Vec<usize> = inv
+            .duplicate_clusters
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                needle.is_empty()
+                    || c.sha256_or_key.to_ascii_lowercase().contains(&needle)
+                    || c.entries.iter().any(|e| {
+                        e.model_name.to_ascii_lowercase().contains(&needle)
+                            || e.runtime
+                                .display_name()
+                                .to_ascii_lowercase()
+                                .contains(&needle)
+                    })
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        cluster_indices.sort_by(|&ia, &ib| {
+            let a = &inv.duplicate_clusters[ia];
+            let b = &inv.duplicate_clusters[ib];
+            let a_name = a
+                .entries
+                .first()
+                .map(|e| e.model_name.to_ascii_lowercase())
+                .unwrap_or_default();
+            let b_name = b
+                .entries
+                .first()
+                .map(|e| e.model_name.to_ascii_lowercase())
+                .unwrap_or_default();
+            let primary = match self.dev_sort_by {
+                DevSortBy::Size => cmp_dir(a.reclaimable_bytes.cmp(&b.reclaimable_bytes), desc),
+                DevSortBy::Name => cmp_dir(a_name.cmp(&b_name), desc),
+                DevSortBy::Risk => cmp_dir(a.entries.len().cmp(&b.entries.len()), desc),
+                DevSortBy::Ecosystem => {
+                    let ra = a.entries.first().map_or("", |e| e.runtime.display_name());
+                    let rb = b.entries.first().map_or("", |e| e.runtime.display_name());
+                    cmp_dir(ra.cmp(rb), desc)
+                }
+            };
+            primary
+                .then_with(|| b.reclaimable_bytes.cmp(&a.reclaimable_bytes))
+                .then_with(|| a_name.cmp(&b_name))
+                .then_with(|| ia.cmp(&ib))
+        });
+        rows.extend(
+            cluster_indices
+                .into_iter()
+                .map(AiModelListRow::DuplicateCluster),
+        );
+
+        let mut orphan_indices: Vec<usize> = inv
+            .orphan_blobs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                needle.is_empty()
+                    || o.model_name.to_ascii_lowercase().contains(&needle)
+                    || o.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        orphan_indices.sort_by(|&ia, &ib| {
+            let a = &inv.orphan_blobs[ia];
+            let b = &inv.orphan_blobs[ib];
+            let primary = match self.dev_sort_by {
+                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                DevSortBy::Name | DevSortBy::Risk => cmp_dir(
+                    a.model_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.model_name.to_ascii_lowercase()),
+                    desc,
+                ),
+                DevSortBy::Ecosystem => {
+                    cmp_dir(a.runtime.display_name().cmp(b.runtime.display_name()), desc)
+                }
+            };
+            primary
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| {
+                    a.model_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.model_name.to_ascii_lowercase())
                 })
-            {
-                rows.push(AiModelListRow::DuplicateCluster(idx));
-            }
-        }
-        for (idx, o) in inv.orphan_blobs.iter().enumerate() {
-            if needle.is_empty()
-                || o.model_name.to_ascii_lowercase().contains(&needle)
-                || o.path
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-            {
-                rows.push(AiModelListRow::Orphan(idx));
-            }
-        }
-        for (idx, m) in inv.models.iter().enumerate() {
-            if needle.is_empty()
-                || m.model_name.to_ascii_lowercase().contains(&needle)
-                || m.runtime
-                    .display_name()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-                || m.path
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-            {
-                rows.push(AiModelListRow::Model(idx));
-            }
-        }
+                .then_with(|| ia.cmp(&ib))
+        });
+        rows.extend(orphan_indices.into_iter().map(AiModelListRow::Orphan));
+
+        let mut model_indices: Vec<usize> = inv
+            .models
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                needle.is_empty()
+                    || m.model_name.to_ascii_lowercase().contains(&needle)
+                    || m.runtime
+                        .display_name()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || m.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        model_indices.sort_by(|&ia, &ib| {
+            let a = &inv.models[ia];
+            let b = &inv.models[ib];
+            let primary = match self.dev_sort_by {
+                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                DevSortBy::Name | DevSortBy::Risk => cmp_dir(
+                    a.model_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.model_name.to_ascii_lowercase()),
+                    desc,
+                ),
+                DevSortBy::Ecosystem => {
+                    cmp_dir(a.runtime.display_name().cmp(b.runtime.display_name()), desc)
+                }
+            };
+            primary
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| {
+                    a.model_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.model_name.to_ascii_lowercase())
+                })
+                .then_with(|| ia.cmp(&ib))
+        });
+        rows.extend(model_indices.into_iter().map(AiModelListRow::Model));
         rows
     }
 
-    /// Returns coding agent storage entries matching the active search query.
+    /// Returns coding agent storage entries matching the active search query and sorted by `dev_sort_by`.
     pub fn filtered_agent_storage_entries(&self) -> Vec<&AgentStorageEntry> {
         let Some(report) = &self.agent_storage else {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
-        report
+        let mut entries: Vec<&AgentStorageEntry> = report
             .entries
             .iter()
             .filter(|e| {
@@ -3428,120 +3981,346 @@ impl AppState {
                         .contains(&needle)
                     || e.safe_action_hint.to_ascii_lowercase().contains(&needle)
             })
-            .collect()
+            .collect();
+        let desc = self.dev_sort_desc;
+        entries.sort_by(|a, b| {
+            let primary = match self.dev_sort_by {
+                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                DevSortBy::Name => cmp_dir(
+                    a.agent_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.agent_name.to_ascii_lowercase()),
+                    desc,
+                ),
+                DevSortBy::Risk => {
+                    let ra = u8::from(!a.can_vacuum);
+                    let rb = u8::from(!b.can_vacuum);
+                    cmp_dir(ra.cmp(&rb), desc)
+                }
+                DevSortBy::Ecosystem => cmp_dir(
+                    agent_storage_kind_rank(a.kind).cmp(&agent_storage_kind_rank(b.kind)),
+                    desc,
+                ),
+            };
+            primary
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| {
+                    a.agent_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.agent_name.to_ascii_lowercase())
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        entries
     }
 
-    /// Returns flattened selectable rows for `DevSubView::GitHygiene` matching search query.
+    /// Returns flattened selectable rows for `DevSubView::GitHygiene` matching search query and sorted by `dev_sort_by`.
     pub fn git_hygiene_rows(&self) -> Vec<GitHygieneRow> {
         let Some(report) = &self.git_hygiene else {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let desc = self.dev_sort_desc;
         let mut rows = Vec::new();
-        for (idx, wt) in report.worktrees.iter().enumerate() {
-            if needle.is_empty()
-                || wt.worktree_name.to_ascii_lowercase().contains(&needle)
-                || wt
-                    .worktree_path
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-                || wt
-                    .branch
-                    .as_deref()
-                    .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
-            {
-                rows.push(GitHygieneRow::Worktree(idx));
-            }
-        }
-        for (idx, repo) in report.repos.iter().enumerate() {
-            if needle.is_empty()
-                || repo
-                    .repo_root
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-                || repo
-                    .branch
-                    .as_deref()
-                    .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
-            {
-                rows.push(GitHygieneRow::Repo(idx));
-            }
-        }
+
+        let mut wt_indices: Vec<usize> = report
+            .worktrees
+            .iter()
+            .enumerate()
+            .filter(|(_, wt)| {
+                needle.is_empty()
+                    || wt.worktree_name.to_ascii_lowercase().contains(&needle)
+                    || wt
+                        .worktree_path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || wt
+                        .branch
+                        .as_deref()
+                        .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        wt_indices.sort_by(|&ia, &ib| {
+            let a = &report.worktrees[ia];
+            let b = &report.worktrees[ib];
+            let primary = match self.dev_sort_by {
+                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                DevSortBy::Name => cmp_dir(
+                    a.worktree_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.worktree_name.to_ascii_lowercase()),
+                    desc,
+                ),
+                DevSortBy::Risk => {
+                    let rank = |w: &broomie_core::cleaners::GitWorktreeInfo| -> u8 {
+                        if w.is_dirty {
+                            3
+                        } else if w.is_unmerged {
+                            2
+                        } else if w.is_primary_worktree() {
+                            0
+                        } else {
+                            1
+                        }
+                    };
+                    cmp_dir(rank(a).cmp(&rank(b)), desc)
+                }
+                DevSortBy::Ecosystem => cmp_dir(a.repo_root.cmp(&b.repo_root), desc),
+            };
+            primary
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| {
+                    a.worktree_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.worktree_name.to_ascii_lowercase())
+                })
+                .then_with(|| ia.cmp(&ib))
+        });
+        rows.extend(wt_indices.into_iter().map(GitHygieneRow::Worktree));
+
+        let mut repo_indices: Vec<usize> = report
+            .repos
+            .iter()
+            .enumerate()
+            .filter(|(_, repo)| {
+                needle.is_empty()
+                    || repo
+                        .repo_root
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || repo
+                        .branch
+                        .as_deref()
+                        .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        repo_indices.sort_by(|&ia, &ib| {
+            let a = &report.repos[ia];
+            let b = &report.repos[ib];
+            let primary = match self.dev_sort_by {
+                DevSortBy::Size => cmp_dir(a.git_dir_bytes.cmp(&b.git_dir_bytes), desc),
+                DevSortBy::Name | DevSortBy::Ecosystem => {
+                    cmp_dir(a.repo_root.cmp(&b.repo_root), desc)
+                }
+                DevSortBy::Risk => cmp_dir(a.is_dirty.cmp(&b.is_dirty), desc),
+            };
+            primary
+                .then_with(|| b.git_dir_bytes.cmp(&a.git_dir_bytes))
+                .then_with(|| a.repo_root.cmp(&b.repo_root))
+                .then_with(|| ia.cmp(&ib))
+        });
+        rows.extend(repo_indices.into_iter().map(GitHygieneRow::Repo));
         rows
     }
 
-    /// Returns flattened selectable rows for `DevSubView::DevInfra` matching search query.
+    /// Returns flattened selectable rows for `DevSubView::DevInfra` matching search query and sorted by `dev_sort_by`.
     pub fn dev_infra_rows(&self) -> Vec<DevInfraRow> {
         let Some(inv) = &self.dev_infra else {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let desc = self.dev_sort_desc;
+        let sort_by = self.dev_sort_by;
         let mut rows = Vec::new();
-        for (idx, e) in inv.xcode.entries.iter().enumerate() {
-            if needle.is_empty()
-                || e.name.to_ascii_lowercase().contains(&needle)
-                || e.path
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-            {
-                rows.push(DevInfraRow::Xcode(idx));
-            }
-        }
-        for (idx, e) in inv.android_gradle.entries.iter().enumerate() {
-            if needle.is_empty()
-                || e.name.to_ascii_lowercase().contains(&needle)
-                || e.path
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-            {
-                rows.push(DevInfraRow::AndroidGradle(idx));
-            }
-        }
-        for (idx, e) in inv.toolchains.entries.iter().enumerate() {
-            if needle.is_empty()
-                || e.name.to_ascii_lowercase().contains(&needle)
-                || e.path
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-            {
-                rows.push(DevInfraRow::Toolchain(idx));
-            }
-        }
+
+        let mut xcode_indices: Vec<usize> = inv
+            .xcode
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                needle.is_empty()
+                    || e.name.to_ascii_lowercase().contains(&needle)
+                    || e.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        xcode_indices.sort_by(|&ia, &ib| {
+            let a = &inv.xcode.entries[ia];
+            let b = &inv.xcode.entries[ib];
+            let primary = match sort_by {
+                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase()),
+                    desc,
+                ),
+            };
+            primary
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| ia.cmp(&ib))
+        });
+        rows.extend(xcode_indices.into_iter().map(DevInfraRow::Xcode));
+
+        let mut android_indices: Vec<usize> = inv
+            .android_gradle
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                needle.is_empty()
+                    || e.name.to_ascii_lowercase().contains(&needle)
+                    || e.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        android_indices.sort_by(|&ia, &ib| {
+            let a = &inv.android_gradle.entries[ia];
+            let b = &inv.android_gradle.entries[ib];
+            let primary = match sort_by {
+                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase()),
+                    desc,
+                ),
+            };
+            primary
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| ia.cmp(&ib))
+        });
+        rows.extend(android_indices.into_iter().map(DevInfraRow::AndroidGradle));
+
+        let mut tool_indices: Vec<usize> = inv
+            .toolchains
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                needle.is_empty()
+                    || e.name.to_ascii_lowercase().contains(&needle)
+                    || e.path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        tool_indices.sort_by(|&ia, &ib| {
+            let a = &inv.toolchains.entries[ia];
+            let b = &inv.toolchains.entries[ib];
+            let primary = match sort_by {
+                DevSortBy::Size => cmp_dir(a.dedup_bytes.cmp(&b.dedup_bytes), desc),
+                DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase()),
+                    desc,
+                ),
+            };
+            primary
+                .then_with(|| b.dedup_bytes.cmp(&a.dedup_bytes))
+                .then_with(|| ia.cmp(&ib))
+        });
+        rows.extend(tool_indices.into_iter().map(DevInfraRow::Toolchain));
+
         if inv.containers.runtime.is_some()
             && (needle.is_empty() || "docker podman container".contains(&needle))
         {
             rows.push(DevInfraRow::ContainerSummary);
         }
-        for (idx, img) in inv.containers.images.iter().enumerate() {
-            if needle.is_empty()
-                || img.repository.to_ascii_lowercase().contains(&needle)
-                || img.tag.to_ascii_lowercase().contains(&needle)
-            {
-                rows.push(DevInfraRow::ContainerImage(idx));
-            }
-        }
-        for (idx, vol) in inv.containers.volumes.iter().enumerate() {
-            if needle.is_empty() || vol.name.to_ascii_lowercase().contains(&needle) {
-                rows.push(DevInfraRow::ContainerVolume(idx));
-            }
-        }
-        for (idx, disk) in inv.vm_disks.disks.iter().enumerate() {
-            if needle.is_empty()
-                || disk.label.to_ascii_lowercase().contains(&needle)
-                || disk
-                    .path
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-            {
-                rows.push(DevInfraRow::VmDisk(idx));
-            }
-        }
+
+        let mut img_indices: Vec<usize> = inv
+            .containers
+            .images
+            .iter()
+            .enumerate()
+            .filter(|(_, img)| {
+                needle.is_empty()
+                    || img.repository.to_ascii_lowercase().contains(&needle)
+                    || img.tag.to_ascii_lowercase().contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        img_indices.sort_by(|&ia, &ib| {
+            let a = &inv.containers.images[ia];
+            let b = &inv.containers.images[ib];
+            let primary = match sort_by {
+                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                    a.repository
+                        .to_ascii_lowercase()
+                        .cmp(&b.repository.to_ascii_lowercase()),
+                    desc,
+                ),
+            };
+            primary
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| ia.cmp(&ib))
+        });
+        rows.extend(img_indices.into_iter().map(DevInfraRow::ContainerImage));
+
+        let mut vol_indices: Vec<usize> = inv
+            .containers
+            .volumes
+            .iter()
+            .enumerate()
+            .filter(|(_, vol)| needle.is_empty() || vol.name.to_ascii_lowercase().contains(&needle))
+            .map(|(idx, _)| idx)
+            .collect();
+        vol_indices.sort_by(|&ia, &ib| {
+            let a = &inv.containers.volumes[ia];
+            let b = &inv.containers.volumes[ib];
+            let primary = match sort_by {
+                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase()),
+                    desc,
+                ),
+            };
+            primary
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| ia.cmp(&ib))
+        });
+        rows.extend(vol_indices.into_iter().map(DevInfraRow::ContainerVolume));
+
+        let mut vm_indices: Vec<usize> = inv
+            .vm_disks
+            .disks
+            .iter()
+            .enumerate()
+            .filter(|(_, disk)| {
+                needle.is_empty()
+                    || disk.label.to_ascii_lowercase().contains(&needle)
+                    || disk
+                        .path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        vm_indices.sort_by(|&ia, &ib| {
+            let a = &inv.vm_disks.disks[ia];
+            let b = &inv.vm_disks.disks[ib];
+            let primary = match sort_by {
+                DevSortBy::Size => cmp_dir(a.physical_bytes.cmp(&b.physical_bytes), desc),
+                DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                    a.label
+                        .to_ascii_lowercase()
+                        .cmp(&b.label.to_ascii_lowercase()),
+                    desc,
+                ),
+            };
+            primary
+                .then_with(|| b.physical_bytes.cmp(&a.physical_bytes))
+                .then_with(|| ia.cmp(&ib))
+        });
+        rows.extend(vm_indices.into_iter().map(DevInfraRow::VmDisk));
         rows
     }
 
@@ -3702,43 +4481,42 @@ impl AppState {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
-        let mut grouped = Vec::new();
-        for cat in [
-            CleanerCategory::System,
-            CleanerCategory::Browser,
-            CleanerCategory::App,
-            CleanerCategory::Privacy,
-            CleanerCategory::Remnant,
-        ] {
-            for item in &summary.items {
-                if item.category != cat {
-                    continue;
+        let mut items: Vec<&CleanItem> = summary
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.category,
+                    CleanerCategory::System
+                        | CleanerCategory::Browser
+                        | CleanerCategory::App
+                        | CleanerCategory::Privacy
+                        | CleanerCategory::Remnant
+                )
+            })
+            .filter(|item| match self.cleaner_category_filter {
+                CleanerCategoryFilter::All => true,
+                CleanerCategoryFilter::System => {
+                    item.category == CleanerCategory::System && !is_installer_clean_item(item)
                 }
-                let matches_cat_filter = match self.cleaner_category_filter {
-                    CleanerCategoryFilter::All => true,
-                    CleanerCategoryFilter::System => {
-                        item.category == CleanerCategory::System && !is_installer_clean_item(item)
-                    }
-                    CleanerCategoryFilter::UserCache => is_user_cache_clean_item(item),
-                    CleanerCategoryFilter::Browser => item.category == CleanerCategory::Browser,
-                    CleanerCategoryFilter::App => item.category == CleanerCategory::App,
-                    CleanerCategoryFilter::Privacy => item.category == CleanerCategory::Privacy,
-                    CleanerCategoryFilter::Installers => is_installer_clean_item(item),
-                };
-                if matches_cat_filter
-                    && (needle.is_empty()
-                        || item.label.to_ascii_lowercase().contains(&needle)
-                        || item
-                            .path
-                            .to_string_lossy()
-                            .to_ascii_lowercase()
-                            .contains(&needle))
-                {
-                    grouped.push(item);
-                }
-            }
-        }
-        grouped
+                CleanerCategoryFilter::UserCache => is_user_cache_clean_item(item),
+                CleanerCategoryFilter::Browser => item.category == CleanerCategory::Browser,
+                CleanerCategoryFilter::App => item.category == CleanerCategory::App,
+                CleanerCategoryFilter::Privacy => item.category == CleanerCategory::Privacy,
+                CleanerCategoryFilter::Installers => is_installer_clean_item(item),
+            })
+            .filter(|item| {
+                needle.is_empty()
+                    || item.label.to_ascii_lowercase().contains(&needle)
+                    || item
+                        .path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+            })
+            .collect();
+        sort_clean_items_by_cleanup(&mut items, self.cleaner_sort_by, self.cleaner_sort_desc);
+        items
     }
 
     pub fn cleaner_total_count(&self) -> usize {
@@ -3763,7 +4541,8 @@ impl AppState {
 
     pub fn filtered_browser_domains(&self) -> Vec<&DomainStorageEntry> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
-        self.browser_domains
+        let mut domains: Vec<&DomainStorageEntry> = self
+            .browser_domains
             .iter()
             .filter(|entry| match self.domain_filter_mode {
                 DomainFilterMode::All => true,
@@ -3779,7 +4558,45 @@ impl AppState {
                         .iter()
                         .any(|b| b.to_ascii_lowercase().contains(&needle))
             })
-            .collect()
+            .collect();
+        let desc = self.domain_sort_desc;
+        domains.sort_by(|a, b| {
+            let primary = match self.domain_sort_by {
+                DomainSortBy::Size => cmp_dir(a.total_bytes.cmp(&b.total_bytes), desc),
+                DomainSortBy::Domain => cmp_dir(
+                    a.domain
+                        .to_ascii_lowercase()
+                        .cmp(&b.domain.to_ascii_lowercase()),
+                    desc,
+                ),
+                DomainSortBy::Browser => {
+                    let lhs_browser = a
+                        .browsers
+                        .first()
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let rhs_browser = b
+                        .browsers
+                        .first()
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    match (lhs_browser.is_empty(), rhs_browser.is_empty()) {
+                        (false, true) => std::cmp::Ordering::Less,
+                        (true, false) => std::cmp::Ordering::Greater,
+                        _ => cmp_dir(lhs_browser.cmp(&rhs_browser), desc),
+                    }
+                }
+                DomainSortBy::Cookies => cmp_dir(a.cookie_count.cmp(&b.cookie_count), desc),
+            };
+            primary
+                .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+                .then_with(|| {
+                    a.domain
+                        .to_ascii_lowercase()
+                        .cmp(&b.domain.to_ascii_lowercase())
+                })
+        });
+        domains
     }
 
     pub fn cloud_clean_items(&self) -> Vec<&CleanItem> {
@@ -3787,7 +4604,7 @@ impl AppState {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
-        summary
+        let mut items: Vec<&CleanItem> = summary
             .items
             .iter()
             .filter(|item| {
@@ -3804,7 +4621,37 @@ impl AppState {
                         .to_ascii_lowercase()
                         .contains(&needle)
             })
-            .collect()
+            .collect();
+        let desc = self.cloud_sort_desc;
+        items.sort_by(|a, b| {
+            let primary = match self.cloud_sort_by {
+                CloudSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                CloudSortBy::Name => cmp_dir(
+                    a.label
+                        .to_ascii_lowercase()
+                        .cmp(&b.label.to_ascii_lowercase()),
+                    desc,
+                ),
+                CloudSortBy::Provider => cmp_dir(
+                    classify_cloud_provider(a).cmp(classify_cloud_provider(b)),
+                    desc,
+                ),
+                CloudSortBy::Status => {
+                    let sa = u8::from(!matches!(a.method, CleanMethod::CloudDehydrate));
+                    let sb = u8::from(!matches!(b.method, CleanMethod::CloudDehydrate));
+                    cmp_dir(sa.cmp(&sb), desc)
+                }
+            };
+            primary
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| {
+                    a.label
+                        .to_ascii_lowercase()
+                        .cmp(&b.label.to_ascii_lowercase())
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        items
     }
 
     pub fn eligible_safe_cleaner_items(&self, ignore_filters: bool) -> Vec<CleanItem> {
@@ -4086,38 +4933,56 @@ impl AppState {
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
         let eco_filter = self.dev_ecosystem_filter;
-        let matches_filters = |item: &&CleanItem| {
-            let matches_eco = eco_filter.is_none_or(|eco| classify_dev_ecosystem(item) == eco);
-            let matches_search = needle.is_empty()
-                || item.label.to_ascii_lowercase().contains(&needle)
-                || item
-                    .path
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains(&needle);
-            matches_eco && matches_search
-        };
-        let mut grouped = Vec::new();
-        for item in summary.items.iter().filter(|i| {
-            matches!(
-                i.category,
-                CleanerCategory::DevGlobal | CleanerCategory::AiAgent
-            )
-        }) {
-            if matches_filters(&item) {
-                grouped.push(item);
-            }
-        }
-        for item in summary
+        let mut items: Vec<&CleanItem> = summary
             .items
             .iter()
-            .filter(|i| i.category == CleanerCategory::DevProject)
-        {
-            if matches_filters(&item) {
-                grouped.push(item);
-            }
-        }
-        grouped
+            .filter(|i| {
+                matches!(
+                    i.category,
+                    CleanerCategory::DevGlobal
+                        | CleanerCategory::AiAgent
+                        | CleanerCategory::DevProject
+                )
+            })
+            .filter(|item| {
+                let matches_eco = eco_filter.is_none_or(|eco| classify_dev_ecosystem(item) == eco);
+                let matches_search = needle.is_empty()
+                    || item.label.to_ascii_lowercase().contains(&needle)
+                    || item
+                        .path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(&needle);
+                matches_eco && matches_search
+            })
+            .collect();
+        let desc = self.dev_sort_desc;
+        items.sort_by(|a, b| {
+            let primary = match self.dev_sort_by {
+                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                DevSortBy::Name => cmp_dir(
+                    a.label
+                        .to_ascii_lowercase()
+                        .cmp(&b.label.to_ascii_lowercase()),
+                    desc,
+                ),
+                DevSortBy::Risk => cmp_dir(a.risk.cmp(&b.risk), desc),
+                DevSortBy::Ecosystem => {
+                    let ea = tr(self.language, classify_dev_ecosystem(a).i18n_key());
+                    let eb = tr(self.language, classify_dev_ecosystem(b).i18n_key());
+                    cmp_dir(ea.cmp(eb), desc)
+                }
+            };
+            primary
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| {
+                    a.label
+                        .to_ascii_lowercase()
+                        .cmp(&b.label.to_ascii_lowercase())
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        items
     }
 
     pub fn dev_total_count(&self) -> usize {
@@ -4717,10 +5582,11 @@ impl AppState {
             .collect()
     }
 
-    /// Returns filtered orphaned app data entries in `[8] Tools -> Orphans`.
+    /// Returns filtered orphaned app data entries in `[8] Tools -> Orphans`, sorted by `orphan_sort_by`.
     pub fn filtered_orphaned_app_data(&self) -> Vec<&OrphanedAppEntry> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
-        self.orphaned_app_data
+        let mut entries: Vec<&OrphanedAppEntry> = self
+            .orphaned_app_data
             .iter()
             .filter(|e| self.orphan_confidence_filter.matches(e.confidence))
             .filter(|e| {
@@ -4731,7 +5597,46 @@ impl AppState {
                         .to_ascii_lowercase()
                         .contains(&needle)
             })
-            .collect()
+            .collect();
+        let desc = self.orphan_sort_desc;
+        entries.sort_by(|a, b| {
+            let primary = match self.orphan_sort_by {
+                OrphanSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                OrphanSortBy::Confidence => cmp_dir(
+                    orphan_confidence_rank(a.confidence).cmp(&orphan_confidence_rank(b.confidence)),
+                    desc,
+                ),
+                OrphanSortBy::Name => cmp_dir(
+                    a.app_guess
+                        .to_ascii_lowercase()
+                        .cmp(&b.app_guess.to_ascii_lowercase()),
+                    desc,
+                ),
+                OrphanSortBy::Kind => {
+                    let ka = crate::components::widgets::format_remnant_kind_label(
+                        a.kind,
+                        self.language,
+                    );
+                    let kb = crate::components::widgets::format_remnant_kind_label(
+                        b.kind,
+                        self.language,
+                    );
+                    cmp_dir(ka.cmp(kb), desc)
+                }
+            };
+            primary
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| {
+                    orphan_confidence_rank(b.confidence).cmp(&orphan_confidence_rank(a.confidence))
+                })
+                .then_with(|| {
+                    a.app_guess
+                        .to_ascii_lowercase()
+                        .cmp(&b.app_guess.to_ascii_lowercase())
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        entries
     }
 
     /// Returns filtered browser extensions in `[8] Tools -> Extensions`.
@@ -4758,10 +5663,11 @@ impl AppState {
             .collect()
     }
 
-    /// Returns filtered External Volume items in `[2] Cleaner -> External`.
+    /// Returns filtered External Volume items in `[2] Cleaner -> External`, sorted by `external_sort_by`.
     pub fn filtered_external_volume_items(&self) -> Vec<&CleanItem> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
-        self.external_volume_items
+        let mut items: Vec<&CleanItem> = self
+            .external_volume_items
             .iter()
             .filter(|i| {
                 needle.is_empty()
@@ -4771,7 +5677,9 @@ impl AppState {
                         .to_ascii_lowercase()
                         .contains(&needle)
             })
-            .collect()
+            .collect();
+        sort_clean_items_by_cleanup(&mut items, self.external_sort_by, self.external_sort_desc);
+        items
     }
 
     /// Returns resolved supported coding agent catalog entries filtered by `/` search query.
@@ -4847,6 +5755,24 @@ impl AppState {
                 item
             })
             .collect()
+    }
+
+    /// Active deletion mode for the current tab/subview (`DevCaches` defaults to `Permanent`,
+    /// `GitHygiene` worktrees default to `Trash`, and `Cleaner`/`Disk`/`Tools` default to `Trash`).
+    pub fn active_deletion_mode(&self) -> DeletionMode {
+        match (self.active_tab, self.dev_subview) {
+            (TabId::DevCaches, DevSubView::GitHygiene) => self.git_worktree_deletion_mode,
+            (TabId::DevCaches, _) => self.dev_deletion_mode,
+            _ => self.cleaner_deletion_mode,
+        }
+    }
+
+    pub(super) fn active_deletion_mode_mut(&mut self) -> &mut DeletionMode {
+        match (self.active_tab, self.dev_subview) {
+            (TabId::DevCaches, DevSubView::GitHygiene) => &mut self.git_worktree_deletion_mode,
+            (TabId::DevCaches, _) => &mut self.dev_deletion_mode,
+            _ => &mut self.cleaner_deletion_mode,
+        }
     }
 
     /// Returns a human-friendly localized badge label for a [`DeletionMode`].
@@ -5136,6 +6062,80 @@ impl AppState {
         self.busy_ops.clear();
         self.is_busy = false;
         self.busy_label = None;
+    }
+
+    pub(super) fn clear_non_update_busy(&mut self) {
+        self.busy_ops
+            .retain(|op| matches!(op, BusyOp::UpdateCheck | BusyOp::UpdateApply));
+        if self.busy_ops.is_empty() {
+            self.is_busy = false;
+            self.busy_label = None;
+        }
+    }
+
+    /// Returns human-readable summaries of active in-app tasks or running daemon jobs that block
+    /// a normal (non-forced) self-update.
+    pub fn active_background_work_for_update(&self) -> Vec<String> {
+        let mut items = Vec::new();
+        let local_count = self
+            .busy_ops
+            .iter()
+            .filter(|op| {
+                !matches!(
+                    op,
+                    BusyOp::UpdateCheck | BusyOp::UpdateApply | BusyOp::DaemonControl
+                )
+            })
+            .count();
+        if local_count > 0 {
+            items.push(format!(
+                "{} ({local_count})",
+                tr(self.language, "update.bg_local_tasks")
+            ));
+        }
+
+        let running_jobs: Vec<&BackgroundJobInfo> = self
+            .daemon_background_jobs
+            .iter()
+            .filter(|job| job.state == BackgroundJobState::Running)
+            .collect();
+        if !running_jobs.is_empty() {
+            let preview: Vec<&str> = running_jobs
+                .iter()
+                .take(2)
+                .map(|j| j.label.as_str())
+                .collect();
+            let suffix = if running_jobs.len() > 2 {
+                format!(", +{}", running_jobs.len() - 2)
+            } else {
+                String::new()
+            };
+            items.push(format!(
+                "{} ({}: {}{})",
+                tr(self.language, "update.bg_daemon_jobs"),
+                running_jobs.len(),
+                preview.join(", "),
+                suffix,
+            ));
+        } else {
+            let daemon_active_jobs = match (&self.daemon_status_info, &self.runtime_info.mode) {
+                (Some(info), _) if info.active_jobs > 0 => info.active_jobs,
+                (_, BackendMode::Daemon { active_jobs, .. }) if *active_jobs > 0 => *active_jobs,
+                _ => 0,
+            };
+            if daemon_active_jobs > 0 {
+                items.push(format!(
+                    "{} ({daemon_active_jobs})",
+                    tr(self.language, "update.bg_daemon_jobs")
+                ));
+            }
+        }
+        items
+    }
+
+    /// Returns `true` when non-update background work or active daemon jobs are currently running.
+    pub fn has_active_background_for_update(&self) -> bool {
+        !self.active_background_work_for_update().is_empty()
     }
 
     /// Clears all TUI recovery candidates and their `O(1)` lookup index.
@@ -5847,5 +6847,541 @@ pub fn take_post_event_commands(state: &mut AppState) -> Vec<CoreCommand> {
         cmds.push(CoreCommand::FindAppRemnants { app_filter: None });
         cmds.push(CoreCommand::ScanOrphanedAppData);
     }
+    if std::mem::take(&mut state.trash_reload_needed) {
+        let label = tr(state.language, "status.scanning").to_string();
+        state.start_busy(BusyOp::RecoveryTrash, Some(label));
+        cmds.push(CoreCommand::ScanTrashAndAuditUndo);
+        cmds.push(CoreCommand::SampleResources);
+        cmds.push(CoreCommand::GetSpaceReclaimedAnalytics { days: 30 });
+    }
     cmds
+}
+
+#[inline]
+fn cmp_dir(ord: std::cmp::Ordering, desc: bool) -> std::cmp::Ordering {
+    if desc { ord.reverse() } else { ord }
+}
+
+/// Returns the deterministic category rank for [`CleanerCategory`] sorting in Standard Cleanup.
+pub fn cleaner_category_rank(cat: CleanerCategory) -> u8 {
+    match cat {
+        CleanerCategory::System => 0,
+        CleanerCategory::Browser => 1,
+        CleanerCategory::App => 2,
+        CleanerCategory::Privacy => 3,
+        CleanerCategory::Remnant => 4,
+        CleanerCategory::DevGlobal => 5,
+        CleanerCategory::DevProject => 6,
+        CleanerCategory::AiAgent => 7,
+        CleanerCategory::Duplicate => 8,
+        CleanerCategory::Disk => 9,
+    }
+}
+
+/// Classifies a cloud storage [`CleanItem`] into its cloud sync provider display name.
+pub fn classify_cloud_provider(item: &CleanItem) -> &'static str {
+    let hay = format!("{} {}", item.label, item.path.display()).to_ascii_lowercase();
+    if hay.contains("icloud") || hay.contains("clouddocs") {
+        "iCloud Drive"
+    } else if hay.contains("onedrive") {
+        "OneDrive"
+    } else if hay.contains("dropbox") {
+        "Dropbox"
+    } else if hay.contains("google drive") || hay.contains("googledrive") || hay.contains("drivefs")
+    {
+        "Google Drive"
+    } else {
+        "Cloud"
+    }
+}
+
+fn orphan_confidence_rank(conf: RemnantConfidence) -> u8 {
+    match conf {
+        RemnantConfidence::Low => 0,
+        RemnantConfidence::Medium => 1,
+        RemnantConfidence::High => 2,
+    }
+}
+
+fn agent_storage_kind_rank(kind: AgentStorageKind) -> u8 {
+    match kind {
+        AgentStorageKind::CursorStateDb => 0,
+        AgentStorageKind::ClaudeTranscripts => 1,
+        AgentStorageKind::ClaudeFileHistory => 2,
+        AgentStorageKind::ClineCheckpoints => 3,
+        AgentStorageKind::RooCheckpoints => 4,
+        AgentStorageKind::CodexLogs => 5,
+        AgentStorageKind::AiderCache => 6,
+        AgentStorageKind::Other => 7,
+    }
+}
+
+fn os_trace_kind_label(
+    kind: broomie_core::cleaners::privacy::OsTraceKind,
+    lang: Language,
+) -> &'static str {
+    use broomie_core::cleaners::privacy::OsTraceKind;
+    match (kind, lang) {
+        (OsTraceKind::RecentFilesXbel, Language::En) => "Recent Files (XBEL)",
+        (OsTraceKind::RecentFilesXbel, Language::Vi) => "Tệp gần đây (XBEL)",
+        (OsTraceKind::MacOsRecentItems, Language::En) => "macOS Recent Items",
+        (OsTraceKind::MacOsRecentItems, Language::Vi) => "Mục gần đây macOS",
+        (OsTraceKind::WindowsJumpLists, Language::En) => "Windows Jump Lists",
+        (OsTraceKind::WindowsJumpLists, Language::Vi) => "Danh sách Jump Windows",
+        (OsTraceKind::WindowsRecentDocs, Language::En) => "Windows Recent Docs",
+        (OsTraceKind::WindowsRecentDocs, Language::Vi) => "Tài liệu gần đây Windows",
+        (OsTraceKind::ShellHistoryAuditNote, Language::En) => "Shell History",
+        (OsTraceKind::ShellHistoryAuditNote, Language::Vi) => "Lịch sử Shell",
+    }
+}
+
+pub(crate) fn sort_clean_items_by_cleanup(
+    items: &mut [&CleanItem],
+    sort_by: CleanupSortBy,
+    desc: bool,
+) {
+    items.sort_by(|a, b| {
+        let primary = match sort_by {
+            CleanupSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+            CleanupSortBy::Name => cmp_dir(
+                a.label
+                    .to_ascii_lowercase()
+                    .cmp(&b.label.to_ascii_lowercase()),
+                desc,
+            ),
+            CleanupSortBy::Risk => cmp_dir(a.risk.cmp(&b.risk), desc),
+            CleanupSortBy::Category => cmp_dir(
+                cleaner_category_rank(a.category).cmp(&cleaner_category_rank(b.category)),
+                desc,
+            ),
+        };
+        primary
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            .then_with(|| {
+                a.label
+                    .to_ascii_lowercase()
+                    .cmp(&b.label.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+impl AppState {
+    /// Localized short label for an [`ElevationPreference`] variant.
+    #[must_use]
+    pub fn elevation_preference_label(&self, pref: ElevationPreference) -> &'static str {
+        match pref {
+            ElevationPreference::Auto => tr(self.language, "elevation.pref.auto"),
+            ElevationPreference::InAppPassword => tr(self.language, "elevation.pref.in_app"),
+            ElevationPreference::NativePrompt => tr(self.language, "elevation.pref.native"),
+        }
+    }
+
+    /// Localized description for an [`ElevationPreference`] variant.
+    #[must_use]
+    pub fn elevation_preference_description(&self, pref: ElevationPreference) -> &'static str {
+        match pref {
+            ElevationPreference::Auto => tr(self.language, "elevation.pref.auto_desc"),
+            ElevationPreference::InAppPassword => tr(self.language, "elevation.pref.in_app_desc"),
+            ElevationPreference::NativePrompt => tr(self.language, "elevation.pref.native_desc"),
+        }
+    }
+
+    /// Platform-specific native authentication hint shown in Settings and Permissions.
+    #[must_use]
+    pub fn elevation_platform_hint(&self) -> &'static str {
+        match &self.profile.os {
+            OsKind::Windows { .. } => tr(self.language, "elevation.hint.windows"),
+            OsKind::MacOs { .. } => {
+                if self.touchid_status.as_ref().is_some_and(|t| t.enabled) {
+                    tr(self.language, "elevation.hint.macos_touchid")
+                } else {
+                    tr(self.language, "elevation.hint.macos")
+                }
+            }
+            OsKind::Linux(_) => {
+                if self
+                    .profile
+                    .elevation_tools
+                    .contains(&ElevationTool::Pkexec)
+                {
+                    tr(self.language, "elevation.hint.linux_polkit")
+                } else {
+                    tr(self.language, "elevation.hint.linux_sudo_only")
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when confirming `action` will require privilege elevation.
+    #[must_use]
+    pub fn confirm_modal_requires_elevation(&self, action: &ConfirmAction) -> bool {
+        if self.profile.privilege != PrivilegeLevel::User {
+            return false;
+        }
+        match action {
+            ConfirmAction::CleanSelected => {
+                self.active_deletion_mode() != DeletionMode::DryRun
+                    && self
+                        .selected_items_for_active_clean_tab()
+                        .iter()
+                        .any(|i| i.requires_elevation.is_some())
+            }
+            ConfirmAction::CleanExplicitItems { items, mode } => {
+                *mode != DeletionMode::DryRun
+                    && items.iter().any(|i| i.requires_elevation.is_some())
+            }
+            ConfirmAction::ApplyOptimization(rec) => matches!(
+                rec.action,
+                OptimizationAction::Command {
+                    requires_elevation: Some(_),
+                    ..
+                }
+            ),
+            ConfirmAction::SetTouchId { dry_run: false, .. } => {
+                matches!(self.profile.os, OsKind::MacOs { .. })
+            }
+            ConfirmAction::SlimUniversalApps {
+                paths,
+                dry_run: false,
+            } => paths.iter().any(|p| {
+                self.slim_candidates
+                    .iter()
+                    .find(|c| &c.bundle_path == p)
+                    .is_none_or(|cand| {
+                        build_slim_execution_plan(cand, &self.profile, false).requires_elevation
+                    })
+            }),
+            _ => false,
+        }
+    }
+
+    /// Returns the subtle ConfirmModal status badge describing how elevation will authenticate.
+    #[must_use]
+    pub fn confirm_modal_elevation_badge(&self) -> Option<(StatusLevel, &'static str)> {
+        let modal = self.confirm_modal.as_ref()?;
+        if !self.confirm_modal_requires_elevation(&modal.action) {
+            return None;
+        }
+        if self.config.elevation_preference == ElevationPreference::NativePrompt
+            || !self.profile.supports_password_elevation()
+        {
+            return Some((
+                StatusLevel::Info,
+                tr(self.language, "elevation.badge.native_ready"),
+            ));
+        }
+        if self.passwordless_elevation_active {
+            return Some((
+                StatusLevel::Success,
+                tr(self.language, "elevation.badge.sudo_active"),
+            ));
+        }
+        if self.session_elevation_password.is_some() {
+            return Some((
+                StatusLevel::Success,
+                tr(self.language, "elevation.badge.session_cached"),
+            ));
+        }
+        Some((
+            StatusLevel::Warning,
+            tr(self.language, "elevation.badge.password_prompt"),
+        ))
+    }
+
+    /// Schedules a non-blocking live `sudo -n` probe when password elevation is possible.
+    pub fn start_passwordless_probe_if_needed(&mut self) -> Option<TuiEffect> {
+        if !self.profile.supports_password_elevation() {
+            self.passwordless_elevation_active = false;
+            return None;
+        }
+        self.passwordless_probe_gen = self.passwordless_probe_gen.saturating_add(1);
+        Some(TuiEffect::ProbePasswordlessElevation {
+            probe_gen: self.passwordless_probe_gen,
+        })
+    }
+
+    /// Applies an async `has_passwordless_elevation()` result if its generation is current.
+    pub fn apply_passwordless_probe_result(&mut self, probe_gen: u64, active: bool) {
+        if probe_gen == self.passwordless_probe_gen {
+            self.passwordless_elevation_active = active;
+        }
+    }
+
+    /// Opens a [`ConfirmModal`] and kicks off a non-blocking `sudo -n` probe if elevated.
+    pub(crate) fn open_confirm_modal(
+        &mut self,
+        title: String,
+        message: String,
+        action: ConfirmAction,
+    ) -> Vec<TuiEffect> {
+        let needs_probe = self.confirm_modal_requires_elevation(&action)
+            && self.config.elevation_preference.allows_passwordless_sudo();
+        self.confirm_modal = Some(ConfirmModal {
+            title,
+            message,
+            action,
+        });
+        if needs_probe {
+            self.start_passwordless_probe_if_needed()
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Resolves what to do right after confirming an elevated operation according to `elevation_preference`.
+    pub(crate) fn resolve_elevated_confirm(&mut self, mut modal: ElevationModal) -> Vec<TuiEffect> {
+        if self.config.elevation_preference == ElevationPreference::NativePrompt
+            || !self.profile.supports_password_elevation()
+        {
+            return self.build_native_elevation_effects(&mut modal);
+        }
+        vec![TuiEffect::ResolveElevationAfterConfirm(Box::new(modal))]
+    }
+
+    /// Completes an async post-confirm `has_passwordless_elevation()` check.
+    pub fn apply_elevation_confirm_resolution(
+        &mut self,
+        mut modal: ElevationModal,
+        passwordless_active: bool,
+    ) -> Vec<TuiEffect> {
+        self.passwordless_elevation_active = passwordless_active;
+        if passwordless_active && self.config.elevation_preference.allows_passwordless_sudo() {
+            modal.password.zeroize();
+            modal.submitting = false;
+            modal.error_message = None;
+            self.clear_pending_elevation_auth();
+            let eff = self.dispatch_elevation_modal_with_credential(
+                &modal,
+                ElevationCredential::Password(ElevationPassword::new(String::new())),
+            );
+            self.pending_passwordless_fallback = Some(modal);
+            return vec![eff];
+        }
+        if modal.password_supported
+            && let Some(cached) = self.session_elevation_password.as_ref().cloned()
+        {
+            modal.password.zeroize();
+            modal.submitting = false;
+            modal.error_message = None;
+            self.clear_pending_elevation_password_only();
+            self.clear_pending_passwordless_fallback();
+            let eff = self.dispatch_elevation_modal_with_credential(
+                &modal,
+                ElevationCredential::Password(cached),
+            );
+            self.pending_cached_elevation_fallback = Some(modal);
+            return vec![eff];
+        }
+        if !modal.password_supported {
+            return self.build_native_elevation_effects(&mut modal);
+        }
+        self.elevation_modal = Some(modal);
+        Vec::new()
+    }
+
+    pub(crate) fn dispatch_elevation_modal_with_credential(
+        &mut self,
+        modal: &ElevationModal,
+        credential: ElevationCredential,
+    ) -> TuiEffect {
+        let (busy_op, label, cmd) = match &modal.target {
+            ElevationTarget::CleanBatch => (
+                BusyOp::Clean,
+                Some(tr(self.language, "status.cleaning").to_string()),
+                CoreCommand::CleanItemsElevated {
+                    items: modal.items.clone(),
+                    mode: modal.mode,
+                    allow_active: false,
+                    credential,
+                },
+            ),
+            ElevationTarget::Optimize(recommendation) => (
+                BusyOp::ApplyOptimization,
+                Some(tr(self.language, "status.optimizing").to_string()),
+                CoreCommand::ApplyOptimization {
+                    recommendation: Box::clone(recommendation),
+                    dry_run: false,
+                    credential,
+                },
+            ),
+            ElevationTarget::TouchId { enabled } => (
+                BusyOp::TouchId,
+                None,
+                CoreCommand::SetTouchId {
+                    enabled: *enabled,
+                    dry_run: false,
+                    credential,
+                },
+            ),
+            ElevationTarget::Slim { paths } => (
+                BusyOp::UniversalApps,
+                None,
+                CoreCommand::SlimUniversalApps {
+                    paths: paths.clone(),
+                    dry_run: false,
+                    credential,
+                },
+            ),
+        };
+        self.start_busy(busy_op, label);
+        TuiEffect::DispatchCore(cmd)
+    }
+
+    pub(crate) fn build_native_elevation_effects(
+        &mut self,
+        modal: &mut ElevationModal,
+    ) -> Vec<TuiEffect> {
+        let prefer_macos_tty_touchid = matches!(self.profile.os, OsKind::MacOs { .. })
+            && self.config.elevation_preference == ElevationPreference::NativePrompt
+            && self.touchid_status.as_ref().is_some_and(|t| t.enabled)
+            && self.profile.supports_password_elevation();
+
+        if prefer_macos_tty_touchid {
+            if let Some(tty_plan) = modal.plan.to_tty_sudo_plan() {
+                modal.plan = tty_plan.clone();
+                modal.item.requires_elevation = Some(tty_plan);
+            }
+            for item in &mut modal.items {
+                if let Some(plan) = item
+                    .requires_elevation
+                    .as_ref()
+                    .and_then(|p| p.to_tty_sudo_plan())
+                {
+                    item.requires_elevation = Some(plan);
+                }
+            }
+            for (item, plan) in &mut modal.elevated_items {
+                if let Some(tty_plan) = plan.to_tty_sudo_plan() {
+                    *plan = tty_plan.clone();
+                    item.requires_elevation = Some(tty_plan);
+                }
+            }
+        }
+
+        modal.password.zeroize();
+        modal.error_message = None;
+        self.clear_pending_passwordless_fallback();
+
+        if let ElevationTarget::CleanBatch = &modal.target {
+            let single_tty = modal.items.len() == 1
+                && modal.elevated_items.len() == 1
+                && modal.plan.requires_tty;
+            if single_tty {
+                return vec![TuiEffect::RunElevated {
+                    item: Box::new(modal.item.clone()),
+                    plan: Box::new(modal.plan.clone()),
+                }];
+            }
+        }
+
+        let requires_tty = modal.plan.requires_tty
+            || (matches!(modal.target, ElevationTarget::CleanBatch)
+                && modal.elevated_items.iter().any(|(_, p)| p.requires_tty));
+        let eff =
+            self.dispatch_elevation_modal_with_credential(modal, ElevationCredential::NativePrompt);
+        if requires_tty && let TuiEffect::DispatchCore(cmd) = eff {
+            return vec![TuiEffect::RunElevatedCore(cmd)];
+        }
+        vec![eff]
+    }
+
+    pub(crate) fn clear_pending_passwordless_fallback(&mut self) {
+        if let Some(mut fallback) = self.pending_passwordless_fallback.take() {
+            fallback.password.zeroize();
+        }
+    }
+
+    /// Returns `true` when an administrator password is cached in memory for this session.
+    #[must_use]
+    pub fn has_cached_session_elevation_password(&self) -> bool {
+        self.session_elevation_password.is_some()
+    }
+
+    pub(crate) fn clear_pending_elevation_password_only(&mut self) {
+        if let Some(mut pending) = self.pending_elevation_password.take() {
+            pending.zeroize();
+        }
+    }
+
+    pub(crate) fn clear_pending_cached_elevation_fallback(&mut self) {
+        if let Some(mut fallback) = self.pending_cached_elevation_fallback.take() {
+            fallback.password.zeroize();
+        }
+    }
+
+    pub(crate) fn clear_pending_elevation_auth(&mut self) {
+        self.clear_pending_elevation_password_only();
+        self.clear_pending_cached_elevation_fallback();
+    }
+
+    /// Zeroizes and clears the in-memory cached session elevation password and any pending auth state.
+    pub fn clear_session_elevation_password(&mut self) {
+        if let Some(mut cached) = self.session_elevation_password.take() {
+            cached.zeroize();
+        }
+        self.clear_pending_elevation_auth();
+    }
+
+    pub(crate) fn promote_pending_elevation_password(&mut self) {
+        if let Some(pwd) = self.pending_elevation_password.take() {
+            if let Some(mut prev) = self.session_elevation_password.take() {
+                prev.zeroize();
+            }
+            if !pwd.is_empty() {
+                self.session_elevation_password = Some(pwd);
+            }
+        }
+    }
+
+    /// Falls back cleanly to [`ElevationModal`] when an auto-skipped `sudo -n` attempt fails auth.
+    pub(crate) fn try_open_passwordless_fallback(&mut self, msg: &str) -> bool {
+        let Some(mut fallback) = self.pending_passwordless_fallback.take() else {
+            return false;
+        };
+        self.passwordless_elevation_active = false;
+        fallback.submitting = false;
+        fallback.password.zeroize();
+        fallback.attempts = fallback.attempts.saturating_add(1);
+        fallback.error_message = Some(format!(
+            "{} ({msg})",
+            tr(self.language, "elevation.fallback.sudo_expired")
+        ));
+        fallback.entering_password = fallback.password_supported;
+        self.elevation_modal = Some(fallback);
+        true
+    }
+
+    /// Falls back cleanly to [`ElevationModal`] when a cached session password fails auth.
+    pub(crate) fn try_open_cached_elevation_fallback(&mut self, msg: &str) -> bool {
+        let Some(mut fallback) = self.pending_cached_elevation_fallback.take() else {
+            return false;
+        };
+        if let Some(mut cached) = self.session_elevation_password.take() {
+            cached.zeroize();
+        }
+        self.clear_pending_elevation_password_only();
+        fallback.submitting = false;
+        fallback.password.zeroize();
+        fallback.attempts = fallback.attempts.saturating_add(1);
+        fallback.error_message = Some(format!(
+            "{} ({msg})",
+            tr(self.language, "elevation.fallback.cached_failed")
+        ));
+        fallback.entering_password = fallback.password_supported;
+        self.elevation_modal = Some(fallback);
+        true
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.clear_session_elevation_password();
+        self.clear_pending_passwordless_fallback();
+        if let Some(modal) = &mut self.elevation_modal {
+            modal.password.zeroize();
+        }
+    }
 }

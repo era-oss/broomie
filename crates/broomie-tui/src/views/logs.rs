@@ -1,10 +1,11 @@
-use broomie_core::DiagnosticLevel;
+use broomie_core::{DiagnosticLevel, Language};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, Wrap};
 
+use crate::action::Action;
 use crate::app::{AppState, FocusPane, LogFilter, LogSessionFilter};
 use crate::components::widgets::{
     format_os_label, format_privilege_label, glyphs, render_inline_search_bar,
@@ -21,10 +22,35 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 
     let palette = state.palette();
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(3)])
-        .split(area);
+    let has_saved_bar = state.last_saved_diagnostic_report_path.is_some() && area.height >= 7;
+    let (subview_area, action_bar_area, saved_bar_area, body_area) = if has_saved_bar {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(3),
+            ])
+            .split(area);
+        (rows[0], Some(rows[1]), Some(rows[2]), rows[3])
+    } else if area.height >= 6 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(3),
+            ])
+            .split(area);
+        (rows[0], Some(rows[1]), None, rows[2])
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(area);
+        (rows[0], None, None, rows[1])
+    };
 
     let counts = state.diagnostic_counts();
     let all_label = format!(
@@ -78,7 +104,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
     render_subview_strip(
         frame,
-        rows[0],
+        subview_area,
         &filter_labels,
         active_idx,
         right_badge,
@@ -97,13 +123,35 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let selected_entry = filtered.get(selected_idx).copied().cloned();
     drop(filtered);
 
+    if let Some(action_area) = action_bar_area {
+        render_logs_action_bar(frame, action_area, state, row_count);
+    }
+    if let (Some(saved_area), Some(saved_path)) =
+        (saved_bar_area, &state.last_saved_diagnostic_report_path)
+    {
+        let label = tr(state.language, "logs.saved_path_label");
+        let saved_line = Line::from(vec![
+            Span::styled(format!(" {label}: "), palette.muted_style()),
+            Span::styled(
+                saved_path.display().to_string(),
+                Style::default()
+                    .fg(palette.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(saved_line).style(palette.base_style()),
+            saved_area,
+        );
+    }
+
     let show_split = state.last_layout_tier.shows_inspector();
     if !show_split {
         if state.focus_pane == FocusPane::Inspector {
             state.list_body_area = Rect::default();
-            render_detail_pane(frame, rows[1], state, selected_entry.as_ref(), true);
+            render_detail_pane(frame, body_area, state, selected_entry.as_ref(), true);
         } else {
-            render_master_pane(frame, rows[1], state, selected_idx);
+            render_master_pane(frame, body_area, state, selected_idx);
         }
         return;
     }
@@ -111,10 +159,106 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let panes = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(rows[1]);
+        .split(body_area);
 
     render_master_pane(frame, panes[0], state, selected_idx);
     render_detail_pane(frame, panes[1], state, selected_entry.as_ref(), false);
+}
+
+fn render_logs_action_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    visible_count: usize,
+) {
+    if area.width < 8 || area.height == 0 {
+        return;
+    }
+
+    let palette = state.palette();
+    let has_rows = visible_count > 0;
+    let copy_one_label = match state.language {
+        Language::En => " [y] Copy Report ",
+        Language::Vi => " [y] Chép Báo cáo ",
+    }
+    .to_string();
+    let copy_all_label = match state.language {
+        Language::En => format!(" [Y] Copy All ({visible_count}) "),
+        Language::Vi => format!(" [Y] Chép tất cả ({visible_count}) "),
+    };
+    let save_label = format!(" [e] {} ", tr(state.language, "logs.save_report"));
+    let session_label = match state.language {
+        Language::En => " [o] Session ",
+        Language::Vi => " [o] Phiên ",
+    }
+    .to_string();
+    let clear_label = match state.language {
+        Language::En => " [x] Clear ",
+        Language::Vi => " [x] Xóa ",
+    }
+    .to_string();
+    let reload_label = match state.language {
+        Language::En => " [r] Reload ",
+        Language::Vi => " [r] Nạp lại ",
+    }
+    .to_string();
+
+    let primary_style = if has_rows {
+        palette.pill_accent_style()
+    } else {
+        palette.pill_secondary_style()
+    };
+    let secondary_style = if has_rows {
+        palette.elevated_surface_style()
+    } else {
+        palette.pill_secondary_style()
+    };
+
+    let buttons = [
+        (copy_one_label, primary_style, Action::CopyBugReport),
+        (copy_all_label, secondary_style, Action::CopyAllBugReports),
+        (save_label, secondary_style, Action::SaveDiagnosticReport),
+        (
+            session_label,
+            palette.pill_secondary_style(),
+            Action::CycleLogSessionFilter,
+        ),
+        (
+            clear_label,
+            palette.pill_secondary_style(),
+            Action::ClearDiagnosticLogs,
+        ),
+        (
+            reload_label,
+            palette.pill_secondary_style(),
+            Action::TriggerScan,
+        ),
+    ];
+
+    let mut spans = vec![Span::raw(" ")];
+    let mut cursor_x = area.x.saturating_add(1);
+    let max_x = area.right();
+
+    for (idx, (label, style, action)) in buttons.into_iter().enumerate() {
+        let disp_w = Span::raw(label.as_str()).width() as u16;
+        let gap = if idx > 0 { 1 } else { 0 };
+        if cursor_x.saturating_add(gap).saturating_add(disp_w) > max_x {
+            break;
+        }
+        if gap > 0 {
+            spans.push(Span::raw(" "));
+            cursor_x = cursor_x.saturating_add(1);
+        }
+        let rect = Rect::new(cursor_x, area.y, disp_w, 1);
+        state.logs_action_areas.push((action, rect));
+        spans.push(Span::styled(label, style));
+        cursor_x = cursor_x.saturating_add(disp_w);
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(palette.base_style()),
+        area,
+    );
 }
 
 fn render_master_pane(

@@ -16,6 +16,45 @@ use crate::output::write_json;
 
 const MAX_AUTH_ATTEMPTS: usize = 3;
 
+/// Builds a human- and JSON-friendly dry-run detail string, enriching Arch Pacman cache rules
+/// with live read-only (`paccache -dk1` / `-duk0`, sudo-free) counts when available.
+pub(crate) fn format_optimize_dry_run_detail(
+    rec_id: &str,
+    evidence: &[String],
+    cmd_display: &str,
+    preview: Option<&broomie_core::PaccacheDryRunSummary>,
+) -> String {
+    if rec_id == "opt.system.paccache_keep1" || rec_id == "opt.system.paccache_uninstalled" {
+        let flag = if rec_id == "opt.system.paccache_uninstalled" {
+            "-duk0"
+        } else {
+            "-dk1"
+        };
+        if let Some(p) = preview {
+            return format!(
+                "Dry-run (`paccache {flag}`, no sudo): {} candidate(s), {} reclaimable; live command: `{cmd_display}`",
+                p.candidate_count, p.size_display
+            );
+        }
+        if let Some(line) = evidence.iter().find(|item| {
+            item.contains("candidate") || item.contains("Dry-run") || item.contains("dry-run")
+        }) {
+            return format!(
+                "Dry-run (`paccache {flag}`, no sudo): {line}; live command: `{cmd_display}`"
+            );
+        }
+        return format!(
+            "Dry-run: would execute `{cmd_display}` (`paccache {flag}` runs without sudo)"
+        );
+    }
+    if rec_id == "opt.storage.btrfs_metadata_balance" {
+        return format!(
+            "Dry-run (manual-only light metadata balance): would execute `{cmd_display}` after `btrfs balance status /` pre-flight check"
+        );
+    }
+    format!("Dry-run: would execute `{cmd_display}`")
+}
+
 /// Runs `broomie optimize` (scan) or `broomie optimize apply <ID>`.
 pub async fn run(
     args: OptimizeArgs,
@@ -128,11 +167,24 @@ async fn run_apply(
             let is_elevated = requires_elevation.is_some();
 
             if args.dry_run {
+                let paccache_preview = if rec.id == "opt.system.paccache_keep1" {
+                    broomie_core::probe_paccache_dry_run_preview(false)
+                } else if rec.id == "opt.system.paccache_uninstalled" {
+                    broomie_core::probe_paccache_dry_run_preview(true)
+                } else {
+                    None
+                };
+                let detail = format_optimize_dry_run_detail(
+                    &rec.id,
+                    &rec.summary.evidence,
+                    &cmd_display,
+                    paccache_preview.as_ref(),
+                );
                 let result = OptimizationApplyResult {
                     id: rec.id.clone(),
                     title: rec.title.clone(),
                     outcome: OptimizationOutcome::DryRun,
-                    detail: format!("Dry-run: would execute `{cmd_display}`"),
+                    detail,
                     dry_run: true,
                 };
                 if args.json {

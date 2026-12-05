@@ -20,7 +20,7 @@ use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro,
     MockElevationRunner, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
 };
-use broomie_core::storage::{LATEST_SCHEMA_VERSION, StorageDb};
+use broomie_core::storage::{LATEST_SCHEMA_VERSION, LEGACY_MAX_SCHEMA_VERSION, StorageDb};
 use broomie_core::{
     BackendMode, BackgroundJobInfo, BackgroundJobState, BroomieConfig, BroomieError,
     CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, CoreBackend, CoreCommand, CoreEvent,
@@ -1413,6 +1413,7 @@ async fn gui_client_shares_daemon_control_and_falls_back_cleanly() {
     assert!(!is_background_job_allowed(&CoreCommand::ApplyUpdate {
         repo: "era-oss/broomie".to_string(),
         target_package: UpdatePackage::Gui,
+        force: false,
     }));
 
     // Request daemon shutdown via DaemonControl.
@@ -1871,10 +1872,11 @@ async fn newer_schema_db_degrades_gracefully_without_crashing_or_corrupting() {
 #[tokio::test]
 async fn newer_daemon_version_or_schema_is_never_killed_by_older_client() {
     for (case_name, remote_version, remote_schema) in [
+        ("newer_schema", "0.9.0", Some(LATEST_SCHEMA_VERSION + 1)),
         (
-            "newer_schema",
+            "exceeds_legacy_max_schema",
             env!("CARGO_PKG_VERSION"),
-            Some(LATEST_SCHEMA_VERSION + 1),
+            Some(LEGACY_MAX_SCHEMA_VERSION + 1),
         ),
         ("newer_semver", "99.0.0", Some(LATEST_SCHEMA_VERSION)),
     ] {
@@ -2102,4 +2104,576 @@ async fn stale_idle_daemon_with_live_client_releases_listener_and_replaces_clean
     if let Some(j) = new_handle.lock().await.take() {
         j.await.expect("join new").expect("clean new exit");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_pre_squash_0_8_0_daemon_with_schema_v7_is_gracefully_replaced() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_paths, backend) = isolated_backend(&tmp);
+    let ep = isolated_endpoint(&tmp, "legacy_v7_replace");
+
+    let mut old_listener = DaemonListener::bind(&ep).await.expect("bind legacy");
+    let old_ep = ep.clone();
+    let old_paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let old_srv_handle = tokio::spawn(async move {
+        let stream = old_listener.accept().await.expect("accept legacy");
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+        let hello = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read hello")
+            .expect("hello");
+        assert!(matches!(hello, ClientFrame::Hello { .. }));
+
+        let welcome = ServerFrame::Welcome {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: "0.8.0".to_string(),
+            build_id: "core:0.8.0-pre-squash-v7".to_string(),
+            storage_schema_version: Some(LEGACY_MAX_SCHEMA_VERSION),
+            pid: 99_998,
+            uptime_secs: 12,
+            persistent: false,
+            idle_timeout_secs: Some(300),
+            active_jobs: 0,
+            active_mutating_tasks: 0,
+            socket_path: old_ep.socket_path.display().to_string(),
+            profile: Box::new(test_profile()),
+            config: Box::new(BroomieConfig::default()),
+            paths: Box::new(old_paths),
+            passwordless_elevation: false,
+        };
+        write_frame(&mut write_half, &welcome)
+            .await
+            .expect("write legacy welcome");
+
+        let shutdown_req = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read shutdown")
+            .expect("shutdown frame");
+        let req_id = match shutdown_req {
+            ClientFrame::DaemonShutdown { req_id, .. } => req_id,
+            other => panic!("expected DaemonShutdown, got {other:?}"),
+        };
+        write_frame(
+            &mut write_half,
+            &ServerFrame::ShutdownAck {
+                req_id,
+                accepted: true,
+                reason: "pre-squash legacy shutting down".to_string(),
+            },
+        )
+        .await
+        .expect("write shutdown ack");
+        old_listener.cleanup();
+        drop(old_listener);
+    });
+
+    let new_sd = CancellationToken::new();
+    let new_handle = Arc::new(tokio::sync::Mutex::new(None));
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let rt = tokio::runtime::Handle::current();
+
+    let cfg = DaemonClientConfig {
+        endpoint: ep.clone(),
+        client_kind: ClientKind::Gui,
+        auto_spawn: true,
+        idle_timeout_secs: None,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(3),
+    };
+    let spawns_c = Arc::clone(&spawn_count);
+    let new_sd_c = new_sd.clone();
+    let new_handle_c = Arc::clone(&new_handle);
+    let backend_c = Arc::clone(&backend);
+
+    let client = connect_or_spawn_with_spawner(cfg, build_id(), move |spawn_ep| {
+        spawns_c.fetch_add(1, Ordering::SeqCst);
+        let srv_cfg = DaemonServerConfig {
+            endpoint: spawn_ep.clone(),
+            idle_timeout_secs: None,
+            embed_sentinel: false,
+        };
+        let b = Arc::clone(&backend_c);
+        let s = new_sd_c.clone();
+        let nh = Arc::clone(&new_handle_c);
+        rt.spawn(async move {
+            let srv = DaemonServer::bind_with_options(srv_cfg, b, None, s)
+                .await
+                .expect("replacement bind succeeds");
+            *nh.lock().await = Some(tokio::spawn(async move { srv.serve().await }));
+        });
+        Ok(())
+    })
+    .await
+    .expect("legacy 0.8.0 schema v7 daemon is replaced cleanly");
+
+    old_srv_handle.await.expect("legacy server exited");
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+    let status = client.daemon_status().await.expect("new daemon status");
+    assert_eq!(status.build_id, build_id());
+    assert_eq!(status.pid, std::process::id());
+
+    drop(client);
+    new_sd.cancel();
+    if let Some(j) = new_handle.lock().await.take() {
+        j.await.expect("join new").expect("clean new exit");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn force_update_prep_rejects_busy_daemon_and_force_stops_running_daemon() {
+    use broomie_core::{
+        DaemonUpdatePrepOutcome, force_stop_running_daemon, is_daemon_busy_error_message,
+        prepare_daemon_for_self_update,
+    };
+
+    // 1. Deterministic mock DaemonListener simulating an active busy daemon (active_jobs=2, mutating=1):
+    //    - force=false must fail fast with BroomieError::DaemonBusy without shutting down daemon
+    //    - force=true must send DaemonShutdown { graceful: true, force: true } and clean up
+    let tmp = TempDir::new().expect("tempdir");
+    let ep = isolated_endpoint(&tmp, "force_update_busy");
+    let mut busy_listener = DaemonListener::bind(&ep).await.expect("bind busy listener");
+    let expected_ep = ep.clone();
+    let server_task = tokio::spawn(async move {
+        // First connection: non-forced probe sees Welcome(active_jobs=2, active_mutating_tasks=1)
+        // and disconnects without sending DaemonShutdown.
+        {
+            let stream1 = busy_listener.accept().await.expect("accept probe 1");
+            let (read_half, mut write_half) = tokio::io::split(stream1);
+            let mut reader = BufReader::new(read_half);
+            let hello = read_frame::<_, ClientFrame>(&mut reader)
+                .await
+                .expect("read hello 1")
+                .expect("hello frame 1");
+            assert!(matches!(hello, ClientFrame::Hello { .. }));
+            write_frame(
+                &mut write_half,
+                &ServerFrame::Welcome {
+                    protocol_version: DAEMON_PROTOCOL_VERSION,
+                    binary_version: "0.8.0".to_string(),
+                    build_id: build_id().to_string(),
+                    storage_schema_version: Some(LATEST_SCHEMA_VERSION),
+                    pid: std::process::id(),
+                    uptime_secs: 42,
+                    persistent: true,
+                    idle_timeout_secs: None,
+                    active_jobs: 2,
+                    active_mutating_tasks: 1,
+                    socket_path: expected_ep.socket_path.display().to_string(),
+                    profile: Box::new(test_profile()),
+                    config: Box::new(BroomieConfig::default()),
+                    paths: Box::new(StandardPaths::for_home(expected_ep.lock_path.clone())),
+                    passwordless_elevation: false,
+                },
+            )
+            .await
+            .expect("write welcome 1");
+
+            // Client queries DaemonStatus before checking busy counts.
+            if let Ok(Some(ClientFrame::DaemonStatus { req_id })) =
+                read_frame::<_, ClientFrame>(&mut reader).await
+            {
+                write_frame(
+                    &mut write_half,
+                    &ServerFrame::Status {
+                        req_id,
+                        status: DaemonStatusInfo {
+                            pid: std::process::id(),
+                            binary_version: "0.8.0".to_string(),
+                            build_id: build_id().to_string(),
+                            protocol_version: DAEMON_PROTOCOL_VERSION,
+                            uptime_secs: 42,
+                            persistent: true,
+                            idle_timeout_secs: None,
+                            connected_clients: 1,
+                            active_commands: 1,
+                            active_jobs: 2,
+                            total_jobs: 3,
+                            sentinel_embedded: false,
+                            socket_path: expected_ep.socket_path.display().to_string(),
+                            warm_telemetry_ready: true,
+                        },
+                    },
+                )
+                .await
+                .expect("write status 1");
+            }
+        }
+
+        // Second connection: force=true must request DaemonShutdown { graceful: true, force: true }.
+        let stream2 = busy_listener.accept().await.expect("accept probe 2");
+        let (read_half, mut write_half) = tokio::io::split(stream2);
+        let mut reader = BufReader::new(read_half);
+        let _hello2 = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read hello 2")
+            .expect("hello frame 2");
+        write_frame(
+            &mut write_half,
+            &ServerFrame::Welcome {
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                binary_version: "0.8.0".to_string(),
+                build_id: build_id().to_string(),
+                storage_schema_version: Some(LATEST_SCHEMA_VERSION),
+                pid: std::process::id(),
+                uptime_secs: 45,
+                persistent: true,
+                idle_timeout_secs: None,
+                active_jobs: 2,
+                active_mutating_tasks: 1,
+                socket_path: expected_ep.socket_path.display().to_string(),
+                profile: Box::new(test_profile()),
+                config: Box::new(BroomieConfig::default()),
+                paths: Box::new(StandardPaths::for_home(expected_ep.lock_path.clone())),
+                passwordless_elevation: false,
+            },
+        )
+        .await
+        .expect("write welcome 2");
+
+        loop {
+            match read_frame::<_, ClientFrame>(&mut reader)
+                .await
+                .expect("read frame 2")
+                .expect("expected frame")
+            {
+                ClientFrame::DaemonStatus { req_id } => {
+                    write_frame(
+                        &mut write_half,
+                        &ServerFrame::Status {
+                            req_id,
+                            status: DaemonStatusInfo {
+                                pid: std::process::id(),
+                                binary_version: "0.8.0".to_string(),
+                                build_id: build_id().to_string(),
+                                protocol_version: DAEMON_PROTOCOL_VERSION,
+                                uptime_secs: 45,
+                                persistent: true,
+                                idle_timeout_secs: None,
+                                connected_clients: 1,
+                                active_commands: 1,
+                                active_jobs: 2,
+                                total_jobs: 3,
+                                sentinel_embedded: false,
+                                socket_path: expected_ep.socket_path.display().to_string(),
+                                warm_telemetry_ready: true,
+                            },
+                        },
+                    )
+                    .await
+                    .expect("write status 2");
+                }
+                ClientFrame::DaemonShutdown {
+                    req_id,
+                    graceful,
+                    force,
+                } => {
+                    assert!(graceful);
+                    assert!(force, "force update must pass force=true to DaemonShutdown");
+                    write_frame(
+                        &mut write_half,
+                        &ServerFrame::ShutdownAck {
+                            req_id,
+                            accepted: true,
+                            reason: "force shutdown accepted".to_string(),
+                        },
+                    )
+                    .await
+                    .expect("write shutdown ack");
+                    break;
+                }
+                other => panic!("unexpected frame during force stop: {other:?}"),
+            }
+        }
+        busy_listener.cleanup();
+        drop(busy_listener);
+    });
+
+    // ApplyUpdate { force: false } on RealCoreBackend configured with `ep` must fail fast with DaemonBusy.
+    let (_paths_r, real_backend) = isolated_backend(&tmp);
+    let real_with_ep = RealCoreBackend::with_context(
+        real_backend.profile(),
+        real_backend.paths(),
+        real_backend.config(),
+        None,
+    )
+    .expect("clone backend")
+    .with_daemon_endpoint(ep.clone());
+    let (ev_tx, _ev_rx) = mpsc::channel(16);
+    let non_forced_err = real_with_ep
+        .execute(
+            CoreCommand::ApplyUpdate {
+                repo: "era-oss/broomie".to_string(),
+                target_package: UpdatePackage::Cli,
+                force: false,
+            },
+            ev_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("non-forced ApplyUpdate must reject busy daemon");
+    assert!(
+        matches!(
+            non_forced_err,
+            BroomieError::DaemonBusy {
+                active_jobs: 2,
+                active_mutating_tasks: 1
+            }
+        ),
+        "expected DaemonBusy(2, 1), got: {non_forced_err}"
+    );
+    assert!(is_daemon_busy_error_message(&non_forced_err.to_string()));
+
+    // Force-stop prepares daemon cleanly.
+    let outcome = force_stop_running_daemon(&ep, None, None)
+        .await
+        .expect("force stop succeeds");
+    assert!(matches!(
+        outcome,
+        DaemonUpdatePrepOutcome::ForceStopped { .. }
+    ));
+    server_task.await.expect("mock daemon task finished");
+
+    // When no daemon is running, prepare_daemon_for_self_update returns NotRunning.
+    let none_outcome = prepare_daemon_for_self_update(&ep, false, None, None)
+        .await
+        .expect("not running probe");
+    assert_eq!(none_outcome, DaemonUpdatePrepOutcome::NotRunning);
+
+    // 2. Real DaemonServer idle graceful stop via prepare_daemon_for_self_update(force=false).
+    let (_paths_idle, idle_backend) = isolated_backend(&tmp);
+    let ep_idle = isolated_endpoint(&tmp, "idle_update_prep");
+    let sd_idle = CancellationToken::new();
+    let idle_handle =
+        start_bound_server(ep_idle.clone(), idle_backend, None, sd_idle.clone()).await;
+
+    let idle_client = connect_existing(&ep_idle, ClientKind::Tui)
+        .await
+        .expect("connect")
+        .expect("running");
+    assert_eq!(idle_client.daemon_pid(), std::process::id());
+    let ctrl = idle_client.daemon_control().expect("daemon control");
+    assert_eq!(ctrl.daemon_endpoint().as_ref(), Some(&ep_idle));
+    assert_eq!(ctrl.daemon_pid(), Some(std::process::id()));
+    drop(idle_client);
+
+    let idle_outcome = prepare_daemon_for_self_update(&ep_idle, false, None, None)
+        .await
+        .expect("idle daemon stops gracefully");
+    assert!(matches!(
+        idle_outcome,
+        DaemonUpdatePrepOutcome::StoppedGracefully { .. }
+    ));
+    idle_handle.await.expect("join idle").expect("clean exit");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn prepare_daemon_waits_for_pid_exit_after_socket_unlink_and_escalates_on_force() {
+    use broomie_core::platform::{
+        PlatformError, ProcessInfo, ProcessInspector, ProcessSignaler, SignalKind,
+    };
+    use broomie_core::{
+        DaemonUpdatePrepOutcome, ensure_daemon_pid_stopped, prepare_daemon_for_self_update,
+    };
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SpyDaemonProc {
+        target_pid: u32,
+        alive: AtomicBool,
+        kill_on_term: bool,
+        signals: StdMutex<Vec<(u32, SignalKind)>>,
+    }
+
+    impl ProcessInspector for SpyDaemonProc {
+        fn list_processes(&self) -> Result<Vec<ProcessInfo>, PlatformError> {
+            Ok(Vec::new())
+        }
+
+        fn is_process_alive(&self, pid: u32) -> bool {
+            pid == self.target_pid && self.alive.load(Ordering::SeqCst)
+        }
+
+        fn current_pid(&self) -> u32 {
+            std::process::id()
+        }
+
+        fn protected_ancestor_pids(&self) -> Vec<u32> {
+            vec![0, 1, std::process::id()]
+        }
+    }
+
+    impl ProcessSignaler for SpyDaemonProc {
+        fn send_signal(&self, pid: u32, signal: SignalKind) -> Result<(), PlatformError> {
+            self.signals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((pid, signal));
+            if pid == self.target_pid
+                && (signal == SignalKind::SigKill
+                    || (self.kill_on_term && signal == SignalKind::SigTerm))
+            {
+                self.alive.store(false, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn send_signal_pgid(&self, _pgid: u32, _signal: SignalKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn terminate_tree(&self, _root_pid: u32, _force: bool) -> Result<Vec<u32>, PlatformError> {
+            Ok(Vec::new())
+        }
+    }
+
+    // 1. Graceful shutdown (force=false) where socket unlinks immediately while PID drains for 150ms:
+    //    `prepare_daemon_for_self_update` must wait until `is_process_alive(pid)` turns false.
+    let tmp = TempDir::new().expect("tempdir");
+    let ep_graceful = isolated_endpoint(&tmp, "lingering_graceful");
+    let mut listener1 = DaemonListener::bind(&ep_graceful)
+        .await
+        .expect("bind graceful");
+    let fake_pid_1 = std::process::id().wrapping_add(100_000).max(10_000);
+    let ep1_clone = ep_graceful.clone();
+    let srv1 = tokio::spawn(async move {
+        let stream = listener1.accept().await.expect("accept");
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+        let _hello = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("hello");
+        write_frame(
+            &mut write_half,
+            &ServerFrame::Welcome {
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                binary_version: "0.8.0".to_string(),
+                build_id: build_id().to_string(),
+                storage_schema_version: Some(LATEST_SCHEMA_VERSION),
+                pid: fake_pid_1,
+                uptime_secs: 5,
+                persistent: false,
+                idle_timeout_secs: None,
+                active_jobs: 0,
+                active_mutating_tasks: 0,
+                socket_path: ep1_clone.socket_path.display().to_string(),
+                profile: Box::new(test_profile()),
+                config: Box::new(BroomieConfig::default()),
+                paths: Box::new(StandardPaths::for_home(ep1_clone.lock_path.clone())),
+                passwordless_elevation: false,
+            },
+        )
+        .await
+        .expect("welcome");
+        while let Ok(Some(frame)) = read_frame::<_, ClientFrame>(&mut reader).await {
+            match frame {
+                ClientFrame::DaemonStatus { req_id } => {
+                    write_frame(
+                        &mut write_half,
+                        &ServerFrame::Status {
+                            req_id,
+                            status: DaemonStatusInfo {
+                                pid: fake_pid_1,
+                                binary_version: "0.8.0".to_string(),
+                                build_id: build_id().to_string(),
+                                protocol_version: DAEMON_PROTOCOL_VERSION,
+                                uptime_secs: 5,
+                                persistent: false,
+                                idle_timeout_secs: None,
+                                connected_clients: 1,
+                                active_commands: 0,
+                                active_jobs: 0,
+                                total_jobs: 0,
+                                sentinel_embedded: false,
+                                socket_path: ep1_clone.socket_path.display().to_string(),
+                                warm_telemetry_ready: true,
+                            },
+                        },
+                    )
+                    .await
+                    .expect("status");
+                }
+                ClientFrame::DaemonShutdown { req_id, .. } => {
+                    write_frame(
+                        &mut write_half,
+                        &ServerFrame::ShutdownAck {
+                            req_id,
+                            accepted: true,
+                            reason: "shutting down".to_string(),
+                        },
+                    )
+                    .await
+                    .expect("ack");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        // Unlink socket immediately while process keeps draining.
+        listener1.cleanup();
+        drop(listener1);
+    });
+
+    let proc1 = Arc::new(SpyDaemonProc {
+        target_pid: fake_pid_1,
+        alive: AtomicBool::new(true),
+        kill_on_term: false,
+        signals: StdMutex::new(Vec::new()),
+    });
+    let proc1_flip = Arc::clone(&proc1);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        proc1_flip.alive.store(false, Ordering::SeqCst);
+    });
+    let outcome1 = prepare_daemon_for_self_update(
+        &ep_graceful,
+        false,
+        Some(proc1.as_ref()),
+        Some(proc1.as_ref()),
+    )
+    .await
+    .expect("graceful wait succeeds after pid exits");
+    assert_eq!(
+        outcome1,
+        DaemonUpdatePrepOutcome::StoppedGracefully { pid: fake_pid_1 }
+    );
+    assert!(!proc1.is_process_alive(fake_pid_1));
+    assert!(
+        proc1
+            .signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+    srv1.await.expect("srv1 joined");
+
+    // 2. Wedged daemon after socket unlink: `ensure_daemon_pid_stopped(..., force=true)`
+    //    must escalate SIGTERM -> SIGKILL when SIGTERM is ignored.
+    let fake_pid_2 = fake_pid_1 + 1;
+    let proc2 = SpyDaemonProc {
+        target_pid: fake_pid_2,
+        alive: AtomicBool::new(true),
+        kill_on_term: false,
+        signals: StdMutex::new(Vec::new()),
+    };
+    ensure_daemon_pid_stopped(
+        Some(&ep_graceful),
+        fake_pid_2,
+        true,
+        Some(&proc2),
+        Some(&proc2),
+    )
+    .await
+    .expect("force escalation terminates wedged pid");
+    assert!(!proc2.is_process_alive(fake_pid_2));
+    assert_eq!(
+        *proc2.signals.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![
+            (fake_pid_2, SignalKind::SigTerm),
+            (fake_pid_2, SignalKind::SigKill),
+        ]
+    );
 }

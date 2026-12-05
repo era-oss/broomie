@@ -882,7 +882,7 @@ fn render_blocks(theme: &BroomieTheme, key_prefix: &str, blocks: &[MdBlock], com
                     .padding(if compact { 8.0 } else { 10.0 })
                     .gap(4.0)
                     .radius(k.radius.sm)
-                    .fill(k.c.layer_02)
+                    .fill(if compact { k.c.layer_01 } else { k.c.layer_02 })
                     .border(1.0, k.c.border_muted);
                 if let Some(lang_tag) = lang.as_deref().filter(|s| !s.is_empty()) {
                     box_col = box_col.child(text(lang_tag).font(k.ty.small).color(k.c.text_muted));

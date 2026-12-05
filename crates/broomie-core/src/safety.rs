@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use broomie_analyzer::{AppRemnant, BasketItem, LargeFileEntry};
+use broomie_cleaners::fs_util::{
+    collect_ephemeral_cache_roots, is_ephemeral_cache_git_at, is_ephemeral_cache_git_under_roots,
+    is_protected_credential_or_env_component_name,
+};
 use broomie_cleaners::{
     CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
     execute_sqlite_domain_prune, execute_sqlite_vacuum,
@@ -42,6 +46,7 @@ pub struct SafetyGuard {
     exact_protected: Vec<PathBuf>,
     prefix_protected: Vec<PathBuf>,
     win_prefix_protected: Vec<String>,
+    ephemeral_cache_roots: Vec<PathBuf>,
     home_dir: PathBuf,
     home_norm_lower: String,
     canon_home_norm_lower: Option<String>,
@@ -131,10 +136,13 @@ impl SafetyGuard {
             }
         }
 
+        let ephemeral_cache_roots = collect_ephemeral_cache_roots(paths);
+
         Self {
             exact_protected,
             prefix_protected,
             win_prefix_protected,
+            ephemeral_cache_roots,
             home_dir: home_norm,
             home_norm_lower,
             canon_home_norm_lower,
@@ -268,7 +276,14 @@ impl SafetyGuard {
 
         for (idx, seg) in segments.iter().enumerate() {
             if seg.eq_ignore_ascii_case(".git") {
-                if !allow_ephemeral_cache_git || !is_ephemeral_cache_git_at(&segments, idx) {
+                if !allow_ephemeral_cache_git
+                    || (!is_ephemeral_cache_git_at(&segments, idx)
+                        && !is_ephemeral_cache_git_under_roots(
+                            &segments,
+                            idx,
+                            &self.ephemeral_cache_roots,
+                        ))
+                {
                     return true;
                 }
             } else if is_protected_credential_or_env_component_name(seg) {
@@ -674,6 +689,7 @@ impl SafetyGuard {
 
         let mut batch = CleanBatchAcc::new(items.len(), mode);
         let mut proc_snapshot = BatchProcessSnapshot::new();
+        let mut first_safety_violation: Option<SafetyError> = None;
         let total = items.len();
 
         for (idx, item) in items.iter().enumerate() {
@@ -700,6 +716,7 @@ impl SafetyGuard {
                 &mut proc_snapshot,
                 cancel,
                 &mut batch,
+                &mut first_safety_violation,
             ) {
                 drop(batch.flush_audits(storage));
                 return Err(err);
@@ -710,8 +727,7 @@ impl SafetyGuard {
             }
         }
 
-        batch.flush_audits(storage)?;
-        Ok(batch.into_summary())
+        finalize_clean_batch(batch, first_safety_violation, storage)
     }
 
     /// Executes cleanup across a mixed batch of unprivileged and elevation-required items.
@@ -750,8 +766,15 @@ impl SafetyGuard {
                     "password cannot contain NUL or newline characters".to_string(),
                 ));
             }
-            let skip_validate = pwd.is_empty() && runner.has_cached_or_nopasswd_sudo();
-            if !skip_validate {
+            if pwd.is_empty() {
+                if !runner.has_cached_or_nopasswd_sudo() {
+                    // Fail cleanly without invoking `sudo -S -k` so TOCTOU ticket expiry never
+                    // triggers a failed PAM password attempt (e.g. `pam_faillock`).
+                    return Err(BroomieError::ElevationAuthFailed(
+                        "sudo passwordless session is not active; password required".to_string(),
+                    ));
+                }
+            } else {
                 let is_cancelled = || cancel.is_cancelled();
                 match runner.validate_password(pwd, ELEVATION_VALIDATE_TIMEOUT, &is_cancelled) {
                     ElevationExecOutcome::Succeeded => {}
@@ -771,6 +794,7 @@ impl SafetyGuard {
 
         let mut batch = CleanBatchAcc::new(items.len(), mode);
         let mut proc_snapshot = BatchProcessSnapshot::new();
+        let mut first_safety_violation: Option<SafetyError> = None;
         let total = items.len();
 
         for (idx, item) in items.iter().enumerate() {
@@ -792,6 +816,12 @@ impl SafetyGuard {
                     }
                     continue;
                 }
+
+                let elev_mode_label = if mode == DeletionMode::DryRun {
+                    "DryRun"
+                } else {
+                    "Elevated"
+                };
 
                 let needs_path_validation = matches!(
                     item.method,
@@ -816,26 +846,28 @@ impl SafetyGuard {
                         }
                         continue;
                     }
-                    let err_msg = err.to_string();
-                    batch.push_audit_with_mode_label(
-                        item,
-                        item.size_bytes,
-                        if mode == DeletionMode::DryRun {
-                            "DryRun"
-                        } else {
-                            "Elevated"
-                        },
-                        "Failed",
-                        Some(err_msg.clone()),
-                    );
                     if matches!(
                         err,
                         SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
                     ) {
-                        drop(batch.flush_audits(storage));
-                        return Err(BroomieError::SafetyViolation(err));
+                        record_safety_violation(
+                            item,
+                            elev_mode_label,
+                            err,
+                            &mut batch,
+                            &mut first_safety_violation,
+                        );
+                    } else {
+                        let err_msg = err.to_string();
+                        batch.push_audit_with_mode_label(
+                            item,
+                            item.size_bytes,
+                            elev_mode_label,
+                            "Failed",
+                            Some(err_msg.clone()),
+                        );
+                        batch.push_failed(item, err_msg);
                     }
-                    batch.push_failed(item, err_msg);
                     if let Some(cb) = progress_cb {
                         cb(idx + 1, total, batch.freed_bytes);
                     }
@@ -857,26 +889,28 @@ impl SafetyGuard {
                 }
 
                 if let Err(err) = self.validate_elevated_plan(item, plan) {
-                    let err_msg = err.to_string();
-                    batch.push_audit_with_mode_label(
-                        item,
-                        item.size_bytes,
-                        if mode == DeletionMode::DryRun {
-                            "DryRun"
-                        } else {
-                            "Elevated"
-                        },
-                        "Failed",
-                        Some(err_msg.clone()),
-                    );
                     if matches!(
                         err,
                         SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
                     ) {
-                        drop(batch.flush_audits(storage));
-                        return Err(BroomieError::SafetyViolation(err));
+                        record_safety_violation(
+                            item,
+                            elev_mode_label,
+                            err,
+                            &mut batch,
+                            &mut first_safety_violation,
+                        );
+                    } else {
+                        let err_msg = err.to_string();
+                        batch.push_audit_with_mode_label(
+                            item,
+                            item.size_bytes,
+                            elev_mode_label,
+                            "Failed",
+                            Some(err_msg.clone()),
+                        );
+                        batch.push_failed(item, err_msg);
                     }
-                    batch.push_failed(item, err_msg);
                     if let Some(cb) = progress_cb {
                         cb(idx + 1, total, batch.freed_bytes);
                     }
@@ -961,6 +995,7 @@ impl SafetyGuard {
                 &mut proc_snapshot,
                 cancel,
                 &mut batch,
+                &mut first_safety_violation,
             ) {
                 drop(batch.flush_audits(storage));
                 return Err(err);
@@ -971,8 +1006,7 @@ impl SafetyGuard {
             }
         }
 
-        batch.flush_audits(storage)?;
-        Ok(batch.into_summary())
+        finalize_clean_batch(batch, first_safety_violation, storage)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -985,6 +1019,7 @@ impl SafetyGuard {
         proc_snapshot: &mut BatchProcessSnapshot,
         cancel: &CancellationToken,
         batch: &mut CleanBatchAcc,
+        first_safety_violation: &mut Option<SafetyError>,
     ) -> Result<(), BroomieError> {
         if let Some(err_msg) = self.active_skip_reason(item, inspector, allow_active, proc_snapshot)
         {
@@ -1013,14 +1048,21 @@ impl SafetyGuard {
                 batch.push_skipped(item, VANISHED_SKIP_REASON.to_string());
                 return Ok(());
             }
-            let err_msg = err.to_string();
-            batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
             if matches!(
                 err,
                 SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
             ) {
-                return Err(BroomieError::SafetyViolation(err));
+                record_safety_violation(
+                    item,
+                    deletion_mode_str(mode),
+                    err,
+                    batch,
+                    first_safety_violation,
+                );
+                return Ok(());
             }
+            let err_msg = err.to_string();
+            batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
             batch.push_failed(item, err_msg);
             return Ok(());
         }
@@ -1038,14 +1080,21 @@ impl SafetyGuard {
             && let Err(err) =
                 self.validate_cloud_dehydrate_target(&item.path, item.allowed_root.as_deref())
         {
-            let err_msg = err.to_string();
-            batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
             if matches!(
                 err,
                 SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
             ) {
-                return Err(BroomieError::SafetyViolation(err));
+                record_safety_violation(
+                    item,
+                    deletion_mode_str(mode),
+                    err,
+                    batch,
+                    first_safety_violation,
+                );
+                return Ok(());
             }
+            let err_msg = err.to_string();
+            batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
             batch.push_failed(item, err_msg);
             return Ok(());
         }
@@ -1097,9 +1146,17 @@ impl SafetyGuard {
                 }
             }
             CleanMethod::CliCommand { program, args } => {
-                validate_cli_command(self, item, program, args)?;
-                execute_cli_command_measured(program, args, &item.path, item.size_bytes, cancel)
-                    .map(|freed| ("Deleted".to_string(), freed))
+                match validate_cli_command(self, item, program, args) {
+                    Ok(()) => execute_cli_command_measured(
+                        program,
+                        args,
+                        &item.path,
+                        item.size_bytes,
+                        cancel,
+                    )
+                    .map(|freed| ("Deleted".to_string(), freed)),
+                    Err(err) => Err(err),
+                }
             }
             CleanMethod::SqliteVacuum => execute_sqlite_vacuum(&item.path)
                 .map(|reclaimed| ("Deleted".to_string(), reclaimed))
@@ -1159,15 +1216,7 @@ impl SafetyGuard {
                 return Err(BroomieError::Cancelled);
             }
             Err(BroomieError::SafetyViolation(err)) => {
-                let err_msg = err.to_string();
-                batch.push_audit_with_mode_label(
-                    item,
-                    item.size_bytes,
-                    audit_mode_label,
-                    "Failed",
-                    Some(err_msg),
-                );
-                return Err(BroomieError::SafetyViolation(err));
+                record_safety_violation(item, audit_mode_label, err, batch, first_safety_violation);
             }
             Err(err) => {
                 let err_msg = err.to_string();
@@ -2697,18 +2746,44 @@ fn file_link_count(
     }
 }
 
-fn elevated_paths_match(a: &Path, b: &Path) -> bool {
-    a == b || canonicalize_or_lexical(a) == canonicalize_or_lexical(b)
+fn record_safety_violation(
+    item: &CleanItem,
+    audit_mode_label: &str,
+    err: SafetyError,
+    batch: &mut CleanBatchAcc,
+    first_safety_violation: &mut Option<SafetyError>,
+) {
+    let err_msg = format!("safety violation: {err}");
+    batch.push_audit_with_mode_label(
+        item,
+        item.size_bytes,
+        audit_mode_label,
+        "Failed",
+        Some(err_msg.clone()),
+    );
+    batch.push_failed(item, err_msg);
+    if first_safety_violation.is_none() {
+        *first_safety_violation = Some(err);
+    }
 }
 
-fn is_protected_credential_or_env_component_name(s: &str) -> bool {
-    s.eq_ignore_ascii_case(".ssh")
-        || s.eq_ignore_ascii_case(".gnupg")
-        || s.eq_ignore_ascii_case(".aws")
-        || s.eq_ignore_ascii_case(".env")
-        || (s.len() >= 5
-            && s.get(..5)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env.")))
+fn finalize_clean_batch(
+    mut batch: CleanBatchAcc,
+    first_safety_violation: Option<SafetyError>,
+    storage: Option<&StorageDb>,
+) -> Result<CleanSummary, BroomieError> {
+    batch.flush_audits(storage)?;
+    if batch.succeeded_count == 0
+        && batch.skipped_count == 0
+        && let Some(err) = first_safety_violation
+    {
+        return Err(BroomieError::SafetyViolation(err));
+    }
+    Ok(batch.into_summary())
+}
+
+fn elevated_paths_match(a: &Path, b: &Path) -> bool {
+    a == b || canonicalize_or_lexical(a) == canonicalize_or_lexical(b)
 }
 
 #[cfg(test)]
@@ -2719,96 +2794,6 @@ fn is_protected_component_name(name: &str, strip_win_trailing: bool) -> bool {
         name
     };
     s.eq_ignore_ascii_case(".git") || is_protected_credential_or_env_component_name(s)
-}
-
-/// Returns `true` when `segments[git_idx]` (`.git`) resides strictly inside a recognized
-/// ephemeral dependency checkout or build-cache subtree (e.g. SwiftPM `.build/checkouts/<dep>/.git`,
-/// Xcode `DerivedData/.../SourcePackages/checkouts/<dep>/.git`, Cargo `.cargo/git/checkouts/.../.git`
-/// or `target/<sub...>/<dep>/.git`, CocoaPods `Pods/<pod>/.git`, Node `node_modules/<pkg>/.git`).
-fn is_ephemeral_cache_git_at(segments: &[String], git_idx: usize) -> bool {
-    if git_idx < 2 {
-        return false;
-    }
-    for i in 0..git_idx {
-        let cur = segments[i].as_str();
-        let next = segments.get(i + 1).map(String::as_str);
-        let third = segments.get(i + 2).map(String::as_str);
-
-        // Swift Package Manager: `.build/checkouts/<dep>/.../.git`
-        if cur == ".build"
-            && next.is_some_and(|n| n.eq_ignore_ascii_case("checkouts"))
-            && i + 2 < git_idx
-        {
-            return true;
-        }
-        // Xcode DerivedData / SwiftPM SourcePackages:
-        // `DerivedData/.../SourcePackages/checkouts/<dep>/.../.git` or `SourcePackages/checkouts/<dep>/.../.git`
-        if cur.eq_ignore_ascii_case("SourcePackages")
-            && next.is_some_and(|n| n.eq_ignore_ascii_case("checkouts"))
-            && i + 2 < git_idx
-        {
-            return true;
-        }
-        if cur.eq_ignore_ascii_case("DerivedData")
-            && i + 3 < git_idx
-            && segments[i + 1..git_idx].windows(2).any(|w| {
-                w[0].eq_ignore_ascii_case("SourcePackages")
-                    && w[1].eq_ignore_ascii_case("checkouts")
-            })
-        {
-            return true;
-        }
-        // Cargo git cache: `.cargo/git/{checkouts,db}/<dep>/.../.git`
-        if cur == ".cargo"
-            && next == Some("git")
-            && third.is_some_and(|t| t == "checkouts" || t == "db")
-            && i + 3 < git_idx
-        {
-            return true;
-        }
-        // Cargo/Rust build directory: `target/<profile_or_dir>/.../.git` (never `target/.git`)
-        if cur == "target" && i + 1 < git_idx {
-            return true;
-        }
-        // Node.js / CocoaPods / Elixir / Haskell / Dart / Zig / Terragrunt caches
-        if (cur == "node_modules"
-            || cur.eq_ignore_ascii_case("Pods")
-            || cur.eq_ignore_ascii_case("CocoaPods")
-            || cur == "_build"
-            || cur == "deps"
-            || cur == ".stack-work"
-            || cur == "dist-newstyle"
-            || cur == ".dart_tool"
-            || cur == ".zig-cache"
-            || cur == ".terragrunt-cache")
-            && i + 1 < git_idx
-        {
-            return true;
-        }
-        // Python virtualenvs: `.venv/{src,lib,build}/<pkg>/.../.git`
-        if (cur == ".venv" || cur == "venv")
-            && next.is_some_and(|n| matches!(n, "src" | "lib" | "build"))
-            && i + 2 < git_idx
-        {
-            return true;
-        }
-        // Terraform: `.terraform/{modules,providers}/<mod>/.../.git`
-        if cur == ".terraform"
-            && next.is_some_and(|n| matches!(n, "modules" | "providers"))
-            && i + 2 < git_idx
-        {
-            return true;
-        }
-        // Composer vendor: `vendor/<org>/<pkg>/.../.git`
-        if cur == "vendor" && i + 2 < git_idx {
-            return true;
-        }
-        // Go module cache: `pkg/mod/<mod>/.../.git`
-        if cur == "pkg" && next == Some("mod") && i + 2 < git_idx {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(unix)]

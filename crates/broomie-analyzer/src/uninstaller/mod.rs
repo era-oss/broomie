@@ -17,10 +17,12 @@ use crate::error::AnalyzerError;
 
 pub use linux::{
     parse_desktop_file, parse_dpkg_query, parse_flatpak_list, parse_pacman_qi, parse_rpm_qa,
+    resolve_linux_icon_in_roots,
 };
 pub(crate) use macos::{extract_plist_string, skip_plist_ws_and_comments};
 pub use macos::{
     parse_brew_versions, parse_info_plist_strings_name, parse_lsbom_paths, parse_macos_info_plist,
+    resolve_macos_bundle_icon_path,
 };
 pub use orphans::find_orphaned_app_data;
 pub use remnants::{
@@ -30,8 +32,8 @@ pub use remnants::{
 };
 pub use windows::{
     SilentUninstallPlan, build_windows_reg_backup_command, find_orphaned_windows_entries,
-    infer_windows_silent_uninstall_plan, parse_windows_silent_uninstall_plan,
-    parse_windows_uninstall_entries,
+    infer_windows_silent_uninstall_plan, parse_windows_display_icon_path,
+    parse_windows_silent_uninstall_plan, parse_windows_uninstall_entries,
 };
 
 /// Package or bundle source of an installed application.
@@ -73,6 +75,10 @@ pub struct InstalledApp {
     pub installed_at: Option<DateTime<Utc>>,
     /// Package/bundle source.
     pub source: AppSource,
+    /// Optional resolved path to the application's icon file (`.icns`, `.png`, `.svg`, `.ico`,
+    /// or Windows `DisplayIcon` path) discovered during app enumeration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<PathBuf>,
 }
 
 /// Kind of leftover application remnant directory or file.
@@ -1338,6 +1344,7 @@ mod tests {
                 estimated_size_bytes: None,
                 installed_at: None,
                 source: AppSource::MacAppBundle,
+                icon_path: None,
             },
             InstalledApp {
                 name: "AcmeNote Beta".to_string(),
@@ -1347,6 +1354,7 @@ mod tests {
                 estimated_size_bytes: None,
                 installed_at: None,
                 source: AppSource::MacAppBundle,
+                icon_path: None,
             },
             InstalledApp {
                 name: "Firefox Nightly".to_string(),
@@ -1356,6 +1364,7 @@ mod tests {
                 estimated_size_bytes: None,
                 installed_at: None,
                 source: AppSource::MacAppBundle,
+                icon_path: None,
             },
         ];
 
@@ -1427,6 +1436,7 @@ mod tests {
             estimated_size_bytes: None,
             installed_at: None,
             source,
+            icon_path: None,
         }
     }
 
@@ -1622,5 +1632,266 @@ mod tests {
             !leftovers.iter().any(|r| r.path == unrelated),
             "unrelated sibling app data must not be matched"
         );
+    }
+
+    #[test]
+    fn installed_app_icon_path_serde_is_backward_compatible() {
+        let legacy_json = r#"{
+            "name": "Demo",
+            "identifier": "com.example.demo",
+            "version": "1.0.0",
+            "install_path": "/Applications/Demo.app",
+            "estimated_size_bytes": 1024,
+            "source": "MacAppBundle"
+        }"#;
+        let parsed: InstalledApp = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.icon_path, None);
+
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        assert!(
+            !reserialized.contains("icon_path"),
+            "None icon_path must be omitted from serialized JSON: {reserialized}"
+        );
+
+        let mut with_icon = parsed;
+        with_icon.icon_path = Some(PathBuf::from(
+            "/usr/share/icons/hicolor/64x64/apps/demo.png",
+        ));
+        let json_with_icon = serde_json::to_string(&with_icon).unwrap();
+        let roundtrip: InstalledApp = serde_json::from_str(&json_with_icon).unwrap();
+        assert_eq!(roundtrip.icon_path, with_icon.icon_path);
+    }
+
+    #[test]
+    fn resolve_macos_bundle_icon_path_reads_plist_keys_and_fallbacks() {
+        let tmp = tempdir().unwrap();
+
+        // 1. CFBundleIconFile without extension -> resolves `.icns`
+        let bundle1 = tmp.path().join("Studio.app");
+        let res1 = bundle1.join("Contents/Resources");
+        std::fs::create_dir_all(&res1).unwrap();
+        let icon1 = res1.join("StudioIcon.icns");
+        std::fs::write(&icon1, b"icns").unwrap();
+        let plist1 = r#"<plist><dict>
+            <key>CFBundleName</key><string>Studio</string>
+            <key>CFBundleIdentifier</key><string>com.acme.studio</string>
+            <key>CFBundleIconFile</key><string>StudioIcon</string>
+        </dict></plist>"#;
+        let parsed1 = parse_macos_info_plist(plist1, &bundle1).unwrap();
+        assert_eq!(parsed1.icon_path, Some(icon1));
+
+        // 2. CFBundleIconName -> resolves `.png`
+        let bundle2 = tmp.path().join("Sketch.app");
+        let res2 = bundle2.join("Contents/Resources");
+        std::fs::create_dir_all(&res2).unwrap();
+        let icon2 = res2.join("BrandIcon.png");
+        std::fs::write(&icon2, b"png").unwrap();
+        let plist2 = r#"<plist><dict>
+            <key>CFBundleIconName</key><string>BrandIcon</string>
+        </dict></plist>"#;
+        assert_eq!(
+            resolve_macos_bundle_icon_path(Some(plist2), &bundle2),
+            Some(icon2)
+        );
+
+        // 3. CFBundleIcons -> CFBundlePrimaryIcon -> CFBundleIconFiles
+        let bundle3 = tmp.path().join("Notes.app");
+        let res3 = bundle3.join("Contents/Resources");
+        std::fs::create_dir_all(&res3).unwrap();
+        let icon3 = res3.join("PrimaryNote.icns");
+        std::fs::write(&icon3, b"icns").unwrap();
+        let plist3 = r#"<plist><dict>
+            <key>CFBundleIcons</key><dict>
+                <key>CFBundlePrimaryIcon</key><dict>
+                    <key>CFBundleIconFiles</key><array>
+                        <string>PrimaryNote</string>
+                    </array>
+                </dict>
+            </dict>
+        </dict></plist>"#;
+        assert_eq!(
+            resolve_macos_bundle_icon_path(Some(plist3), &bundle3),
+            Some(icon3)
+        );
+
+        // 4. Fallback to AppIcon.icns when plist omits icon keys, and path traversal rejected
+        let bundle4 = tmp.path().join("Fallback.app");
+        let res4 = bundle4.join("Contents/Resources");
+        std::fs::create_dir_all(&res4).unwrap();
+        let fallback_icon = res4.join("AppIcon.icns");
+        std::fs::write(&fallback_icon, b"icns").unwrap();
+        let bad_plist = r#"<plist><dict>
+            <key>CFBundleIconFile</key><string>../../etc/passwd</string>
+        </dict></plist>"#;
+        assert_eq!(
+            resolve_macos_bundle_icon_path(Some(bad_plist), &bundle4),
+            Some(fallback_icon)
+        );
+
+        // 5. Missing Resources -> None
+        let empty_bundle = tmp.path().join("NoRes.app");
+        std::fs::create_dir_all(&empty_bundle).unwrap();
+        assert_eq!(resolve_macos_bundle_icon_path(None, &empty_bundle), None);
+    }
+
+    #[test]
+    fn resolve_linux_icon_in_roots_and_desktop_scan_with_tempdir_themes() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let icons_root = home.join(".local/share/icons");
+        let pixmaps_root = home.join(".local/share/pixmaps");
+        let apps_dir = home.join(".local/share/applications");
+        let flatpak_icons = home.join(".local/share/flatpak/exports/share/icons");
+
+        std::fs::create_dir_all(icons_root.join("CustomTheme/64x64/apps")).unwrap();
+        std::fs::create_dir_all(icons_root.join("hicolor/128x128/apps")).unwrap();
+        std::fs::create_dir_all(icons_root.join("hicolor/32x32/apps")).unwrap();
+        std::fs::create_dir_all(icons_root.join("hicolor/scalable/apps")).unwrap();
+        std::fs::create_dir_all(icons_root.join("breeze/apps/64")).unwrap();
+        std::fs::create_dir_all(flatpak_icons.join("hicolor/128x128/apps")).unwrap();
+        std::fs::create_dir_all(&pixmaps_root).unwrap();
+        std::fs::create_dir_all(&apps_dir).unwrap();
+
+        // index.theme with Inherits=hicolor
+        std::fs::write(
+            icons_root.join("CustomTheme/index.theme"),
+            "[Icon Theme]\nName=CustomTheme\nInherits=hicolor\n",
+        )
+        .unwrap();
+
+        let custom_64 = icons_root.join("CustomTheme/64x64/apps/alpha.png");
+        let hicolor_128 = icons_root.join("hicolor/128x128/apps/beta.png");
+        let hicolor_32 = icons_root.join("hicolor/32x32/apps/beta.png");
+        let hicolor_svg = icons_root.join("hicolor/scalable/apps/gamma.svg");
+        let breeze_64 = icons_root.join("breeze/apps/64/delta.svg");
+        let flatpak_png = flatpak_icons.join("hicolor/128x128/apps/org.demo.FlatApp.png");
+        let pixmap_png = pixmaps_root.join("epsilon.png");
+        let abs_png = tmp.path().join("abs_logo.png");
+        for p in [
+            &custom_64,
+            &hicolor_128,
+            &hicolor_32,
+            &hicolor_svg,
+            &breeze_64,
+            &flatpak_png,
+            &pixmap_png,
+            &abs_png,
+        ] {
+            std::fs::write(p, b"icon").unwrap();
+        }
+
+        let roots = vec![icons_root.clone(), flatpak_icons.clone()];
+        let pixmaps = vec![pixmaps_root.clone()];
+
+        // Active theme hit
+        assert_eq!(
+            resolve_linux_icon_in_roots("alpha", &roots, &pixmaps, &["CustomTheme"]),
+            Some(custom_64)
+        );
+        // Inherits -> hicolor, preferring 128x128 over 32x32
+        assert_eq!(
+            resolve_linux_icon_in_roots("beta", &roots, &pixmaps, &["CustomTheme"]),
+            Some(hicolor_128.clone())
+        );
+        // Scalable SVG hit
+        assert_eq!(
+            resolve_linux_icon_in_roots("gamma", &roots, &pixmaps, &["CustomTheme"]),
+            Some(hicolor_svg)
+        );
+        // Breeze `{context}/{size}` layout hit
+        assert_eq!(
+            resolve_linux_icon_in_roots("delta", &roots, &pixmaps, &[]),
+            Some(breeze_64)
+        );
+        // Flatpak exported icon hit
+        assert_eq!(
+            resolve_linux_icon_in_roots("org.demo.FlatApp", &roots, &pixmaps, &[]),
+            Some(flatpak_png)
+        );
+        // Pixmaps fallback + explicit extension stripped safely
+        assert_eq!(
+            resolve_linux_icon_in_roots("epsilon.png", &roots, &pixmaps, &[]),
+            Some(pixmap_png)
+        );
+        // Absolute path hit
+        assert_eq!(
+            resolve_linux_icon_in_roots(&abs_png.to_string_lossy(), &roots, &pixmaps, &[]),
+            Some(abs_png.clone())
+        );
+        // Path traversal rejected
+        assert_eq!(
+            resolve_linux_icon_in_roots("../secret", &roots, &pixmaps, &[]),
+            None
+        );
+
+        // Full desktop scan via StandardPaths resolves `[Desktop Entry]` Icon= and ignores `[Desktop Action]`
+        let desktop_path = apps_dir.join("beta.desktop");
+        std::fs::write(
+            &desktop_path,
+            "[Desktop Entry]\nType=Application\nName=Beta App\nIcon=beta\nExec=beta %u\n\n[Desktop Action New]\nName=New\nIcon=should-be-ignored\n",
+        )
+        .unwrap();
+        let abs_desktop = apps_dir.join("abs.desktop");
+        std::fs::write(
+            &abs_desktop,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Abs App\nIcon={}\n",
+                abs_png.display()
+            ),
+        )
+        .unwrap();
+
+        let paths = StandardPaths::for_home(home);
+        let profile = PlatformProfile {
+            os: OsKind::Linux(broomie_platform::LinuxDistro::Arch),
+            arch: "x86_64".to_string(),
+            hostname: "linux-test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: broomie_platform::PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let apps = list_installed_apps(&profile, &paths).unwrap();
+        let beta = apps.iter().find(|a| a.identifier == "beta").unwrap();
+        assert_eq!(beta.icon_path, Some(hicolor_128));
+        let abs_app = apps.iter().find(|a| a.identifier == "abs").unwrap();
+        assert_eq!(abs_app.icon_path, Some(abs_png));
+    }
+
+    #[test]
+    fn parse_windows_display_icon_path_handles_quotes_indices_env_and_rejects_launchers() {
+        assert_eq!(
+            parse_windows_display_icon_path(r#""C:\Program Files\Acme\app.ico",0"#),
+            Some(PathBuf::from(r"C:\Program Files\Acme\app.ico"))
+        );
+        assert_eq!(
+            parse_windows_display_icon_path(r"C:\Program Files\Acme, Inc\icon.ico,-101"),
+            Some(PathBuf::from(r"C:\Program Files\Acme, Inc\icon.ico"))
+        );
+        assert_eq!(
+            parse_windows_display_icon_path(r"C:\Tools\logo.png"),
+            Some(PathBuf::from(r"C:\Tools\logo.png"))
+        );
+        assert_eq!(
+            parse_windows_display_icon_path(r"C:\Program Files\Demo\demo.exe,0"),
+            Some(PathBuf::from(r"C:\Program Files\Demo\demo.exe"))
+        );
+
+        let path_val = std::env::var("PATH").unwrap();
+        assert_eq!(
+            parse_windows_display_icon_path(r"%PATH%\custom.ico,2"),
+            Some(PathBuf::from(format!(r"{path_val}\custom.ico")))
+        );
+
+        // Generic Windows system launchers & empty inputs must fall back to None.
+        assert_eq!(
+            parse_windows_display_icon_path(r"C:\Windows\System32\msiexec.exe,0"),
+            None
+        );
+        assert_eq!(parse_windows_display_icon_path("rundll32.exe,1"), None);
+        assert_eq!(parse_windows_display_icon_path("   "), None);
     }
 }

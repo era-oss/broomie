@@ -11,8 +11,8 @@ const SYSTEMD_TIMER_NAME: &str = "broomie-radar.timer";
 const LAUNCHD_LABEL: &str = "com.broomie.radar";
 const WINDOWS_TASK_NAME: &str = "BroomieJunkRadar";
 
-/// Current installation status of the opt-in OS background Junk Radar timer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Current installation status of an opt-in OS background timer (Junk Radar or Auto-Hygiene).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TimerStatus {
     /// Whether the periodic timer is currently installed.
     pub installed: bool,
@@ -24,6 +24,15 @@ pub struct TimerStatus {
     pub interval_minutes: Option<u64>,
     /// Human-readable status summary.
     pub detail: String,
+    /// Whether the timer is currently active/enabled in the OS scheduler, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    /// RFC-3339 or scheduler-reported timestamp of the last recorded run, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    /// RFC-3339 or scheduler-reported timestamp of the next scheduled run, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
 }
 
 /// Command execution abstraction for installing/uninstalling OS timers cleanly in tests.
@@ -100,6 +109,8 @@ pub fn radar_timer_status(profile: &PlatformProfile, paths: &StandardPaths) -> T
                     unit_path: Some(timer_path),
                     interval_minutes: interval,
                     detail: "systemd --user timer unit present".to_string(),
+                    active: Some(true),
+                    ..TimerStatus::default()
                 }
             } else {
                 TimerStatus {
@@ -108,6 +119,8 @@ pub fn radar_timer_status(profile: &PlatformProfile, paths: &StandardPaths) -> T
                     unit_path: Some(timer_path),
                     interval_minutes: None,
                     detail: "systemd --user timer not installed".to_string(),
+                    active: Some(false),
+                    ..TimerStatus::default()
                 }
             }
         }
@@ -123,6 +136,8 @@ pub fn radar_timer_status(profile: &PlatformProfile, paths: &StandardPaths) -> T
                     unit_path: Some(plist_path),
                     interval_minutes: interval,
                     detail: "LaunchAgent plist present".to_string(),
+                    active: Some(true),
+                    ..TimerStatus::default()
                 }
             } else {
                 TimerStatus {
@@ -131,6 +146,8 @@ pub fn radar_timer_status(profile: &PlatformProfile, paths: &StandardPaths) -> T
                     unit_path: Some(plist_path),
                     interval_minutes: None,
                     detail: "LaunchAgent plist not installed".to_string(),
+                    active: Some(false),
+                    ..TimerStatus::default()
                 }
             }
         }
@@ -153,6 +170,8 @@ pub fn radar_timer_status(profile: &PlatformProfile, paths: &StandardPaths) -> T
                                 .unwrap_or("Scheduled task present")
                                 .to_string()
                         },
+                        active: Some(true),
+                        ..TimerStatus::default()
                     };
                 }
             }
@@ -164,6 +183,8 @@ pub fn radar_timer_status(profile: &PlatformProfile, paths: &StandardPaths) -> T
                 detail:
                     "Use `schtasks /Query /TN BroomieJunkRadar` to verify scheduled task status"
                         .to_string(),
+                active: Some(false),
+                ..TimerStatus::default()
             }
         }
     }
@@ -239,6 +260,8 @@ fn install_systemd_user(
         unit_path: Some(timer_path),
         interval_minutes: Some(interval_minutes),
         detail: format!("Installed and enabled {SYSTEMD_TIMER_NAME} every {interval_minutes}m"),
+        active: Some(true),
+        ..TimerStatus::default()
     })
 }
 
@@ -272,6 +295,8 @@ fn uninstall_systemd_user(
         unit_path: Some(timer_path),
         interval_minutes: None,
         detail: format!("Removed {SYSTEMD_TIMER_NAME} and {SYSTEMD_SERVICE_NAME}"),
+        active: Some(false),
+        ..TimerStatus::default()
     })
 }
 
@@ -321,6 +346,8 @@ fn install_launchd(
         unit_path: Some(plist_path),
         interval_minutes: Some(interval_minutes),
         detail: format!("Installed LaunchAgent {LAUNCHD_LABEL} every {interval_minutes}m"),
+        active: Some(true),
+        ..TimerStatus::default()
     })
 }
 
@@ -343,6 +370,8 @@ fn uninstall_launchd(
         unit_path: Some(plist_path),
         interval_minutes: None,
         detail: format!("Unloaded and removed LaunchAgent {LAUNCHD_LABEL}"),
+        active: Some(false),
+        ..TimerStatus::default()
     })
 }
 
@@ -384,6 +413,8 @@ fn install_windows_task(
         unit_path: None,
         interval_minutes: Some(bounded_interval),
         detail: format!("Scheduled task {WINDOWS_TASK_NAME} every {bounded_interval}m"),
+        active: Some(true),
+        ..TimerStatus::default()
     })
 }
 
@@ -395,6 +426,8 @@ fn uninstall_windows_task(runner: &dyn TimerCommandRunner) -> Result<TimerStatus
         unit_path: None,
         interval_minutes: None,
         detail: format!("Deleted scheduled task {WINDOWS_TASK_NAME}"),
+        active: Some(false),
+        ..TimerStatus::default()
     })
 }
 

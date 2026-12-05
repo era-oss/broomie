@@ -188,6 +188,9 @@ pub struct VolumeSpaceBreakdown {
     pub cloud_placeholder_apparent_bytes: u64,
     /// Human-readable explanatory notes for UI/CLI display.
     pub notes: Vec<String>,
+    /// Read-only Linux Btrfs metadata chunk & Snapper audit when the inspected mount is Btrfs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btrfs_audit: Option<crate::btrfs::BtrfsVolumeAudit>,
 }
 
 fn extract_tm_timestamp(name: &str) -> Option<String> {
@@ -644,6 +647,57 @@ pub fn inspect_volume_space_breakdown(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    let btrfs_audit = {
+        let audit = crate::btrfs::probe_btrfs_volume_audit(Some(&mount_point));
+        if let Some(ref a) = audit {
+            if let Some(ref meta) = a.metadata {
+                let dup_info = if meta.is_dup {
+                    format!(
+                        " ({} physical: {} used / {} total)",
+                        meta.profile_label,
+                        crate::btrfs::format_btrfs_binary_bytes(meta.disk_used),
+                        crate::btrfs::format_btrfs_binary_bytes(meta.disk_total),
+                    )
+                } else {
+                    String::new()
+                };
+                notes.push(format!(
+                    "Btrfs metadata: {} used / {} allocated ({:.1}%){dup_info}.",
+                    crate::btrfs::format_btrfs_binary_bytes(meta.bytes_used),
+                    crate::btrfs::format_btrfs_binary_bytes(meta.total_bytes),
+                    meta.usage_percent(),
+                ));
+                if meta.is_bloated() {
+                    notes.push(format!(
+                        "Sparse Btrfs metadata chunks detected ({} logical / {} physical slack); run `sudo btrfs balance start -musage=50 {}` from Optimize to reclaim.",
+                        crate::btrfs::format_btrfs_binary_bytes(meta.sparse_bytes),
+                        crate::btrfs::format_btrfs_binary_bytes(meta.physical_sparse_bytes),
+                        meta.mount_point.display(),
+                    ));
+                }
+            }
+            if !a.snapper_configs.is_empty() {
+                let names: Vec<&str> = a.snapper_configs.iter().map(|c| c.name.as_str()).collect();
+                if a.root_required_for_snapshots {
+                    notes.push(format!(
+                        "Snapper config(s) [{}] found; root elevation required to enumerate snapshots (`sudo snapper -c {} list`).",
+                        names.join(", "),
+                        names[0]
+                    ));
+                } else if let Some(cnt) = a.accessible_snapshot_count {
+                    notes.push(format!(
+                        "Snapper config(s) [{}]: {cnt} snapshot(s) detected.",
+                        names.join(", ")
+                    ));
+                }
+            }
+        }
+        audit
+    };
+    #[cfg(not(target_os = "linux"))]
+    let btrfs_audit = None;
+
     if cloud_apparent_bytes > 0 {
         notes.push(format!(
             "Cloud-only placeholders represent {cloud_apparent_bytes} apparent bytes with 0 local disk allocation."
@@ -677,6 +731,7 @@ pub fn inspect_volume_space_breakdown(
         unreadable_or_hidden_bytes,
         cloud_placeholder_apparent_bytes: cloud_apparent_bytes,
         notes,
+        btrfs_audit,
     }
 }
 

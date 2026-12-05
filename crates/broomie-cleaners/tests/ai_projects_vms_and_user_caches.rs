@@ -32,7 +32,7 @@ fn fake_profile(os: OsKind) -> PlatformProfile {
     PlatformProfile {
         os,
         arch: "x86_64".to_string(),
-        hostname: "wave3-m1-test".to_string(),
+        hostname: "test-host".to_string(),
         is_wsl: false,
         is_container: false,
         desktop_env: None,
@@ -1176,4 +1176,167 @@ async fn common_system_cleaner_discovers_general_xdg_user_caches_without_duplica
             .any(|i| i.path == cache_dir.join("huggingface"))
     );
     assert!(!items.iter().any(|i| i.path == cache_dir.join("opencode")));
+}
+
+#[allow(clippy::expect_used)]
+#[tokio::test]
+async fn user_cache_cleaners_skip_unowned_dirs_with_protected_entries_while_allowing_env_templates()
+{
+    use broomie_cleaners::system::{CommonSystemCleaner, MacosSystemCleaner};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+    let xdg_cache = root.join(".cache");
+    let mac_caches = root.join("Library/Caches");
+
+    // Unowned XDG user cache dirs containing protected entries MUST be excluded at scan time.
+    write_bytes(
+        &xdg_cache.join("unowned-git-repo/.git/HEAD"),
+        b"ref: refs/heads/main\n",
+    );
+    write_bytes(
+        &xdg_cache.join("unowned-ssh-dir/.ssh/id_rsa"),
+        b"secret-key",
+    );
+    write_bytes(&xdg_cache.join("unowned-env-dir/.env"), b"API_KEY=123");
+    write_bytes(
+        &xdg_cache.join("unowned-env-local/.env.local"),
+        b"TOKEN=abc",
+    );
+    write_bytes(
+        &xdg_cache.join("unowned-env-bak/.env.example.bak"),
+        b"OLD_SECRET=xyz",
+    );
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(root.join(".ssh")).expect("mkdir .ssh");
+        write_bytes(&root.join(".ssh/id_ed25519"), b"private");
+        fs::create_dir_all(xdg_cache.join("unowned-symlink-ssh")).expect("mkdir sym cache");
+        write_bytes(
+            &xdg_cache.join("unowned-symlink-ssh/cache.bin"),
+            b"cache-bytes",
+        );
+        std::os::unix::fs::symlink(
+            root.join(".ssh"),
+            xdg_cache.join("unowned-symlink-ssh/ssh_link"),
+        )
+        .expect("symlink .ssh");
+    }
+
+    // Benign unowned cache dir containing only `.env.example` / `.env.local.example` template
+    // files (no secrets, no `.git`) MUST still be discoverable.
+    write_bytes(
+        &xdg_cache.join("safe-with-example/app.bin"),
+        b"benign-cache",
+    );
+    write_bytes(
+        &xdg_cache.join("safe-with-example/.env.example"),
+        b"PORT=8080\n",
+    );
+    write_bytes(
+        &xdg_cache.join("safe-with-example/.env.local.example"),
+        b"DEBUG=false\n",
+    );
+
+    // Same invariant for macOS ~/Library/Caches/*.
+    write_bytes(
+        &mac_caches.join("com.weird.git/.git/HEAD"),
+        b"ref: refs/heads/main\n",
+    );
+    write_bytes(&mac_caches.join("com.weird.env/.env"), b"SECRET=1");
+    write_bytes(&mac_caches.join("com.safe.example/data.bin"), b"ok");
+    write_bytes(
+        &mac_caches.join("com.safe.example/.env.sample"),
+        b"SAMPLE=1\n",
+    );
+
+    // Tool caches nested >= 2 levels inside ~/.cache / ~/Library/Caches with ephemeral `.git`
+    // clones (e.g. helm plugins, arbitrary new CLI tools) MUST be discoverable & cleanable.
+    write_bytes(
+        &xdg_cache.join("helm/plugin/https-github.com-databus23-helm-diff.git/.git/HEAD"),
+        b"ref: refs/heads/main\n",
+    );
+    write_bytes(
+        &xdg_cache.join("helm/plugins/https-github.com-databus23-helm-diff/plugin.yaml"),
+        b"name: diff\n",
+    );
+    write_bytes(
+        &mac_caches.join("com.new.tool/repos/dep/.git/HEAD"),
+        b"HEAD\n",
+    );
+
+    let inspector = MockProcessBackend::new(Vec::new(), 1);
+    let mac_profile = fake_profile(OsKind::MacOs {
+        version: "27.2".to_string(),
+    });
+    let ctx = ScanContext {
+        profile: &mac_profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let cancel = CancellationToken::new();
+
+    let common_items = CommonSystemCleaner
+        .scan(&ctx, &cancel)
+        .await
+        .expect("CommonSystemCleaner scan");
+    for forbidden in [
+        "unowned-git-repo",
+        "unowned-ssh-dir",
+        "unowned-env-dir",
+        "unowned-env-local",
+        "unowned-env-bak",
+        "unowned-symlink-ssh",
+    ] {
+        assert!(
+            !common_items
+                .iter()
+                .any(|i| i.path == xdg_cache.join(forbidden)),
+            "CommonSystemCleaner must skip unowned cache dir `{forbidden}` containing protected entry"
+        );
+    }
+    assert!(
+        common_items
+            .iter()
+            .any(|i| i.path == xdg_cache.join("safe-with-example")),
+        "CommonSystemCleaner must still discover cache dir containing benign .env.example templates"
+    );
+    assert!(
+        common_items
+            .iter()
+            .any(|i| i.path == xdg_cache.join("helm")),
+        "CommonSystemCleaner must discover ~/.cache/helm containing ephemeral helm-diff .git clone"
+    );
+
+    let mac_items = MacosSystemCleaner
+        .scan(&ctx, &cancel)
+        .await
+        .expect("MacosSystemCleaner scan");
+    for forbidden in ["com.weird.git", "com.weird.env"] {
+        assert!(
+            !mac_items
+                .iter()
+                .any(|i| i.path == mac_caches.join(forbidden)),
+            "MacosSystemCleaner must skip unowned cache dir `{forbidden}` containing protected entry"
+        );
+    }
+    assert!(
+        mac_items
+            .iter()
+            .any(|i| i.path == mac_caches.join("com.safe.example")),
+        "MacosSystemCleaner must still discover Library/Caches dir containing benign .env.sample"
+    );
+    assert!(
+        mac_items
+            .iter()
+            .any(|i| i.path == mac_caches.join("com.new.tool")),
+        "MacosSystemCleaner must discover Library/Caches/com.new.tool containing nested cache .git"
+    );
 }

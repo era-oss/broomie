@@ -2,7 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use broomie_platform::{OsKind, PlatformProfile};
+use broomie_analyzer::{
+    BtrfsBalanceStatus, BtrfsMetadataAllocation, BtrfsVolumeAudit, format_btrfs_binary_bytes,
+    parse_btrfs_balance_status, probe_btrfs_volume_audit,
+};
+use broomie_platform::{OsKind, PlatformProfile, PrivilegeLevel};
 
 use super::{
     OptimizationAction, OptimizationCategory, OptimizationRecommendation, OptimizationRisk,
@@ -1192,19 +1196,83 @@ pub fn evaluate_btrfs_snapshot_advisory(
     has_snapper_or_snapshots: bool,
     snapshot_count: Option<usize>,
 ) -> Option<OptimizationRecommendation> {
+    evaluate_btrfs_snapshot_advisory_with_audit(
+        root_is_btrfs,
+        has_snapper_or_snapshots,
+        snapshot_count,
+        None,
+    )
+}
+
+/// Rich variant of [`evaluate_btrfs_snapshot_advisory`] incorporating parsed `/etc/snapper/configs/*`
+/// and non-root permission state without failing or spamming errors.
+pub fn evaluate_btrfs_snapshot_advisory_with_audit(
+    root_is_btrfs: bool,
+    has_snapper_or_snapshots: bool,
+    snapshot_count: Option<usize>,
+    audit: Option<&BtrfsVolumeAudit>,
+) -> Option<OptimizationRecommendation> {
     if !root_is_btrfs || !has_snapper_or_snapshots {
         return None;
     }
 
     let mut evidence = vec![
         "Root filesystem (/) is mounted as Btrfs".to_string(),
-        "Snapper tool or /.snapshots subvolume directory detected".to_string(),
+        "Snapper tool, /etc/snapper/configs, or /.snapshots subvolume directory detected"
+            .to_string(),
     ];
     if let Some(count) = snapshot_count {
         evidence.push(format!(
-            "Detected {count} snapshot entries under /.snapshots"
+            "Detected {count} accessible snapshot entries under /.snapshots"
         ));
     }
+    if let Some(audit) = audit {
+        for cfg in audit.snapper_configs.iter().take(4) {
+            let limit = cfg.number_limit.as_deref().unwrap_or("default");
+            let timeline = if cfg.timeline_create { "yes" } else { "no" };
+            evidence.push(format!(
+                "Snapper config `{}`: subvolume={}, NUMBER_LIMIT={limit}, TIMELINE_CREATE={timeline}",
+                cfg.name,
+                cfg.subvolume.display()
+            ));
+        }
+        if audit.root_required_for_snapshots && snapshot_count.is_none() {
+            evidence.push(
+                "Non-root user cannot read /.snapshots or list Btrfs subvolumes directly; inspect manually with sudo."
+                    .to_string(),
+            );
+        }
+        if let Some(meta) = &audit.metadata {
+            evidence.push(format!(
+                "Metadata ({}): {} used / {} allocated ({:.1}%)",
+                meta.profile_label,
+                format_btrfs_binary_bytes(meta.bytes_used),
+                format_btrfs_binary_bytes(meta.total_bytes),
+                meta.usage_percent(),
+            ));
+        }
+    }
+
+    let manual_steps = if let Some(audit) = audit
+        && !audit.cli_hints.is_empty()
+    {
+        let mut steps = audit.cli_hints.clone();
+        steps.push(
+            "If old snapshots are pinning freed space, prune only obsolete numbered snapshots manually with `sudo snapper -c root delete <id1>-<id2>` (never delete current/bootable snapshots)."
+                .to_string(),
+        );
+        steps
+    } else {
+        vec![
+            "List Snapper snapshots read-only: `sudo snapper -c root list`".to_string(),
+            "List all Btrfs subvolumes/snapshots read-only: `sudo btrfs subvolume list /`"
+                .to_string(),
+            "Inspect real Btrfs chunk & unallocated usage read-only: `sudo btrfs filesystem usage -h /`"
+                .to_string(),
+            "If old snapshots are pinning freed space, prune only obsolete numbered snapshots manually with `sudo snapper -c root delete <id1>-<id2>` (never delete current/bootable snapshots)."
+                .to_string(),
+        ]
+    };
 
     Some(OptimizationRecommendation {
         id: "opt.storage.btrfs_snapshots".to_string(),
@@ -1220,12 +1288,7 @@ pub fn evaluate_btrfs_snapshot_advisory(
             rollback_note: Some("Read-only advisory: broomie NEVER deletes Btrfs or Snapper snapshots automatically. Always keep at least one known-good recent snapshot before pruning.".to_string()),
         },
         action: OptimizationAction::Advisory {
-            manual_steps: vec![
-                "List Snapper snapshots read-only: `sudo snapper -c root list`".to_string(),
-                "List all Btrfs subvolumes/snapshots read-only: `sudo btrfs subvolume list /`".to_string(),
-                "Inspect real Btrfs chunk & unallocated usage read-only: `sudo btrfs filesystem usage -h /`".to_string(),
-                "If old snapshots are pinning freed space, prune only obsolete numbered snapshots manually with `sudo snapper -c root delete <id1>-<id2>` (never delete current/bootable snapshots).".to_string(),
-            ],
+            manual_steps,
             docs_hint: Some("Strictly advisory: snapshot pruning is left to the user to protect system rollback points.".to_string()),
         },
         reversible: true,
@@ -1254,26 +1317,41 @@ impl OptimizationRule for BtrfsSnapshotsAdvisoryRule {
             return Vec::new();
         }
 
+        let audit = probe_btrfs_volume_audit(Some(Path::new("/")));
         let snapshots_dir = Path::new("/.snapshots");
-        let has_snapper_or_snapshots = has_in_path("snapper") || snapshots_dir.exists();
+        let has_configs = audit
+            .as_ref()
+            .is_some_and(|a| !a.snapper_configs.is_empty());
+        let has_snapper_or_snapshots =
+            has_in_path("snapper") || snapshots_dir.exists() || has_configs;
         if !has_snapper_or_snapshots {
             return Vec::new();
         }
 
-        let snapshot_count = std::fs::read_dir(snapshots_dir).ok().map(|entries| {
-            entries
-                .flatten()
-                .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+        let snapshot_count = audit
+            .as_ref()
+            .and_then(|a| a.accessible_snapshot_count)
+            .or_else(|| {
+                std::fs::read_dir(snapshots_dir).ok().map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|e| {
+                            e.file_name()
+                                .to_str()
+                                .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+                        })
+                        .count()
                 })
-                .count()
-        });
+            });
 
-        evaluate_btrfs_snapshot_advisory(root_is_btrfs, has_snapper_or_snapshots, snapshot_count)
-            .into_iter()
-            .collect()
+        evaluate_btrfs_snapshot_advisory_with_audit(
+            root_is_btrfs,
+            has_snapper_or_snapshots,
+            snapshot_count,
+            audit.as_ref(),
+        )
+        .into_iter()
+        .collect()
     }
 }
 
@@ -1616,5 +1694,512 @@ impl OptimizationRule for LinuxBrokenDesktopEntriesRule {
             },
             reversible: true,
         }]
+    }
+}
+
+/// Summary parsed from read-only `paccache -dk1` / `paccache -duk0` dry-run output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaccacheDryRunSummary {
+    pub candidate_count: usize,
+    pub reclaimable_bytes: u64,
+    pub size_display: String,
+}
+
+fn parse_human_size_bytes(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split_whitespace();
+    let num_str = parts.next()?.replace(',', "");
+    let value = num_str.parse::<f64>().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let unit = parts.next().unwrap_or("B").to_ascii_lowercase();
+    let factor: f64 = match unit.as_str() {
+        "b" | "bytes" => 1.0,
+        "kib" => 1024.0,
+        "mib" => 1024.0 * 1024.0,
+        "gib" => 1024.0 * 1024.0 * 1024.0,
+        "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "kb" => 1000.0,
+        "mb" => 1000.0 * 1000.0,
+        "gb" => 1000.0 * 1000.0 * 1000.0,
+        "tb" => 1000.0 * 1000.0 * 1000.0 * 1000.0,
+        _ => return None,
+    };
+    Some((value * factor).round() as u64)
+}
+
+/// Parses `paccache -dk1 --nocolor` / `paccache -duk0 --nocolor` dry-run stdout.
+pub fn parse_paccache_dry_run_output(output: &str) -> Option<PaccacheDryRunSummary> {
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("no candidate packages found") {
+            return Some(PaccacheDryRunSummary {
+                candidate_count: 0,
+                reclaimable_bytes: 0,
+                size_display: "0 B".to_string(),
+            });
+        }
+        if let Some(idx) = lower.find("finished dry run:") {
+            let after = line[idx + "finished dry run:".len()..].trim();
+            let count = after
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.parse::<usize>().ok())?;
+            let size_display = if let Some(saved_idx) = lower.find("disk space saved:") {
+                let raw_saved = line[saved_idx + "disk space saved:".len()..].trim();
+                raw_saved
+                    .split(')')
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("0 B")
+                    .to_string()
+            } else {
+                "0 B".to_string()
+            };
+            let reclaimable_bytes = parse_human_size_bytes(&size_display).unwrap_or(0);
+            return Some(PaccacheDryRunSummary {
+                candidate_count: count,
+                reclaimable_bytes,
+                size_display,
+            });
+        }
+    }
+    None
+}
+
+/// Executes a read-only, sudo-free `paccache -dk1` or `paccache -duk0` dry-run probe.
+pub fn probe_paccache_dry_run_preview(uninstalled_only: bool) -> Option<PaccacheDryRunSummary> {
+    if !has_in_path("paccache") || !Path::new("/var/cache/pacman/pkg").is_dir() {
+        return None;
+    }
+    let flag = if uninstalled_only { "-duk0" } else { "-dk1" };
+    let (ok, stdout, _) = probe_command_output("paccache", &[flag, "--nocolor"], PROBE_TIMEOUT)?;
+    if !ok {
+        return None;
+    }
+    parse_paccache_dry_run_output(&stdout)
+}
+
+/// Builds actionable Arch / Omarchy `paccache -rk1` and `paccache -ruk0` recommendations from
+/// read-only dry-run previews.
+pub fn build_paccache_recommendations(
+    profile: &PlatformProfile,
+    installed_dry: Option<&PaccacheDryRunSummary>,
+    uninstalled_dry: Option<&PaccacheDryRunSummary>,
+) -> Vec<OptimizationRecommendation> {
+    if !matches!(profile.os, OsKind::Linux(_)) {
+        return Vec::new();
+    }
+
+    let mut recs = Vec::new();
+
+    if let Some(dry) = installed_dry
+        && dry.candidate_count > 0
+    {
+        let severity = if dry.reclaimable_bytes >= 1024 * 1024 * 1024 {
+            OptimizationSeverity::Warning
+        } else {
+            OptimizationSeverity::Info
+        };
+        recs.push(OptimizationRecommendation {
+            id: "opt.system.paccache_keep1".to_string(),
+            title: format!(
+                "Prune Installed Pacman Cache Keeping Latest 1 ({})",
+                dry.size_display
+            ),
+            category: OptimizationCategory::System,
+            severity,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: format!(
+                    "/var/cache/pacman/pkg holds {} older package archive(s) ({} reclaimable) beyond the latest kept version.",
+                    dry.candidate_count, dry.size_display
+                ),
+                evidence: vec![
+                    "/var/cache/pacman/pkg directory exists and `paccache` is available in PATH"
+                        .to_string(),
+                    format!(
+                        "Read-only preview (`paccache -dk1`): {} candidate(s), {} reclaimable",
+                        dry.candidate_count, dry.size_display
+                    ),
+                ],
+                why_it_matters: "Keeping only the latest 1 cached archive per installed package (`-rk1`) reclaims significant storage while preserving emergency local downgrade safety.".to_string(),
+                expected_outcome: format!(
+                    "Runs `paccache -rk1` to delete {} older package archive(s) and reclaim ~{}.",
+                    dry.candidate_count, dry.size_display
+                ),
+                rollback_note: Some(
+                    "Latest installed version of each package remains cached locally; older versions remain fetchable from the Arch Linux Archive if ever needed."
+                        .to_string(),
+                ),
+            },
+            action: OptimizationAction::Command {
+                program: "paccache".to_string(),
+                args: vec!["-rk1".to_string()],
+                requires_elevation: elevation_if_user(
+                    profile,
+                    "paccache",
+                    &["-rk1"],
+                    "Prune installed pacman cache keeping latest 1 version (paccache -rk1)",
+                ),
+            },
+            reversible: false,
+        });
+    }
+
+    if let Some(dry) = uninstalled_dry
+        && dry.candidate_count > 0
+    {
+        let severity = if dry.reclaimable_bytes >= 512 * 1024 * 1024 {
+            OptimizationSeverity::Warning
+        } else {
+            OptimizationSeverity::Info
+        };
+        recs.push(OptimizationRecommendation {
+            id: "opt.system.paccache_uninstalled".to_string(),
+            title: format!(
+                "Remove Uninstalled Pacman Package Archives ({})",
+                dry.size_display
+            ),
+            category: OptimizationCategory::System,
+            severity,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: format!(
+                    "/var/cache/pacman/pkg retains {} archive(s) ({} reclaimable) for uninstalled packages.",
+                    dry.candidate_count, dry.size_display
+                ),
+                evidence: vec![
+                    "/var/cache/pacman/pkg directory exists and `paccache` is available in PATH"
+                        .to_string(),
+                    format!(
+                        "Read-only preview (`paccache -duk0`): {} candidate(s), {} reclaimable",
+                        dry.candidate_count, dry.size_display
+                    ),
+                ],
+                why_it_matters: "Archives belonging to uninstalled packages accumulate in /var/cache/pacman/pkg without helping installed package rollbacks.".to_string(),
+                expected_outcome: format!(
+                    "Runs `paccache -ruk0` to remove {} uninstalled package archive(s) and reclaim ~{}.",
+                    dry.candidate_count, dry.size_display
+                ),
+                rollback_note: Some(
+                    "Installed packages' cached archives are preserved; any removed package can be re-downloaded with pacman."
+                        .to_string(),
+                ),
+            },
+            action: OptimizationAction::Command {
+                program: "paccache".to_string(),
+                args: vec!["-ruk0".to_string()],
+                requires_elevation: elevation_if_user(
+                    profile,
+                    "paccache",
+                    &["-ruk0"],
+                    "Remove uninstalled pacman package archives (paccache -ruk0)",
+                ),
+            },
+            reversible: false,
+        });
+    }
+
+    recs
+}
+
+pub(super) struct PacmanCacheRule;
+
+impl OptimizationRule for PacmanCacheRule {
+    fn id(&self) -> &'static str {
+        "opt.system.paccache"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Linux(_))
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if !has_in_path("paccache") || !Path::new("/var/cache/pacman/pkg").is_dir() {
+            return Vec::new();
+        }
+        let installed_dry = probe_paccache_dry_run_preview(false);
+        let uninstalled_dry = probe_paccache_dry_run_preview(true);
+        build_paccache_recommendations(
+            ctx.profile,
+            installed_dry.as_ref(),
+            uninstalled_dry.as_ref(),
+        )
+    }
+}
+
+/// Parses the `Metadata,<PROFILE>: Size:<total>, Used:<used>` line from `btrfs filesystem usage -b /`
+/// as a fallback when `/sys/fs/btrfs/<uuid>` is unavailable.
+pub fn parse_btrfs_usage_metadata(
+    output: &str,
+    mount_point: &Path,
+) -> Option<BtrfsMetadataAllocation> {
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("Metadata,") else {
+            continue;
+        };
+        let Some((profile_raw, metrics_raw)) = rest.split_once(':') else {
+            continue;
+        };
+        let profile_label = profile_raw.trim().to_string();
+        let mut total_bytes = None;
+        let mut bytes_used = None;
+        for seg in metrics_raw.split(',') {
+            let s = seg.trim();
+            if let Some(v) = s.strip_prefix("Size:") {
+                total_bytes = parse_leading_u64(v);
+            } else if let Some(v) = s.strip_prefix("Used:") {
+                bytes_used = parse_leading_u64(v);
+            }
+        }
+        let total_bytes = total_bytes?;
+        let bytes_used = bytes_used?;
+        let dup_multiplier = if profile_label.eq_ignore_ascii_case("DUP")
+            || profile_label.eq_ignore_ascii_case("RAID1")
+            || profile_label.eq_ignore_ascii_case("RAID10")
+        {
+            2
+        } else if profile_label.eq_ignore_ascii_case("RAID1C3") {
+            3
+        } else if profile_label.eq_ignore_ascii_case("RAID1C4") {
+            4
+        } else {
+            1
+        };
+        let is_dup = dup_multiplier > 1;
+        let disk_total = total_bytes.saturating_mul(dup_multiplier);
+        let disk_used = bytes_used.saturating_mul(dup_multiplier);
+        return Some(BtrfsMetadataAllocation {
+            uuid: String::new(),
+            mount_point: mount_point.to_path_buf(),
+            profile_label,
+            is_dup,
+            dup_multiplier,
+            bytes_used,
+            total_bytes,
+            disk_used,
+            disk_total,
+            sparse_bytes: total_bytes.saturating_sub(bytes_used),
+            physical_sparse_bytes: disk_total.saturating_sub(disk_used),
+            data_bytes_used: None,
+            data_total_bytes: None,
+            exclusive_operation: None,
+        });
+    }
+    None
+}
+
+/// Evaluates whether sparse Btrfs metadata chunks warrant a manual-only light metadata balance
+/// (`btrfs balance start -musage=50 /`), enforcing collision protection against active balances.
+pub fn evaluate_btrfs_metadata_balance(
+    profile: &PlatformProfile,
+    meta: &BtrfsMetadataAllocation,
+    balance_status: Option<&BtrfsBalanceStatus>,
+) -> Option<OptimizationRecommendation> {
+    if !matches!(profile.os, OsKind::Linux(_)) || meta.mount_point != Path::new("/") {
+        return None;
+    }
+
+    let balance_active_or_paused = meta.has_active_exclusive_operation()
+        || matches!(
+            balance_status,
+            Some(BtrfsBalanceStatus::Running { .. } | BtrfsBalanceStatus::Paused { .. })
+        );
+
+    if balance_active_or_paused {
+        if !meta.is_bloated() {
+            return None;
+        }
+        let status_note = match balance_status {
+            Some(BtrfsBalanceStatus::Running { detail })
+            | Some(BtrfsBalanceStatus::Paused { detail }) => detail.clone(),
+            _ => format!(
+                "sysfs exclusive_operation = {}",
+                meta.exclusive_operation.as_deref().unwrap_or("active")
+            ),
+        };
+        return Some(OptimizationRecommendation {
+            id: "opt.storage.btrfs_metadata_balance".to_string(),
+            title: "Btrfs Metadata Balance Already Active or Paused on /".to_string(),
+            category: OptimizationCategory::Filesystem,
+            severity: OptimizationSeverity::Info,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: "Sparse Btrfs metadata chunks detected, but an exclusive Btrfs operation or balance is already active/paused on /.".to_string(),
+                evidence: vec![
+                    status_note,
+                    format!(
+                        "Metadata ({}): {} used / {} allocated ({:.1}%)",
+                        meta.profile_label,
+                        format_btrfs_binary_bytes(meta.bytes_used),
+                        format_btrfs_binary_bytes(meta.total_bytes),
+                        meta.usage_percent(),
+                    ),
+                ],
+                why_it_matters: "Starting a second balance while one is running or paused would collide; wait for completion or cancel/resume explicitly first.".to_string(),
+                expected_outcome: "Monitor the active balance until completion before running `btrfs balance start -musage=50 /`.".to_string(),
+                rollback_note: Some("Read-only advisory: pre-flight guard prevented a colliding balance.".to_string()),
+            },
+            action: OptimizationAction::Advisory {
+                manual_steps: vec![
+                    "Inspect current status: `sudo btrfs balance status /`".to_string(),
+                    "Cancel a paused/stuck balance if desired: `sudo btrfs balance cancel /`"
+                        .to_string(),
+                ],
+                docs_hint: Some("Wait until `btrfs balance status /` reports idle before starting `-musage=50 /`.".to_string()),
+            },
+            reversible: true,
+        });
+    }
+
+    if !meta.is_bloated() {
+        return None;
+    }
+
+    let mut evidence = vec![format!(
+        "Metadata logical ({}): {} used / {} allocated ({:.1}% used, {} sparse)",
+        meta.profile_label,
+        format_btrfs_binary_bytes(meta.bytes_used),
+        format_btrfs_binary_bytes(meta.total_bytes),
+        meta.usage_percent(),
+        format_btrfs_binary_bytes(meta.sparse_bytes),
+    )];
+    if meta.is_dup {
+        evidence.push(format!(
+            "{} physical impact ({}x): {} disk_used / {} disk_total ({} physical slack)",
+            meta.profile_label,
+            meta.dup_multiplier,
+            format_btrfs_binary_bytes(meta.disk_used),
+            format_btrfs_binary_bytes(meta.disk_total),
+            format_btrfs_binary_bytes(meta.physical_sparse_bytes),
+        ));
+    }
+    if let (Some(data_used), Some(data_total)) = (meta.data_bytes_used, meta.data_total_bytes) {
+        evidence.push(format!(
+            "Data chunks: {} used / {} allocated",
+            format_btrfs_binary_bytes(data_used),
+            format_btrfs_binary_bytes(data_total),
+        ));
+    }
+    evidence.push(
+        "Command (manual-only, strictly filtered): btrfs balance start -musage=50 /".to_string(),
+    );
+
+    let severity =
+        if meta.usage_percent() < 60.0 || meta.physical_sparse_bytes >= 16 * 1024 * 1024 * 1024 {
+            OptimizationSeverity::Warning
+        } else {
+            OptimizationSeverity::Info
+        };
+
+    Some(OptimizationRecommendation {
+        id: "opt.storage.btrfs_metadata_balance".to_string(),
+        title: format!(
+            "Light Btrfs Metadata Balance (-musage=50 /) — Reclaim {} {}",
+            format_btrfs_binary_bytes(if meta.is_dup {
+                meta.physical_sparse_bytes
+            } else {
+                meta.sparse_bytes
+            }),
+            if meta.is_dup { "Physical DUP" } else { "Metadata" }
+        ),
+        category: OptimizationCategory::Filesystem,
+        severity,
+        risk: OptimizationRisk::Caution,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "Btrfs metadata on / ({}) has {} allocated with only {} used ({:.1}%), leaving sparse metadata chunks after large deletions.",
+                meta.profile_label,
+                format_btrfs_binary_bytes(meta.total_bytes),
+                format_btrfs_binary_bytes(meta.bytes_used),
+                meta.usage_percent(),
+            ),
+            evidence,
+            why_it_matters: "Sparse Btrfs metadata chunks tie up unallocated device space—doubled under DUP (2x) physical allocation—and can cause false ENOSPC errors when allocating new chunks.".to_string(),
+            expected_outcome: "Runs `btrfs balance start -musage=50 /` to compact under-utilized metadata chunks without rewriting data chunks or deleting snapshots, returning sparse metadata space to unallocated storage.".to_string(),
+            rollback_note: Some(
+                "Manual-only optimization (never scheduled automatically). Strictly filtered to `-musage=50` (never unfiltered `btrfs balance start /`); check or cancel mid-run with `sudo btrfs balance status /` or `sudo btrfs balance cancel /`."
+                    .to_string(),
+            ),
+        },
+        action: OptimizationAction::Command {
+            program: "btrfs".to_string(),
+            args: vec![
+                "balance".to_string(),
+                "start".to_string(),
+                "-musage=50".to_string(),
+                "/".to_string(),
+            ],
+            requires_elevation: elevation_if_user(
+                profile,
+                "btrfs",
+                &["balance", "start", "-musage=50", "/"],
+                "Run safe light Btrfs metadata balance (-musage=50) on /",
+            ),
+        },
+        reversible: false,
+    })
+}
+
+pub(super) struct BtrfsMetadataBalanceRule;
+
+impl OptimizationRule for BtrfsMetadataBalanceRule {
+    fn id(&self) -> &'static str {
+        "opt.storage.btrfs_metadata_balance"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Linux(_))
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if !has_in_path("btrfs") {
+            return Vec::new();
+        }
+        let audit = probe_btrfs_volume_audit(Some(Path::new("/")));
+        let is_root_btrfs = audit
+            .as_ref()
+            .is_some_and(|a| a.mounts.iter().any(|m| m.mount_point == Path::new("/")));
+        if !is_root_btrfs {
+            return Vec::new();
+        }
+
+        let meta = audit
+            .and_then(|a| a.metadata)
+            .filter(|m| m.mount_point == Path::new("/"))
+            .or_else(|| {
+                let (ok, stdout, _) = probe_command_output(
+                    "btrfs",
+                    &["filesystem", "usage", "-b", "/"],
+                    PROBE_TIMEOUT,
+                )?;
+                if !ok {
+                    return None;
+                }
+                parse_btrfs_usage_metadata(&stdout, Path::new("/"))
+            });
+
+        let Some(meta) = meta else {
+            return Vec::new();
+        };
+
+        let balance_status = if ctx.profile.privilege == PrivilegeLevel::Root {
+            probe_command_output("btrfs", &["balance", "status", "/"], PROBE_TIMEOUT)
+                .map(|(ok, out, err)| parse_btrfs_balance_status(&out, &err, Some(i32::from(!ok))))
+        } else {
+            None
+        };
+
+        evaluate_btrfs_metadata_balance(ctx.profile, &meta, balance_status.as_ref())
+            .into_iter()
+            .collect()
     }
 }

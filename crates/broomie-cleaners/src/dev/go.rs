@@ -9,8 +9,9 @@ use tokio_util::sync::CancellationToken;
 use crate::dev::{DevTargetSpec, resolve_env_override_paths, scan_dev_targets};
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, is_excluded, is_protected_cleaner_target, list_processes_blocking_safe,
-    make_item_id, matching_process_pids, measure_path, run_blocking_scan,
+    emit_progress, is_excluded, is_program_in_path, is_protected_cleaner_target,
+    list_processes_blocking_safe, make_item_id, matching_process_pids, measure_path,
+    run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -99,14 +100,8 @@ impl CleanerModule for GoDevCleaner {
         }
     }
 
-    fn support_status(&self, profile: &PlatformProfile) -> SupportStatus {
-        if profile.has_toolchain(DevToolchain::Go) {
-            SupportStatus::Supported
-        } else {
-            SupportStatus::Unavailable {
-                reason: "Go toolchain not detected in PATH".to_string(),
-            }
-        }
+    fn support_status(&self, _profile: &PlatformProfile) -> SupportStatus {
+        SupportStatus::Supported
     }
 
     async fn scan(
@@ -114,42 +109,53 @@ impl CleanerModule for GoDevCleaner {
         ctx: &ScanContext<'_>,
         cancel: &CancellationToken,
     ) -> Result<Vec<CleanItem>, CleanerError> {
-        let specs = [
-            DevTargetSpec {
-                label: "Go Build Cache (GOCACHE)",
-                env_overrides: &[("GOCACHE", "")],
-                templates: &[
-                    "$XDG_CACHE_HOME/go-build",
-                    "~/.cache/go-build",
-                    "~/Library/Caches/go-build",
-                    "%LOCALAPPDATA%/go-build",
-                ],
-                risk: RiskLevel::Safe,
-                notes: None,
-            },
-            DevTargetSpec {
-                label: "golangci-lint Cache",
-                env_overrides: &[("GOLANGCI_LINT_CACHE", "")],
-                templates: &[
-                    "$XDG_CACHE_HOME/golangci-lint",
-                    "~/.cache/golangci-lint",
-                    "~/Library/Caches/golangci-lint",
-                    "%LOCALAPPDATA%/golangci-lint",
-                ],
-                risk: RiskLevel::Safe,
-                notes: None,
-            },
-        ];
+        let go_specs = [DevTargetSpec {
+            label: "Go Build Cache (GOCACHE)",
+            env_overrides: &[("GOCACHE", "")],
+            templates: &[
+                "$XDG_CACHE_HOME/go-build",
+                "~/.cache/go-build",
+                "~/Library/Caches/go-build",
+                "%LOCALAPPDATA%/go-build",
+            ],
+            risk: RiskLevel::Safe,
+            notes: None,
+        }];
 
         let mut items = scan_dev_targets(
             "dev.go",
             CleanerCategory::DevGlobal,
-            &["go", "gopls", "golangci-lint"],
-            &specs,
+            &["go", "gopls"],
+            &go_specs,
             ctx,
             cancel,
         )
         .await?;
+
+        let lint_specs = [DevTargetSpec {
+            label: "golangci-lint Cache",
+            env_overrides: &[("GOLANGCI_LINT_CACHE", "")],
+            templates: &[
+                "$XDG_CACHE_HOME/golangci-lint",
+                "~/.cache/golangci-lint",
+                "~/Library/Caches/golangci-lint",
+                "%LOCALAPPDATA%/golangci-lint",
+            ],
+            risk: RiskLevel::Safe,
+            notes: None,
+        }];
+
+        items.extend(
+            scan_dev_targets(
+                "dev.go",
+                CleanerCategory::DevGlobal,
+                &["golangci-lint", "go"],
+                &lint_specs,
+                ctx,
+                cancel,
+            )
+            .await?,
+        );
 
         let procs = list_processes_blocking_safe(ctx.inspector)?;
         let active_pids = matching_process_pids(
@@ -161,6 +167,7 @@ impl CleanerModule for GoDevCleaner {
             ],
         );
 
+        let has_go = ctx.profile.has_toolchain(DevToolchain::Go) || is_program_in_path("go");
         let paths = ctx.paths.clone();
         let excludes = ctx.excludes.to_vec();
         let cancel_bg = cancel.clone();
@@ -218,60 +225,62 @@ impl CleanerModule for GoDevCleaner {
             }
 
             // 2. GOMODCACHE cleaned via `go clean -modcache` so read-only module dirs clean cleanly.
-            let mut mod_candidates = Vec::new();
-            mod_candidates.extend(resolve_env_override_paths("GOMODCACHE", "", &paths.home));
-            mod_candidates.extend(resolve_env_override_paths("GOPATH", "pkg/mod", &paths.home));
-            if let Some(default_mod) = paths.expand_template("~/go/pkg/mod")
-                && std::fs::symlink_metadata(&default_mod).is_ok()
-            {
-                mod_candidates.push(default_mod);
-            }
-
-            for mod_dir in mod_candidates {
-                if cancel_bg.is_cancelled() {
-                    return Err(CleanerError::Cancelled);
-                }
-                if !seen.insert(mod_dir.clone())
-                    || is_excluded(&mod_dir, &excludes)
-                    || is_protected_cleaner_target(&mod_dir)
+            if has_go {
+                let mut mod_candidates = Vec::new();
+                mod_candidates.extend(resolve_env_override_paths("GOMODCACHE", "", &paths.home));
+                mod_candidates.extend(resolve_env_override_paths("GOPATH", "pkg/mod", &paths.home));
+                if let Some(default_mod) = paths.expand_template("~/go/pkg/mod")
+                    && std::fs::symlink_metadata(&default_mod).is_ok()
                 {
-                    continue;
-                }
-                let (size_bytes, file_count) = measure_path(&mod_dir, &cancel_bg)?;
-                if size_bytes == 0 && file_count == 0 {
-                    continue;
-                }
-                total_files = total_files.saturating_add(file_count);
-                total_bytes = total_bytes.saturating_add(size_bytes);
-
-                let mut notes = "Runs `go clean -modcache` to remove read-only module cache; requires re-downloading modules on next build".to_string();
-                if !active_pids.is_empty() {
-                    notes.push_str(&format!(
-                        "; Active process guard: {} running process(es) detected",
-                        active_pids.len()
-                    ));
+                    mod_candidates.push(default_mod);
                 }
 
-                extra.push(CleanItem {
-                    id: make_item_id("dev.go", &mod_dir.to_string_lossy()),
-                    cleaner_id: "dev.go".to_string(),
-                    label: "Go Module Cache (GOMODCACHE)".to_string(),
-                    path: mod_dir,
-                    allowed_root: None,
-                    size_bytes,
-                    file_count,
-                    category: CleanerCategory::DevGlobal,
-                    risk: RiskLevel::Moderate,
-                    method: CleanMethod::CliCommand {
-                        program: "go".to_string(),
-                        args: vec!["clean".to_string(), "-modcache".to_string()],
-                    },
-                    selected_by_default: false,
-                    requires_elevation: None,
-                    active_pids: active_pids.clone(),
-                    activity: None,
-                    notes: Some(notes),
-                });
+                for mod_dir in mod_candidates {
+                    if cancel_bg.is_cancelled() {
+                        return Err(CleanerError::Cancelled);
+                    }
+                    if !seen.insert(mod_dir.clone())
+                        || is_excluded(&mod_dir, &excludes)
+                        || is_protected_cleaner_target(&mod_dir)
+                    {
+                        continue;
+                    }
+                    let (size_bytes, file_count) = measure_path(&mod_dir, &cancel_bg)?;
+                    if size_bytes == 0 && file_count == 0 {
+                        continue;
+                    }
+                    total_files = total_files.saturating_add(file_count);
+                    total_bytes = total_bytes.saturating_add(size_bytes);
+
+                    let mut notes = "Runs `go clean -modcache` to remove read-only module cache; requires re-downloading modules on next build".to_string();
+                    if !active_pids.is_empty() {
+                        notes.push_str(&format!(
+                            "; Active process guard: {} running process(es) detected",
+                            active_pids.len()
+                        ));
+                    }
+
+                    extra.push(CleanItem {
+                        id: make_item_id("dev.go", &mod_dir.to_string_lossy()),
+                        cleaner_id: "dev.go".to_string(),
+                        label: "Go Module Cache (GOMODCACHE)".to_string(),
+                        path: mod_dir,
+                        allowed_root: None,
+                        size_bytes,
+                        file_count,
+                        category: CleanerCategory::DevGlobal,
+                        risk: RiskLevel::Moderate,
+                        method: CleanMethod::CliCommand {
+                            program: "go".to_string(),
+                            args: vec!["clean".to_string(), "-modcache".to_string()],
+                        },
+                        selected_by_default: false,
+                        requires_elevation: None,
+                        active_pids: active_pids.clone(),
+                        activity: None,
+                        notes: Some(notes),
+                    });
+                }
             }
 
             Ok((extra, total_files, total_bytes))

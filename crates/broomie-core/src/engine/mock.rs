@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use broomie_analyzer::{
@@ -44,9 +45,9 @@ use broomie_monitor::{
     TimerStatus, TopProcessEntry,
 };
 use broomie_platform::{
-    BinaryTrustInfo, CloudProvider, DevToolchain, ElevationCredential, ElevationPlan,
-    ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile, PrivilegeLevel,
-    StandardPaths, TrustStatus, VolumeSanitizationProfile,
+    BinaryTrustInfo, CloudProvider, DevToolchain, ElevationCredential, ElevationPassword,
+    ElevationPlan, ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile,
+    PrivilegeLevel, StandardPaths, TrustStatus, VolumeSanitizationProfile,
 };
 use broomie_recovery::{
     Mp4RepairReport, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VaultSnapshotItem,
@@ -118,8 +119,10 @@ pub struct MockCoreBackend {
     install_traces: RwLock<Vec<InstallTraceRecord>>,
     vault_entries: RwLock<Vec<VaultEntryRecord>>,
     expected_elevation_password: Option<String>,
-    passwordless_elevation: bool,
+    passwordless_elevation: AtomicBool,
     read_only: bool,
+    simulated_daemon_busy: RwLock<Option<(usize, usize)>>,
+    trash_emptied: RwLock<bool>,
 }
 
 impl Default for MockCoreBackend {
@@ -181,6 +184,7 @@ impl MockCoreBackend {
                 estimated_size_bytes: Some(380 * 1024 * 1024),
                 installed_at: chrono::DateTime::from_timestamp(1_735_689_600, 0),
                 source: AppSource::Pacman,
+                icon_path: None,
             },
             InstalledApp {
                 name: "Slack".to_string(),
@@ -190,6 +194,7 @@ impl MockCoreBackend {
                 estimated_size_bytes: Some(240 * 1024 * 1024),
                 installed_at: chrono::DateTime::from_timestamp(1_738_368_000, 0),
                 source: AppSource::Flatpak,
+                icon_path: None,
             },
         ];
 
@@ -230,6 +235,8 @@ impl MockCoreBackend {
             unit_path: Some(home.join(".config/systemd/user/broomie-radar.timer")),
             interval_minutes: None,
             detail: "systemd --user timer not installed".to_string(),
+            active: Some(false),
+            ..TimerStatus::default()
         };
 
         let sentinel_status = SentinelStatus {
@@ -368,8 +375,10 @@ impl MockCoreBackend {
             install_traces: RwLock::new(vec![initial_install_trace]),
             vault_entries: RwLock::new(initial_vault_entries),
             expected_elevation_password: None,
-            passwordless_elevation: false,
+            passwordless_elevation: AtomicBool::new(false),
             read_only: false,
+            simulated_daemon_busy: RwLock::new(None),
+            trash_emptied: RwLock::new(false),
         }
     }
 
@@ -386,14 +395,45 @@ impl MockCoreBackend {
     }
 
     /// Configures whether cached/NOPASSWD elevation is simulated as available.
-    pub fn with_passwordless_elevation(mut self, enabled: bool) -> Self {
-        self.passwordless_elevation = enabled;
+    pub fn with_passwordless_elevation(self, enabled: bool) -> Self {
+        self.passwordless_elevation.store(enabled, Ordering::SeqCst);
         self
+    }
+
+    /// Toggles simulated `sudo -n` availability dynamically (useful for TOCTOU expiry tests).
+    pub fn set_passwordless_elevation(&self, enabled: bool) {
+        self.passwordless_elevation.store(enabled, Ordering::SeqCst);
+    }
+
+    fn validate_mock_elevation_password(&self, pwd: &ElevationPassword) -> Option<String> {
+        if pwd.expose().contains(['\0', '\n', '\r']) {
+            return Some("password cannot contain NUL or newline characters".to_string());
+        }
+        if pwd.is_empty() {
+            return (!self.passwordless_elevation.load(Ordering::SeqCst))
+                .then(|| "sudo passwordless session is not active; password required".to_string());
+        }
+        self.expected_elevation_password
+            .as_deref()
+            .filter(|expected| pwd.expose() != *expected)
+            .map(|_| "Sorry, try again.".to_string())
     }
 
     /// Overrides the mock remnant fixtures (useful for testing `--keep-data` filtering).
     pub fn with_remnants(mut self, remnants: Vec<AppRemnant>) -> Self {
         self.remnants = remnants;
+        self
+    }
+
+    /// Simulates an active busy daemon blocking non-forced `ApplyUpdate` (`force: false`).
+    pub fn with_simulated_daemon_busy(
+        self,
+        active_jobs: usize,
+        active_mutating_tasks: usize,
+    ) -> Self {
+        if let Ok(mut guard) = self.simulated_daemon_busy.write() {
+            *guard = Some((active_jobs, active_mutating_tasks));
+        }
         self
     }
 
@@ -1143,26 +1183,17 @@ impl CoreBackend for MockCoreBackend {
                 if mode != DeletionMode::DryRun
                     && has_elevated
                     && let ElevationCredential::Password(pwd) = &credential
+                    && let Some(msg) = self.validate_mock_elevation_password(pwd)
                 {
-                    let auth_err = if pwd.expose().contains('\0') {
-                        Some("password cannot contain NUL bytes".to_string())
-                    } else if let Some(expected) = &self.expected_elevation_password {
-                        (pwd.expose() != expected).then(|| "Sorry, try again.".to_string())
-                    } else {
-                        (pwd.is_empty() && !self.passwordless_elevation)
-                            .then(|| "no password was provided".to_string())
-                    };
-                    if let Some(msg) = auth_err {
-                        self.diagnostics.record(
-                            DiagnosticLevel::Error,
-                            "broomie_core::elevation",
-                            "Elevation authentication failed",
-                            Some(format!("error={msg}")),
-                        );
-                        RealCoreBackend::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone()))
-                            .await;
-                        return Err(BroomieError::ElevationAuthFailed(msg));
-                    }
+                    self.diagnostics.record(
+                        DiagnosticLevel::Error,
+                        "broomie_core::elevation",
+                        "Elevation authentication failed",
+                        Some(format!("error={msg}")),
+                    );
+                    RealCoreBackend::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone()))
+                        .await;
+                    return Err(BroomieError::ElevationAuthFailed(msg));
                 }
 
                 let session_id = format!("mock-clean-elev-{}", Utc::now().timestamp_millis());
@@ -1624,6 +1655,8 @@ impl CoreBackend for MockCoreBackend {
                     ),
                     interval_minutes: Some(interval_minutes.max(1)),
                     detail: format!("Mock installed timer every {}m", interval_minutes.max(1)),
+                    active: Some(true),
+                    ..TimerStatus::default()
                 };
                 if let Ok(mut guard) = self.timer_status.write() {
                     *guard = status.clone();
@@ -1642,6 +1675,8 @@ impl CoreBackend for MockCoreBackend {
                     ),
                     interval_minutes: None,
                     detail: "Mock uninstalled timer".to_string(),
+                    active: Some(false),
+                    ..TimerStatus::default()
                 };
                 if let Ok(mut guard) = self.timer_status.write() {
                     *guard = status.clone();
@@ -2067,29 +2102,17 @@ impl CoreBackend for MockCoreBackend {
                     if requires_elevation.is_some()
                         && self.profile.privilege == PrivilegeLevel::User
                         && let ElevationCredential::Password(pwd) = &credential
+                        && let Some(msg) = self.validate_mock_elevation_password(pwd)
                     {
-                        let auth_err = if pwd.expose().contains('\0') {
-                            Some("password cannot contain NUL bytes".to_string())
-                        } else if let Some(expected) = &self.expected_elevation_password {
-                            (pwd.expose() != expected).then(|| "Sorry, try again.".to_string())
-                        } else {
-                            (pwd.is_empty() && !self.passwordless_elevation)
-                                .then(|| "no password was provided".to_string())
-                        };
-                        if let Some(msg) = auth_err {
-                            self.diagnostics.record(
-                                DiagnosticLevel::Error,
-                                "broomie_core::elevation",
-                                "Optimization elevation authentication failed",
-                                Some(format!("error={msg}")),
-                            );
-                            RealCoreBackend::emit(
-                                &events,
-                                CoreEvent::ElevationAuthFailed(msg.clone()),
-                            )
+                        self.diagnostics.record(
+                            DiagnosticLevel::Error,
+                            "broomie_core::elevation",
+                            "Optimization elevation authentication failed",
+                            Some(format!("error={msg}")),
+                        );
+                        RealCoreBackend::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone()))
                             .await;
-                            return Err(BroomieError::ElevationAuthFailed(msg));
-                        }
+                        return Err(BroomieError::ElevationAuthFailed(msg));
                     }
 
                     self.record_optimization_audit(
@@ -2190,13 +2213,86 @@ impl CoreBackend for MockCoreBackend {
                         "hygiene profile `{profile_name}` is disabled; enable it in config (`enabled = true`) or pass `dry_run = true` to simulate"
                     )));
                 }
-                let selected = select_hygiene_items(&self.items, &hygiene_profile);
-                let mode = if dry_run || hygiene_profile.dry_run_only {
-                    DeletionMode::DryRun
+                let selected = if hygiene_profile.is_dev_cache_sweep() {
+                    self.items
+                        .iter()
+                        .filter(|item| {
+                            item.requires_elevation.is_none()
+                                && item.active_pids.is_empty()
+                                && !matches!(
+                                    item.activity,
+                                    Some(ProjectActivityStatus::Active { .. })
+                                )
+                                && matches!(
+                                    item.category,
+                                    CleanerCategory::DevGlobal
+                                        | CleanerCategory::DevProject
+                                        | CleanerCategory::AiAgent
+                                )
+                                && (item.risk == RiskLevel::Safe
+                                    || item.path.file_name().and_then(|n| n.to_str())
+                                        == Some(".zig-cache")
+                                    || item.path.ends_with(".moon/cache")
+                                    || item.cleaner_id == "dev.rust.sweep")
+                        })
+                        .cloned()
+                        .collect()
                 } else {
-                    DeletionMode::Trash
+                    select_hygiene_items(&self.items, &hygiene_profile)
                 };
-                let summary = self.mock_execute_clean(&selected, mode, &events).await;
+                let mode = hygiene_profile.effective_deletion_mode(dry_run);
+                let mut summary = self.mock_execute_clean(&selected, mode, &events).await;
+                if hygiene_profile.is_dev_cache_sweep() {
+                    let sim_outcome = if mode == DeletionMode::DryRun {
+                        "DryRun"
+                    } else {
+                        "Deleted"
+                    };
+                    for (item_id, path_suffix, sim_bytes) in [
+                        (
+                            "dev_sweep.mise_prune",
+                            ".local/share/mise/installs",
+                            256 * 1024 * 1024u64,
+                        ),
+                        (
+                            "dev_sweep.go_clean_cache",
+                            ".cache/go-build",
+                            384 * 1024 * 1024u64,
+                        ),
+                    ] {
+                        summary.succeeded_count += 1;
+                        summary.freed_bytes = summary.freed_bytes.saturating_add(sim_bytes);
+                        summary.outcomes.push(crate::events::CleanItemOutcome {
+                            item_id: item_id.to_string(),
+                            path: self.paths.home.join(path_suffix),
+                            size_bytes: sim_bytes,
+                            outcome: sim_outcome.to_string(),
+                            error: None,
+                        });
+                    }
+                }
+                if mode != DeletionMode::DryRun {
+                    let now_iso = Utc::now().to_rfc3339();
+                    if let Ok(mut guard) = self.hygiene_timers.write() {
+                        let entry =
+                            guard
+                                .entry(profile_name.clone())
+                                .or_insert_with(|| TimerStatus {
+                                    installed: false,
+                                    backend: "systemd-user".to_string(),
+                                    unit_path: Some(self.paths.home.join(format!(
+                                        ".config/systemd/user/broomie-hygiene-{profile_name}.timer"
+                                    ))),
+                                    interval_minutes: None,
+                                    detail: format!(
+                                        "Mock hygiene timer `{profile_name}` not installed"
+                                    ),
+                                    active: Some(false),
+                                    ..TimerStatus::default()
+                                });
+                        entry.last_run_at = Some(now_iso);
+                    }
+                }
                 RealCoreBackend::emit(
                     &events,
                     CoreEvent::HygieneProfileCompleted {
@@ -2222,6 +2318,8 @@ impl CoreBackend for MockCoreBackend {
                         ),
                         interval_minutes: None,
                         detail: "systemd --user timer not installed".to_string(),
+                        active: Some(false),
+                        ..TimerStatus::default()
                     });
                 RealCoreBackend::emit(&events, CoreEvent::RadarTimerUpdated(status)).await;
                 Ok(())
@@ -2257,6 +2355,8 @@ impl CoreBackend for MockCoreBackend {
                         ))),
                         interval_minutes: None,
                         detail: format!("Mock hygiene timer `{profile_name}` not installed"),
+                        active: Some(false),
+                        ..TimerStatus::default()
                     });
                 RealCoreBackend::emit(
                     &events,
@@ -2287,6 +2387,20 @@ impl CoreBackend for MockCoreBackend {
                             ))
                         })?,
                 };
+                if let Ok(mut guard) = self.config.write()
+                    && let Some(prof) = guard
+                        .hygiene_profiles
+                        .iter_mut()
+                        .find(|p| p.name == profile_name)
+                {
+                    prof.enabled = true;
+                    prof.interval_hours = hours;
+                }
+                let prev_last_run = self
+                    .hygiene_timers
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&profile_name).and_then(|t| t.last_run_at.clone()));
                 let status = TimerStatus {
                     installed: true,
                     backend: "systemd-user".to_string(),
@@ -2295,6 +2409,11 @@ impl CoreBackend for MockCoreBackend {
                     ))),
                     interval_minutes: Some(hours.saturating_mul(60)),
                     detail: format!("Mock installed hygiene timer `{profile_name}` every {hours}h"),
+                    active: Some(true),
+                    last_run_at: prev_last_run,
+                    next_run_at: Some(
+                        (Utc::now() + ChronoDuration::hours(hours.min(8760) as i64)).to_rfc3339(),
+                    ),
                 };
                 if let Ok(mut guard) = self.hygiene_timers.write() {
                     guard.insert(profile_name.clone(), status.clone());
@@ -2311,6 +2430,19 @@ impl CoreBackend for MockCoreBackend {
             }
             CoreCommand::UninstallHygieneTimer { profile_name } => {
                 validate_hygiene_profile_name(&profile_name)?;
+                if let Ok(mut guard) = self.config.write()
+                    && let Some(prof) = guard
+                        .hygiene_profiles
+                        .iter_mut()
+                        .find(|p| p.name == profile_name)
+                {
+                    prof.enabled = false;
+                }
+                let prev_last_run = self
+                    .hygiene_timers
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&profile_name).and_then(|t| t.last_run_at.clone()));
                 let status = TimerStatus {
                     installed: false,
                     backend: "systemd-user".to_string(),
@@ -2319,10 +2451,92 @@ impl CoreBackend for MockCoreBackend {
                     ))),
                     interval_minutes: None,
                     detail: format!("Mock uninstalled hygiene timer `{profile_name}`"),
+                    active: Some(false),
+                    last_run_at: prev_last_run,
+                    next_run_at: None,
                 };
                 if let Ok(mut guard) = self.hygiene_timers.write() {
                     guard.insert(profile_name.clone(), status.clone());
                 }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::HygieneTimerUpdated {
+                        profile_name,
+                        status,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::SetHygieneSchedule {
+                profile_name,
+                enabled,
+                interval_hours,
+                stale_days,
+            } => {
+                validate_hygiene_profile_name(&profile_name)?;
+                let hours = interval_hours.max(1);
+                let updated_cfg = {
+                    let mut guard = self.config.write().map_err(|_| {
+                        BroomieError::Other("mock config write lock poisoned".to_string())
+                    })?;
+                    let prof = guard
+                        .hygiene_profiles
+                        .iter_mut()
+                        .find(|p| p.name == profile_name)
+                        .ok_or_else(|| {
+                            BroomieError::NotFound(format!(
+                                "hygiene profile `{profile_name}` not found"
+                            ))
+                        })?;
+                    prof.enabled = enabled;
+                    prof.interval_hours = hours;
+                    if let Some(days) = stale_days {
+                        prof.stale_days = Some(days.max(1));
+                    }
+                    guard.clone()
+                };
+                let prev_last_run = self
+                    .hygiene_timers
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&profile_name).and_then(|t| t.last_run_at.clone()));
+                let status = if enabled {
+                    TimerStatus {
+                        installed: true,
+                        backend: "systemd-user".to_string(),
+                        unit_path: Some(self.paths.home.join(format!(
+                            ".config/systemd/user/broomie-hygiene-{profile_name}.timer"
+                        ))),
+                        interval_minutes: Some(hours.saturating_mul(60)),
+                        detail: format!(
+                            "Mock installed hygiene timer `{profile_name}` every {hours}h"
+                        ),
+                        active: Some(true),
+                        last_run_at: prev_last_run,
+                        next_run_at: Some(
+                            (Utc::now() + ChronoDuration::hours(hours.min(8760) as i64))
+                                .to_rfc3339(),
+                        ),
+                    }
+                } else {
+                    TimerStatus {
+                        installed: false,
+                        backend: "systemd-user".to_string(),
+                        unit_path: Some(self.paths.home.join(format!(
+                            ".config/systemd/user/broomie-hygiene-{profile_name}.timer"
+                        ))),
+                        interval_minutes: None,
+                        detail: format!("Mock uninstalled hygiene timer `{profile_name}`"),
+                        active: Some(false),
+                        last_run_at: prev_last_run,
+                        next_run_at: None,
+                    }
+                };
+                if let Ok(mut guard) = self.hygiene_timers.write() {
+                    guard.insert(profile_name.clone(), status.clone());
+                }
+                RealCoreBackend::emit(&events, CoreEvent::ConfigUpdated(updated_cfg)).await;
                 RealCoreBackend::emit(
                     &events,
                     CoreEvent::HygieneTimerUpdated {
@@ -2396,7 +2610,20 @@ impl CoreBackend for MockCoreBackend {
             CoreCommand::ApplyUpdate {
                 repo: _,
                 target_package,
+                force,
             } => {
+                if !force
+                    && let Ok(guard) = self.simulated_daemon_busy.read()
+                    && let Some((active_jobs, active_mutating_tasks)) = *guard
+                {
+                    return Err(BroomieError::DaemonBusy {
+                        active_jobs,
+                        active_mutating_tasks,
+                    });
+                }
+                if force && let Ok(mut guard) = self.simulated_daemon_busy.write() {
+                    *guard = None;
+                }
                 let result = UpdateApplyResult {
                     previous_version: env!("CARGO_PKG_VERSION").to_string(),
                     new_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2457,20 +2684,11 @@ impl CoreBackend for MockCoreBackend {
                     && matches!(self.profile.os, OsKind::MacOs { .. })
                     && self.profile.privilege == PrivilegeLevel::User
                     && let ElevationCredential::Password(pwd) = &credential
+                    && let Some(msg) = self.validate_mock_elevation_password(pwd)
                 {
-                    let auth_err = if pwd.expose().contains('\0') {
-                        Some("password cannot contain NUL bytes".to_string())
-                    } else if let Some(expected) = &self.expected_elevation_password {
-                        (pwd.expose() != expected).then(|| "Sorry, try again.".to_string())
-                    } else {
-                        (pwd.is_empty() && !self.passwordless_elevation)
-                            .then(|| "no password was provided".to_string())
-                    };
-                    if let Some(msg) = auth_err {
-                        RealCoreBackend::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone()))
-                            .await;
-                        return Err(BroomieError::ElevationAuthFailed(msg));
-                    }
+                    RealCoreBackend::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone()))
+                        .await;
+                    return Err(BroomieError::ElevationAuthFailed(msg));
                 }
                 let supported_os = matches!(self.profile.os, OsKind::MacOs { .. });
                 let status = TouchIdStatus {
@@ -2509,20 +2727,11 @@ impl CoreBackend for MockCoreBackend {
                 if !dry_run
                     && self.profile.privilege == PrivilegeLevel::User
                     && let ElevationCredential::Password(pwd) = &credential
+                    && let Some(msg) = self.validate_mock_elevation_password(pwd)
                 {
-                    let auth_err = if pwd.expose().contains('\0') {
-                        Some("password cannot contain NUL bytes".to_string())
-                    } else if let Some(expected) = &self.expected_elevation_password {
-                        (pwd.expose() != expected).then(|| "Sorry, try again.".to_string())
-                    } else {
-                        (pwd.is_empty() && !self.passwordless_elevation)
-                            .then(|| "no password was provided".to_string())
-                    };
-                    if let Some(msg) = auth_err {
-                        RealCoreBackend::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone()))
-                            .await;
-                        return Err(BroomieError::ElevationAuthFailed(msg));
-                    }
+                    RealCoreBackend::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone()))
+                        .await;
+                    return Err(BroomieError::ElevationAuthFailed(msg));
                 }
                 let outcomes = bundle_paths
                     .into_iter()
@@ -3567,6 +3776,7 @@ impl CoreBackend for MockCoreBackend {
                         "Mock volume space breakdown reconciled across scanned files and system regions."
                             .to_string(),
                     ],
+                    btrfs_audit: None,
                 };
                 RealCoreBackend::emit(
                     &events,
@@ -4400,8 +4610,82 @@ impl CoreBackend for MockCoreBackend {
                     .await;
                 Ok(())
             }
-            cmd @ (CoreCommand::ScanTrashAndAuditUndo
-            | CoreCommand::RestoreTrashItems { .. }
+            CoreCommand::ScanTrashAndAuditUndo => {
+                if self.trash_emptied.read().map(|g| *g).unwrap_or(false) {
+                    RealCoreBackend::emit(
+                        &events,
+                        CoreEvent::TrashUndoReady {
+                            sessions: Vec::new(),
+                            items: Vec::new(),
+                            permission_notices: Vec::new(),
+                        },
+                    )
+                    .await;
+                    Ok(())
+                } else {
+                    execute_mock_recovery_command(
+                        CoreCommand::ScanTrashAndAuditUndo,
+                        &self.paths.home,
+                        &events,
+                        &cancel,
+                    )
+                    .await
+                }
+            }
+            CoreCommand::EmptyTrash { dry_run } => {
+                if !dry_run && self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let already_emptied = self.trash_emptied.read().map(|g| *g).unwrap_or(false);
+                let (items_removed, bytes_freed) =
+                    if already_emptied { (0, 0) } else { (1, 48_120) };
+                if !dry_run {
+                    if let Ok(mut flag) = self.trash_emptied.write() {
+                        *flag = true;
+                    }
+                    if let Ok(mut logs) = self.audit_logs.write() {
+                        let next_id = i64::try_from(logs.len() + 1).unwrap_or(i64::MAX);
+                        logs.insert(
+                            0,
+                            AuditRecord {
+                                id: Some(next_id),
+                                session_id: format!(
+                                    "mock-empty-trash-{}",
+                                    Utc::now().timestamp_millis()
+                                ),
+                                timestamp: Utc::now(),
+                                cleaner_id: "recovery.empty_trash".to_string(),
+                                path: self
+                                    .paths
+                                    .home
+                                    .join(".local/share/Trash")
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                size_bytes: bytes_freed,
+                                deletion_mode: "Permanent".to_string(),
+                                risk_level: "Danger".to_string(),
+                                outcome: "Emptied".to_string(),
+                                error_msg: None,
+                            },
+                        );
+                    }
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::TrashEmptied(broomie_recovery::EmptyTrashSummary {
+                        dry_run,
+                        items_removed,
+                        bytes_freed,
+                        failed_count: 0,
+                        errors: Vec::new(),
+                        permission_notices: Vec::new(),
+                        trash_roots: vec![self.paths.home.join(".local/share/Trash")],
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            cmd @ (CoreCommand::RestoreTrashItems { .. }
             | CoreCommand::ListSnapshots
             | CoreCommand::BrowseSnapshotDir { .. }
             | CoreCommand::RestoreSnapshotItems { .. }
@@ -4437,7 +4721,7 @@ impl CoreBackend for MockCoreBackend {
     }
 
     fn has_passwordless_elevation(&self) -> bool {
-        self.passwordless_elevation
+        self.passwordless_elevation.load(Ordering::SeqCst)
     }
 
     fn is_read_only(&self) -> bool {

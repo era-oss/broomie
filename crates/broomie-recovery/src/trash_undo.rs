@@ -2,6 +2,9 @@
 //! reconstruction, Broomie audit-log 1-Click Undo correlation, and safe restore.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -10,8 +13,9 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use tempfile::Builder;
 
 use crate::model::{
-    AuditDeletionRef, AuditUndoSession, ConflictPolicy, RecoveryError, RecoveryExportItemResult,
-    RecoveryExportSummary, TrashItem, TrashPermissionNotice, TrashScanReport,
+    AuditDeletionRef, AuditUndoSession, ConflictPolicy, EmptyTrashSummary, RecoveryError,
+    RecoveryExportItemResult, RecoveryExportSummary, TrashEmptyError, TrashItem,
+    TrashPermissionNotice, TrashScanReport,
 };
 use crate::safety::{
     available_space_bytes, numbered_filename, portable_name, validate_safe_restore_target,
@@ -105,7 +109,7 @@ pub fn list_linux_trash() -> Result<Vec<TrashItem>, RecoveryError> {
 }
 
 #[cfg(target_os = "linux")]
-fn list_linux_trash_report() -> Result<TrashScanReport, RecoveryError> {
+fn discover_linux_trash_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
         && !xdg.is_empty()
@@ -132,8 +136,12 @@ fn list_linux_trash_report() -> Result<TrashScanReport, RecoveryError> {
             }
         }
     }
+    dirs
+}
 
-    scan_linux_trash_roots(&dirs)
+#[cfg(target_os = "linux")]
+fn list_linux_trash_report() -> Result<TrashScanReport, RecoveryError> {
+    scan_linux_trash_roots(&discover_linux_trash_dirs())
 }
 
 #[cfg(target_os = "linux")]
@@ -474,10 +482,10 @@ pub fn list_windows_trash_in_dir(sid_dir: &Path) -> Result<Vec<TrashItem>, Recov
 }
 
 #[cfg(target_os = "windows")]
-fn list_windows_trash() -> Result<Vec<TrashItem>, RecoveryError> {
+fn discover_windows_sid_dirs() -> Vec<PathBuf> {
     use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
-    let mut items = Vec::new();
+    let mut sid_dirs = Vec::new();
     // SAFETY: `GetLogicalDrives` takes no pointers and returns a bitmask of mounted drive letters.
     let mask = unsafe { GetLogicalDrives() };
     for idx in 0..26u32 {
@@ -494,11 +502,20 @@ fn list_windows_trash() -> Result<Vec<TrashItem>, RecoveryError> {
         };
         for sid in entries.flatten() {
             let path = sid.path();
-            if path.is_dir()
-                && let Ok(mut sub) = list_windows_trash_in_dir(&path)
-            {
-                items.append(&mut sub);
+            if path.is_dir() {
+                sid_dirs.push(path);
             }
+        }
+    }
+    sid_dirs
+}
+
+#[cfg(target_os = "windows")]
+fn list_windows_trash() -> Result<Vec<TrashItem>, RecoveryError> {
+    let mut items = Vec::new();
+    for path in discover_windows_sid_dirs() {
+        if let Ok(mut sub) = list_windows_trash_in_dir(&path) {
+            items.append(&mut sub);
         }
     }
     items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(a.name.cmp(&b.name)));
@@ -899,7 +916,7 @@ pub fn scan_macos_trash_roots(
 }
 
 #[cfg(target_os = "macos")]
-fn list_macos_trash_report() -> Result<TrashScanReport, RecoveryError> {
+fn discover_macos_trash_dirs() -> (Option<PathBuf>, Vec<PathBuf>) {
     let home_trash = directories::BaseDirs::new().map(|base| base.home_dir().join(".Trash"));
     let uid = nix::unistd::Uid::current().as_raw();
     let mut volume_trashes = Vec::new();
@@ -911,6 +928,12 @@ fn list_macos_trash_report() -> Result<TrashScanReport, RecoveryError> {
             }
         }
     }
+    (home_trash, volume_trashes)
+}
+
+#[cfg(target_os = "macos")]
+fn list_macos_trash_report() -> Result<TrashScanReport, RecoveryError> {
+    let (home_trash, volume_trashes) = discover_macos_trash_dirs();
     scan_macos_trash_roots(home_trash.as_deref(), &volume_trashes)
 }
 
@@ -1636,6 +1659,1269 @@ fn move_dir_contents_noclobber(
     Ok(all_moved)
 }
 
+/// Permanently empties the current OS's standard user and mountpoint Trash directories
+/// (or estimates item counts and reclaimable bytes when `dry_run` is `true`).
+pub fn empty_trash(dry_run: bool) -> Result<EmptyTrashSummary, RecoveryError> {
+    #[cfg(target_os = "linux")]
+    {
+        empty_linux_trash_roots(&discover_linux_trash_dirs(), dry_run)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (home_trash, volume_trashes) = discover_macos_trash_dirs();
+        empty_macos_trash_roots(home_trash.as_deref(), &volume_trashes, dry_run)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        empty_windows_trash_roots(&discover_windows_sid_dirs(), dry_run)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Ok(EmptyTrashSummary {
+            dry_run,
+            ..Default::default()
+        })
+    }
+}
+
+/// Empties explicit FreeDesktop Trash directories (`files/`, `info/`, `expunged/`), preserving the
+/// Trash root folders themselves and keeping any `.trashinfo` file whose payload failed to delete.
+pub fn empty_linux_trash_roots(
+    dirs: &[PathBuf],
+    dry_run: bool,
+) -> Result<EmptyTrashSummary, RecoveryError> {
+    let mut summary = EmptyTrashSummary {
+        dry_run,
+        ..Default::default()
+    };
+    let mut seen = HashSet::new();
+
+    for trash_dir in dirs {
+        let key = fs::canonicalize(trash_dir).unwrap_or_else(|_| trash_dir.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        match validate_trash_root(trash_dir) {
+            RootCheck::Missing => continue,
+            RootCheck::Unsafe(msg) => {
+                summary.failed_count += 1;
+                summary.errors.push(TrashEmptyError {
+                    path: trash_dir.clone(),
+                    error: msg,
+                });
+                continue;
+            }
+            RootCheck::PermissionDenied(err) => {
+                summary.trash_roots.push(trash_dir.clone());
+                summary.permission_notices.push(TrashPermissionNotice {
+                    path: trash_dir.clone(),
+                    hint: linux_trash_permission_hint(trash_dir),
+                });
+                summary.failed_count += 1;
+                summary.errors.push(TrashEmptyError {
+                    path: trash_dir.clone(),
+                    error: err.to_string(),
+                });
+                continue;
+            }
+            RootCheck::Ready => {}
+        }
+        summary.trash_roots.push(trash_dir.clone());
+
+        let files_dir = trash_dir.join("files");
+        let info_dir = trash_dir.join("info");
+        let expunged_dir = trash_dir.join("expunged");
+        let mut preserved_info_names: HashSet<OsString> = HashSet::new();
+
+        match validate_trash_subdir(&files_dir) {
+            RootCheck::Missing => {}
+            RootCheck::Unsafe(msg) => {
+                summary.failed_count += 1;
+                summary.errors.push(TrashEmptyError {
+                    path: files_dir.clone(),
+                    error: msg,
+                });
+            }
+            RootCheck::PermissionDenied(err) => {
+                summary.permission_notices.push(TrashPermissionNotice {
+                    path: trash_dir.clone(),
+                    hint: linux_trash_permission_hint(trash_dir),
+                });
+                summary.failed_count += 1;
+                summary.errors.push(TrashEmptyError {
+                    path: files_dir.clone(),
+                    error: err.to_string(),
+                });
+            }
+            RootCheck::Ready => match fs::read_dir(&files_dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = match entry {
+                            Ok(e) => e,
+                            Err(err) => {
+                                summary.failed_count += 1;
+                                summary.errors.push(TrashEmptyError {
+                                    path: files_dir.clone(),
+                                    error: err.to_string(),
+                                });
+                                continue;
+                            }
+                        };
+                        let entry_path = entry.path();
+                        let mut info_file_name = entry.file_name();
+                        info_file_name.push(".trashinfo");
+
+                        if dry_run {
+                            summary.items_removed += 1;
+                            summary.bytes_freed = summary
+                                .bytes_freed
+                                .saturating_add(measure_entry_unbounded_nofollow(&entry_path));
+                            continue;
+                        }
+
+                        let outcome = remove_entry_measured_nofollow(&entry_path);
+                        summary.bytes_freed =
+                            summary.bytes_freed.saturating_add(outcome.bytes_freed);
+                        if let Some(err) = outcome.error {
+                            // Keep matching `.trashinfo` so the unremoved item stays visible.
+                            preserved_info_names.insert(info_file_name);
+                            summary.failed_count += 1;
+                            summary.errors.push(TrashEmptyError {
+                                path: entry_path,
+                                error: err.to_string(),
+                            });
+                        } else {
+                            summary.items_removed += 1;
+                            let info_path = info_dir.join(&info_file_name);
+                            if path_exists_nofollow(&info_path)
+                                && let Err(err) = remove_single_non_dir_nofollow(&info_path)
+                            {
+                                summary.failed_count += 1;
+                                summary.errors.push(TrashEmptyError {
+                                    path: info_path,
+                                    error: err.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if err.kind() == ErrorKind::PermissionDenied {
+                        summary.permission_notices.push(TrashPermissionNotice {
+                            path: trash_dir.clone(),
+                            hint: linux_trash_permission_hint(trash_dir),
+                        });
+                    }
+                    summary.failed_count += 1;
+                    summary.errors.push(TrashEmptyError {
+                        path: files_dir.clone(),
+                        error: err.to_string(),
+                    });
+                }
+            },
+        }
+
+        // Clean any orphaned `.trashinfo` entries in `info/` whose payload is gone (keeping preserved ones).
+        if !dry_run {
+            match validate_trash_subdir(&info_dir) {
+                RootCheck::Missing => {}
+                RootCheck::Unsafe(msg) => {
+                    summary.failed_count += 1;
+                    summary.errors.push(TrashEmptyError {
+                        path: info_dir,
+                        error: msg,
+                    });
+                }
+                RootCheck::PermissionDenied(err) => {
+                    if !summary
+                        .permission_notices
+                        .iter()
+                        .any(|n| n.path == *trash_dir)
+                    {
+                        summary.permission_notices.push(TrashPermissionNotice {
+                            path: trash_dir.clone(),
+                            hint: linux_trash_permission_hint(trash_dir),
+                        });
+                    }
+                    summary.failed_count += 1;
+                    summary.errors.push(TrashEmptyError {
+                        path: info_dir,
+                        error: err.to_string(),
+                    });
+                }
+                RootCheck::Ready => match fs::read_dir(&info_dir) {
+                    Ok(entries) => {
+                        for entry in entries.flatten() {
+                            let fname = entry.file_name();
+                            if preserved_info_names.contains(&fname) {
+                                continue;
+                            }
+                            let info_path = entry.path();
+                            if let Some(stem) =
+                                fname.to_str().and_then(|s| s.strip_suffix(".trashinfo"))
+                                && path_exists_nofollow(&files_dir.join(stem))
+                            {
+                                // Preserve `.trashinfo` if its payload was NOT removed (e.g. files/ unreadable).
+                                continue;
+                            }
+                            let outcome = remove_entry_measured_nofollow(&info_path);
+                            if let Some(err) = outcome.error {
+                                summary.failed_count += 1;
+                                summary.errors.push(TrashEmptyError {
+                                    path: info_path,
+                                    error: err.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if err.kind() == ErrorKind::PermissionDenied
+                            && !summary
+                                .permission_notices
+                                .iter()
+                                .any(|n| n.path == *trash_dir)
+                        {
+                            summary.permission_notices.push(TrashPermissionNotice {
+                                path: trash_dir.clone(),
+                                hint: linux_trash_permission_hint(trash_dir),
+                            });
+                        }
+                        summary.failed_count += 1;
+                        summary.errors.push(TrashEmptyError {
+                            path: info_dir,
+                            error: err.to_string(),
+                        });
+                    }
+                },
+            }
+        }
+
+        // Purge `expunged/` leftovers created by GIO/trash-cli without removing `expunged/` itself.
+        if matches!(validate_trash_subdir(&expunged_dir), RootCheck::Ready)
+            && let Ok(entries) = fs::read_dir(&expunged_dir)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if dry_run {
+                    summary.bytes_freed = summary
+                        .bytes_freed
+                        .saturating_add(measure_entry_unbounded_nofollow(&p));
+                } else {
+                    let outcome = remove_entry_measured_nofollow(&p);
+                    summary.bytes_freed = summary.bytes_freed.saturating_add(outcome.bytes_freed);
+                    if let Some(err) = outcome.error {
+                        summary.failed_count += 1;
+                        summary.errors.push(TrashEmptyError {
+                            path: p,
+                            error: err.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+/// Empties explicit macOS Trash directories (`~/.Trash` and `/Volumes/*/.Trashes/<uid>`), preserving
+/// the Trash directories themselves and `.localized`, and emitting a [`TrashPermissionNotice`]
+/// with [`MACOS_TRASH_FDA_HINT`] when `home_trash` denies access.
+pub fn empty_macos_trash_roots(
+    home_trash: Option<&Path>,
+    volume_trashes: &[PathBuf],
+    dry_run: bool,
+) -> Result<EmptyTrashSummary, RecoveryError> {
+    let mut summary = EmptyTrashSummary {
+        dry_run,
+        ..Default::default()
+    };
+    let mut seen = HashSet::new();
+
+    if let Some(home_dir_trash) = home_trash {
+        let key = fs::canonicalize(home_dir_trash).unwrap_or_else(|_| home_dir_trash.to_path_buf());
+        if seen.insert(key) {
+            empty_single_macos_root(home_dir_trash, true, dry_run, &mut summary);
+        }
+    }
+
+    for vol_trash in volume_trashes {
+        let key = fs::canonicalize(vol_trash).unwrap_or_else(|_| vol_trash.clone());
+        if seen.insert(key) {
+            empty_single_macos_root(vol_trash, false, dry_run, &mut summary);
+        }
+    }
+
+    Ok(summary)
+}
+
+fn empty_single_macos_root(
+    root: &Path,
+    is_home_trash: bool,
+    dry_run: bool,
+    summary: &mut EmptyTrashSummary,
+) {
+    match validate_trash_root(root) {
+        RootCheck::Missing => return,
+        RootCheck::Unsafe(msg) => {
+            summary.failed_count += 1;
+            summary.errors.push(TrashEmptyError {
+                path: root.to_path_buf(),
+                error: msg,
+            });
+            return;
+        }
+        RootCheck::PermissionDenied(err) => {
+            summary.trash_roots.push(root.to_path_buf());
+            if is_home_trash {
+                summary.permission_notices.push(TrashPermissionNotice {
+                    path: root.to_path_buf(),
+                    hint: MACOS_TRASH_FDA_HINT.to_string(),
+                });
+            }
+            summary.failed_count += 1;
+            summary.errors.push(TrashEmptyError {
+                path: root.to_path_buf(),
+                error: err.to_string(),
+            });
+            return;
+        }
+        RootCheck::Ready => {}
+    }
+
+    let entries = match fs::read_dir(root) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            summary.trash_roots.push(root.to_path_buf());
+            if is_home_trash {
+                summary.permission_notices.push(TrashPermissionNotice {
+                    path: root.to_path_buf(),
+                    hint: MACOS_TRASH_FDA_HINT.to_string(),
+                });
+            }
+            summary.failed_count += 1;
+            summary.errors.push(TrashEmptyError {
+                path: root.to_path_buf(),
+                error: err.to_string(),
+            });
+            return;
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return,
+        Err(err) => {
+            summary.trash_roots.push(root.to_path_buf());
+            summary.failed_count += 1;
+            summary.errors.push(TrashEmptyError {
+                path: root.to_path_buf(),
+                error: err.to_string(),
+            });
+            return;
+        }
+    };
+
+    summary.trash_roots.push(root.to_path_buf());
+    let mut ds_store_path: Option<PathBuf> = None;
+    let mut root_failed = 0usize;
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                root_failed += 1;
+                summary.failed_count += 1;
+                summary.errors.push(TrashEmptyError {
+                    path: root.to_path_buf(),
+                    error: err.to_string(),
+                });
+                continue;
+            }
+        };
+        let fname = entry.file_name();
+        let fname_lossy = fname.to_string_lossy();
+        if fname_lossy == ".localized" {
+            continue;
+        }
+        let path = entry.path();
+        if fname_lossy == ".DS_Store" {
+            ds_store_path = Some(path);
+            continue;
+        }
+        if dry_run {
+            summary.items_removed += 1;
+            summary.bytes_freed = summary
+                .bytes_freed
+                .saturating_add(measure_entry_unbounded_nofollow(&path));
+            continue;
+        }
+
+        let outcome = remove_entry_measured_nofollow(&path);
+        summary.bytes_freed = summary.bytes_freed.saturating_add(outcome.bytes_freed);
+        if let Some(err) = outcome.error {
+            root_failed += 1;
+            summary.failed_count += 1;
+            summary.errors.push(TrashEmptyError {
+                path,
+                error: err.to_string(),
+            });
+        } else {
+            summary.items_removed += 1;
+        }
+    }
+
+    // Clear stale Finder Put-Back `.DS_Store` only when all user items in this Trash root succeeded.
+    if !dry_run
+        && root_failed == 0
+        && let Some(ds_path) = ds_store_path
+        && path_exists_nofollow(&ds_path)
+        && let Err(err) = remove_single_non_dir_nofollow(&ds_path)
+    {
+        summary.failed_count += 1;
+        summary.errors.push(TrashEmptyError {
+            path: ds_path,
+            error: err.to_string(),
+        });
+    }
+}
+
+/// Empties explicit Windows Recycle Bin SID directories (`$I*`/`$R*`), always preserving
+/// `desktop.ini` and the SID directories themselves.
+pub fn empty_windows_trash_roots(
+    sid_dirs: &[PathBuf],
+    dry_run: bool,
+) -> Result<EmptyTrashSummary, RecoveryError> {
+    let mut summary = EmptyTrashSummary {
+        dry_run,
+        ..Default::default()
+    };
+    let mut seen = HashSet::new();
+
+    for sid_dir in sid_dirs {
+        let key = fs::canonicalize(sid_dir).unwrap_or_else(|_| sid_dir.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        match validate_trash_root(sid_dir) {
+            RootCheck::Missing => continue,
+            RootCheck::Unsafe(msg) => {
+                summary.failed_count += 1;
+                summary.errors.push(TrashEmptyError {
+                    path: sid_dir.clone(),
+                    error: msg,
+                });
+                continue;
+            }
+            RootCheck::PermissionDenied(err) => {
+                summary.trash_roots.push(sid_dir.clone());
+                summary.failed_count += 1;
+                summary.errors.push(TrashEmptyError {
+                    path: sid_dir.clone(),
+                    error: err.to_string(),
+                });
+                continue;
+            }
+            RootCheck::Ready => {}
+        }
+
+        let entries = match fs::read_dir(sid_dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                summary.trash_roots.push(sid_dir.clone());
+                summary.failed_count += 1;
+                summary.errors.push(TrashEmptyError {
+                    path: sid_dir.clone(),
+                    error: err.to_string(),
+                });
+                continue;
+            }
+        };
+
+        summary.trash_roots.push(sid_dir.clone());
+        let mut info_files: Vec<(String, PathBuf)> = Vec::new();
+        let mut payload_entries: Vec<(Option<String>, PathBuf)> = Vec::new();
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    summary.failed_count += 1;
+                    summary.errors.push(TrashEmptyError {
+                        path: sid_dir.clone(),
+                        error: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let fname = entry.file_name();
+            let fname_str = fname.to_string_lossy();
+            if fname_str.eq_ignore_ascii_case("desktop.ini") {
+                continue;
+            }
+            let path = entry.path();
+            if let Some(suffix) = fname_str
+                .strip_prefix("$I")
+                .or_else(|| fname_str.strip_prefix("$i"))
+            {
+                info_files.push((suffix.to_string(), path));
+            } else {
+                let suffix = fname_str
+                    .strip_prefix("$R")
+                    .or_else(|| fname_str.strip_prefix("$r"))
+                    .map(str::to_string);
+                payload_entries.push((suffix, path));
+            }
+        }
+
+        let mut preserved_suffixes: HashSet<String> = HashSet::new();
+        for (suffix_opt, payload_path) in payload_entries {
+            if dry_run {
+                summary.items_removed += 1;
+                summary.bytes_freed = summary
+                    .bytes_freed
+                    .saturating_add(measure_entry_unbounded_nofollow(&payload_path));
+                continue;
+            }
+
+            let outcome = remove_entry_measured_nofollow(&payload_path);
+            summary.bytes_freed = summary.bytes_freed.saturating_add(outcome.bytes_freed);
+            if let Some(err) = outcome.error {
+                if let Some(suffix) = suffix_opt {
+                    preserved_suffixes.insert(suffix);
+                }
+                summary.failed_count += 1;
+                summary.errors.push(TrashEmptyError {
+                    path: payload_path,
+                    error: err.to_string(),
+                });
+            } else {
+                summary.items_removed += 1;
+            }
+        }
+
+        // Remove `$I` metadata files whose `$R` payload is removed/absent (including orphan `$I` files).
+        if !dry_run {
+            for (suffix, info_path) in info_files {
+                if preserved_suffixes.contains(&suffix) {
+                    continue;
+                }
+                let upper_r = sid_dir.join(format!("$R{suffix}"));
+                let lower_r = sid_dir.join(format!("$r{suffix}"));
+                if path_exists_nofollow(&upper_r) || path_exists_nofollow(&lower_r) {
+                    continue;
+                }
+                let outcome = remove_entry_measured_nofollow(&info_path);
+                if let Some(err) = outcome.error {
+                    summary.failed_count += 1;
+                    summary.errors.push(TrashEmptyError {
+                        path: info_path,
+                        error: err.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+enum RootCheck {
+    Missing,
+    Ready,
+    PermissionDenied(std::io::Error),
+    Unsafe(String),
+}
+
+fn validate_trash_root(path: &Path) -> RootCheck {
+    if is_unsafe_trash_root(path) {
+        return RootCheck::Unsafe(format!(
+            "refusing unsafe Trash root directory {}",
+            path.display()
+        ));
+    }
+    validate_trash_subdir(path)
+}
+
+fn validate_trash_subdir(path: &Path) -> RootCheck {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                RootCheck::Unsafe(format!(
+                    "refusing symlinked Trash directory {}",
+                    path.display()
+                ))
+            } else if !meta.is_dir() {
+                RootCheck::Unsafe(format!(
+                    "expected directory at Trash path {}",
+                    path.display()
+                ))
+            } else {
+                RootCheck::Ready
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => RootCheck::Missing,
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => RootCheck::PermissionDenied(err),
+        Err(err) => RootCheck::Unsafe(format!(
+            "cannot inspect Trash directory {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn is_unsafe_trash_root(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path.parent().is_none() || path.components().count() <= 1 {
+        return true;
+    }
+    if let Some(base) = directories::BaseDirs::new()
+        && path == base.home_dir()
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str()
+            && s.len() <= 3
+            && s.as_bytes().get(1) == Some(&b':')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct RemoveOutcome {
+    bytes_freed: u64,
+    error: Option<std::io::Error>,
+}
+
+fn measure_entry_unbounded_nofollow(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_dir() {
+        dir_size_bounded(path, usize::MAX)
+    } else {
+        meta.len()
+    }
+}
+
+fn remove_single_non_dir_nofollow(path: &Path) -> Result<(), std::io::Error> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("unexpected directory at {}", path.display()),
+        ));
+    }
+    remove_file_or_symlink_nofollow(path, meta.file_type().is_symlink())
+}
+
+fn remove_file_or_symlink_nofollow(path: &Path, is_symlink: bool) -> Result<(), std::io::Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        #[cfg(windows)]
+        Err(err) if is_symlink && err.kind() == ErrorKind::PermissionDenied => {
+            // Directory symlinks / junctions on Windows are removed with `remove_dir`.
+            match fs::remove_dir(path) {
+                Ok(()) => Ok(()),
+                Err(err2) if err2.kind() == ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(err),
+            }
+        }
+        #[cfg(windows)]
+        Err(err) if !is_symlink && err.kind() == ErrorKind::PermissionDenied => {
+            if let Ok(mut perms) = fs::symlink_metadata(path).map(|m| m.permissions())
+                && perms.readonly()
+            {
+                // Clearing Windows `FILE_ATTRIBUTE_READONLY` immediately before unlinking.
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                if fs::set_permissions(path, perms).is_ok() {
+                    return match fs::remove_file(path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                }
+            }
+            Err(err)
+        }
+        Err(err) => {
+            let _ = is_symlink;
+            Err(err)
+        }
+    }
+}
+
+fn remove_entry_measured_nofollow(path: &Path) -> RemoveOutcome {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return RemoveOutcome {
+                bytes_freed: 0,
+                error: None,
+            };
+        }
+        Err(err) => {
+            return RemoveOutcome {
+                bytes_freed: 0,
+                error: Some(err),
+            };
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return RemoveOutcome {
+            bytes_freed: 0,
+            error: remove_file_or_symlink_nofollow(path, true).err(),
+        };
+    }
+
+    if !meta.is_dir() {
+        let len = if meta.is_file() { meta.len() } else { 0 };
+        return match remove_file_or_symlink_nofollow(path, false) {
+            Ok(()) => RemoveOutcome {
+                bytes_freed: len,
+                error: None,
+            },
+            Err(err) => RemoveOutcome {
+                bytes_freed: 0,
+                error: Some(err),
+            },
+        };
+    }
+
+    #[cfg(unix)]
+    {
+        remove_dir_tree_nofollow_unix(path)
+    }
+    #[cfg(not(unix))]
+    {
+        remove_dir_tree_nofollow_non_unix(path)
+    }
+}
+
+#[cfg(unix)]
+fn remove_dir_tree_nofollow_unix(root_path: &Path) -> RemoveOutcome {
+    use nix::dir::Dir;
+    use nix::errno::Errno;
+    use nix::fcntl::{AtFlags, OFlag, openat};
+    use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmod, fchmodat, fstat, fstatat};
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    use std::os::fd::AsFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn ensure_fd_u_rwx(fd: impl AsFd) {
+        if let Ok(st) = fstat(&fd) {
+            let cur = Mode::from_bits_truncate(st.st_mode);
+            if !cur.contains(Mode::S_IRWXU)
+                && let Err(err) = fchmod(&fd, cur | Mode::S_IRWXU)
+            {
+                tracing::debug!(error = %err, "failed to grant u+rwx on trashed directory fd");
+            }
+        }
+    }
+
+    fn read_dir_child_names(dir: &mut Dir) -> Result<Vec<CString>, std::io::Error> {
+        let mut names = Vec::new();
+        for entry_res in dir.iter() {
+            let entry = entry_res.map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+            let name_bytes = entry.file_name().to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            names.push(entry.file_name().to_owned());
+        }
+        Ok(names)
+    }
+
+    fn open_top_dir_nofollow(path: &Path) -> Result<Dir, std::io::Error> {
+        let open_flags =
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        match Dir::open(path, open_flags, Mode::empty()) {
+            Ok(dir) => Ok(dir),
+            Err(Errno::EACCES) | Err(Errno::EPERM) => {
+                // Retry after ensuring user rwx permissions without following symlinks.
+                if let (Some(parent_dir), Some(base_name)) = (path.parent(), path.file_name())
+                    && let Ok(c_name) = CString::new(base_name.as_bytes())
+                    && let Ok(parent_fd) = Dir::open(
+                        parent_dir,
+                        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    )
+                {
+                    let st = fstatat(
+                        parent_fd.as_fd(),
+                        c_name.as_c_str(),
+                        AtFlags::AT_SYMLINK_NOFOLLOW,
+                    )
+                    .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+                    let ifmt = st.st_mode & SFlag::S_IFMT.bits();
+                    if ifmt != SFlag::S_IFDIR.bits() {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidInput,
+                            format!("refusing non-directory {}", path.display()),
+                        ));
+                    }
+                    let target_mode = Mode::from_bits_truncate(st.st_mode) | Mode::S_IRWXU;
+                    fchmodat(
+                        parent_fd.as_fd(),
+                        c_name.as_c_str(),
+                        target_mode,
+                        FchmodatFlags::NoFollowSymlink,
+                    )
+                    .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+                    let fd = openat(
+                        parent_fd.as_fd(),
+                        c_name.as_c_str(),
+                        open_flags,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+                    Dir::from_fd(fd).map_err(|e| std::io::Error::from_raw_os_error(e as i32))
+                } else {
+                    let st = fstatat(nix::fcntl::AT_FDCWD, path, AtFlags::AT_SYMLINK_NOFOLLOW)
+                        .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+                    let ifmt = st.st_mode & SFlag::S_IFMT.bits();
+                    if ifmt != SFlag::S_IFDIR.bits() {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidInput,
+                            format!("refusing non-directory {}", path.display()),
+                        ));
+                    }
+                    let target_mode = Mode::from_bits_truncate(st.st_mode) | Mode::S_IRWXU;
+                    fchmodat(
+                        nix::fcntl::AT_FDCWD,
+                        path,
+                        target_mode,
+                        FchmodatFlags::NoFollowSymlink,
+                    )
+                    .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+                    Dir::open(path, open_flags, Mode::empty())
+                        .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
+                }
+            }
+            Err(e) => Err(std::io::Error::from_raw_os_error(e as i32)),
+        }
+    }
+
+    struct DirFrame {
+        dir: Dir,
+        children: Vec<CString>,
+        dir_name_in_parent: Option<CString>,
+        had_child_error: bool,
+    }
+
+    let mut root_dir = match open_top_dir_nofollow(root_path) {
+        Ok(d) => d,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return RemoveOutcome {
+                bytes_freed: 0,
+                error: None,
+            };
+        }
+        Err(err) => {
+            return RemoveOutcome {
+                bytes_freed: 0,
+                error: Some(err),
+            };
+        }
+    };
+    ensure_fd_u_rwx(&root_dir);
+
+    let root_children = match read_dir_child_names(&mut root_dir) {
+        Ok(c) => c,
+        Err(err) => {
+            return RemoveOutcome {
+                bytes_freed: 0,
+                error: Some(err),
+            };
+        }
+    };
+
+    let mut bytes_freed = 0u64;
+    let mut first_error: Option<std::io::Error> = None;
+    let mut frames = vec![DirFrame {
+        dir: root_dir,
+        children: root_children,
+        dir_name_in_parent: None,
+        had_child_error: false,
+    }];
+
+    while let Some(frame) = frames.last_mut() {
+        if let Some(next_child) = frame.children.pop() {
+            let Some(top) = frames.last() else {
+                break;
+            };
+            let st = match fstatat(
+                top.dir.as_fd(),
+                next_child.as_c_str(),
+                AtFlags::AT_SYMLINK_NOFOLLOW,
+            ) {
+                Ok(s) => s,
+                Err(Errno::ENOENT) => continue,
+                Err(e) => {
+                    if let Some(cur) = frames.last_mut() {
+                        cur.had_child_error = true;
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(std::io::Error::from_raw_os_error(e as i32));
+                    }
+                    continue;
+                }
+            };
+
+            let ifmt = st.st_mode & SFlag::S_IFMT.bits();
+            if ifmt == SFlag::S_IFLNK.bits() {
+                if let Err(e) = unlinkat(
+                    top.dir.as_fd(),
+                    next_child.as_c_str(),
+                    UnlinkatFlags::NoRemoveDir,
+                ) && e != Errno::ENOENT
+                {
+                    if let Some(cur) = frames.last_mut() {
+                        cur.had_child_error = true;
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(std::io::Error::from_raw_os_error(e as i32));
+                    }
+                }
+                continue;
+            }
+
+            if ifmt == SFlag::S_IFDIR.bits() {
+                let child_flags =
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+                let open_res = match openat(
+                    top.dir.as_fd(),
+                    next_child.as_c_str(),
+                    child_flags,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => Ok(fd),
+                    Err(Errno::EACCES) | Err(Errno::EPERM) => {
+                        let target_mode = Mode::from_bits_truncate(st.st_mode) | Mode::S_IRWXU;
+                        if let Err(err) = fchmodat(
+                            top.dir.as_fd(),
+                            next_child.as_c_str(),
+                            target_mode,
+                            FchmodatFlags::NoFollowSymlink,
+                        ) {
+                            tracing::debug!(
+                                error = %err,
+                                "fchmodat(AT_SYMLINK_NOFOLLOW) u+rwx before openat failed"
+                            );
+                        }
+                        openat(
+                            top.dir.as_fd(),
+                            next_child.as_c_str(),
+                            child_flags,
+                            Mode::empty(),
+                        )
+                    }
+                    Err(e) => Err(e),
+                };
+                let child_fd = match open_res {
+                    Ok(fd) => fd,
+                    Err(Errno::ENOENT) => continue,
+                    Err(e) => {
+                        if let Some(cur) = frames.last_mut() {
+                            cur.had_child_error = true;
+                        }
+                        if first_error.is_none() {
+                            first_error = Some(std::io::Error::from_raw_os_error(e as i32));
+                        }
+                        continue;
+                    }
+                };
+                ensure_fd_u_rwx(&child_fd);
+                let mut child_dir = match Dir::from_fd(child_fd) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        if let Some(cur) = frames.last_mut() {
+                            cur.had_child_error = true;
+                        }
+                        if first_error.is_none() {
+                            first_error = Some(std::io::Error::from_raw_os_error(e as i32));
+                        }
+                        continue;
+                    }
+                };
+                match read_dir_child_names(&mut child_dir) {
+                    Ok(children) => {
+                        frames.push(DirFrame {
+                            dir: child_dir,
+                            children,
+                            dir_name_in_parent: Some(next_child),
+                            had_child_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        if let Some(cur) = frames.last_mut() {
+                            cur.had_child_error = true;
+                        }
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let reg_bytes = if ifmt == SFlag::S_IFREG.bits() {
+                u64::try_from(st.st_size).unwrap_or(0)
+            } else {
+                0
+            };
+            match unlinkat(
+                top.dir.as_fd(),
+                next_child.as_c_str(),
+                UnlinkatFlags::NoRemoveDir,
+            ) {
+                Ok(()) => {
+                    bytes_freed = bytes_freed.saturating_add(reg_bytes);
+                }
+                Err(Errno::ENOENT) => {}
+                Err(e) => {
+                    if let Some(cur) = frames.last_mut() {
+                        cur.had_child_error = true;
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(std::io::Error::from_raw_os_error(e as i32));
+                    }
+                }
+            }
+        } else {
+            let Some(frame) = frames.pop() else {
+                break;
+            };
+            let had_err = frame.had_child_error;
+            let dir_name_opt = frame.dir_name_in_parent;
+            drop(frame.dir);
+            if let Some(dir_name) = dir_name_opt
+                && let Some(parent) = frames.last_mut()
+            {
+                if had_err {
+                    parent.had_child_error = true;
+                    continue;
+                }
+                if let Err(e) = unlinkat(
+                    parent.dir.as_fd(),
+                    dir_name.as_c_str(),
+                    UnlinkatFlags::RemoveDir,
+                ) && e != Errno::ENOENT
+                {
+                    parent.had_child_error = true;
+                    if first_error.is_none() {
+                        first_error = Some(std::io::Error::from_raw_os_error(e as i32));
+                    }
+                }
+            } else if !had_err {
+                // Top-level directory frame drained; unlink via parent dir FD if possible.
+                if let (Some(parent_dir), Some(base_name)) =
+                    (root_path.parent(), root_path.file_name())
+                    && let Ok(c_name) = CString::new(base_name.as_bytes())
+                    && let Ok(parent_fd) = Dir::open(
+                        parent_dir,
+                        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    )
+                {
+                    if let Err(e) = unlinkat(
+                        parent_fd.as_fd(),
+                        c_name.as_c_str(),
+                        UnlinkatFlags::RemoveDir,
+                    ) && e != Errno::ENOENT
+                        && first_error.is_none()
+                    {
+                        first_error = Some(std::io::Error::from_raw_os_error(e as i32));
+                    }
+                } else {
+                    match fs::symlink_metadata(root_path) {
+                        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                            if let Err(err) = fs::remove_dir(root_path)
+                                && err.kind() != ErrorKind::NotFound
+                                && first_error.is_none()
+                            {
+                                first_error = Some(err);
+                            }
+                        }
+                        Ok(_) => {
+                            if first_error.is_none() {
+                                first_error = Some(std::io::Error::new(
+                                    ErrorKind::InvalidInput,
+                                    format!("refusing non-directory {}", root_path.display()),
+                                ));
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    RemoveOutcome {
+        bytes_freed,
+        error: first_error,
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_dir_tree_nofollow_non_unix(root_path: &Path) -> RemoveOutcome {
+    struct Frame {
+        path: PathBuf,
+        children: Vec<PathBuf>,
+        had_child_error: bool,
+    }
+
+    let read_children = |dir: &Path| -> Result<Vec<PathBuf>, std::io::Error> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            out.push(entry?.path());
+        }
+        Ok(out)
+    };
+
+    let init_children = match read_children(root_path) {
+        Ok(c) => c,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return RemoveOutcome {
+                bytes_freed: 0,
+                error: None,
+            };
+        }
+        Err(err) => {
+            return RemoveOutcome {
+                bytes_freed: 0,
+                error: Some(err),
+            };
+        }
+    };
+
+    let mut bytes_freed = 0u64;
+    let mut first_error: Option<std::io::Error> = None;
+    let mut stack = vec![Frame {
+        path: root_path.to_path_buf(),
+        children: init_children,
+        had_child_error: false,
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        if let Some(child_path) = frame.children.pop() {
+            let meta = match fs::symlink_metadata(&child_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    if let Some(cur) = stack.last_mut() {
+                        cur.had_child_error = true;
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    continue;
+                }
+            };
+
+            if meta.file_type().is_symlink() {
+                if let Err(err) = remove_file_or_symlink_nofollow(&child_path, true) {
+                    if let Some(cur) = stack.last_mut() {
+                        cur.had_child_error = true;
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            } else if meta.is_dir() {
+                match read_children(&child_path) {
+                    Ok(children) => stack.push(Frame {
+                        path: child_path,
+                        children,
+                        had_child_error: false,
+                    }),
+                    Err(err) => {
+                        if let Some(cur) = stack.last_mut() {
+                            cur.had_child_error = true;
+                        }
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            } else {
+                let len = if meta.is_file() { meta.len() } else { 0 };
+                match remove_file_or_symlink_nofollow(&child_path, false) {
+                    Ok(()) => {
+                        bytes_freed = bytes_freed.saturating_add(len);
+                    }
+                    Err(err) => {
+                        if let Some(cur) = stack.last_mut() {
+                            cur.had_child_error = true;
+                        }
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            }
+        } else {
+            let Some(frame) = stack.pop() else {
+                break;
+            };
+            if frame.had_child_error {
+                if let Some(parent) = stack.last_mut() {
+                    parent.had_child_error = true;
+                }
+                continue;
+            }
+            if let Err(err) = fs::remove_dir(&frame.path) {
+                if err.kind() == ErrorKind::NotFound {
+                    continue;
+                }
+                let mut retried = false;
+                if err.kind() == ErrorKind::PermissionDenied
+                    && let Ok(mut perms) =
+                        fs::symlink_metadata(&frame.path).map(|m| m.permissions())
+                    && perms.readonly()
+                {
+                    // Clearing Windows `FILE_ATTRIBUTE_READONLY` immediately before `remove_dir`.
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    if fs::set_permissions(&frame.path, perms).is_ok()
+                        && fs::remove_dir(&frame.path).is_ok()
+                    {
+                        retried = true;
+                    }
+                }
+                if !retried {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.had_child_error = true;
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+    }
+
+    RemoveOutcome {
+        bytes_freed,
+        error: first_error,
+    }
+}
+
 fn dir_size_bounded(dir: &Path, max_entries: usize) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
@@ -1804,6 +3090,304 @@ mod tests {
         assert!(collide_dir.is_dir());
         assert_eq!(fs::read_dir(&collide_dir)?.count(), 1);
         assert_eq!(fs::read_dir(dest_parent.join("collide"))?.count(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn empty_linux_trash_roots_dry_run_and_live_preserves_roots_and_skips_symlinks() -> TestResult {
+        let tmp = TempDir::new()?;
+        let trash_dir = tmp.path().join("Trash");
+        let files_dir = trash_dir.join("files");
+        let info_dir = trash_dir.join("info");
+        let expunged_dir = trash_dir.join("expunged");
+        fs::create_dir_all(&files_dir)?;
+        fs::create_dir_all(&info_dir)?;
+        fs::create_dir_all(&expunged_dir)?;
+
+        let outside_dir = tmp.path().join("outside_secret");
+        fs::create_dir_all(&outside_dir)?;
+        fs::write(outside_dir.join("keep.txt"), b"must-not-delete")?;
+
+        fs::write(files_dir.join("alpha.txt"), vec![0xAA; 1024])?;
+        fs::write(
+            info_dir.join("alpha.txt.trashinfo"),
+            "[Trash Info]\nPath=/tmp/alpha.txt\n",
+        )?;
+
+        let nested = files_dir.join("repo");
+        fs::create_dir_all(nested.join("sub"))?;
+        fs::write(nested.join("sub/data.bin"), vec![0xBB; 512])?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_dir, nested.join("escape_link"))?;
+        fs::write(
+            info_dir.join("repo.trashinfo"),
+            "[Trash Info]\nPath=/tmp/repo\n",
+        )?;
+
+        // Orphan trashinfo and leftover expunged file.
+        fs::write(
+            info_dir.join("orphan.txt.trashinfo"),
+            "[Trash Info]\nPath=/tmp/orphan.txt\n",
+        )?;
+        fs::write(expunged_dir.join("stale.tmp"), vec![0xCC; 256])?;
+
+        // Dry run measures accurately without removing anything.
+        let dry = empty_linux_trash_roots(std::slice::from_ref(&trash_dir), true)?;
+        assert!(dry.dry_run);
+        assert_eq!(dry.items_removed, 2);
+        assert_eq!(dry.bytes_freed, 1024 + 512 + 256);
+        assert_eq!(dry.failed_count, 0);
+        assert!(files_dir.join("alpha.txt").exists());
+        assert!(info_dir.join("alpha.txt.trashinfo").exists());
+
+        // Live purge deletes contents, leaves outside symlink target and Trash root dirs intact.
+        let live = empty_linux_trash_roots(std::slice::from_ref(&trash_dir), false)?;
+        assert!(!live.dry_run);
+        assert_eq!(live.items_removed, 2);
+        assert_eq!(live.bytes_freed, 1024 + 512 + 256);
+        assert_eq!(live.failed_count, 0);
+        assert!(trash_dir.is_dir());
+        assert!(files_dir.is_dir());
+        assert!(info_dir.is_dir());
+        assert!(expunged_dir.is_dir());
+        assert_eq!(fs::read_dir(&files_dir)?.count(), 0);
+        assert_eq!(fs::read_dir(&info_dir)?.count(), 0);
+        assert_eq!(fs::read_dir(&expunged_dir)?.count(), 0);
+        assert_eq!(fs::read(outside_dir.join("keep.txt"))?, b"must-not-delete");
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_linux_trash_roots_handles_readonly_dirs_and_preserves_failed_trashinfo() -> TestResult
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new()?;
+        let trash_dir = tmp.path().join("Trash");
+        let files_dir = trash_dir.join("files");
+        let info_dir = trash_dir.join("info");
+        fs::create_dir_all(&files_dir)?;
+        fs::create_dir_all(&info_dir)?;
+
+        // Read-only Go-style module directory inside Trash (0555).
+        let ro_mod = files_dir.join("go_mod_cache");
+        fs::create_dir_all(&ro_mod)?;
+        fs::write(ro_mod.join("mod.go"), vec![1u8; 400])?;
+        fs::set_permissions(ro_mod.join("mod.go"), fs::Permissions::from_mode(0o444))?;
+        fs::set_permissions(&ro_mod, fs::Permissions::from_mode(0o555))?;
+        fs::write(
+            info_dir.join("go_mod_cache.trashinfo"),
+            "[Trash Info]\nPath=/tmp/go_mod_cache\n",
+        )?;
+
+        let res = empty_linux_trash_roots(std::slice::from_ref(&trash_dir), false)?;
+        assert_eq!(res.items_removed, 1);
+        assert_eq!(res.bytes_freed, 400);
+        assert_eq!(res.failed_count, 0);
+        assert!(!path_exists_nofollow(&ro_mod));
+        assert!(!info_dir.join("go_mod_cache.trashinfo").exists());
+
+        // Separate Trash dir whose `files/` denies write -> `.trashinfo` must be preserved.
+        // Note: only meaningful when not running as root.
+        if nix::unistd::Uid::current().as_raw() != 0 {
+            let locked_trash = tmp.path().join("LockedTrash");
+            let locked_files = locked_trash.join("files");
+            let locked_info = locked_trash.join("info");
+            fs::create_dir_all(&locked_files)?;
+            fs::create_dir_all(&locked_info)?;
+            fs::write(locked_files.join("stuck.bin"), b"stuck")?;
+            fs::write(
+                locked_info.join("stuck.bin.trashinfo"),
+                "[Trash Info]\nPath=/tmp/stuck.bin\n",
+            )?;
+            fs::set_permissions(&locked_files, fs::Permissions::from_mode(0o555))?;
+
+            let failed = empty_linux_trash_roots(std::slice::from_ref(&locked_trash), false);
+            // Restore permissions immediately before assertions so TempDir cleanup succeeds.
+            fs::set_permissions(&locked_files, fs::Permissions::from_mode(0o755))?;
+            let failed = failed?;
+            assert_eq!(failed.failed_count, 1);
+            assert_eq!(failed.items_removed, 0);
+            assert!(locked_files.join("stuck.bin").exists());
+            assert!(locked_info.join("stuck.bin.trashinfo").exists());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn empty_macos_trash_roots_preserves_localized_and_emits_permission_notice() -> TestResult {
+        let tmp = TempDir::new()?;
+        let home_trash = tmp.path().join(".Trash");
+        fs::create_dir_all(&home_trash)?;
+        fs::write(home_trash.join(".localized"), b"")?;
+        fs::write(home_trash.join(".DS_Store"), b"\x00\x00\x00\x01Bud1")?;
+        fs::write(home_trash.join("notes.txt"), vec![9u8; 300])?;
+
+        let vol_trash = tmp.path().join("Volumes/USB/.Trashes/501");
+        fs::create_dir_all(&vol_trash)?;
+        fs::write(vol_trash.join("photo.jpg"), vec![7u8; 700])?;
+
+        let dry =
+            empty_macos_trash_roots(Some(&home_trash), std::slice::from_ref(&vol_trash), true)?;
+        assert_eq!(dry.items_removed, 2);
+        assert_eq!(dry.bytes_freed, 1000);
+        assert!(home_trash.join("notes.txt").exists());
+        assert!(home_trash.join(".DS_Store").exists());
+
+        let live =
+            empty_macos_trash_roots(Some(&home_trash), std::slice::from_ref(&vol_trash), false)?;
+        assert_eq!(live.items_removed, 2);
+        assert_eq!(live.bytes_freed, 1000);
+        assert_eq!(live.failed_count, 0);
+        assert!(home_trash.is_dir());
+        assert!(vol_trash.is_dir());
+        assert!(home_trash.join(".localized").exists());
+        assert!(!home_trash.join(".DS_Store").exists());
+        assert!(!home_trash.join("notes.txt").exists());
+        assert!(!vol_trash.join("photo.jpg").exists());
+
+        #[cfg(unix)]
+        if nix::unistd::Uid::current().as_raw() != 0 {
+            use std::os::unix::fs::PermissionsExt;
+
+            let denied_trash = tmp.path().join("DeniedTrash");
+            fs::create_dir_all(&denied_trash)?;
+            fs::write(denied_trash.join("secret.txt"), b"x")?;
+            fs::set_permissions(&denied_trash, fs::Permissions::from_mode(0o000))?;
+
+            let res = empty_macos_trash_roots(Some(&denied_trash), &[], false);
+            fs::set_permissions(&denied_trash, fs::Permissions::from_mode(0o755))?;
+            let res = res?;
+            assert_eq!(res.failed_count, 1);
+            assert_eq!(res.permission_notices.len(), 1);
+            assert_eq!(res.permission_notices[0].hint, MACOS_TRASH_FDA_HINT);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn empty_windows_trash_roots_preserves_desktop_ini_and_cleans_orphan_metadata() -> TestResult {
+        let tmp = TempDir::new()?;
+        let sid_dir = tmp.path().join("$Recycle.Bin").join("S-1-5-21-1001");
+        fs::create_dir_all(&sid_dir)?;
+        fs::write(sid_dir.join("desktop.ini"), b"[.ShellClassInfo]\n")?;
+        fs::write(sid_dir.join("$IABC123"), b"meta")?;
+        fs::write(sid_dir.join("$RABC123"), vec![5u8; 640])?;
+        // Orphan metadata without matching $R payload.
+        fs::write(sid_dir.join("$IORPHAN"), b"orphan-meta")?;
+
+        let dry = empty_windows_trash_roots(std::slice::from_ref(&sid_dir), true)?;
+        assert_eq!(dry.items_removed, 1);
+        assert_eq!(dry.bytes_freed, 640);
+        assert!(sid_dir.join("$RABC123").exists());
+        assert!(sid_dir.join("$IABC123").exists());
+
+        let live = empty_windows_trash_roots(std::slice::from_ref(&sid_dir), false)?;
+        assert_eq!(live.items_removed, 1);
+        assert_eq!(live.bytes_freed, 640);
+        assert_eq!(live.failed_count, 0);
+        assert!(sid_dir.is_dir());
+        assert!(sid_dir.join("desktop.ini").exists());
+        assert!(!sid_dir.join("$RABC123").exists());
+        assert!(!sid_dir.join("$IABC123").exists());
+        assert!(!sid_dir.join("$IORPHAN").exists());
+
+        Ok(())
+    }
+
+    #[test]
+    fn empty_linux_trash_roots_removes_all_siblings_after_empty_subdirs_symlinks_and_readonly_dirs()
+    -> TestResult {
+        let tmp = TempDir::new()?;
+        let trash_dir = tmp.path().join("Trash");
+        let files_dir = trash_dir.join("files");
+        let info_dir = trash_dir.join("info");
+        fs::create_dir_all(&files_dir)?;
+        fs::create_dir_all(&info_dir)?;
+
+        let outside_dir = tmp.path().join("outside_protected");
+        fs::create_dir_all(&outside_dir)?;
+        let outside_file = outside_dir.join("keep_me.txt");
+        fs::write(&outside_file, b"external-intact")?;
+
+        let complex_root = files_dir.join("complex_tree");
+        fs::create_dir_all(&complex_root)?;
+
+        // Multiple empty nested subdirectories + sibling files & sibling subdirectories.
+        fs::create_dir_all(complex_root.join("00_empty_nested/deep_empty"))?;
+        fs::create_dir_all(complex_root.join("zz_empty_nested/empty_leaf"))?;
+        fs::write(complex_root.join("a_sibling_file.txt"), vec![0x11; 120])?;
+        fs::write(complex_root.join("z_sibling_file.txt"), vec![0x22; 230])?;
+        fs::create_dir_all(complex_root.join("m_sibling_dir/sub_a"))?;
+        fs::create_dir_all(complex_root.join("m_sibling_dir/sub_empty"))?;
+        fs::write(
+            complex_root.join("m_sibling_dir/sub_a/payload.bin"),
+            vec![0x33; 340],
+        )?;
+
+        // Symlinks to external file and external directory (must unlink links only).
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, complex_root.join("b_link_to_file"))?;
+            std::os::unix::fs::symlink(&outside_dir, complex_root.join("y_link_to_dir"))?;
+            std::os::unix::fs::symlink(
+                &outside_file,
+                complex_root.join("m_sibling_dir/inner_link"),
+            )?;
+        }
+
+        // Read-only nested subdirectories (including 0o000 on Unix non-root to exercise fchmodat nofollow).
+        let ro_sub = complex_root.join("ro_subdir");
+        fs::create_dir_all(ro_sub.join("nested_ro"))?;
+        fs::write(ro_sub.join("nested_ro/locked.dat"), vec![0x44; 450])?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                ro_sub.join("nested_ro/locked.dat"),
+                fs::Permissions::from_mode(0o444),
+            )?;
+            fs::set_permissions(ro_sub.join("nested_ro"), fs::Permissions::from_mode(0o555))?;
+            fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o555))?;
+            if nix::unistd::Uid::current().as_raw() != 0 {
+                let no_perm_sub = complex_root.join("zero_perm_subdir");
+                fs::create_dir_all(no_perm_sub.join("inner"))?;
+                fs::write(no_perm_sub.join("inner/hidden.bin"), vec![0x55; 60])?;
+                fs::set_permissions(&no_perm_sub, fs::Permissions::from_mode(0o000))?;
+            }
+        }
+
+        fs::write(
+            info_dir.join("complex_tree.trashinfo"),
+            "[Trash Info]\nPath=/tmp/complex_tree\n",
+        )?;
+
+        let expected_bytes = {
+            #[cfg(unix)]
+            if nix::unistd::Uid::current().as_raw() != 0 {
+                120 + 230 + 340 + 450 + 60
+            } else {
+                120 + 230 + 340 + 450
+            }
+            #[cfg(not(unix))]
+            {
+                120 + 230 + 340 + 450
+            }
+        };
+
+        let res = empty_linux_trash_roots(std::slice::from_ref(&trash_dir), false)?;
+        assert_eq!(res.failed_count, 0, "errors: {:?}", res.errors);
+        assert_eq!(res.items_removed, 1);
+        assert_eq!(res.bytes_freed, expected_bytes);
+        assert!(!path_exists_nofollow(&complex_root));
+        assert_eq!(fs::read_dir(&files_dir)?.count(), 0);
+        assert_eq!(fs::read_dir(&info_dir)?.count(), 0);
+        assert_eq!(fs::read(&outside_file)?, b"external-intact");
 
         Ok(())
     }

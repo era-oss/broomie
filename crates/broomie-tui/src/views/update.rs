@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
 use crate::app::{AppState, FocusPane};
 use crate::components::widgets::{
-    format_install_packaging_label, glyphs, render_scrollable_paragraph,
+    format_install_packaging_label, glyphs, render_scrollable_paragraph, wrapped_line_count,
 };
 use crate::i18n::tr;
 
@@ -24,13 +24,29 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
     state.list_body_area = Rect::default();
 
-    let banner_h = if area.height >= 22 { 7 } else { 6 };
+    let has_bg = !state.active_background_work_for_update().is_empty();
+    let banner_lines = build_version_banner_lines(state);
+    let inner_w = area.width.saturating_sub(2);
+    let wrapped_inner_h = wrapped_line_count(&banner_lines, inner_w).min(u16::MAX as usize) as u16;
+    let min_banner_h = if area.height >= 22 {
+        if has_bg { 8 } else { 7 }
+    } else if has_bg {
+        7
+    } else {
+        6
+    };
+    let max_banner_h = area.height.saturating_sub(9).max(area.height / 2);
+    let banner_h = wrapped_inner_h
+        .saturating_add(2)
+        .max(min_banner_h)
+        .min(max_banner_h.max(min_banner_h.min(area.height)))
+        .min(area.height);
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(banner_h), Constraint::Min(4)])
         .split(area);
 
-    render_version_banner(frame, rows[0], state);
+    render_version_banner(frame, rows[0], state, banner_lines);
 
     if state.last_layout_tier.shows_inspector() && rows[1].width >= 80 {
         let cols = Layout::default()
@@ -74,25 +90,10 @@ fn format_next_check_duration(
     }
 }
 
-fn render_version_banner(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+fn build_version_banner_lines(state: &AppState) -> Vec<Line<'static>> {
     let palette = state.palette();
     let g = glyphs(state.icon_set);
     let lang = state.language;
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(palette.border_style())
-        .style(palette.base_style())
-        .title(Line::from(Span::styled(
-            format!(" {} ", tr(lang, "update.tab_title")),
-            palette.title_style(),
-        )));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
 
     let pkg_version = env!("CARGO_PKG_VERSION");
     let (current_ver, latest_ver, update_available, checked_at, from_cache, next_check_at) =
@@ -216,11 +217,27 @@ fn render_version_banner(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ))
     };
 
+    let bg_work = state.active_background_work_for_update();
+    let has_bg = !bg_work.is_empty();
+
     let mut action_spans = Vec::new();
     if update_available {
         action_spans.push(Span::styled(
             format!(" [Enter/u] {} ", tr(lang, "update.apply_btn")),
-            palette.pill_accent_style(),
+            if has_bg {
+                palette.elevated_surface_style()
+            } else {
+                palette.pill_accent_style()
+            },
+        ));
+        action_spans.push(Span::raw("  "));
+        action_spans.push(Span::styled(
+            format!(" [F] {} ", tr(lang, "update.force_btn")),
+            if has_bg {
+                palette.pill_danger_style()
+            } else {
+                palette.pill_warning_style()
+            },
         ));
         action_spans.push(Span::raw("  "));
     }
@@ -237,13 +254,47 @@ fn render_version_banner(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         palette.elevated_surface_style(),
     ));
 
-    let lines = vec![
-        Line::from(line1_spans),
-        line2,
-        line3,
-        Line::from(action_spans),
-    ];
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let mut lines = vec![Line::from(line1_spans), line2, line3];
+    if has_bg {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{} {}: ", g.warn, tr(lang, "update.bg_running_title")),
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(bg_work.join(" · "), Style::default().fg(palette.warning)),
+        ]));
+    }
+    lines.push(Line::from(action_spans));
+    lines
+}
+
+fn render_version_banner(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    banner_lines: Vec<Line<'static>>,
+) {
+    let palette = state.palette();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(state.language, "update.tab_title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(banner_lines).wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 fn cached_current_exe() -> &'static PathBuf {

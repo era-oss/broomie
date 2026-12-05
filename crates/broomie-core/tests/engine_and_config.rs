@@ -11,9 +11,9 @@ use broomie_core::platform::{
 use broomie_core::storage::StorageDb;
 use broomie_core::{
     AutoStartBackend, AutoStartMode, BroomieConfig, BroomieError, CleanItemOutcome, CleanSummary,
-    CoreBackend, CoreCommand, CoreEvent, DeletionMode, DiagnosticLevel, IconSet, Language,
-    MockCoreBackend, RealCoreBackend, ScanProfile, ThemeKind, UpdatePackage, hygiene_timer_status,
-    record_diagnostic, write_clean_report_ledger,
+    CoreBackend, CoreCommand, CoreEvent, DeletionMode, DiagnosticLevel, ElevationPreference,
+    IconSet, Language, MockCoreBackend, RealCoreBackend, ScanProfile, ThemeKind, UpdatePackage,
+    hygiene_timer_status, record_diagnostic, write_clean_report_ledger,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -95,24 +95,72 @@ radar_interval_minutes = 30
     assert_eq!(parsed.lang, Language::Vi);
     assert_eq!(parsed.idle_days, 21);
     assert!(!parsed.onboarding_completed);
+    assert_eq!(parsed.elevation_preference, ElevationPreference::Auto);
+    assert!(ElevationPreference::Auto.allows_passwordless_sudo());
+    assert!(ElevationPreference::InAppPassword.allows_passwordless_sudo());
+    assert!(!ElevationPreference::NativePrompt.allows_passwordless_sudo());
+    assert_eq!(
+        ElevationPreference::Auto.next(),
+        ElevationPreference::InAppPassword
+    );
+    assert_eq!(
+        ElevationPreference::InAppPassword.next(),
+        ElevationPreference::NativePrompt
+    );
+    assert_eq!(
+        ElevationPreference::NativePrompt.next(),
+        ElevationPreference::Auto
+    );
+
+    for (raw, expected) in [
+        ("Auto", ElevationPreference::Auto),
+        ("auto", ElevationPreference::Auto),
+        ("InAppPassword", ElevationPreference::InAppPassword),
+        ("in_app_password", ElevationPreference::InAppPassword),
+        ("NativePrompt", ElevationPreference::NativePrompt),
+        ("native_prompt", ElevationPreference::NativePrompt),
+    ] {
+        let toml_str = format!("elevation_preference = \"{raw}\"\n");
+        let parsed_pref: BroomieConfig =
+            toml::from_str(&toml_str).expect("parse elevation_preference");
+        assert_eq!(parsed_pref.elevation_preference, expected);
+    }
 
     let tmp = TempDir::new().expect("tempdir");
     let paths = StandardPaths::for_home(tmp.path().to_path_buf());
-    for (theme, icon_set) in [
-        (ThemeKind::StudioLight, IconSet::NerdFont),
-        (ThemeKind::Dracula, IconSet::NerdFont),
-        (ThemeKind::Nord, IconSet::UnicodeSafe),
-        (ThemeKind::HighContrast, IconSet::Ascii),
+    for (theme, icon_set, elevation_preference) in [
+        (
+            ThemeKind::StudioLight,
+            IconSet::NerdFont,
+            ElevationPreference::Auto,
+        ),
+        (
+            ThemeKind::Dracula,
+            IconSet::NerdFont,
+            ElevationPreference::InAppPassword,
+        ),
+        (
+            ThemeKind::Nord,
+            IconSet::UnicodeSafe,
+            ElevationPreference::NativePrompt,
+        ),
+        (
+            ThemeKind::HighContrast,
+            IconSet::Ascii,
+            ElevationPreference::Auto,
+        ),
     ] {
         let cfg = BroomieConfig {
             theme,
             icon_set,
+            elevation_preference,
             ..BroomieConfig::default()
         };
         cfg.save(&paths).expect("save new theme/icon config");
         let reloaded = BroomieConfig::load_or_default(&paths).expect("reload new config");
         assert_eq!(reloaded.theme, theme);
         assert_eq!(reloaded.icon_set, icon_set);
+        assert_eq!(reloaded.elevation_preference, elevation_preference);
     }
 
     // Backward-compatible serde aliases for StudioLight
@@ -1201,7 +1249,7 @@ async fn real_core_backend_clean_items_elevated_with_mock_runner() {
     let ok_evs = dispatch(
         &backend,
         CoreCommand::CleanItemsElevated {
-            items: vec![item],
+            items: vec![item.clone()],
             mode: DeletionMode::Permanent,
             allow_active: false,
             credential: ElevationCredential::Password(ElevationPassword::new(
@@ -1215,6 +1263,45 @@ async fn real_core_backend_clean_items_elevated_with_mock_runner() {
         Some(CoreEvent::CleanCompleted(s)) if s.succeeded_count == 1 && s.freed_bytes == 512
     ));
     assert_eq!(runner.executed_commands().len(), 1);
+
+    // TOCTOU safeguard: when `sudo -n` is NOT active (`passwordless == false`), passing an empty
+    // password must fail immediately with ElevationAuthFailed WITHOUT calling `validate_password`
+    // (`sudo -S -k`), avoiding spurious PAM failure lockouts.
+    let expired_runner = Arc::new(
+        MockElevationRunner::new()
+            .with_expected_password("hunter2")
+            .with_passwordless(false),
+    );
+    let expired_backend = RealCoreBackend::with_context(
+        profile,
+        StandardPaths::for_home(tmp.path().join("home2")),
+        BroomieConfig::default(),
+        None,
+    )
+    .expect("expired backend")
+    .with_elevation_runner(expired_runner.clone());
+    assert!(!expired_backend.has_passwordless_elevation());
+    let (tx_empty, mut rx_empty) = mpsc::channel(16);
+    let empty_err = expired_backend
+        .execute(
+            CoreCommand::CleanItemsElevated {
+                items: vec![item],
+                mode: DeletionMode::Permanent,
+                allow_active: false,
+                credential: ElevationCredential::Password(ElevationPassword::new(String::new())),
+            },
+            tx_empty,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("expired empty passwordless session must abort");
+    assert!(matches!(empty_err, BroomieError::ElevationAuthFailed(_)));
+    assert!(matches!(
+        rx_empty.try_recv().ok(),
+        Some(CoreEvent::ElevationAuthFailed(_))
+    ));
+    assert_eq!(expired_runner.validate_calls(), 0);
+    assert!(expired_runner.executed_commands().is_empty());
 }
 
 #[tokio::test]
@@ -2042,6 +2129,7 @@ async fn phase0_new_core_commands_and_cargo_sweep_parity() {
         CoreCommand::ApplyUpdate {
             repo: "era-oss/broomie".to_string(),
             target_package: UpdatePackage::Gui,
+            force: false,
         },
     )
     .await;

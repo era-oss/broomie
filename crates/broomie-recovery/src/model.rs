@@ -478,6 +478,37 @@ pub struct TrashScanReport {
     pub permission_notices: Vec<TrashPermissionNotice>,
 }
 
+/// Per-item or per-directory failure recorded while emptying OS Trash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashEmptyError {
+    /// Path of the trashed item or Trash directory that could not be emptied.
+    pub path: PathBuf,
+    /// Human-readable error detail.
+    pub error: String,
+}
+
+/// Outcome summary emitted after inspecting (dry-run) or emptying OS Trash directories.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmptyTrashSummary {
+    /// Whether this run was a dry-run preview (no files or metadata deleted).
+    pub dry_run: bool,
+    /// Number of top-level trashed items removed (or previewed in dry-run).
+    pub items_removed: usize,
+    /// Total reclaimed (or reclaimable in dry-run) payload bytes.
+    pub bytes_freed: u64,
+    /// Number of entries/items that failed to delete.
+    pub failed_count: usize,
+    /// Detailed per-item or per-directory errors encountered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<TrashEmptyError>,
+    /// Non-fatal permission warnings (such as missing macOS Full Disk Access on `~/.Trash`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_notices: Vec<TrashPermissionNotice>,
+    /// Distinct OS Trash root directories inspected/emptied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trash_roots: Vec<PathBuf>,
+}
+
 /// Snapshot backend provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SnapshotProvider {

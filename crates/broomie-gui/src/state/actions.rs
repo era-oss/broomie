@@ -6,13 +6,14 @@ use broomie_core::monitor::ReapAction;
 use broomie_core::platform::CloudProvider;
 use broomie_core::recovery::{ConflictPolicy, MediaCategory, ScanMode};
 use broomie_core::{
-    AutoStartMode, DeletionMode, Language, OptimizationCategory, OptimizationSeverity, ScanProfile,
-    ThemeKind,
+    AutoStartMode, DeletionMode, ElevationPreference, Language, OptimizationCategory,
+    OptimizationSeverity, ScanProfile, ThemeKind,
 };
 
 use super::cleaner::{
-    CargoSweepOption, CleanerCategoryFilter, CleanerSubView, DevCachesSubView, DevEcosystem,
-    DomainFilterMode, DomainSortBy, RiskFilter,
+    AgentStorageSortBy, AiModelSortBy, CargoSweepOption, CleanerCategoryFilter, CleanerSortBy,
+    CleanerSubView, CloudSortBy, DevCachesSubView, DevEcosystem, DevSortBy, DomainFilterMode,
+    DomainSortBy, ExternalSortBy, GitHygieneSortBy, RiskFilter,
 };
 use super::disk::{AgeThresholdFilter, DiskSubView, DupesMode};
 use super::logs::{GuiLogFilter, GuiLogSessionFilter};
@@ -21,7 +22,9 @@ use super::monitor::ProcessSort;
 use super::permissions::PermissionId;
 use super::radar::{RadarSubView, RadarWindow};
 use super::recovery::{RecoveryInspectorTarget, RecoverySubTab, RecoveryViewMode};
-use super::tools::{AppSortBy, AppsSubView, OptimizeSubView, RemnantConfidenceFilter};
+use super::tools::{
+    AppSortBy, AppsSubView, OptimizeSubView, OrphanSortBy, RemnantConfidenceFilter,
+};
 use super::{GuiListKind, GuiSection, MonitorChartKind, MonitorSubView, SettingsTab, TaskSlot};
 
 /// Unified action enum dispatched by all 13 views, global overlays, keyboard shortcuts, and tray.
@@ -54,6 +57,7 @@ pub enum GuiAction {
     SubmitPasswordElevation,
     SubmitNativeElevation,
     CancelElevation,
+    ClearSessionElevationPassword,
 
     // Toasts
     DismissToast(u64),
@@ -86,6 +90,8 @@ pub enum GuiAction {
     SetCleanerCategoryFilter(CleanerCategoryFilter),
     SetCleanerRiskFilter(RiskFilter),
     ToggleCleanerAdminOnly,
+    SetCleanerSortBy(CleanerSortBy),
+    ToggleCleanerSortDir,
     ToggleCleanItem(String),
     SelectSafeCleanerItems,
     RequestCleanSafeItems,
@@ -95,6 +101,8 @@ pub enum GuiAction {
     DismissCleanBanner,
     SetExternalVolumeRoot(PathBuf),
     ScanExternalVolume,
+    SetExternalSortBy(ExternalSortBy),
+    ToggleExternalSortDir,
     ToggleExternalItem(String),
     ToggleSelectAllExternalItems,
     RequestCleanExternalVolume,
@@ -102,6 +110,14 @@ pub enum GuiAction {
     // Developer Cleanup
     SetDevCachesSubView(DevCachesSubView),
     SetDevEcosystemFilter(DevEcosystem),
+    SetDevSortBy(DevSortBy),
+    ToggleDevSortDir,
+    SetAiModelSortBy(AiModelSortBy),
+    ToggleAiModelSortDir,
+    SetAgentStorageSortBy(AgentStorageSortBy),
+    ToggleAgentStorageSortDir,
+    SetGitHygieneSortBy(GitHygieneSortBy),
+    ToggleGitHygieneSortDir,
     SetDevIdleDays(u64),
     ToggleDevIncludeRecent,
     SetDevSweepOption(CargoSweepOption),
@@ -196,6 +212,8 @@ pub enum GuiAction {
     ScanCloudCleanItems,
     SetCloudSearchQuery(String),
     SetCloudProviderFilter(Option<CloudProvider>),
+    SetCloudSortBy(CloudSortBy),
+    ToggleCloudSortDir,
     ToggleSelectAllCloudItems,
     RequestCleanCloudItems,
     SelectCleanerItem(Option<String>),
@@ -205,6 +223,7 @@ pub enum GuiAction {
     SetDomainFilterMode(DomainFilterMode),
     SetDomainBrowserFilter(Option<String>),
     SetDomainSortBy(DomainSortBy),
+    ToggleDomainSortDir,
     ToggleDomainSelection(String),
     ToggleSelectAllDomains,
     ClearDomainSelection,
@@ -282,8 +301,18 @@ pub enum GuiAction {
     ScanForcedUninstall(PathBuf),
     RequestCleanForcedUninstallRemnants,
     SetOrphanConfidenceFilter(Option<RemnantConfidenceFilter>),
+    SetOrphanKindFilter(Option<broomie_core::analyzer::RemnantKind>),
+    SetOrphanSearchQuery(String),
+    SetOrphanSortBy(OrphanSortBy),
+    ToggleOrphanSortDir,
+    ResetOrphanFilters,
+    InspectOrphanEntry(String),
     ToggleOrphanEntry(String),
+    SelectHighConfidenceOrphans,
+    ToggleSelectAllOrphans,
+    ClearOrphanSelection,
     RequestCleanOrphans,
+    RequestCleanSingleOrphan(String),
     SetOutdatedManagerFilter(Option<String>),
     TogglePackagePin {
         manager: String,
@@ -322,6 +351,17 @@ pub enum GuiAction {
         profile_name: String,
         interval_hours: u64,
     },
+    SetHygieneSchedule {
+        profile_name: String,
+        enabled: bool,
+        interval_hours: u64,
+        stale_days: Option<u64>,
+    },
+    SetHygieneStaleDays {
+        profile_name: String,
+        stale_days: u64,
+    },
+    OpenDevCacheSweepSchedule,
     RunHygieneProfile {
         profile_name: String,
         dry_run: bool,
@@ -364,6 +404,7 @@ pub enum GuiAction {
     SetMinReleaseAgeDays(u32),
     TogglePreUpgradeSnapshot,
     TogglePacketBandwidthProbe,
+    SetElevationPreference(ElevationPreference),
     SaveSettings,
     ResetSettingsDraft,
     RefreshPermissions,
@@ -373,6 +414,8 @@ pub enum GuiAction {
     /// One-click self-update: check GitHub Releases, then open the confirm dialog if newer.
     CheckAndUpdate,
     ApplyVerifiedUpdate,
+    ForceApplyUpdate,
+    ConfirmForceUpdate,
     /// Relaunch into the freshly installed version (runs pending installer on Windows).
     RestartAfterUpdate,
     DismissUpdateBanner,
@@ -407,6 +450,7 @@ pub enum GuiAction {
     SetRecoveryTrashRestoreDest(Option<PathBuf>),
     RequestUndoAuditSession(String),
     RequestRestoreSelectedTrash,
+    RequestEmptyTrash,
     RefreshRecoverySnapshots,
     SelectRecoverySnapshot(String),
     BrowseSnapshotPath(PathBuf),
@@ -528,7 +572,7 @@ pub enum GuiAction {
     ToggleSidebarVibrancy,
     ToggleInspector,
 
-    // UI 2.0 Wave A & Wave B Shared Contracts
+    // Navigation Sub-views, Inspectors, Overlays & Keyboard Shortcuts
     SetCleanerSubView(CleanerSubView),
     InspectCleanerItem(String),
     InspectDevItem(String),

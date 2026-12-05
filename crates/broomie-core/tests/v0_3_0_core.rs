@@ -534,6 +534,7 @@ async fn f09_windows_uninstaller_factory_reset_forced_uninstall_and_sentinel_han
         estimated_size_bytes: Some(50 * 1024 * 1024),
         installed_at: None,
         source: AppSource::WindowsUninstall,
+        icon_path: None,
     };
     let plan = infer_windows_silent_uninstall_plan(&win_app).expect("MSI silent plan");
     assert_eq!(plan.program, "msiexec.exe");
@@ -585,6 +586,7 @@ async fn f09_windows_uninstaller_factory_reset_forced_uninstall_and_sentinel_han
                 estimated_size_bytes: None,
                 installed_at: None,
                 source: AppSource::Other,
+                icon_path: None,
             }),
         },
     )
@@ -739,6 +741,7 @@ async fn f16_smart_predictive_persistence_trends_and_recovery_gate() {
                 estimated_size_bytes: None,
                 installed_at: None,
                 source: AppSource::Other,
+                icon_path: None,
             }),
         },
         CoreCommand::ScanForcedUninstall {

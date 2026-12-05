@@ -110,6 +110,33 @@ impl AppSortBy {
     }
 }
 
+/// Sort field for the Orphaned App Data list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OrphanSortBy {
+    #[default]
+    Confidence,
+    Size,
+    Name,
+    Kind,
+}
+
+impl OrphanSortBy {
+    pub const ALL: [Self; 4] = [Self::Confidence, Self::Size, Self::Name, Self::Kind];
+
+    pub const fn key_slug(self) -> &'static str {
+        match self {
+            Self::Confidence => "confidence",
+            Self::Size => "size",
+            Self::Name => "name",
+            Self::Kind => "kind",
+        }
+    }
+
+    pub const fn default_desc(self) -> bool {
+        matches!(self, Self::Confidence | Self::Size)
+    }
+}
+
 /// Confidence filter for Orphaned App Data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemnantConfidenceFilter {
@@ -497,10 +524,12 @@ impl GuiState {
         self.sync_uninstall_modal_totals();
     }
 
-    /// Returns filtered orphaned app data entries.
+    /// Returns filtered and sorted orphaned app data entries.
     pub fn filtered_orphaned_app_data(&self) -> Vec<&OrphanedAppEntry> {
-        let query = self.search_query.trim().to_ascii_lowercase();
-        self.orphaned_app_data
+        let local_query = self.orphan_search_query.trim().to_lowercase();
+        let lang = self.active_lang();
+        let mut out: Vec<&OrphanedAppEntry> = self
+            .orphaned_app_data
             .iter()
             .filter(|entry| {
                 if let Some(conf) = self.orphan_confidence_filter
@@ -508,16 +537,92 @@ impl GuiState {
                 {
                     return false;
                 }
-                if !query.is_empty() {
-                    let hay = format!("{} {}", entry.app_guess, entry.path.display())
-                        .to_ascii_lowercase();
-                    if !hay.contains(&query) {
+                if let Some(kind) = self.orphan_kind_filter
+                    && entry.kind != kind
+                {
+                    return false;
+                }
+                if !local_query.is_empty() {
+                    let display_title =
+                        super::friendly_orphan_title_localized(lang, &entry.app_guess);
+                    let hay = format!(
+                        "{} {} {} {} {} {}",
+                        entry.app_guess,
+                        display_title,
+                        entry.path.display(),
+                        entry.reason,
+                        super::format_remnant_kind(entry.kind),
+                        super::format_remnant_kind_localized(lang, entry.kind),
+                    )
+                    .to_lowercase();
+                    if !hay.contains(&local_query) {
                         return false;
                     }
                 }
                 true
             })
-            .collect()
+            .collect();
+
+        let desc = self.orphan_sort_desc;
+        out.sort_by(|a, b| {
+            let primary = match self.orphan_sort_by {
+                OrphanSortBy::Confidence => {
+                    let o = a.confidence.cmp(&b.confidence);
+                    if desc { o.reverse() } else { o }
+                }
+                OrphanSortBy::Size => {
+                    let o = a.size_bytes.cmp(&b.size_bytes);
+                    if desc { o.reverse() } else { o }
+                }
+                OrphanSortBy::Name => {
+                    let o = a
+                        .app_guess
+                        .to_ascii_lowercase()
+                        .cmp(&b.app_guess.to_ascii_lowercase());
+                    if desc { o.reverse() } else { o }
+                }
+                OrphanSortBy::Kind => {
+                    let o =
+                        super::format_remnant_kind(a.kind).cmp(super::format_remnant_kind(b.kind));
+                    if desc { o.reverse() } else { o }
+                }
+            };
+            primary
+                .then_with(|| b.confidence.cmp(&a.confidence))
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        out
+    }
+
+    /// Returns the currently inspected [`OrphanedAppEntry`], falling back to the first
+    /// visible filtered entry (or first scanned entry) when none is explicitly selected.
+    pub fn selected_orphan_entry(&self) -> Option<&OrphanedAppEntry> {
+        if let Some(id) = &self.selected_orphan_id
+            && let Some(found) = self.orphaned_app_data.iter().find(|o| &o.id == id)
+        {
+            return Some(found);
+        }
+        self.filtered_orphaned_app_data()
+            .into_iter()
+            .next()
+            .or_else(|| self.orphaned_app_data.first())
+    }
+
+    /// Returns `true` if any Orphaned App Data filter or local search is currently active.
+    pub fn has_active_orphan_filters(&self) -> bool {
+        self.orphan_confidence_filter.is_some()
+            || self.orphan_kind_filter.is_some()
+            || !self.orphan_search_query.trim().is_empty()
+    }
+
+    /// Returns `true` when at least one filtered orphan entry exists and all of them are selected.
+    pub fn are_all_filtered_orphans_selected(&self) -> bool {
+        let visible = self.filtered_orphaned_app_data();
+        !visible.is_empty()
+            && visible
+                .iter()
+                .all(|e| self.selected_orphan_ids.contains(&e.id))
     }
 
     /// Toggles selection of an orphan entry ID.
@@ -525,6 +630,57 @@ impl GuiState {
         if !self.selected_orphan_ids.remove(id) {
             self.selected_orphan_ids.insert(id.to_string());
         }
+    }
+
+    /// Selects all high-confidence orphaned app data entries.
+    pub fn select_high_confidence_orphans(&mut self) {
+        let ids: Vec<String> = self
+            .orphaned_app_data
+            .iter()
+            .filter(|e| e.confidence == RemnantConfidence::High)
+            .map(|e| e.id.clone())
+            .collect();
+        for id in ids {
+            self.selected_orphan_ids.insert(id);
+        }
+    }
+
+    /// Toggles selection across all currently visible filtered orphan entries.
+    pub fn toggle_select_all_visible_orphans(&mut self) {
+        let visible_ids: Vec<String> = self
+            .filtered_orphaned_app_data()
+            .into_iter()
+            .map(|e| e.id.clone())
+            .collect();
+        if visible_ids.is_empty() {
+            return;
+        }
+        let all_selected = visible_ids
+            .iter()
+            .all(|id| self.selected_orphan_ids.contains(id));
+        if all_selected {
+            for id in visible_ids {
+                self.selected_orphan_ids.remove(&id);
+            }
+        } else {
+            for id in visible_ids {
+                self.selected_orphan_ids.insert(id);
+            }
+        }
+    }
+
+    /// Clears all selected orphan entry IDs.
+    pub fn clear_orphan_selection(&mut self) {
+        self.selected_orphan_ids.clear();
+    }
+
+    /// Resets all Orphaned App Data filters and local search query.
+    pub fn reset_orphan_filters(&mut self) {
+        self.orphan_confidence_filter = None;
+        self.orphan_kind_filter = None;
+        self.orphan_search_query.clear();
+        #[cfg(feature = "rune-ui")]
+        self.widgets.orphan_search_edit.clear();
     }
 
     /// Returns filtered outdated packages.

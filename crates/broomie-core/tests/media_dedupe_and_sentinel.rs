@@ -21,7 +21,7 @@ fn linux_x86_64_profile() -> PlatformProfile {
     PlatformProfile {
         os: OsKind::Linux(LinuxDistro::Arch),
         arch: "x86_64".to_string(),
-        hostname: "m3-test-host".to_string(),
+        hostname: "test-host".to_string(),
         is_wsl: false,
         is_container: false,
         desktop_env: None,
@@ -424,7 +424,7 @@ async fn handle_sentinel_candidate_records_remnants_and_list_sentinel_events_ret
 }
 
 #[tokio::test]
-async fn mock_backend_emits_expected_events_for_all_m3_commands() {
+async fn mock_backend_emits_media_broken_files_and_sentinel_events() {
     let mock = MockCoreBackend::new();
     let root = PathBuf::from("/home/mock-user/Pictures");
 

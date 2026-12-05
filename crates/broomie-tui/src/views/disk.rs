@@ -1091,6 +1091,104 @@ fn append_volume_space_breakdown_lines(
             Style::default().fg(palette.danger),
         ),
     ]));
+    if let Some(ref btrfs) = bd.btrfs_audit {
+        lines.push(Line::from(Span::styled(
+            format!("  ▸ {}", tr(lang, "btrfs.audit_title")),
+            Style::default().fg(palette.info),
+        )));
+        if let Some(ref meta) = btrfs.metadata {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("    • {}: ", tr(lang, "btrfs.metadata_alloc")),
+                    palette.muted_style(),
+                ),
+                Span::styled(
+                    format!(
+                        "{} / {} ({:.1}%, {} sparse — {})",
+                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.bytes_used),
+                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.total_bytes),
+                        meta.usage_percent(),
+                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.sparse_bytes),
+                        meta.profile_label,
+                    ),
+                    Style::default().fg(if meta.is_bloated() {
+                        palette.warning
+                    } else {
+                        palette.accent
+                    }),
+                ),
+            ]));
+            if meta.is_dup {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("    • {}: ", tr(lang, "btrfs.metadata_dup_impact")),
+                        palette.muted_style(),
+                    ),
+                    Span::raw(format!(
+                        "{} / {} ({}x, {} sparse physical)",
+                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.disk_used),
+                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.disk_total),
+                        meta.dup_multiplier,
+                        broomie_core::analyzer::format_btrfs_binary_bytes(
+                            meta.physical_sparse_bytes,
+                        ),
+                    )),
+                ]));
+            }
+            if let Some(ref ex) = meta.exclusive_operation {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("    • {}: ", tr(lang, "btrfs.balance_status")),
+                        palette.muted_style(),
+                    ),
+                    Span::raw(ex.clone()),
+                ]));
+            }
+        }
+        if !btrfs.snapper_configs.is_empty() {
+            let cfgs: Vec<String> = btrfs
+                .snapper_configs
+                .iter()
+                .map(|c| format!("{} ({})", c.name, c.subvolume.display()))
+                .collect();
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("    • {}: ", tr(lang, "btrfs.snapper_configs")),
+                    palette.muted_style(),
+                ),
+                Span::raw(cfgs.join(", ")),
+            ]));
+        }
+        if let Some(cnt) = btrfs.accessible_snapshot_count {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("    • {}: ", tr(lang, "btrfs.snapper_snapshots")),
+                    palette.muted_style(),
+                ),
+                Span::raw(format!(
+                    "{cnt} (subvolumes: {})",
+                    btrfs.btrfs_subvolumes.len()
+                )),
+            ]));
+        } else if btrfs.root_required_for_snapshots {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("    • {}: ", tr(lang, "btrfs.snapper_snapshots")),
+                    palette.muted_style(),
+                ),
+                Span::styled(
+                    "Root privileges required",
+                    Style::default().fg(palette.warning),
+                ),
+            ]));
+        }
+        for hint in &btrfs.cli_hints {
+            lines.push(Line::from(Span::styled(
+                format!("    • {}: {hint}", tr(lang, "btrfs.root_hint")),
+                palette.muted_style(),
+            )));
+        }
+    }
 }
 
 fn append_package_ownership_lines(

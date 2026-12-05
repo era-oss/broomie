@@ -22,6 +22,7 @@ pub mod smart_samples;
 pub mod snapshots;
 pub mod vault;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -45,12 +46,15 @@ pub use smart_samples::SmartSampleRecord;
 pub use snapshots::{DirGrowthRecord, DirSnapshot, ProcessWriteSample, ProcessWriteSummary};
 pub use vault::VaultEntryRecord;
 
-const SCHEMA_V1: &str = r#"
+/// Consolidated baseline SQLite schema (v1) covering all Broomie storage tables and indexes.
+const BASELINE_SCHEMA_V1: &str = r#"
+-- Migration metadata
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version     INTEGER PRIMARY KEY,
     applied_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Audit logs and reclaimed-space analytics
 CREATE TABLE IF NOT EXISTS audit_logs (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id     TEXT NOT NULL,
@@ -63,10 +67,10 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     outcome        TEXT NOT NULL,
     error_msg      TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_audit_logs_ts
+    ON audit_logs (timestamp_ms DESC, id DESC);
 
-CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs (timestamp_ms DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_audit_logs_session ON audit_logs (session_id);
-
+-- Junk Radar directory growth and process write telemetry
 CREATE TABLE IF NOT EXISTS dir_snapshots (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id      TEXT NOT NULL,
@@ -76,7 +80,6 @@ CREATE TABLE IF NOT EXISTS dir_snapshots (
     size_bytes      INTEGER NOT NULL,
     file_count      INTEGER NOT NULL
 );
-
 CREATE INDEX IF NOT EXISTS idx_dir_snapshots_path_ts
     ON dir_snapshots (dir_path, captured_at_ms);
 CREATE INDEX IF NOT EXISTS idx_dir_snapshots_ts
@@ -91,27 +94,28 @@ CREATE TABLE IF NOT EXISTS process_write_samples (
     bytes_written_delta  INTEGER NOT NULL,
     rate_bytes_per_sec   REAL NOT NULL
 );
-
 CREATE INDEX IF NOT EXISTS idx_proc_writes_ts_group
     ON process_write_samples (captured_at_ms, app_group, process_name);
-"#;
 
-const SCHEMA_V2: &str = r#"
+-- Perceptual media deduplication cache
 CREATE TABLE IF NOT EXISTS media_hashes (
-    path        TEXT PRIMARY KEY,
-    mtime_secs  INTEGER NOT NULL,
-    size_bytes  INTEGER NOT NULL,
-    kind        TEXT NOT NULL,
-    dhash       INTEGER,
-    audio_key   TEXT,
-    width       INTEGER,
-    height      INTEGER,
-    bitrate     INTEGER,
-    duration_ms INTEGER,
-    updated_at_ms INTEGER NOT NULL
+    path          TEXT PRIMARY KEY,
+    mtime_secs    INTEGER NOT NULL,
+    size_bytes    INTEGER NOT NULL,
+    kind          TEXT NOT NULL,
+    dhash         INTEGER,
+    audio_key     TEXT,
+    width         INTEGER,
+    height        INTEGER,
+    bitrate       INTEGER,
+    duration_ms   INTEGER,
+    updated_at_ms INTEGER NOT NULL,
+    is_lossless   INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_media_hashes_kind ON media_hashes (kind);
+CREATE INDEX IF NOT EXISTS idx_media_hashes_updated_at
+    ON media_hashes (updated_at_ms);
 
+-- Background sentinel remnant events
 CREATE TABLE IF NOT EXISTS sentinel_events (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     captured_at_ms INTEGER NOT NULL,
@@ -123,24 +127,25 @@ CREATE TABLE IF NOT EXISTS sentinel_events (
     detail_json    TEXT NOT NULL,
     acknowledged   INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_sentinel_events_ts ON sentinel_events (captured_at_ms DESC, id DESC);
-"#;
+CREATE INDEX IF NOT EXISTS idx_sentinel_events_ts
+    ON sentinel_events (captured_at_ms DESC, id DESC);
 
-const SCHEMA_V3: &str = r#"
+-- File recovery sessions and discovered candidates
 CREATE TABLE IF NOT EXISTS recovery_sessions (
-    id              TEXT PRIMARY KEY,
-    source_path     TEXT NOT NULL,
-    source_kind     TEXT NOT NULL,
-    filesystem      TEXT NOT NULL,
-    scan_mode       TEXT NOT NULL,
-    tier_mask       INTEGER NOT NULL,
-    total_bytes     INTEGER NOT NULL,
-    scanned_bytes   INTEGER NOT NULL,
-    status          TEXT NOT NULL,
-    bad_ranges_json TEXT NOT NULL DEFAULT '[]',
-    candidate_count INTEGER NOT NULL DEFAULT 0,
-    created_at_ms   INTEGER NOT NULL,
-    updated_at_ms   INTEGER NOT NULL
+    id                  TEXT PRIMARY KEY,
+    source_path         TEXT NOT NULL,
+    source_kind         TEXT NOT NULL,
+    filesystem          TEXT NOT NULL,
+    scan_mode           TEXT NOT NULL,
+    tier_mask           INTEGER NOT NULL,
+    total_bytes         INTEGER NOT NULL,
+    scanned_bytes       INTEGER NOT NULL,
+    status              TEXT NOT NULL,
+    bad_ranges_json     TEXT NOT NULL DEFAULT '[]',
+    candidate_count     INTEGER NOT NULL DEFAULT 0,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    last_scanned_offset INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_recovery_sessions_updated
     ON recovery_sessions (updated_at_ms DESC, created_at_ms DESC, id DESC);
@@ -165,16 +170,8 @@ CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session
     ON recovery_candidates (session_id, id);
 CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session_cat
     ON recovery_candidates (session_id, category, recoverability);
-"#;
 
-const SCHEMA_V4_INDEXES: &str = r#"
-CREATE INDEX IF NOT EXISTS idx_media_hashes_updated_at
-    ON media_hashes (updated_at_ms);
-DROP INDEX IF EXISTS idx_audit_logs_session;
-DROP INDEX IF EXISTS idx_media_hashes_kind;
-"#;
-
-const SCHEMA_V5: &str = r#"
+-- Exportable disk tree snapshots and predictive S.M.A.R.T. health samples
 CREATE TABLE IF NOT EXISTS disk_snapshots (
     id             TEXT PRIMARY KEY,
     root_path      TEXT NOT NULL,
@@ -209,9 +206,8 @@ CREATE TABLE IF NOT EXISTS smart_samples (
 );
 CREATE INDEX IF NOT EXISTS idx_smart_samples_device_time
     ON smart_samples (device_id, sampled_at_ms DESC);
-"#;
 
-const SCHEMA_V6: &str = r#"
+-- OS privacy hardening rollback log
 CREATE TABLE IF NOT EXISTS privacy_rollback_entries (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     rule_id        TEXT NOT NULL,
@@ -223,9 +219,8 @@ CREATE TABLE IF NOT EXISTS privacy_rollback_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_privacy_rollback_rule_time
     ON privacy_rollback_entries (rule_id, applied_at_ms DESC);
-"#;
 
-const SCHEMA_V7: &str = r#"
+-- Application install traces and CoW recovery vault
 CREATE TABLE IF NOT EXISTS install_traces (
     id                  TEXT PRIMARY KEY,
     app_name            TEXT NOT NULL,
@@ -255,8 +250,588 @@ CREATE INDEX IF NOT EXISTS idx_vault_entries_created_at
     ON vault_entries (created_at DESC, id DESC);
 "#;
 
-/// Current SQLite schema version supported by this build.
-pub const LATEST_SCHEMA_VERSION: i64 = 7;
+/// Current SQLite schema version supported by this build (consolidated baseline v1).
+pub const LATEST_SCHEMA_VERSION: i64 = 1;
+
+/// Highest pre-squash incremental schema version (`v0.1.0`..`v0.8.0`) recognized during upgrades.
+pub const LEGACY_MAX_SCHEMA_VERSION: i64 = 7;
+
+struct ColumnSpec {
+    name: &'static str,
+    alter_definition: Option<&'static str>,
+}
+
+struct TableSpec {
+    name: &'static str,
+    columns: &'static [ColumnSpec],
+}
+
+const BASELINE_TABLES: &[TableSpec] = &[
+    TableSpec {
+        name: "audit_logs",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "session_id",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "timestamp_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "cleaner_id",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "path",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "size_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "deletion_mode",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "risk_level",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "outcome",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "error_msg",
+                alter_definition: Some("TEXT"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "dir_snapshots",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "session_id",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "captured_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "dir_path",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "category",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "size_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "file_count",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "process_write_samples",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "captured_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "pid",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "process_name",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "app_group",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "bytes_written_delta",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "rate_bytes_per_sec",
+                alter_definition: Some("REAL NOT NULL DEFAULT 0.0"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "media_hashes",
+        columns: &[
+            ColumnSpec {
+                name: "path",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "mtime_secs",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "size_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "kind",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "dhash",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "audio_key",
+                alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "width",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "height",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "bitrate",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "duration_ms",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "updated_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "is_lossless",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "sentinel_events",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "captured_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "app_name",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "trigger_path",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "event_kind",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "remnant_count",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "remnant_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "detail_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '{}'"),
+            },
+            ColumnSpec {
+                name: "acknowledged",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "recovery_sessions",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "source_path",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "source_kind",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "filesystem",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "scan_mode",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "tier_mask",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "total_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "scanned_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "status",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "bad_ranges_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '[]'"),
+            },
+            ColumnSpec {
+                name: "candidate_count",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "created_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "updated_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "last_scanned_offset",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "recovery_candidates",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "session_id",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "tier",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "offset",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "extents_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '[]'"),
+            },
+            ColumnSpec {
+                name: "size_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "kind",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "category",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "original_name",
+                alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "virtual_path",
+                alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "validation_level",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "recoverability",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "intact_pct",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "timestamps_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '{}'"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "disk_snapshots",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "root_path",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "label",
+                alter_definition: Some("TEXT"),
+            },
+            ColumnSpec {
+                name: "captured_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "total_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "file_count",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "dir_count",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "payload_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '{}'"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "smart_samples",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "device_id",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "model",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "protocol",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "sampled_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "grade",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "temperature_c",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "wear_percent",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "reallocated_sectors",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "pending_sectors",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "uncorrectable_sectors",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "command_timeouts",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "reported_uncorrect",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "nvme_critical_warning",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "nvme_available_spare",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "nvme_media_errors",
+                alter_definition: Some("INTEGER"),
+            },
+            ColumnSpec {
+                name: "reasons_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '[]'"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "privacy_rollback_entries",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "rule_id",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "target_key",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "previous_value",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "applied_value",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "applied_at_ms",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "reverted_at_ms",
+                alter_definition: Some("INTEGER"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "install_traces",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "app_name",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "created_at",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "roots_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '[]'"),
+            },
+            ColumnSpec {
+                name: "added_paths_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '[]'"),
+            },
+            ColumnSpec {
+                name: "modified_paths_json",
+                alter_definition: Some("TEXT NOT NULL DEFAULT '[]'"),
+            },
+            ColumnSpec {
+                name: "total_added_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+        ],
+    },
+    TableSpec {
+        name: "vault_entries",
+        columns: &[
+            ColumnSpec {
+                name: "id",
+                alter_definition: None,
+            },
+            ColumnSpec {
+                name: "original_path",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "vault_path",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "size_bytes",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+            ColumnSpec {
+                name: "blake3_hex",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "created_at",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "expires_at",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "watched_root",
+                alter_definition: Some("TEXT NOT NULL DEFAULT ''"),
+            },
+            ColumnSpec {
+                name: "used_cow_clone",
+                alter_definition: Some("INTEGER NOT NULL DEFAULT 0"),
+            },
+        ],
+    },
+];
+
+const BASELINE_INDEXES: &[&str] = &[
+    "idx_audit_logs_ts",
+    "idx_dir_snapshots_path_ts",
+    "idx_dir_snapshots_ts",
+    "idx_proc_writes_ts_group",
+    "idx_media_hashes_updated_at",
+    "idx_sentinel_events_ts",
+    "idx_recovery_sessions_updated",
+    "idx_recovery_candidates_session",
+    "idx_recovery_candidates_session_cat",
+    "idx_disk_snapshots_root_time",
+    "idx_smart_samples_device_time",
+    "idx_privacy_rollback_rule_time",
+    "idx_install_traces_created_at",
+    "idx_vault_entries_expires_at",
+    "idx_vault_entries_created_at",
+];
+
+const LEGACY_DEPRECATED_INDEXES: &[&str] = &["idx_audit_logs_session", "idx_media_hashes_kind"];
 
 const DEFAULT_TELEMETRY_RETENTION_DAYS: i64 = 30;
 const DISK_SNAPSHOT_RETENTION_DAYS: i64 = 90;
@@ -1049,13 +1624,143 @@ fn prune_retention_all_conn(
     Ok(del_dirs + del_writes + del_sessions + del_media + del_disk_snapshots + del_smart_samples)
 }
 
-fn read_schema_version_if_present(conn: &Connection) -> Result<Option<i64>, StorageError> {
-    match conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
-        row.get::<_, Option<i64>>(0)
-    }) {
-        Ok(ver) => Ok(ver),
-        Err(err) if is_missing_table_error(&err) => Ok(None),
-        Err(err) => Err(StorageError::Sqlite(err)),
+fn read_user_version(conn: &Connection) -> Result<i64, StorageError> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaMigrationsState {
+    Missing,
+    Empty {
+        is_canonical: bool,
+    },
+    Populated {
+        count: i64,
+        min_ver: i64,
+        max_ver: i64,
+        is_canonical: bool,
+    },
+}
+
+fn read_schema_migrations_state(conn: &Connection) -> Result<SchemaMigrationsState, StorageError> {
+    let cols = table_columns(conn, "schema_migrations")?;
+    if cols.is_empty() {
+        return Ok(SchemaMigrationsState::Missing);
+    }
+    let is_canonical = cols.len() == 2 && cols.contains("version") && cols.contains("applied_at");
+    let (count, min_ver, max_ver): (i64, Option<i64>, Option<i64>) = conn.query_row(
+        "SELECT COUNT(*), MIN(version), MAX(version) FROM schema_migrations",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if count == 0 {
+        return Ok(SchemaMigrationsState::Empty { is_canonical });
+    }
+    Ok(SchemaMigrationsState::Populated {
+        count,
+        min_ver: min_ver.unwrap_or(0),
+        max_ver: max_ver.unwrap_or(0),
+        is_canonical,
+    })
+}
+
+fn all_baseline_tables_exist(conn: &Connection) -> Result<bool, StorageError> {
+    for table in BASELINE_TABLES {
+        let cols = table_columns(conn, table.name)?;
+        if cols.is_empty() || !table.columns.iter().all(|col| cols.contains(col.name)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Detects whether a database on disk was written by a schema version newer than supported.
+///
+/// Reconciliation policy:
+/// - Real pre-squash legacy releases (`v0.1.0`..`v0.8.0`) recorded versions `1..=7` in
+///   `schema_migrations` while leaving `PRAGMA user_version = 0`.
+/// - Simulated legacy snapshots with `PRAGMA user_version` in `2..=7` are only reconciled when
+///   they clearly carry pre-squash artifacts (non-canonical `schema_migrations` columns such as
+///   `name`/`checksum`, incomplete baseline tables without `schema_migrations`, or full `1..=7`
+///   legacy step rows with `user_version == 7`).
+/// - Any post-squash future database (`PRAGMA user_version >= 2` with canonical squashed/incremental
+///   migrations or complete baseline tables, `PRAGMA user_version == 1` paired with
+///   `MAX(schema_migrations.version) > 1`, or any version `> 7`) is rejected fail-closed so a
+///   newer schema is never downgraded or mutated.
+fn detect_newer_schema_version(conn: &Connection) -> Result<Option<i64>, StorageError> {
+    let user_ver = read_user_version(conn)?;
+    if user_ver > LEGACY_MAX_SCHEMA_VERSION {
+        return Ok(Some(user_ver));
+    }
+
+    let mig_state = read_schema_migrations_state(conn)?;
+    if let SchemaMigrationsState::Populated { max_ver, .. } = mig_state
+        && max_ver > LEGACY_MAX_SCHEMA_VERSION
+    {
+        return Ok(Some(max_ver));
+    }
+
+    if user_ver == 0 {
+        return Ok(None);
+    }
+
+    if user_ver == LATEST_SCHEMA_VERSION {
+        if let SchemaMigrationsState::Populated { max_ver, .. } = mig_state
+            && max_ver > LATEST_SCHEMA_VERSION
+        {
+            return Ok(Some(max_ver));
+        }
+        return Ok(None);
+    }
+
+    // `LATEST_SCHEMA_VERSION < user_ver <= LEGACY_MAX_SCHEMA_VERSION` (`2..=7`):
+    // Distinguish simulated pre-squash legacy snapshots from post-squash `v2..=v7` DBs.
+    match mig_state {
+        SchemaMigrationsState::Missing => {
+            let has_audit_logs = !table_columns(conn, "audit_logs")?.is_empty();
+            if has_audit_logs && !all_baseline_tables_exist(conn)? {
+                return Ok(None);
+            }
+            Ok(Some(user_ver))
+        }
+        SchemaMigrationsState::Empty { is_canonical } => {
+            if !is_canonical {
+                return Ok(None);
+            }
+            let has_audit_logs = !table_columns(conn, "audit_logs")?.is_empty();
+            if has_audit_logs && !all_baseline_tables_exist(conn)? {
+                return Ok(None);
+            }
+            Ok(Some(user_ver))
+        }
+        SchemaMigrationsState::Populated {
+            count,
+            min_ver,
+            max_ver,
+            is_canonical,
+        } => {
+            if max_ver > user_ver {
+                return Ok(Some(max_ver));
+            }
+            if !is_canonical {
+                return Ok(None);
+            }
+            if user_ver == LEGACY_MAX_SCHEMA_VERSION
+                && count == LEGACY_MAX_SCHEMA_VERSION
+                && min_ver == 1
+                && max_ver == LEGACY_MAX_SCHEMA_VERSION
+            {
+                return Ok(None);
+            }
+            if min_ver == 1
+                && count == max_ver
+                && max_ver < LEGACY_MAX_SCHEMA_VERSION
+                && !all_baseline_tables_exist(conn)?
+            {
+                return Ok(None);
+            }
+            Ok(Some(user_ver.max(max_ver)))
+        }
     }
 }
 
@@ -1066,24 +1771,130 @@ fn newer_schema_version_error(found_version: i64) -> StorageError {
 }
 
 fn check_not_newer_schema(conn: &Connection) -> Result<(), StorageError> {
-    if let Some(ver) = read_schema_version_if_present(conn)?
-        && ver > LATEST_SCHEMA_VERSION
-    {
+    if let Some(ver) = detect_newer_schema_version(conn)? {
         return Err(newer_schema_version_error(ver));
     }
     Ok(())
 }
 
-fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, StorageError> {
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, StorageError> {
     let sql = format!("PRAGMA table_info({table})");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut cols = HashSet::new();
     for col in rows {
-        if col? == column {
-            return Ok(true);
+        cols.insert(col?.to_ascii_lowercase());
+    }
+    Ok(cols)
+}
+
+fn existing_index_names(conn: &Connection) -> Result<HashSet<String>, StorageError> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut names = HashSet::new();
+    for name in rows {
+        names.insert(name?.to_ascii_lowercase());
+    }
+    Ok(names)
+}
+
+fn is_schema_reconciled(conn: &Connection) -> Result<bool, StorageError> {
+    if read_user_version(conn)? != LATEST_SCHEMA_VERSION {
+        return Ok(false);
+    }
+
+    let mig_cols = table_columns(conn, "schema_migrations")?;
+    if mig_cols.len() != 2 || !mig_cols.contains("version") || !mig_cols.contains("applied_at") {
+        return Ok(false);
+    }
+
+    let (count, max_ver): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if count != 1 || max_ver != LATEST_SCHEMA_VERSION {
+        return Ok(false);
+    }
+
+    for table in BASELINE_TABLES {
+        let cols = table_columns(conn, table.name)?;
+        if cols.is_empty() || !table.columns.iter().all(|col| cols.contains(col.name)) {
+            return Ok(false);
         }
     }
-    Ok(false)
+
+    let indexes = existing_index_names(conn)?;
+    if !BASELINE_INDEXES.iter().all(|idx| indexes.contains(*idx)) {
+        return Ok(false);
+    }
+    if LEGACY_DEPRECATED_INDEXES
+        .iter()
+        .any(|idx| indexes.contains(*idx))
+    {
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+fn reconcile_missing_columns(conn: &Connection) -> Result<(), StorageError> {
+    for table in BASELINE_TABLES {
+        let existing = table_columns(conn, table.name)?;
+        if existing.is_empty() {
+            // Table does not exist yet; BASELINE_SCHEMA_V1 creates it with all columns.
+            continue;
+        }
+        for col in table.columns {
+            let Some(alter_def) = col.alter_definition else {
+                continue;
+            };
+            if !existing.contains(col.name) {
+                let sql = format!(
+                    "ALTER TABLE {} ADD COLUMN {} {}",
+                    table.name, col.name, alter_def
+                );
+                conn.execute(&sql, [])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn drop_legacy_deprecated_indexes(conn: &Connection) -> Result<(), StorageError> {
+    for idx_name in LEGACY_DEPRECATED_INDEXES {
+        let sql = format!("DROP INDEX IF EXISTS {idx_name}");
+        conn.execute(&sql, [])?;
+    }
+    Ok(())
+}
+
+fn reconcile_schema_migrations(conn: &Connection) -> Result<(), StorageError> {
+    let cols = table_columns(conn, "schema_migrations")?;
+    let is_canonical = cols.len() == 2 && cols.contains("version") && cols.contains("applied_at");
+    if is_canonical {
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE version != ?1",
+            [LATEST_SCHEMA_VERSION],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
+            [LATEST_SCHEMA_VERSION],
+        )?;
+    } else {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS schema_migrations;
+             CREATE TABLE schema_migrations (
+                 version     INTEGER PRIMARY KEY,
+                 applied_at  TEXT NOT NULL DEFAULT (datetime('now'))
+             );",
+        )?;
+        conn.execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            [LATEST_SCHEMA_VERSION],
+        )?;
+    }
+    Ok(())
 }
 
 fn retry_on_busy<T, F>(mut op: F) -> Result<T, StorageError>
@@ -1111,64 +1922,18 @@ where
 }
 
 fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
-    if let Some(current_version) = read_schema_version_if_present(conn)? {
-        if current_version == LATEST_SCHEMA_VERSION {
-            return Ok(());
-        }
-        if current_version > LATEST_SCHEMA_VERSION {
-            return Err(newer_schema_version_error(current_version));
-        }
+    check_not_newer_schema(conn)?;
+    if is_schema_reconciled(conn)? {
+        return Ok(());
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(SCHEMA_V1)?;
-    let current_version: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-        [],
-        |row| row.get(0),
-    )?;
-    if current_version > LATEST_SCHEMA_VERSION {
-        return Err(newer_schema_version_error(current_version));
-    }
-    if current_version < 1 {
-        tx.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])?;
-    }
-    if current_version < 2 {
-        tx.execute_batch(SCHEMA_V2)?;
-        tx.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])?;
-    }
-    if current_version < 3 {
-        tx.execute_batch(SCHEMA_V3)?;
-        tx.execute("INSERT INTO schema_migrations (version) VALUES (3)", [])?;
-    }
-    if current_version < 4 {
-        if !has_column(&tx, "recovery_sessions", "last_scanned_offset")? {
-            tx.execute(
-                "ALTER TABLE recovery_sessions ADD COLUMN last_scanned_offset INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        if !has_column(&tx, "media_hashes", "is_lossless")? {
-            tx.execute(
-                "ALTER TABLE media_hashes ADD COLUMN is_lossless INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        tx.execute_batch(SCHEMA_V4_INDEXES)?;
-        tx.execute("INSERT INTO schema_migrations (version) VALUES (4)", [])?;
-    }
-    if current_version < 5 {
-        tx.execute_batch(SCHEMA_V5)?;
-        tx.execute("INSERT INTO schema_migrations (version) VALUES (5)", [])?;
-    }
-    if current_version < 6 {
-        tx.execute_batch(SCHEMA_V6)?;
-        tx.execute("INSERT INTO schema_migrations (version) VALUES (6)", [])?;
-    }
-    if current_version < 7 {
-        tx.execute_batch(SCHEMA_V7)?;
-        tx.execute("INSERT INTO schema_migrations (version) VALUES (7)", [])?;
-    }
+    check_not_newer_schema(&tx)?;
+    reconcile_missing_columns(&tx)?;
+    tx.execute_batch(BASELINE_SCHEMA_V1)?;
+    drop_legacy_deprecated_indexes(&tx)?;
+    reconcile_schema_migrations(&tx)?;
+    tx.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
 }
@@ -1179,6 +1944,295 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    const LEGACY_V1_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+        version     INTEGER PRIMARY KEY,
+        applied_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS audit_logs (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id     TEXT NOT NULL,
+        timestamp_ms   INTEGER NOT NULL,
+        cleaner_id     TEXT NOT NULL,
+        path           TEXT NOT NULL,
+        size_bytes     INTEGER NOT NULL,
+        deletion_mode  TEXT NOT NULL,
+        risk_level     TEXT NOT NULL,
+        outcome        TEXT NOT NULL,
+        error_msg      TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs (timestamp_ms DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_session ON audit_logs (session_id);
+    CREATE TABLE IF NOT EXISTS dir_snapshots (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id      TEXT NOT NULL,
+        captured_at_ms  INTEGER NOT NULL,
+        dir_path        TEXT NOT NULL,
+        category        TEXT NOT NULL,
+        size_bytes      INTEGER NOT NULL,
+        file_count      INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_dir_snapshots_path_ts ON dir_snapshots (dir_path, captured_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_dir_snapshots_ts ON dir_snapshots (captured_at_ms);
+    CREATE TABLE IF NOT EXISTS process_write_samples (
+        id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+        captured_at_ms       INTEGER NOT NULL,
+        pid                  INTEGER NOT NULL,
+        process_name         TEXT NOT NULL,
+        app_group            TEXT NOT NULL,
+        bytes_written_delta  INTEGER NOT NULL,
+        rate_bytes_per_sec   REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_proc_writes_ts_group
+        ON process_write_samples (captured_at_ms, app_group, process_name);
+    "#;
+
+    const LEGACY_V2_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS media_hashes (
+        path          TEXT PRIMARY KEY,
+        mtime_secs    INTEGER NOT NULL,
+        size_bytes    INTEGER NOT NULL,
+        kind          TEXT NOT NULL,
+        dhash         INTEGER,
+        audio_key     TEXT,
+        width         INTEGER,
+        height        INTEGER,
+        bitrate       INTEGER,
+        duration_ms   INTEGER,
+        updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_media_hashes_kind ON media_hashes (kind);
+    CREATE TABLE IF NOT EXISTS sentinel_events (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        captured_at_ms INTEGER NOT NULL,
+        app_name       TEXT NOT NULL,
+        trigger_path   TEXT NOT NULL,
+        event_kind     TEXT NOT NULL,
+        remnant_count  INTEGER NOT NULL,
+        remnant_bytes  INTEGER NOT NULL,
+        detail_json    TEXT NOT NULL,
+        acknowledged   INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_sentinel_events_ts ON sentinel_events (captured_at_ms DESC, id DESC);
+    "#;
+
+    const LEGACY_V3_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS recovery_sessions (
+        id              TEXT PRIMARY KEY,
+        source_path     TEXT NOT NULL,
+        source_kind     TEXT NOT NULL,
+        filesystem      TEXT NOT NULL,
+        scan_mode       TEXT NOT NULL,
+        tier_mask       INTEGER NOT NULL,
+        total_bytes     INTEGER NOT NULL,
+        scanned_bytes   INTEGER NOT NULL,
+        status          TEXT NOT NULL,
+        bad_ranges_json TEXT NOT NULL DEFAULT '[]',
+        candidate_count INTEGER NOT NULL DEFAULT 0,
+        created_at_ms   INTEGER NOT NULL,
+        updated_at_ms   INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_recovery_sessions_updated
+        ON recovery_sessions (updated_at_ms DESC, created_at_ms DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS recovery_candidates (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id       TEXT NOT NULL REFERENCES recovery_sessions(id) ON DELETE CASCADE,
+        tier             INTEGER NOT NULL,
+        offset           INTEGER NOT NULL,
+        extents_json     TEXT NOT NULL,
+        size_bytes       INTEGER NOT NULL,
+        kind             TEXT NOT NULL,
+        category         TEXT NOT NULL,
+        original_name    TEXT,
+        virtual_path     TEXT,
+        validation_level TEXT NOT NULL,
+        recoverability   TEXT NOT NULL,
+        intact_pct       INTEGER,
+        timestamps_json  TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session
+        ON recovery_candidates (session_id, id);
+    CREATE INDEX IF NOT EXISTS idx_recovery_candidates_session_cat
+        ON recovery_candidates (session_id, category, recoverability);
+    "#;
+
+    const LEGACY_V4_INDEXES_DDL: &str = r#"
+    CREATE INDEX IF NOT EXISTS idx_media_hashes_updated_at ON media_hashes (updated_at_ms);
+    DROP INDEX IF EXISTS idx_audit_logs_session;
+    DROP INDEX IF EXISTS idx_media_hashes_kind;
+    "#;
+
+    const LEGACY_V5_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS disk_snapshots (
+        id             TEXT PRIMARY KEY,
+        root_path      TEXT NOT NULL,
+        label          TEXT,
+        captured_at_ms INTEGER NOT NULL,
+        total_bytes    INTEGER NOT NULL,
+        file_count     INTEGER NOT NULL,
+        dir_count      INTEGER NOT NULL,
+        payload_json   TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_disk_snapshots_root_time
+        ON disk_snapshots (root_path, captured_at_ms DESC);
+    CREATE TABLE IF NOT EXISTS smart_samples (
+        id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_id             TEXT NOT NULL,
+        model                 TEXT NOT NULL,
+        protocol              TEXT NOT NULL,
+        sampled_at_ms         INTEGER NOT NULL,
+        grade                 TEXT NOT NULL,
+        temperature_c         INTEGER,
+        wear_percent          INTEGER,
+        reallocated_sectors   INTEGER,
+        pending_sectors       INTEGER,
+        uncorrectable_sectors INTEGER,
+        command_timeouts      INTEGER,
+        reported_uncorrect    INTEGER,
+        nvme_critical_warning INTEGER,
+        nvme_available_spare  INTEGER,
+        nvme_media_errors     INTEGER,
+        reasons_json          TEXT NOT NULL DEFAULT '[]'
+    );
+    CREATE INDEX IF NOT EXISTS idx_smart_samples_device_time
+        ON smart_samples (device_id, sampled_at_ms DESC);
+    "#;
+
+    const LEGACY_V6_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS privacy_rollback_entries (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        rule_id        TEXT NOT NULL,
+        target_key     TEXT NOT NULL,
+        previous_value TEXT NOT NULL,
+        applied_value  TEXT NOT NULL,
+        applied_at_ms  INTEGER NOT NULL,
+        reverted_at_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_privacy_rollback_rule_time
+        ON privacy_rollback_entries (rule_id, applied_at_ms DESC);
+    "#;
+
+    const LEGACY_V7_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS install_traces (
+        id                  TEXT PRIMARY KEY,
+        app_name            TEXT NOT NULL,
+        created_at          TEXT NOT NULL,
+        roots_json          TEXT NOT NULL,
+        added_paths_json    TEXT NOT NULL,
+        modified_paths_json TEXT NOT NULL,
+        total_added_bytes   INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_install_traces_created_at
+        ON install_traces (created_at DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS vault_entries (
+        id             TEXT PRIMARY KEY,
+        original_path  TEXT NOT NULL,
+        vault_path     TEXT NOT NULL,
+        size_bytes     INTEGER NOT NULL,
+        blake3_hex     TEXT NOT NULL,
+        created_at     TEXT NOT NULL,
+        expires_at     TEXT NOT NULL,
+        watched_root   TEXT NOT NULL,
+        used_cow_clone INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_vault_entries_expires_at
+        ON vault_entries (expires_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_vault_entries_created_at
+        ON vault_entries (created_at DESC, id DESC);
+    "#;
+
+    fn seed_legacy_db_up_to(conn: &Connection, version: i64, set_user_version: bool) {
+        if version >= 1 {
+            conn.execute_batch(LEGACY_V1_DDL).expect("legacy v1");
+        }
+        if version >= 2 {
+            conn.execute_batch(LEGACY_V2_DDL).expect("legacy v2");
+        }
+        if version >= 3 {
+            conn.execute_batch(LEGACY_V3_DDL).expect("legacy v3");
+        }
+        if version >= 4 {
+            conn.execute(
+                "ALTER TABLE recovery_sessions ADD COLUMN last_scanned_offset INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .expect("legacy v4 col 1");
+            conn.execute(
+                "ALTER TABLE media_hashes ADD COLUMN is_lossless INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .expect("legacy v4 col 2");
+            conn.execute_batch(LEGACY_V4_INDEXES_DDL)
+                .expect("legacy v4 indexes");
+        }
+        if version >= 5 {
+            conn.execute_batch(LEGACY_V5_DDL).expect("legacy v5");
+        }
+        if version >= 6 {
+            conn.execute_batch(LEGACY_V6_DDL).expect("legacy v6");
+        }
+        if version >= 7 {
+            conn.execute_batch(LEGACY_V7_DDL).expect("legacy v7");
+        }
+        for v in 1..=version {
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (?1)", [v])
+                .expect("record legacy migration");
+        }
+        if set_user_version {
+            conn.pragma_update(None, "user_version", version)
+                .expect("set legacy user_version");
+        }
+    }
+
+    fn assert_squashed_v1_reconciled(db: &StorageDb) {
+        let guard = db.conn.lock().expect("lock db");
+        assert_eq!(LATEST_SCHEMA_VERSION, 1);
+        assert_eq!(
+            read_user_version(&guard).expect("read user_version"),
+            LATEST_SCHEMA_VERSION
+        );
+        let (count, max_ver): (i64, i64) = guard
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query schema_migrations");
+        assert_eq!(count, 1, "squashed schema_migrations must hold 1 row");
+        assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
+        let mig_cols = table_columns(&guard, "schema_migrations").expect("mig cols");
+        assert_eq!(mig_cols.len(), 2);
+        assert!(mig_cols.contains("version"));
+        assert!(mig_cols.contains("applied_at"));
+
+        for table in BASELINE_TABLES {
+            let cols = table_columns(&guard, table.name).expect("table cols");
+            assert!(!cols.is_empty(), "expected table `{}` to exist", table.name);
+            for col in table.columns {
+                assert!(
+                    cols.contains(col.name),
+                    "expected column `{}.{}` to exist",
+                    table.name,
+                    col.name
+                );
+            }
+        }
+
+        let indexes = existing_index_names(&guard).expect("index names");
+        for idx_name in BASELINE_INDEXES {
+            assert!(
+                indexes.contains(*idx_name),
+                "expected baseline index `{idx_name}` to exist"
+            );
+        }
+        for dropped_idx in LEGACY_DEPRECATED_INDEXES {
+            assert!(
+                !indexes.contains(*dropped_idx),
+                "deprecated index `{dropped_idx}` must not exist"
+            );
+        }
+    }
 
     #[test]
     fn open_file_db_and_migrations_are_idempotent() {
@@ -1492,10 +2546,7 @@ mod tests {
         // Create a V1-only database first.
         {
             let conn = Connection::open(&db_path).unwrap_or_else(|e| panic!("open raw v1: {e}"));
-            conn.execute_batch(SCHEMA_V1)
-                .unwrap_or_else(|e| panic!("apply v1: {e}"));
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
-                .unwrap_or_else(|e| panic!("record v1: {e}"));
+            seed_legacy_db_up_to(&conn, 1, false);
             conn.execute(
                 "INSERT INTO audit_logs (
                     session_id, timestamp_ms, cleaner_id, path, size_bytes,
@@ -1506,8 +2557,9 @@ mod tests {
             .unwrap_or_else(|e| panic!("insert v1 row: {e}"));
         }
 
-        // Opening via StorageDb upgrades V1 -> V2 -> V3 while preserving V1 data.
-        let db1 = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("upgrade v1 to v3: {e}"));
+        // Opening via StorageDb upgrades legacy V1 to squashed baseline V1 while preserving V1 data.
+        let db1 =
+            StorageDb::open(&db_path).unwrap_or_else(|e| panic!("upgrade v1 to baseline: {e}"));
         assert_eq!(
             db1.list_audit_logs(10)
                 .unwrap_or_else(|e| panic!("v1 data intact: {e}"))
@@ -1516,27 +2568,9 @@ mod tests {
         );
         drop(db1);
 
-        // Reopening is idempotent and leaves schema version at 3.
-        let db2 = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("reopen v3: {e}"));
-        {
-            let guard = db2.conn.lock().unwrap_or_else(|e| panic!("lock: {e}"));
-            let max_ver: i64 = guard
-                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                    r.get(0)
-                })
-                .unwrap_or_else(|e| panic!("query max version: {e}"));
-            assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
-            for ver in 1..=4_i64 {
-                let count: i64 = guard
-                    .query_row(
-                        "SELECT COUNT(*) FROM schema_migrations WHERE version = ?1",
-                        [ver],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_else(|e| panic!("count v{ver} migration rows: {e}"));
-                assert_eq!(count, 1, "migration version {ver} must appear once");
-            }
-        }
+        // Reopening is idempotent and leaves squashed baseline version at 1.
+        let db2 = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("reopen baseline: {e}"));
+        assert_squashed_v1_reconciled(&db2);
     }
 
     #[test]
@@ -1766,9 +2800,7 @@ mod tests {
         let v1_path = tmp.path().join("legacy_ro_v1.db");
         {
             let conn = Connection::open(&v1_path).expect("create v1");
-            conn.execute_batch(SCHEMA_V1).expect("apply v1");
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
-                .expect("insert v1 version");
+            seed_legacy_db_up_to(&conn, 1, false);
         }
         let ro_v1 = StorageDb::open_read_only(&v1_path)
             .expect("open v1 ro")
@@ -1845,14 +2877,7 @@ mod tests {
 
         {
             let conn = Connection::open(&db_path).unwrap_or_else(|e| panic!("open raw v2: {e}"));
-            conn.execute_batch(SCHEMA_V1)
-                .unwrap_or_else(|e| panic!("apply v1: {e}"));
-            conn.execute_batch(SCHEMA_V2)
-                .unwrap_or_else(|e| panic!("apply v2: {e}"));
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
-                .unwrap_or_else(|e| panic!("record v1: {e}"));
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])
-                .unwrap_or_else(|e| panic!("record v2: {e}"));
+            seed_legacy_db_up_to(&conn, 2, false);
             conn.execute(
                 "INSERT INTO media_hashes (
                     path, mtime_secs, size_bytes, kind, dhash, audio_key,
@@ -1863,55 +2888,16 @@ mod tests {
             .unwrap_or_else(|e| panic!("insert v2 media row: {e}"));
         }
 
-        let db1 = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("upgrade v2 to v3: {e}"));
+        let db1 =
+            StorageDb::open(&db_path).unwrap_or_else(|e| panic!("upgrade v2 to baseline: {e}"));
         let kept = db1
             .get_media_hash("/img/keep.png", 100, 2048)
             .unwrap_or_else(|e| panic!("read v2 media: {e}"));
         assert!(kept.is_some());
         drop(db1);
 
-        let db2 = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("reopen v3: {e}"));
-        let guard = db2.conn.lock().unwrap_or_else(|e| panic!("lock: {e}"));
-        let max_ver: i64 = guard
-            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                r.get(0)
-            })
-            .unwrap_or_else(|e| panic!("max version: {e}"));
-        assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
-
-        let count_v4: i64 = guard
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE version = 4",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or_else(|e| panic!("count v4: {e}"));
-        assert_eq!(count_v4, 1);
-
-        for idx_name in [
-            "idx_recovery_candidates_session",
-            "idx_recovery_candidates_session_cat",
-            "idx_media_hashes_updated_at",
-        ] {
-            let exists: i64 = guard
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
-                    [idx_name],
-                    |r| r.get(0),
-                )
-                .unwrap_or_else(|e| panic!("check index {idx_name}: {e}"));
-            assert_eq!(exists, 1, "index {idx_name} must exist");
-        }
-        for dropped_idx in ["idx_audit_logs_session", "idx_media_hashes_kind"] {
-            let exists: i64 = guard
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
-                    [dropped_idx],
-                    |r| r.get(0),
-                )
-                .unwrap_or_else(|e| panic!("check dropped index {dropped_idx}: {e}"));
-            assert_eq!(exists, 0, "unused index {dropped_idx} must be dropped");
-        }
+        let db2 = StorageDb::open(&db_path).unwrap_or_else(|e| panic!("reopen baseline: {e}"));
+        assert_squashed_v1_reconciled(&db2);
     }
 
     #[test]
@@ -2288,10 +3274,7 @@ mod tests {
         let v1_path = tmp.path().join("legacy_v1_ro.db");
         {
             let conn = Connection::open(&v1_path).unwrap_or_else(|e| panic!("create v1: {e}"));
-            conn.execute_batch(SCHEMA_V1)
-                .unwrap_or_else(|e| panic!("apply v1: {e}"));
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
-                .unwrap_or_else(|e| panic!("insert v1 version: {e}"));
+            seed_legacy_db_up_to(&conn, 1, false);
         }
         let ro_v1 = StorageDb::open_read_only(&v1_path)
             .unwrap_or_else(|e| panic!("open v1 ro: {e}"))
@@ -2328,15 +3311,7 @@ mod tests {
         let v3_path = tmp.path().join("legacy_v3.db");
         {
             let conn = Connection::open(&v3_path).expect("open raw v3");
-            conn.execute_batch(SCHEMA_V1).expect("v1");
-            conn.execute_batch(SCHEMA_V2).expect("v2");
-            conn.execute_batch(SCHEMA_V3).expect("v3");
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
-                .expect("v1 row");
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])
-                .expect("v2 row");
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (3)", [])
-                .expect("v3 row");
+            seed_legacy_db_up_to(&conn, 3, false);
             conn.execute(
                 "INSERT INTO recovery_sessions (
                     id, source_path, source_kind, filesystem, scan_mode,
@@ -2565,24 +3540,7 @@ mod tests {
 
         {
             let conn = Connection::open(&v4_path).expect("create raw v4");
-            conn.execute_batch(SCHEMA_V1).expect("v1");
-            conn.execute_batch(SCHEMA_V2).expect("v2");
-            conn.execute_batch(SCHEMA_V3).expect("v3");
-            conn.execute(
-                "ALTER TABLE recovery_sessions ADD COLUMN last_scanned_offset INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .expect("v4 col 1");
-            conn.execute(
-                "ALTER TABLE media_hashes ADD COLUMN is_lossless INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .expect("v4 col 2");
-            conn.execute_batch(SCHEMA_V4_INDEXES).expect("v4 indexes");
-            for v in 1..=4 {
-                conn.execute("INSERT INTO schema_migrations (version) VALUES (?1)", [v])
-                    .expect("record migration");
-            }
+            seed_legacy_db_up_to(&conn, 4, false);
             conn.execute(
                 "INSERT INTO audit_logs (
                     session_id, timestamp_ms, cleaner_id, path, size_bytes,
@@ -2623,45 +3581,17 @@ mod tests {
         );
         drop(ro_v4);
 
-        // RW open upgrades V4 -> V5 and preserves existing V4 rows.
-        let db1 = StorageDb::open(&v4_path).expect("upgrade v4 -> v5");
+        // RW open upgrades V4 to squashed baseline V1 and preserves existing V4 rows.
+        let db1 = StorageDb::open(&v4_path).expect("upgrade v4 -> baseline");
         assert_eq!(
             db1.list_audit_logs(10).expect("v4 audit preserved").len(),
             1
         );
         drop(db1);
 
-        // Reopening is idempotent and registers schema v5 + new indexes once.
-        let db2 = StorageDb::open(&v4_path).expect("reopen v5");
-        let guard = db2.conn.lock().expect("lock");
-        let max_ver: i64 = guard
-            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                r.get(0)
-            })
-            .expect("max version");
-        assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
-        let v5_count: i64 = guard
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE version = 5",
-                [],
-                |r| r.get(0),
-            )
-            .expect("v5 count");
-        assert_eq!(v5_count, 1);
-
-        for idx_name in [
-            "idx_disk_snapshots_root_time",
-            "idx_smart_samples_device_time",
-        ] {
-            let exists: i64 = guard
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
-                    [idx_name],
-                    |r| r.get(0),
-                )
-                .expect("check v5 index");
-            assert_eq!(exists, 1, "index {idx_name} must exist");
-        }
+        // Reopening is idempotent and registers squashed baseline v1 + all indexes once.
+        let db2 = StorageDb::open(&v4_path).expect("reopen baseline");
+        assert_squashed_v1_reconciled(&db2);
     }
 
     #[test]
@@ -2902,25 +3832,7 @@ mod tests {
 
         {
             let conn = Connection::open(&v5_path).expect("create raw v5");
-            conn.execute_batch(SCHEMA_V1).expect("v1");
-            conn.execute_batch(SCHEMA_V2).expect("v2");
-            conn.execute_batch(SCHEMA_V3).expect("v3");
-            conn.execute(
-                "ALTER TABLE recovery_sessions ADD COLUMN last_scanned_offset INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .expect("v4 col 1");
-            conn.execute(
-                "ALTER TABLE media_hashes ADD COLUMN is_lossless INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .expect("v4 col 2");
-            conn.execute_batch(SCHEMA_V4_INDEXES).expect("v4 indexes");
-            conn.execute_batch(SCHEMA_V5).expect("v5");
-            for v in 1..=5 {
-                conn.execute("INSERT INTO schema_migrations (version) VALUES (?1)", [v])
-                    .expect("record migration");
-            }
+            seed_legacy_db_up_to(&conn, 5, false);
             conn.execute(
                 "INSERT INTO disk_snapshots (
                     id, root_path, label, captured_at_ms, total_bytes, file_count, dir_count, payload_json
@@ -2957,8 +3869,8 @@ mod tests {
         assert!(ro_v5.mark_privacy_rollback_reverted(1, 2_000).is_err());
         drop(ro_v5);
 
-        // RW open upgrades V5 -> V6 and preserves existing V5 rows.
-        let db1 = StorageDb::open(&v5_path).expect("upgrade v5 -> v6");
+        // RW open upgrades V5 to squashed baseline V1 and preserves existing V5 rows.
+        let db1 = StorageDb::open(&v5_path).expect("upgrade v5 -> baseline");
         assert!(
             db1.load_disk_snapshot("v5-snap")
                 .expect("v5 snap preserved")
@@ -2966,37 +3878,12 @@ mod tests {
         );
         let inserted_id = db1
             .record_privacy_rollback(&sample_rec)
-            .expect("insert after v6 upgrade");
+            .expect("insert after baseline upgrade");
         drop(db1);
 
-        // Reopening is idempotent and registers schema v6 + new index once.
-        let db2 = StorageDb::open(&v5_path).expect("reopen v6");
-        {
-            let guard = db2.conn.lock().expect("lock");
-            let max_ver: i64 = guard
-                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                    r.get(0)
-                })
-                .expect("max version");
-            assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
-            let v6_count: i64 = guard
-                .query_row(
-                    "SELECT COUNT(*) FROM schema_migrations WHERE version = 6",
-                    [],
-                    |r| r.get(0),
-                )
-                .expect("v6 count");
-            assert_eq!(v6_count, 1);
-
-            let idx_exists: i64 = guard
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_privacy_rollback_rule_time'",
-                    [],
-                    |r| r.get(0),
-                )
-                .expect("check v6 index");
-            assert_eq!(idx_exists, 1);
-        }
+        // Reopening is idempotent and registers squashed baseline v1 + all indexes once.
+        let db2 = StorageDb::open(&v5_path).expect("reopen baseline");
+        assert_squashed_v1_reconciled(&db2);
         drop(db2);
 
         // Read-only V6 database reads entries cleanly and rejects writes.
@@ -3103,26 +3990,7 @@ mod tests {
 
         {
             let conn = Connection::open(&v6_path).expect("create raw v6");
-            conn.execute_batch(SCHEMA_V1).expect("v1");
-            conn.execute_batch(SCHEMA_V2).expect("v2");
-            conn.execute_batch(SCHEMA_V3).expect("v3");
-            conn.execute(
-                "ALTER TABLE recovery_sessions ADD COLUMN last_scanned_offset INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .expect("v4 col 1");
-            conn.execute(
-                "ALTER TABLE media_hashes ADD COLUMN is_lossless INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .expect("v4 col 2");
-            conn.execute_batch(SCHEMA_V4_INDEXES).expect("v4 indexes");
-            conn.execute_batch(SCHEMA_V5).expect("v5");
-            conn.execute_batch(SCHEMA_V6).expect("v6");
-            for v in 1..=6 {
-                conn.execute("INSERT INTO schema_migrations (version) VALUES (?1)", [v])
-                    .expect("record migration");
-            }
+            seed_legacy_db_up_to(&conn, 6, false);
             conn.execute(
                 "INSERT INTO privacy_rollback_entries (
                     rule_id, target_key, previous_value, applied_value, applied_at_ms, reverted_at_ms
@@ -3164,8 +4032,8 @@ mod tests {
         assert!(ro_v6.prune_expired_vault_entries(now).is_err());
         drop(ro_v6);
 
-        // RW open upgrades V6 -> V7 and preserves existing V6 rows.
-        let db1 = StorageDb::open(&v6_path).expect("upgrade v6 -> v7");
+        // RW open upgrades V6 to squashed baseline V1 and preserves existing V6 rows.
+        let db1 = StorageDb::open(&v6_path).expect("upgrade v6 -> baseline");
         assert_eq!(
             db1.list_privacy_rollbacks(None, 10)
                 .expect("v6 row preserved")
@@ -3181,40 +4049,501 @@ mod tests {
             modified_paths: vec![],
             total_added_bytes: 1024,
         })
-        .expect("insert v7 trace");
+        .expect("insert install trace");
         drop(db1);
 
-        // Reopening is idempotent and registers schema v7 + new indexes once.
-        let db2 = StorageDb::open(&v6_path).expect("reopen v7");
-        let guard = db2.conn.lock().expect("lock");
-        let max_ver: i64 = guard
-            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                r.get(0)
-            })
-            .expect("max version");
-        assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
-        let v7_count: i64 = guard
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE version = 7",
-                [],
-                |r| r.get(0),
-            )
-            .expect("v7 count");
-        assert_eq!(v7_count, 1);
+        // Reopening is idempotent and registers squashed baseline v1 + all indexes once.
+        let db2 = StorageDb::open(&v6_path).expect("reopen baseline");
+        assert_squashed_v1_reconciled(&db2);
+    }
 
-        for idx_name in [
-            "idx_install_traces_created_at",
-            "idx_vault_entries_expires_at",
-            "idx_vault_entries_created_at",
-        ] {
-            let exists: i64 = guard
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
-                    [idx_name],
-                    |r| r.get(0),
-                )
-                .expect("check v7 index");
-            assert_eq!(exists, 1, "index {idx_name} must exist");
+    #[test]
+    fn fresh_db_creates_single_baseline_v1_with_all_tables_columns_and_indexes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("fresh.db");
+        let db = StorageDb::open(&db_path).expect("open fresh db");
+        assert_squashed_v1_reconciled(&db);
+    }
+
+    #[test]
+    fn reopening_squashed_v1_db_multiple_times_is_idempotent_and_preserves_all_data() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("reopen.db");
+        let now = utc_ms(Utc::now());
+
+        {
+            let db = StorageDb::open(&db_path).expect("open initial");
+            db.record_audit(&AuditRecord {
+                id: None,
+                session_id: "reopen-s1".to_string(),
+                timestamp: now,
+                cleaner_id: "system.temp".to_string(),
+                path: "/tmp/reopen".to_string(),
+                size_bytes: 512,
+                deletion_mode: "Trash".to_string(),
+                risk_level: "Safe".to_string(),
+                outcome: "Trashed".to_string(),
+                error_msg: None,
+            })
+            .expect("seed audit");
+            db.insert_disk_snapshot(&make_disk_snapshot("snap-r1", "/", Some("base"), 100, 999))
+                .expect("seed disk snap");
+            db.save_install_trace(&InstallTraceRecord {
+                id: "trace-r1".to_string(),
+                app_name: "Demo".to_string(),
+                created_at: now,
+                roots: vec!["/opt".to_string()],
+                added_paths: vec!["/opt/demo".to_string()],
+                modified_paths: vec![],
+                total_added_bytes: 64,
+            })
+            .expect("seed trace");
+            db.insert_vault_entry(&VaultEntryRecord {
+                id: "vault-r1".to_string(),
+                original_path: "/tmp/orig".to_string(),
+                vault_path: "/tmp/vault/r1".to_string(),
+                size_bytes: 128,
+                blake3_hex: "abcd".to_string(),
+                created_at: now,
+                expires_at: now + Duration::days(3),
+                watched_root: "/tmp".to_string(),
+                used_cow_clone: true,
+            })
+            .expect("seed vault");
         }
+
+        for _ in 0..3 {
+            let db = StorageDb::open(&db_path).expect("reopen squashed db");
+            assert_squashed_v1_reconciled(&db);
+            assert_eq!(db.list_audit_logs(10).expect("audits").len(), 1);
+            assert!(db.load_disk_snapshot("snap-r1").expect("snap").is_some());
+            assert!(db.get_install_trace("trace-r1").expect("trace").is_some());
+            assert!(db.get_vault_entry("vault-r1").expect("vault").is_some());
+        }
+    }
+
+    #[test]
+    fn legacy_v1_partial_schema_with_user_version_1_reconciles_all_tables_and_preserves_data() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("partial_v1_uv1.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("open raw partial v1");
+            seed_legacy_db_up_to(&conn, 1, true);
+            conn.execute(
+                "INSERT INTO audit_logs (
+                    session_id, timestamp_ms, cleaner_id, path, size_bytes,
+                    deletion_mode, risk_level, outcome, error_msg
+                ) VALUES ('uv1-s', 5000, 'c.uv1', '/tmp/uv1', 123, 'Trash', 'Safe', 'Trashed', NULL)",
+                [],
+            )
+            .expect("seed v1 audit");
+        }
+
+        let db = StorageDb::open(&db_path).expect("reconcile partial v1 with user_version=1");
+        assert_squashed_v1_reconciled(&db);
+        let audits = db.list_audit_logs(10).expect("list audits");
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].session_id, "uv1-s");
+
+        let now = utc_ms(Utc::now());
+        db.insert_vault_entry(&VaultEntryRecord {
+            id: "uv1-vault".to_string(),
+            original_path: "/tmp/a".to_string(),
+            vault_path: "/tmp/v".to_string(),
+            size_bytes: 10,
+            blake3_hex: "00".to_string(),
+            created_at: now,
+            expires_at: now + Duration::days(1),
+            watched_root: "/tmp".to_string(),
+            used_cow_clone: false,
+        })
+        .expect("write to newly reconciled vault_entries");
+        assert!(
+            db.get_vault_entry("uv1-vault")
+                .expect("read vault")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn legacy_mid_era_db_with_user_version_and_checksums_upgrades_without_errors() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("legacy_mid_era_checksum.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("open raw mid-era db");
+            // Create V1..V3 tables (intentionally lacking V4 columns and V5..V7 tables).
+            conn.execute_batch(LEGACY_V1_DDL).expect("v1");
+            conn.execute_batch(LEGACY_V2_DDL).expect("v2");
+            conn.execute_batch(LEGACY_V3_DDL).expect("v3");
+            // Replace schema_migrations with a legacy table carrying extra NOT NULL name/checksum columns.
+            conn.execute_batch(
+                "DROP TABLE schema_migrations;
+                 CREATE TABLE schema_migrations (
+                     version     INTEGER PRIMARY KEY,
+                     name        TEXT NOT NULL,
+                     checksum    TEXT NOT NULL,
+                     applied_at  TEXT NOT NULL DEFAULT (datetime('now'))
+                 );",
+            )
+            .expect("legacy checksum schema_migrations");
+            for (v, name, sum) in [
+                (1_i64, "0001_initial", "old-sha-1"),
+                (2_i64, "0002_media_sentinel", "old-sha-2"),
+                (3_i64, "0003_recovery", "old-sha-3"),
+                (4_i64, "0004_future_meta", "old-sha-4"),
+            ] {
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, checksum) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![v, name, sum],
+                )
+                .expect("insert legacy migration row");
+            }
+            conn.pragma_update(None, "user_version", 4_i64)
+                .expect("set user_version=4");
+
+            conn.execute(
+                "INSERT INTO media_hashes (
+                    path, mtime_secs, size_bytes, kind, dhash, audio_key,
+                    width, height, bitrate, duration_ms, updated_at_ms
+                 ) VALUES ('/mid/pic.png', 10, 200, 'image', 99, NULL, 10, 10, NULL, NULL, 500)",
+                [],
+            )
+            .expect("seed media");
+            conn.execute(
+                "INSERT INTO recovery_sessions (
+                    id, source_path, source_kind, filesystem, scan_mode,
+                    tier_mask, total_bytes, scanned_bytes, status,
+                    bad_ranges_json, candidate_count, created_at_ms, updated_at_ms
+                 ) VALUES ('mid-sess', '/dev/sdb1', 'Volume', 'ext4', 'UnusedOnly',
+                           1, 500, 100, 'Paused', '[]', 1, 1000, 2000)",
+                [],
+            )
+            .expect("seed recovery session");
+        }
+
+        let db = StorageDb::open(&db_path).expect("upgrade mid-era db cleanly");
+        assert_squashed_v1_reconciled(&db);
+
+        let media = db
+            .get_media_hash("/mid/pic.png", 10, 200)
+            .expect("read preserved media")
+            .expect("media row intact");
+        assert!(!media.is_lossless);
+
+        let sess = db
+            .get_recovery_session("mid-sess")
+            .expect("read preserved session")
+            .expect("session row intact");
+        assert_eq!(sess.last_scanned_offset, 0);
+        assert_eq!(sess.candidate_count, 1);
+
+        // Subsequent writes into newly added/reconciled tables work cleanly.
+        db.record_privacy_rollback(&make_privacy_rollback("r", "k", "0", "1", 1234))
+            .expect("write privacy rollback");
+        assert_eq!(
+            db.list_privacy_rollbacks(None, 10)
+                .expect("list rollbacks")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn legacy_v080_v7_db_upgrades_to_squashed_v1_preserving_all_domain_rows() {
+        let tmp = TempDir::new().expect("tempdir");
+        for (idx, set_user_version) in [false, true].into_iter().enumerate() {
+            let db_path = tmp.path().join(format!("legacy_v080_{idx}.db"));
+            let now = utc_ms(Utc::now());
+            {
+                let conn = Connection::open(&db_path).expect("open raw v7");
+                seed_legacy_db_up_to(&conn, 7, set_user_version);
+                let ts_str = crate::install_traces::format_utc_rfc3339(now);
+                let exp_str = crate::install_traces::format_utc_rfc3339(now + Duration::days(5));
+
+                conn.execute(
+                    "INSERT INTO audit_logs (
+                        session_id, timestamp_ms, cleaner_id, path, size_bytes,
+                        deletion_mode, risk_level, outcome, error_msg
+                     ) VALUES ('v7-s', ?1, 'c.v7', '/tmp/v7', 1024, 'Trash', 'Safe', 'Trashed', NULL)",
+                    [now.timestamp_millis()],
+                )
+                .expect("seed v7 audit");
+                conn.execute(
+                    "INSERT INTO dir_snapshots (
+                        session_id, captured_at_ms, dir_path, category, size_bytes, file_count
+                     ) VALUES ('v7-s', ?1, '/tmp/dir', 'Cache', 2048, 3)",
+                    [now.timestamp_millis()],
+                )
+                .expect("seed v7 dir");
+                conn.execute(
+                    "INSERT INTO process_write_samples (
+                        captured_at_ms, pid, process_name, app_group, bytes_written_delta, rate_bytes_per_sec
+                     ) VALUES (?1, 42, 'cargo', 'rust', 4096, 128.0)",
+                    [now.timestamp_millis()],
+                )
+                .expect("seed v7 proc");
+                conn.execute(
+                    "INSERT INTO media_hashes (
+                        path, mtime_secs, size_bytes, kind, dhash, audio_key,
+                        width, height, bitrate, duration_ms, updated_at_ms, is_lossless
+                     ) VALUES ('/v7/a.flac', 7, 700, 'audio', NULL, 'k', NULL, NULL, 900, 1000, ?1, 1)",
+                    [now.timestamp_millis()],
+                )
+                .expect("seed v7 media");
+                conn.execute(
+                    "INSERT INTO sentinel_events (
+                        captured_at_ms, app_name, trigger_path, event_kind,
+                        remnant_count, remnant_bytes, detail_json, acknowledged
+                     ) VALUES (?1, 'Demo', '/opt/demo', 'remnant', 2, 500, '{}', 0)",
+                    [now.timestamp_millis()],
+                )
+                .expect("seed v7 sentinel");
+                conn.execute(
+                    "INSERT INTO recovery_sessions (
+                        id, source_path, source_kind, filesystem, scan_mode,
+                        tier_mask, total_bytes, scanned_bytes, status,
+                        bad_ranges_json, candidate_count, created_at_ms, updated_at_ms, last_scanned_offset
+                     ) VALUES ('v7-rec', '/dev/nvme0n1', 'Volume', 'ext4', 'UnusedOnly',
+                               1, 1000, 500, 'Paused', '[]', 1, ?1, ?1, 500)",
+                    [now.timestamp_millis()],
+                )
+                .expect("seed v7 rec session");
+                conn.execute(
+                    "INSERT INTO recovery_candidates (
+                        session_id, tier, offset, extents_json, size_bytes, kind, category,
+                        original_name, virtual_path, validation_level, recoverability, intact_pct, timestamps_json
+                     ) VALUES ('v7-rec', 1, 0, '[[0,100]]', 100, 'txt', 'Documents',
+                               'keep.txt', '/keep.txt', 'ParsedStructure', 'High', 100, '{}')",
+                    [],
+                )
+                .expect("seed v7 rec cand");
+                conn.execute(
+                    "INSERT INTO disk_snapshots (
+                        id, root_path, label, captured_at_ms, total_bytes, file_count, dir_count, payload_json
+                     ) VALUES ('v7-snap', '/', 'root', ?1, 9999, 10, 2, '{}')",
+                    [now.timestamp_millis()],
+                )
+                .expect("seed v7 disk snap");
+                conn.execute(
+                    "INSERT INTO smart_samples (
+                        device_id, model, protocol, sampled_at_ms, grade, reasons_json
+                     ) VALUES ('/dev/nvme0n1', 'NVMe', 'nvme', ?1, 'healthy', '[]')",
+                    [now.timestamp_millis()],
+                )
+                .expect("seed v7 smart");
+                conn.execute(
+                    "INSERT INTO privacy_rollback_entries (
+                        rule_id, target_key, previous_value, applied_value, applied_at_ms, reverted_at_ms
+                     ) VALUES ('p.1', 'k', '0', '1', ?1, NULL)",
+                    [now.timestamp_millis()],
+                )
+                .expect("seed v7 privacy");
+                conn.execute(
+                    "INSERT INTO install_traces (
+                        id, app_name, created_at, roots_json, added_paths_json, modified_paths_json, total_added_bytes
+                     ) VALUES ('v7-trace', 'App', ?1, '[\"/Applications\"]', '[]', '[]', 10)",
+                    [&ts_str],
+                )
+                .expect("seed v7 trace");
+                conn.execute(
+                    "INSERT INTO vault_entries (
+                        id, original_path, vault_path, size_bytes, blake3_hex,
+                        created_at, expires_at, watched_root, used_cow_clone
+                     ) VALUES ('v7-vault', '/tmp/o', '/tmp/v', 10, 'ff', ?1, ?2, '/tmp', 1)",
+                    [&ts_str, &exp_str],
+                )
+                .expect("seed v7 vault");
+            }
+
+            let db = StorageDb::open(&db_path).expect("upgrade v0.8.0 v7 db");
+            assert_squashed_v1_reconciled(&db);
+            assert_eq!(db.list_audit_logs(10).expect("audits").len(), 1);
+            assert_eq!(
+                db.query_dir_growth(now - Duration::hours(1))
+                    .expect("dir growth")
+                    .len(),
+                1
+            );
+            assert_eq!(
+                db.query_top_writers_since(now - Duration::hours(1), 10)
+                    .expect("writers")
+                    .len(),
+                1
+            );
+            assert!(
+                db.get_media_hash("/v7/a.flac", 7, 700)
+                    .expect("media")
+                    .is_some_and(|m| m.is_lossless)
+            );
+            assert_eq!(db.list_sentinel_events(10).expect("sentinel").len(), 1);
+            assert!(
+                db.get_recovery_session("v7-rec")
+                    .expect("rec session")
+                    .is_some_and(|s| s.last_scanned_offset == 500)
+            );
+            assert_eq!(
+                db.list_recovery_candidates("v7-rec", &RecoveryCandidateFilter::default(), 10, 0)
+                    .expect("rec cand")
+                    .len(),
+                1
+            );
+            assert!(
+                db.load_disk_snapshot("v7-snap")
+                    .expect("disk snap")
+                    .is_some()
+            );
+            assert_eq!(db.latest_smart_samples().expect("smart").len(), 1);
+            assert_eq!(
+                db.list_privacy_rollbacks(None, 10).expect("privacy").len(),
+                1
+            );
+            assert!(db.get_install_trace("v7-trace").expect("trace").is_some());
+            assert!(db.get_vault_entry("v7-vault").expect("vault").is_some());
+        }
+    }
+
+    #[test]
+    fn legacy_db_with_user_version_without_schema_migrations_table_reconciles() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("uv_only.db");
+        {
+            let conn = Connection::open(&db_path).expect("open raw");
+            conn.execute_batch(LEGACY_V1_DDL).expect("v1");
+            conn.execute_batch("DROP TABLE schema_migrations;")
+                .expect("drop schema_migrations");
+            conn.pragma_update(None, "user_version", 5_i64)
+                .expect("set user_version=5");
+            conn.execute(
+                "INSERT INTO audit_logs (
+                    session_id, timestamp_ms, cleaner_id, path, size_bytes,
+                    deletion_mode, risk_level, outcome, error_msg
+                 ) VALUES ('uv-only', 100, 'c', '/tmp/x', 1, 'Trash', 'Safe', 'Trashed', NULL)",
+                [],
+            )
+            .expect("seed audit");
+        }
+
+        let db = StorageDb::open(&db_path).expect("open uv-only db");
+        assert_squashed_v1_reconciled(&db);
+        assert_eq!(db.list_audit_logs(10).expect("audit intact").len(), 1);
+    }
+
+    #[test]
+    fn future_schema_versions_fail_closed_without_mutating_db() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        // 1. Squashed baseline v1 DB bumped to version 2 (mirrors daemon_tests).
+        let post_squash_future = tmp.path().join("future_v2.db");
+        {
+            let db = StorageDb::open(&post_squash_future).expect("seed squashed v1");
+            drop(db);
+            let conn = Connection::open(&post_squash_future).expect("raw open");
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])
+                .expect("insert v2");
+        }
+        let err = StorageDb::open(&post_squash_future).expect_err("must reject post-squash v2");
+        assert!(err.is_newer_schema_version());
+        let ro_err = StorageDb::open_read_only(&post_squash_future)
+            .expect_err("ro must reject post-squash v2");
+        assert!(ro_err.is_newer_schema_version());
+
+        // 2. Database with version > legacy max (8) in schema_migrations or user_version.
+        let future_mig = tmp.path().join("future_v8_mig.db");
+        {
+            let conn = Connection::open(&future_mig).expect("raw open");
+            seed_legacy_db_up_to(&conn, 7, false);
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (8)", [])
+                .expect("insert v8");
+        }
+        assert!(
+            StorageDb::open(&future_mig)
+                .expect_err("must reject v8 migration")
+                .is_newer_schema_version()
+        );
+        assert!(
+            StorageDb::open_read_only(&future_mig)
+                .expect_err("ro must reject v8 migration")
+                .is_newer_schema_version()
+        );
+
+        let future_uv = tmp.path().join("future_v8_uv.db");
+        {
+            let conn = Connection::open(&future_uv).expect("raw open");
+            conn.pragma_update(None, "user_version", 8_i64)
+                .expect("set user_version=8");
+        }
+        assert!(
+            StorageDb::open(&future_uv)
+                .expect_err("must reject user_version=8")
+                .is_newer_schema_version()
+        );
+        assert!(
+            StorageDb::open_read_only(&future_uv)
+                .expect_err("ro must reject user_version=8")
+                .is_newer_schema_version()
+        );
+
+        // 3. Post-squash future v2 databases (both reconciled `[2]` and incremental `[1, 2]` with user_version=2,
+        //    plus bare `user_version=2`) must fail closed without downgrading `user_version` back to 1.
+        let future_v2_reconciled = tmp.path().join("future_post_squash_v2_reconciled.db");
+        {
+            let db = StorageDb::open(&future_v2_reconciled).expect("seed squashed v1");
+            drop(db);
+            let conn = Connection::open(&future_v2_reconciled).expect("raw open");
+            conn.execute("DELETE FROM schema_migrations", [])
+                .expect("clear v1 row");
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])
+                .expect("insert post-squash v2");
+            conn.pragma_update(None, "user_version", 2_i64)
+                .expect("set user_version=2");
+        }
+        assert!(
+            StorageDb::open(&future_v2_reconciled)
+                .expect_err("must reject post-squash user_version=2 + [2]")
+                .is_newer_schema_version()
+        );
+        assert!(
+            StorageDb::open_read_only(&future_v2_reconciled)
+                .expect_err("ro must reject post-squash user_version=2 + [2]")
+                .is_newer_schema_version()
+        );
+        {
+            let conn = Connection::open(&future_v2_reconciled).expect("verify untouched");
+            assert_eq!(read_user_version(&conn).expect("uv"), 2);
+        }
+
+        let future_v2_incremental = tmp.path().join("future_post_squash_v2_inc.db");
+        {
+            let db = StorageDb::open(&future_v2_incremental).expect("seed squashed v1");
+            drop(db);
+            let conn = Connection::open(&future_v2_incremental).expect("raw open");
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])
+                .expect("append v2");
+            conn.pragma_update(None, "user_version", 2_i64)
+                .expect("set user_version=2");
+        }
+        assert!(
+            StorageDb::open(&future_v2_incremental)
+                .expect_err("must reject post-squash user_version=2 + [1,2]")
+                .is_newer_schema_version()
+        );
+        {
+            let conn = Connection::open(&future_v2_incremental).expect("verify untouched");
+            assert_eq!(read_user_version(&conn).expect("uv"), 2);
+        }
+
+        let future_v2_bare_uv = tmp.path().join("future_post_squash_v2_bare_uv.db");
+        {
+            let conn = Connection::open(&future_v2_bare_uv).expect("raw open");
+            conn.pragma_update(None, "user_version", 2_i64)
+                .expect("set user_version=2");
+        }
+        assert!(
+            StorageDb::open(&future_v2_bare_uv)
+                .expect_err("must reject bare user_version=2")
+                .is_newer_schema_version()
+        );
     }
 }

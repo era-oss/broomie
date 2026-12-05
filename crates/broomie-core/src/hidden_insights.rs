@@ -234,6 +234,12 @@ pub fn classify_hidden_space_insight(insight: &HiddenSpaceInsight) -> HiddenSpac
                 note_vi: "Kiểm tra máy ảo, image và volume trong OrbStack trước khi xóa trạng thái đĩa.",
             };
         }
+        "btrfs_metadata_bloat" => {
+            return HiddenSpaceInsightGuidance::ManualOnly {
+                note_en: "Reclaim sparse Btrfs metadata chunks safely via Optimize -> `opt.storage.btrfs_metadata_balance` (`sudo btrfs balance start -musage=50 /`) after confirmation and balance status check.",
+                note_vi: "Thu hồi các chunk metadata Btrfs bị thưa an toàn qua Tối ưu -> `opt.storage.btrfs_metadata_balance` (`sudo btrfs balance start -musage=50 /`) sau khi xác nhận và kiểm tra trạng thái balance.",
+            };
+        }
         _ => None,
     };
 

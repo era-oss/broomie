@@ -8,12 +8,16 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
 
-use crate::app::{AppState, CleanerCategoryFilter, CleanerSubView, DomainFilterMode, FocusPane};
+use crate::action::Action;
+use crate::app::{
+    AppState, CleanerCategoryFilter, CleanerSubView, CleanupSortBy, CloudSortBy, DomainFilterMode,
+    FocusPane,
+};
 use crate::components::widgets::{
-    checkbox_span_with, display_width, format_bytes, format_category_label,
-    format_elevation_tool_label, format_method_label, fractional_bar, glyphs,
-    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip, risk_badge,
-    truncate_display,
+    FilterPillSpec, SortBarSpec, checkbox_span_with, display_width, format_bytes,
+    format_category_label, format_elevation_tool_label, format_method_label, fractional_bar,
+    glyphs, render_filter_and_sort_strip, render_inline_search_bar, render_scrollable_paragraph,
+    render_sort_options_strip, render_subview_strip, risk_badge, truncate_display,
 };
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
@@ -91,6 +95,18 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 Some(Span::styled(
                     format!(" {} ", tr(state.language, "plan.verify_sha256")),
                     palette.pill_success_style(),
+                ))
+            } else if state.post_clean_trash_pending_bytes > 0 {
+                let empty_lbl = match state.language {
+                    Language::En => "Empty Trash",
+                    Language::Vi => "Dọn Thùng rác",
+                };
+                Some(Span::styled(
+                    format!(
+                        " [E] {empty_lbl} ({}) ",
+                        format_bytes(state.post_clean_trash_pending_bytes)
+                    ),
+                    palette.pill_warning_style(),
                 ))
             } else {
                 Some(Span::styled(
@@ -222,49 +238,69 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         let mut row_map: Vec<Option<usize>> = Vec::new();
         let mut item_to_row: Vec<usize> = vec![0; items_len];
 
-        let categories = [
-            CleanerCategory::System,
-            CleanerCategory::Browser,
-            CleanerCategory::App,
-            CleanerCategory::Privacy,
-            CleanerCategory::Remnant,
-        ];
-        let mut cursor = 0usize;
-        for cat in categories {
-            let start = cursor;
-            while cursor < items_len && items[cursor].category == cat {
-                cursor += 1;
-            }
-            if cursor == start {
-                continue;
-            }
-            let slice = &items[start..cursor];
-            let cat_bytes: u64 = slice
-                .iter()
-                .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-            let header_text = format!(
-                " {} {} — {} {} • {}",
-                g.expanded,
-                format_category_label(cat, state.language),
-                slice.len(),
-                tr(state.language, "dash.items"),
-                format_bytes(cat_bytes),
-            );
-            list_items.push(ListItem::new(Line::from(Span::styled(
-                truncate_display(&header_text, inner_w),
-                Style::default()
-                    .fg(palette.accent_secondary)
-                    .bg(palette.surface)
-                    .add_modifier(Modifier::BOLD),
-            ))));
-            row_map.push(None);
+        if state.cleaner_sort_by == CleanupSortBy::Category {
+            let categories = if state.cleaner_sort_desc {
+                [
+                    CleanerCategory::Remnant,
+                    CleanerCategory::Privacy,
+                    CleanerCategory::App,
+                    CleanerCategory::Browser,
+                    CleanerCategory::System,
+                ]
+            } else {
+                [
+                    CleanerCategory::System,
+                    CleanerCategory::Browser,
+                    CleanerCategory::App,
+                    CleanerCategory::Privacy,
+                    CleanerCategory::Remnant,
+                ]
+            };
+            let mut cursor = 0usize;
+            for cat in categories {
+                let start = cursor;
+                while cursor < items_len && items[cursor].category == cat {
+                    cursor += 1;
+                }
+                if cursor == start {
+                    continue;
+                }
+                let slice = &items[start..cursor];
+                let cat_bytes: u64 = slice
+                    .iter()
+                    .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+                let header_text = format!(
+                    " {} {} — {} {} • {}",
+                    g.expanded,
+                    format_category_label(cat, state.language),
+                    slice.len(),
+                    tr(state.language, "dash.items"),
+                    format_bytes(cat_bytes),
+                );
+                list_items.push(ListItem::new(Line::from(Span::styled(
+                    truncate_display(&header_text, inner_w),
+                    Style::default()
+                        .fg(palette.accent_secondary)
+                        .bg(palette.surface)
+                        .add_modifier(Modifier::BOLD),
+                ))));
+                row_map.push(None);
 
-            for (local_idx, item) in slice.iter().enumerate() {
-                let item_idx = start + local_idx;
+                for (local_idx, item) in slice.iter().enumerate() {
+                    let item_idx = start + local_idx;
+                    item_to_row[item_idx] = list_items.len();
+                    row_map.push(Some(item_idx));
+                    list_items.push(build_cleaner_row(
+                        item, max_size, content_w, state, &palette, false,
+                    ));
+                }
+            }
+        } else {
+            for (item_idx, item) in items.iter().enumerate() {
                 item_to_row[item_idx] = list_items.len();
                 row_map.push(Some(item_idx));
                 list_items.push(build_cleaner_row(
-                    item, max_size, content_w, state, &palette,
+                    item, max_size, content_w, state, &palette, true,
                 ));
             }
         }
@@ -378,6 +414,31 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         body_area
     };
 
+    if state.post_clean_trash_pending_bytes > 0 && list_area.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(list_area);
+        let trash_pending_str = format_bytes(state.post_clean_trash_pending_bytes);
+        let reminder = match state.language {
+            Language::En => format!(
+                " {trash_pending_str} moved to OS Trash — space is reclaimed after emptying Trash · Press [E] to Empty Trash"
+            ),
+            Language::Vi => format!(
+                " {trash_pending_str} đã chuyển vào Thùng rác — dung lượng chỉ được giải phóng sau khi dọn · Nhấn [E] để dọn"
+            ),
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" Trash ", palette.pill_warning_style()),
+                Span::styled(reminder, Style::default().fg(palette.warning)),
+            ]))
+            .style(palette.surface_style()),
+            chunks[0],
+        );
+        list_area = chunks[1];
+    }
+
     if state.cleaner_deletion_mode == DeletionMode::Shred && list_area.height >= 4 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -430,12 +491,29 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 }
 
+fn short_category_tag(cat: CleanerCategory, lang: Language) -> &'static str {
+    match (cat, lang) {
+        (CleanerCategory::System, Language::En) => "[Sys] ",
+        (CleanerCategory::System, Language::Vi) => "[HT] ",
+        (CleanerCategory::Browser, Language::En) => "[Brw] ",
+        (CleanerCategory::Browser, Language::Vi) => "[TD] ",
+        (CleanerCategory::App, Language::En) => "[App] ",
+        (CleanerCategory::App, Language::Vi) => "[UD] ",
+        (CleanerCategory::Privacy, Language::En) => "[Prv] ",
+        (CleanerCategory::Privacy, Language::Vi) => "[RT] ",
+        (CleanerCategory::Remnant, Language::En) => "[Rem] ",
+        (CleanerCategory::Remnant, Language::Vi) => "[Dư] ",
+        _ => "",
+    }
+}
+
 fn build_cleaner_row(
     item: &CleanItem,
     max_size: u64,
     content_w: usize,
     state: &AppState,
     palette: &ThemePalette,
+    show_cat_tag: bool,
 ) -> ListItem<'static> {
     let is_sel = state.selected_item_ids.contains(&item.id);
     let is_locked = item.requires_elevation.is_some();
@@ -460,8 +538,14 @@ fn build_cleaner_row(
     let bar_str = fractional_bar(ratio, bar_w, state.icon_set);
     let right_w = 1 + display_width(&size_str) + if bar_w > 0 { 1 + bar_w } else { 0 };
 
+    let cat_tag = if show_cat_tag && content_w >= 62 {
+        short_category_tag(item.category, state.language)
+    } else {
+        ""
+    };
+    let cat_tag_w = display_width(cat_tag);
     let active_tag_w = if !item.active_pids.is_empty() { 4 } else { 0 };
-    let fixed_left_w = check_span.width() + 10 + 1 + active_tag_w;
+    let fixed_left_w = check_span.width() + 10 + 1 + cat_tag_w + active_tag_w;
     let label_avail = content_w
         .saturating_sub(fixed_left_w)
         .saturating_sub(right_w)
@@ -470,6 +554,9 @@ fn build_cleaner_row(
     let label_pad = content_w.saturating_sub(fixed_left_w + display_width(&label_trim) + right_w);
 
     let mut spans = vec![check_span, risk, Span::raw(" ".repeat(risk_pad + 1))];
+    if !cat_tag.is_empty() {
+        spans.push(Span::styled(cat_tag, Style::default().fg(palette.info)));
+    }
     if !item.active_pids.is_empty() {
         spans.push(Span::styled(
             "[!] ",
@@ -786,12 +873,9 @@ fn format_domain_filter_label(mode: DomainFilterMode, lang: Language) -> &'stati
 fn render_cleaner_category_filter_strip(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     palette: &ThemePalette,
 ) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
     let filters = [
         CleanerCategoryFilter::All,
         CleanerCategoryFilter::System,
@@ -801,26 +885,32 @@ fn render_cleaner_category_filter_strip(
         CleanerCategoryFilter::Privacy,
         CleanerCategoryFilter::Installers,
     ];
-    let mut spans = vec![Span::styled("[f] ", palette.muted_style())];
-    let mut used = 4usize;
-    let max_w = area.width as usize;
-    for filter in filters {
-        let lbl = format_category_filter_label(filter, state.language);
-        let pill = format!(" {lbl} ");
-        let w = display_width(&pill) + 1;
-        if used + w > max_w && filter != state.cleaner_category_filter {
-            continue;
-        }
-        let style = if filter == state.cleaner_category_filter {
-            palette.pill_accent_style()
-        } else {
-            palette.muted_style()
-        };
-        spans.push(Span::styled(pill, style));
-        spans.push(Span::raw(" "));
-        used += w;
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let filter_specs: Vec<FilterPillSpec> = filters
+        .into_iter()
+        .map(|filter| FilterPillSpec {
+            label: format_category_filter_label(filter, state.language).to_string(),
+            active: filter == state.cleaner_category_filter,
+            action: Action::SetCleanerCategoryFilter(filter),
+        })
+        .collect();
+    let sort_spec = SortBarSpec {
+        cycle_key: "o",
+        sort_label: state.cleaner_sort_by.label(state.language).to_string(),
+        desc: state.cleaner_sort_desc,
+        cycle_action: Action::CycleCleanupSort,
+        toggle_dir_action: Action::ToggleCleanupSortDir,
+    };
+    let mut action_areas = std::mem::take(&mut state.view_action_areas);
+    render_filter_and_sort_strip(
+        frame,
+        area,
+        &filter_specs,
+        sort_spec,
+        state.language,
+        palette,
+        &mut action_areas,
+    );
+    state.view_action_areas = action_areas;
 }
 
 fn render_domains_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -853,11 +943,54 @@ fn render_domains_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         return;
     }
 
-    let body_area = if searching && inner.height >= 2 {
+    let filter_specs: Vec<FilterPillSpec> = [
+        DomainFilterMode::All,
+        DomainFilterMode::Protected,
+        DomainFilterMode::Unprotected,
+        DomainFilterMode::SuggestedLogins,
+    ]
+    .into_iter()
+    .map(|mode| FilterPillSpec {
+        label: format_domain_filter_label(mode, lang).to_string(),
+        active: mode == state.domain_filter_mode,
+        action: Action::SetDomainFilterMode(mode),
+    })
+    .collect();
+    let domain_sort_spec = SortBarSpec {
+        cycle_key: "o",
+        sort_label: state.domain_sort_by.label(lang).to_string(),
+        desc: state.domain_sort_desc,
+        cycle_action: Action::CycleCleanupSort,
+        toggle_dir_action: Action::ToggleCleanupSortDir,
+    };
+
+    drop(filtered);
+    let mut body_area = if inner.height >= 4 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(inner);
+        let mut action_areas = std::mem::take(&mut state.view_action_areas);
+        render_filter_and_sort_strip(
+            frame,
+            chunks[0],
+            &filter_specs,
+            domain_sort_spec,
+            lang,
+            &palette,
+            &mut action_areas,
+        );
+        state.view_action_areas = action_areas;
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if searching && body_area.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(body_area);
         render_inline_search_bar(
             frame,
             chunks[0],
@@ -869,10 +1002,8 @@ fn render_domains_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             lang,
             &palette,
         );
-        chunks[1]
-    } else {
-        inner
-    };
+        body_area = chunks[1];
+    }
 
     if row_count == 0 {
         state.list_body_area = Rect::default();
@@ -890,6 +1021,8 @@ fn render_domains_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         );
         return;
     }
+
+    let filtered = state.filtered_browser_domains();
 
     let content_w = body_area.width.saturating_sub(2) as usize;
     let items: Vec<ListItem<'_>> = filtered
@@ -1074,8 +1207,10 @@ fn render_cloud_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     let palette = state.palette();
     let lang = state.language;
     let searching = state.search_active || !state.search_input.value().is_empty();
-    let cloud_items = state.cloud_clean_items();
-    let row_count = cloud_items.len();
+    let row_count = {
+        let cloud_items = state.cloud_clean_items();
+        cloud_items.len()
+    };
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
     } else {
@@ -1095,13 +1230,47 @@ fn render_cloud_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         return;
     }
 
-    let mut body_area = if let Some(cs) = &state.cloud_storage
-        && inner.height >= 4
+    let mut body_area = if inner.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        let cloud_options: Vec<(String, bool, Action)> = CloudSortBy::ALL
+            .into_iter()
+            .map(|sort| {
+                (
+                    sort.label(lang).to_string(),
+                    sort == state.cloud_sort_by,
+                    Action::SetCloudSort(sort),
+                )
+            })
+            .collect();
+        let mut action_areas = std::mem::take(&mut state.view_action_areas);
+        render_sort_options_strip(
+            frame,
+            chunks[0],
+            "o",
+            &cloud_options,
+            state.cloud_sort_desc,
+            Action::CycleCleanupSort,
+            Action::ToggleCleanupSortDir,
+            lang,
+            &palette,
+            &mut action_areas,
+        );
+        state.view_action_areas = action_areas;
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if let Some(cs) = &state.cloud_storage
+        && body_area.height >= 4
     {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(2), Constraint::Min(1)])
-            .split(inner);
+            .split(body_area);
         let summary_lines = vec![
             Line::from(vec![
                 Span::styled(
@@ -1141,10 +1310,8 @@ fn render_cloud_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
             )),
         ];
         frame.render_widget(Paragraph::new(summary_lines), chunks[0]);
-        chunks[1]
-    } else {
-        inner
-    };
+        body_area = chunks[1];
+    }
 
     if searching && body_area.height >= 2 {
         let chunks = Layout::default()
@@ -1182,6 +1349,7 @@ fn render_cloud_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         return;
     }
 
+    let cloud_items = state.cloud_clean_items();
     let content_w = body_area.width.saturating_sub(2) as usize;
     let items: Vec<ListItem<'_>> = cloud_items
         .iter()
@@ -1312,14 +1480,16 @@ fn render_cloud_inspector(
 
 fn render_os_traces_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.os_traces.len();
     let traces = state.filtered_os_traces();
+    let row_count = traces.len();
     let total_bytes: u64 = traces
         .iter()
         .fold(0u64, |acc, t| acc.saturating_add(t.size_bytes));
     let title = format!(
-        " {} ({}) · {} ",
+        " {} ({row_count}) · {} ",
         tr(state.language, "privacy.os_traces"),
-        traces.len(),
         format_bytes(total_bytes),
     );
     let border_style = if state.focus_pane == FocusPane::Master {
@@ -1337,18 +1507,6 @@ fn render_os_traces_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         state.list_body_area = Rect::default();
-        return;
-    }
-
-    if traces.is_empty() {
-        state.list_body_area = Rect::default();
-        state.cleaner_os_traces_list_state.select(None);
-        frame.render_widget(
-            Paragraph::new(tr(state.language, "cleaner.no_scan"))
-                .style(palette.muted_style())
-                .wrap(Wrap { trim: false }),
-            inner,
-        );
         return;
     }
 
@@ -1370,15 +1528,81 @@ fn render_os_traces_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
             ]))
         })
         .collect();
+    drop(traces);
 
-    state.list_body_area = inner;
+    let mut body_area = if inner.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        let options: Vec<(String, bool, Action)> = CleanupSortBy::ALL
+            .into_iter()
+            .map(|sort| {
+                (
+                    sort.label_for_os_traces(state.language).to_string(),
+                    sort == state.os_trace_sort_by,
+                    Action::SetOsTracesSort(sort),
+                )
+            })
+            .collect();
+        let mut action_areas = std::mem::take(&mut state.view_action_areas);
+        render_sort_options_strip(
+            frame,
+            chunks[0],
+            "o",
+            &options,
+            state.os_trace_sort_desc,
+            Action::CycleCleanupSort,
+            Action::ToggleCleanupSortDir,
+            state.language,
+            &palette,
+            &mut action_areas,
+        );
+        state.view_action_areas = action_areas;
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if searching && body_area.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(body_area);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            row_count,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        body_area = chunks[1];
+    }
+
+    if items.is_empty() {
+        state.list_body_area = Rect::default();
+        state.cleaner_os_traces_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(tr(state.language, "cleaner.no_scan"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
+            body_area,
+        );
+        return;
+    }
+
+    state.list_body_area = body_area;
     let sel = state.os_trace_selected.min(items.len() - 1);
     let mut list_state = std::mem::take(&mut state.cleaner_os_traces_list_state);
     list_state.select(Some(sel));
     let list = List::new(items)
         .highlight_style(palette.highlight_style())
         .highlight_symbol("▶ ");
-    frame.render_stateful_widget(list, inner, &mut list_state);
+    frame.render_stateful_widget(list, body_area, &mut list_state);
     state.cleaner_os_traces_list_state = list_state;
 }
 
@@ -1643,11 +1867,45 @@ fn render_external_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         return;
     }
 
-    let body_area = if searching && inner.height >= 2 {
+    let mut body_area = if inner.height >= 4 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(inner);
+        let options: Vec<(String, bool, Action)> = CleanupSortBy::ALL
+            .into_iter()
+            .map(|sort| {
+                (
+                    sort.label(state.language).to_string(),
+                    sort == state.external_sort_by,
+                    Action::SetExternalSort(sort),
+                )
+            })
+            .collect();
+        let mut action_areas = std::mem::take(&mut state.view_action_areas);
+        render_sort_options_strip(
+            frame,
+            chunks[0],
+            "v",
+            &options,
+            state.external_sort_desc,
+            Action::CycleCleanupSort,
+            Action::ToggleCleanupSortDir,
+            state.language,
+            &palette,
+            &mut action_areas,
+        );
+        state.view_action_areas = action_areas;
+        chunks[1]
+    } else {
+        inner
+    };
+
+    if searching && body_area.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(body_area);
         render_inline_search_bar(
             frame,
             chunks[0],
@@ -1659,10 +1917,8 @@ fn render_external_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
             state.language,
             &palette,
         );
-        chunks[1]
-    } else {
-        inner
-    };
+        body_area = chunks[1];
+    }
 
     if items.is_empty() {
         state.list_body_area = Rect::default();

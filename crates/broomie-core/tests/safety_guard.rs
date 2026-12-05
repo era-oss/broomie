@@ -2332,3 +2332,721 @@ fn safety_guard_rejects_tmp_roots_and_permits_validated_children() {
         assert!(!child_file.exists());
     }
 }
+
+#[allow(clippy::expect_used)]
+#[tokio::test]
+async fn prek_and_known_tool_cache_git_checkouts_clean_via_smart_care_while_real_repos_remain_protected()
+ {
+    use broomie_core::cleaners::CleanerModule as _;
+    use broomie_core::cleaners::ScanContext as CleanerScanContext;
+    use broomie_core::cleaners::dev::PythonDevCleaner;
+    use broomie_core::cleaners::system::CommonSystemCleaner;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let xdg_cache = home.join(".cache");
+    let mac_caches = home.join("Library/Caches");
+
+    // 1. Exact reproduction of Bug #1: ~/.cache/prek/repos/<hash>/.git + pre-commit/uv/pip/Homebrew/pub-cache
+    let prek_cache = xdg_cache.join("prek");
+    let prek_git = prek_cache.join("repos/a493c81a4fb2c117/.git/objects/ab");
+    std::fs::create_dir_all(&prek_git).expect("mkdir prek git");
+    std::fs::write(prek_git.join("cdef"), b"prek-git-pack").expect("write prek pack");
+    std::fs::write(
+        prek_cache.join("repos/a493c81a4fb2c117/.git/HEAD"),
+        b"ref: refs/heads/main\n",
+    )
+    .expect("write prek HEAD");
+
+    let precommit_cache = xdg_cache.join("pre-commit");
+    let precommit_git = precommit_cache.join("repo1a2b3c4d/.git");
+    std::fs::create_dir_all(&precommit_git).expect("mkdir pre-commit git");
+    std::fs::write(precommit_git.join("HEAD"), b"ref: refs/heads/main\n")
+        .expect("write pre-commit HEAD");
+
+    let mac_prek_cache = mac_caches.join("prek");
+    let mac_prek_git = mac_prek_cache.join("repos/feedface1234/.git");
+    std::fs::create_dir_all(&mac_prek_git).expect("mkdir mac prek git");
+    std::fs::write(mac_prek_git.join("HEAD"), b"HEAD\n").expect("write mac prek HEAD");
+
+    let uv_cache = xdg_cache.join("uv");
+    let uv_git = uv_cache.join("git-v0/db/deadbeef/.git");
+    std::fs::create_dir_all(&uv_git).expect("mkdir uv git");
+    std::fs::write(uv_git.join("HEAD"), b"HEAD\n").expect("write uv HEAD");
+
+    let pip_cache = xdg_cache.join("pip");
+    let pip_git = pip_cache.join("vcs/myrepo/.git");
+    std::fs::create_dir_all(&pip_git).expect("mkdir pip git");
+    std::fs::write(pip_git.join("HEAD"), b"HEAD\n").expect("write pip HEAD");
+
+    let brew_cache = mac_caches.join("Homebrew");
+    let brew_git = brew_cache.join("downloads/formula--git/.git");
+    std::fs::create_dir_all(&brew_git).expect("mkdir brew git");
+    std::fs::write(brew_git.join("HEAD"), b"HEAD\n").expect("write brew HEAD");
+
+    let pub_cache = home.join(".pub-cache");
+    let pub_git = pub_cache.join("git/pkg-1234/.git");
+    std::fs::create_dir_all(&pub_git).expect("mkdir pub git");
+    std::fs::write(pub_git.join("HEAD"), b"HEAD\n").expect("write pub HEAD");
+
+    let mac_profile = PlatformProfile {
+        os: OsKind::MacOs {
+            version: "27.2".to_string(),
+        },
+        arch: "arm64".to_string(),
+        hostname: "mac-arm64".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::Sudo],
+    };
+    let paths = StandardPaths::for_home(home.clone());
+    let inspector = MockProcessBackend::default();
+    let scan_ctx = CleanerScanContext {
+        profile: &mac_profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+
+    // PythonDevCleaner discovers prek & pre-commit as Safe; CommonSystemCleaner skips prek.
+    let python_items = PythonDevCleaner
+        .scan(&scan_ctx, &CancellationToken::new())
+        .await
+        .expect("PythonDevCleaner scan");
+    let prek_item = python_items
+        .iter()
+        .find(|i| i.path == prek_cache && i.label == "prek Hook Cache")
+        .expect("PythonDevCleaner must discover ~/.cache/prek")
+        .clone();
+    let precommit_item = python_items
+        .iter()
+        .find(|i| i.path == precommit_cache && i.label == "pre-commit Hook Cache")
+        .expect("PythonDevCleaner must discover ~/.cache/pre-commit")
+        .clone();
+    assert_eq!(prek_item.risk, RiskLevel::Safe);
+    assert!(prek_item.selected_by_default);
+
+    let common_items = CommonSystemCleaner
+        .scan(&scan_ctx, &CancellationToken::new())
+        .await
+        .expect("CommonSystemCleaner scan");
+    assert!(
+        !common_items.iter().any(|i| i.path == prek_cache),
+        "CommonSystemCleaner must not duplicate ~/.cache/prek"
+    );
+
+    // ApplySmartCareSafe dry-run and live Trash succeed on prek & pre-commit without SafetyViolation.
+    let db = StorageDb::open_in_memory().expect("db");
+    let backend = RealCoreBackend::with_context(
+        mac_profile,
+        paths.clone(),
+        BroomieConfig::default(),
+        Some(db),
+    )
+    .expect("backend");
+
+    for dry_run in [true, false] {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        backend
+            .execute(
+                CoreCommand::ApplySmartCareSafe {
+                    items: vec![prek_item.clone(), precommit_item.clone()],
+                    dry_run,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "ApplySmartCareSafe (dry_run={dry_run}) must not fail on prek/pre-commit: {e:?}"
+                )
+            });
+        let mut applied = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreEvent::SmartCareApplied(res) = ev {
+                applied = Some(res);
+            }
+        }
+        let applied = applied.expect("SmartCareApplied");
+        assert_eq!(applied.clean_summary.failed_count, 0, "dry_run={dry_run}");
+        if !dry_run && applied.clean_summary.succeeded_count > 0 {
+            assert!(!prek_cache.exists());
+            assert!(!precommit_cache.exists());
+            #[cfg(target_os = "linux")]
+            if let Ok(trashed) = trash::os_limited::list() {
+                let matching: Vec<_> = trashed
+                    .into_iter()
+                    .filter(|t| matches!(t.name.to_str(), Some("prek" | "pre-commit")))
+                    .collect();
+                if !matching.is_empty()
+                    && let Err(err) = trash::os_limited::purge_all(matching)
+                {
+                    eprintln!("cleanup trash warning: {err}");
+                }
+            }
+        }
+    }
+
+    // Permanent mode via SafetyGuard cleans remaining known tool cache .git checkouts cleanly.
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    for (id, target, root) in [
+        ("mac-prek", mac_prek_cache.clone(), mac_caches.clone()),
+        ("uv", uv_cache.clone(), xdg_cache.clone()),
+        ("pip", pip_cache.clone(), xdg_cache.clone()),
+        ("brew", brew_cache.clone(), mac_caches.clone()),
+        ("pub", pub_cache.clone(), home.clone()),
+    ] {
+        let item = make_file_item(id, target.clone(), Some(root), 128);
+        let sum = guard
+            .execute_clean(
+                &[item],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .unwrap_or_else(|e| panic!("known tool cache {id} must clean cleanly: {e:?}"));
+        assert_eq!(sum.succeeded_count, 1);
+        assert!(!target.exists());
+    }
+
+    // Direct targeting of `.git` inside prek OR top-level `~/.cache/prek/.git` MUST fail.
+    let direct_prek_git = xdg_cache.join("prek/repos/other123/.git");
+    std::fs::create_dir_all(&direct_prek_git).expect("mkdir direct prek git");
+    let top_prek_git = xdg_cache.join("prek-top-test");
+    std::fs::create_dir_all(top_prek_git.join(".git")).expect("mkdir top git");
+    assert!(guard.is_protected_path(&direct_prek_git));
+
+    // Real user git repos & unrecognized cache dirs with `.git` or `.ssh` MUST STILL fail.
+    let user_repo = home.join("Projects/my-app");
+    std::fs::create_dir_all(user_repo.join(".git")).expect("mkdir user repo");
+    std::fs::write(user_repo.join(".git/HEAD"), b"ref: refs/heads/main\n")
+        .expect("write user HEAD");
+
+    let weird_git_cache = xdg_cache.join("weird-dir");
+    std::fs::create_dir_all(weird_git_cache.join(".git")).expect("mkdir weird git");
+    std::fs::write(weird_git_cache.join(".git/HEAD"), b"HEAD\n").expect("write weird HEAD");
+
+    let weird_ssh_cache = xdg_cache.join("weird-ssh-dir");
+    std::fs::create_dir_all(weird_ssh_cache.join(".ssh")).expect("mkdir weird ssh");
+    std::fs::write(weird_ssh_cache.join(".ssh/id_ed25519"), b"PRIVATE").expect("write ssh");
+
+    for (id, path, root) in [
+        (
+            "direct-prek-git",
+            direct_prek_git.clone(),
+            xdg_cache.clone(),
+        ),
+        ("user-repo", user_repo.clone(), home.join("Projects")),
+        (
+            "weird-git-cache",
+            weird_git_cache.clone(),
+            xdg_cache.clone(),
+        ),
+        ("weird-ssh-cache", weird_ssh_cache.clone(), xdg_cache),
+    ] {
+        let item = make_file_item(id, path.clone(), Some(root), 64);
+        let err = guard
+            .execute_clean(
+                &[item],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect_err(
+                "real user repo and unrecognized cache protected entries must remain protected",
+            );
+        assert!(
+            matches!(
+                err,
+                BroomieError::SafetyViolation(SafetyError::ProtectedPath { .. })
+            ),
+            "expected ProtectedPath for {id}, got {err:?}"
+        );
+        assert!(path.exists(), "{id} must remain intact on disk");
+    }
+
+    // macOS `/var` -> `/private/var` symlinked home alias still cleans `~/.cache/prek/repos/.../.git`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let real_home = tmp.path().join("private_var_home");
+        let alias_home = tmp.path().join("var_home");
+        let real_prek = real_home.join(".cache/prek");
+        std::fs::create_dir_all(real_prek.join("repos/macvar123/.git")).expect("mkdir real_prek");
+        std::fs::write(real_prek.join("repos/macvar123/.git/HEAD"), b"HEAD\n")
+            .expect("write real HEAD");
+        symlink(&real_home, &alias_home).expect("symlink alias_home");
+
+        let alias_paths = StandardPaths::for_home(alias_home.clone());
+        let alias_guard = SafetyGuard::new(&alias_paths, PrivilegeLevel::User);
+        let alias_item = make_file_item(
+            "alias-prek",
+            alias_home.join(".cache/prek"),
+            Some(alias_home.join(".cache")),
+            64,
+        );
+        let sum = alias_guard
+            .execute_clean(
+                &[alias_item],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect("symlinked home prek cache must clean cleanly");
+        assert_eq!(sum.succeeded_count, 1);
+        assert!(!real_prek.exists());
+    }
+}
+
+#[allow(clippy::expect_used)]
+#[test]
+fn env_template_files_allowed_while_real_env_secrets_remain_protected() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let work_dir = home.join("Scratch/template-app");
+    let skill_scripts = work_dir.join(".claude/skills/mcp-management/scripts");
+    std::fs::create_dir_all(&skill_scripts).expect("mkdir skill scripts");
+
+    let allowed_templates = [
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        ".env.tmpl",
+        ".env.tpl",
+        ".env.dist",
+        ".env.default",
+        ".env.defaults",
+        ".env.schema",
+        ".env.local.example",
+        ".env.production.example",
+        ".env.staging.sample",
+        ".env.dev.template",
+        ".ENV.EXAMPLE",
+        ".Env.Local.Example",
+    ];
+    for name in allowed_templates {
+        let p = skill_scripts.join(name);
+        std::fs::write(&p, b"PLACEHOLDER=changeme\n").expect("write template");
+    }
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    for name in allowed_templates {
+        let p = skill_scripts.join(name);
+        assert!(
+            !guard.is_protected_path(&p),
+            "non-secret env template `{name}` must NOT be marked protected"
+        );
+    }
+
+    // Real secret `.env*` files (including compound `.env.example.bak` and nested `.env`) MUST remain protected.
+    let protected_env_files = [
+        ".env",
+        ".env.local",
+        ".env.production",
+        ".env.development",
+        ".env.staging",
+        ".env.secret",
+        ".env.secrets",
+        ".env.bak",
+        ".env.old",
+        ".env.example.bak",
+        ".env.example.local",
+        ".ENV",
+        ".Env.Local",
+    ];
+    for name in protected_env_files {
+        assert!(
+            guard.is_protected_path(&home.join("Projects/app").join(name)),
+            "real env/secret file `{name}` MUST remain strictly protected"
+        );
+    }
+    assert!(
+        guard.is_protected_path(&home.join("Projects/app/.env.example/.env")),
+        "real `.env` nested under `.env.example/` directory MUST remain protected"
+    );
+
+    // Directory containing only `.env*` templates cleans cleanly in Permanent mode.
+    let item = make_file_item(
+        "env-templates",
+        work_dir.clone(),
+        Some(home.join("Scratch")),
+        512,
+    );
+    let sum = guard
+        .execute_clean(
+            &[item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect(
+            "directory containing only .env.example/.env.sample/.env.template must clean cleanly",
+        );
+    assert_eq!(sum.succeeded_count, 1);
+    assert!(!work_dir.exists());
+}
+
+#[allow(clippy::expect_used)]
+#[tokio::test]
+async fn apply_smart_care_safe_mixed_batch_isolates_safety_violation_and_completes_valid_items() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_root = home.join(".cache");
+
+    let pid = std::process::id();
+    let good_name_1 = format!("smartcare-good-1-{pid}");
+    let good_name_2 = format!("smartcare-good-2-{pid}");
+    let good_dir_1 = cache_root.join(&good_name_1);
+    let good_dir_2 = cache_root.join(&good_name_2);
+    let bad_dir = cache_root.join(format!("smartcare-unrecognized-git-{pid}"));
+
+    std::fs::create_dir_all(&good_dir_1).expect("mkdir good1");
+    std::fs::create_dir_all(&good_dir_2).expect("mkdir good2");
+    std::fs::create_dir_all(bad_dir.join(".git")).expect("mkdir bad git");
+    std::fs::write(good_dir_1.join("a.bin"), b"good1").expect("write good1");
+    std::fs::write(good_dir_2.join("b.bin"), b"good2").expect("write good2");
+    std::fs::write(bad_dir.join(".git/HEAD"), b"ref: refs/heads/main\n").expect("write bad HEAD");
+
+    let profile = fake_user_profile();
+    let paths = StandardPaths::for_home(home);
+    let db = StorageDb::open_in_memory().expect("db");
+    let backend =
+        RealCoreBackend::with_context(profile, paths.clone(), BroomieConfig::default(), Some(db))
+            .expect("backend");
+
+    let items = vec![
+        make_file_item("good-1", good_dir_1.clone(), Some(cache_root.clone()), 5),
+        make_file_item("bad-git", bad_dir.clone(), Some(cache_root.clone()), 16),
+        make_file_item("good-2", good_dir_2.clone(), Some(cache_root), 5),
+    ];
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::ApplySmartCareSafe {
+                items,
+                dry_run: false,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("mixed Smart Care batch must emit SmartCareApplied instead of aborting");
+
+    let mut applied = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let CoreEvent::SmartCareApplied(res) = ev {
+            applied = Some(res);
+        }
+    }
+    let applied = applied.expect("SmartCareApplied");
+    assert_eq!(applied.clean_summary.outcomes.len(), 3);
+    assert_eq!(applied.clean_summary.failed_count, 1);
+    assert_eq!(applied.clean_summary.outcomes[1].item_id, "bad-git");
+    assert_eq!(applied.clean_summary.outcomes[1].outcome, "Failed");
+    assert!(
+        applied.clean_summary.outcomes[1]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("protected path")),
+        "expected protected path failure reason, got {:?}",
+        applied.clean_summary.outcomes[1].error
+    );
+    assert!(
+        bad_dir.join(".git/HEAD").exists(),
+        "protected directory must remain untouched"
+    );
+
+    if applied.clean_summary.succeeded_count == 2 {
+        assert!(!good_dir_1.exists());
+        assert!(!good_dir_2.exists());
+        #[cfg(target_os = "linux")]
+        if let Ok(trashed) = trash::os_limited::list() {
+            let matching: Vec<_> = trashed
+                .into_iter()
+                .filter(|t| {
+                    let n = t.name.to_string_lossy();
+                    n == good_name_1 || n == good_name_2
+                })
+                .collect();
+            if !matching.is_empty()
+                && let Err(err) = trash::os_limited::purge_all(matching)
+            {
+                eprintln!("cleanup trash warning: {err}");
+            }
+        }
+    }
+
+    let audits = backend
+        .storage()
+        .expect("storage")
+        .list_audit_logs(10)
+        .expect("audits");
+    assert_eq!(audits.len(), 3);
+    assert!(audits.iter().any(|a| {
+        a.outcome == "Failed"
+            && a.error_msg
+                .as_deref()
+                .is_some_and(|m| m.contains("protected path"))
+    }));
+}
+
+#[allow(clippy::expect_used)]
+#[tokio::test]
+async fn os_user_cache_git_clones_like_helm_clean_via_cleaner_while_real_repos_and_secrets_stay_protected()
+ {
+    use broomie_core::cleaners::CleanerModule as _;
+    use broomie_core::cleaners::ScanContext as CleanerScanContext;
+    use broomie_core::cleaners::system::CommonSystemCleaner;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let xdg_cache = home.join(".cache");
+    let mac_caches = home.join("Library/Caches");
+
+    // 1. Exact reproduction of Report #3: `$HOME/.cache/helm/plugin/.../*-helm-diff.git`
+    //    (both `.git` inside `*-helm-diff.git` and bare `*-helm-diff.git` directory),
+    //    plus `~/.cache/helm/plugins/https-github.com-databus23-helm-diff/.git`,
+    //    `~/.cache/yay/<pkg>/.git`, arbitrary `~/.cache/custom-cli/repos/dep/.git`,
+    //    `~/Library/Caches/com.future.tool/repos/dep/.git`, and `%LOCALAPPDATA%/SomeApp/Cache/repo/.git`.
+    let helm_cache = xdg_cache.join("helm");
+    let helm_diff_dot_git = helm_cache.join("plugin/v1/1234-helm-diff.git/.git/objects");
+    let helm_plugins_git =
+        helm_cache.join("plugins/https-github.com-databus23-helm-diff/.git/refs");
+    std::fs::create_dir_all(&helm_diff_dot_git).expect("mkdir helm diff git");
+    std::fs::create_dir_all(&helm_plugins_git).expect("mkdir helm plugins git");
+    std::fs::write(
+        helm_cache.join("plugin/v1/1234-helm-diff.git/.git/HEAD"),
+        b"ref: refs/heads/main\n",
+    )
+    .expect("write helm diff HEAD");
+    std::fs::write(
+        helm_cache.join("plugins/https-github.com-databus23-helm-diff/.git/HEAD"),
+        b"HEAD\n",
+    )
+    .expect("write helm plugins HEAD");
+    std::fs::write(
+        helm_cache.join("plugin/v1/bare-helm-diff.git/HEAD"),
+        b"ref: refs/heads/main\n",
+    )
+    .or_else(|_| {
+        std::fs::create_dir_all(helm_cache.join("plugin/v1/bare-helm-diff.git"))?;
+        std::fs::write(
+            helm_cache.join("plugin/v1/bare-helm-diff.git/HEAD"),
+            b"ref: refs/heads/main\n",
+        )
+    })
+    .expect("write bare helm-diff");
+
+    let yay_cache = xdg_cache.join("yay");
+    std::fs::create_dir_all(yay_cache.join("argagg/.git")).expect("mkdir yay git");
+    std::fs::write(yay_cache.join("argagg/.git/HEAD"), b"HEAD\n").expect("write yay HEAD");
+
+    let arbitrary_tool_cache = xdg_cache.join("some-future-tool");
+    std::fs::create_dir_all(arbitrary_tool_cache.join("repos/clone/.git"))
+        .expect("mkdir future tool git");
+    std::fs::write(
+        arbitrary_tool_cache.join("repos/clone/.git/HEAD"),
+        b"HEAD\n",
+    )
+    .expect("write future HEAD");
+
+    let mac_future_cache = mac_caches.join("com.future.tool");
+    std::fs::create_dir_all(mac_future_cache.join("repos/dep/.git")).expect("mkdir mac future git");
+    std::fs::write(mac_future_cache.join("repos/dep/.git/HEAD"), b"HEAD\n")
+        .expect("write mac future HEAD");
+
+    let win_local_cache = home.join("AppData/Local/SomeTool/Cache");
+    std::fs::create_dir_all(win_local_cache.join("repo/.git")).expect("mkdir win local cache git");
+    std::fs::write(win_local_cache.join("repo/.git/HEAD"), b"HEAD\n").expect("write win HEAD");
+
+    // 2. Custom non-`.cache` XDG_CACHE_HOME root (`paths.cache_dir = <custom>/broomie`).
+    let custom_xdg = tmp.path().join("custom_xdg_cache");
+    let custom_helm = custom_xdg.join("helm");
+    std::fs::create_dir_all(custom_helm.join("plugins/diff/.git")).expect("mkdir custom helm");
+    std::fs::write(custom_helm.join("plugins/diff/.git/HEAD"), b"HEAD\n")
+        .expect("write custom helm HEAD");
+    let custom_top_repo = custom_xdg.join("my-top-repo");
+    std::fs::create_dir_all(custom_top_repo.join(".git")).expect("mkdir custom top repo");
+    std::fs::write(custom_top_repo.join(".git/HEAD"), b"HEAD\n").expect("write custom top HEAD");
+
+    let mut custom_paths = StandardPaths::for_home(home.clone());
+    custom_paths.cache_dir = custom_xdg.join("broomie");
+    let custom_guard = SafetyGuard::new(&custom_paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    let custom_helm_sum = custom_guard
+        .execute_clean(
+            &[make_file_item(
+                "custom-helm",
+                custom_helm.clone(),
+                Some(custom_xdg.clone()),
+                64,
+            )],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("custom XDG_CACHE_HOME helm plugin cache must clean cleanly");
+    assert_eq!(custom_helm_sum.succeeded_count, 1);
+    assert!(!custom_helm.exists());
+
+    let custom_top_err = custom_guard
+        .execute_clean(
+            &[make_file_item(
+                "custom-top",
+                custom_top_repo.clone(),
+                Some(custom_xdg),
+                64,
+            )],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect_err("top-level repo directly inside XDG_CACHE_HOME must remain protected");
+    assert!(matches!(
+        custom_top_err,
+        BroomieError::SafetyViolation(SafetyError::ProtectedPath { .. })
+    ));
+    assert!(custom_top_repo.exists());
+
+    // 3. Real end-to-end Cleaner -> CleanItems flow for `~/.cache/helm` + mixed batch resilience.
+    let profile = fake_user_profile();
+    let paths = StandardPaths::for_home(home.clone());
+    let scan_ctx = CleanerScanContext {
+        profile: &profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let common_items = CommonSystemCleaner
+        .scan(&scan_ctx, &CancellationToken::new())
+        .await
+        .expect("CommonSystemCleaner scan");
+    let helm_item = common_items
+        .into_iter()
+        .find(|i| i.path == helm_cache)
+        .expect("CommonSystemCleaner must discover ~/.cache/helm");
+
+    // Seed a cache dir with a secret `.env` and an outside user repo `.git` to verify strict protection.
+    let tainted_cache = xdg_cache.join("helm-with-secret");
+    std::fs::create_dir_all(tainted_cache.join("plugins/diff")).expect("mkdir tainted");
+    std::fs::write(tainted_cache.join("plugins/diff/.env"), b"SECRET=1\n").expect("write secret");
+
+    let user_repo = home.join("Projects/authoritative-repo");
+    std::fs::create_dir_all(user_repo.join(".git")).expect("mkdir user repo");
+    std::fs::write(user_repo.join(".git/HEAD"), b"HEAD\n").expect("write user HEAD");
+
+    let db = StorageDb::open_in_memory().expect("db");
+    let backend = RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), Some(db))
+        .expect("backend");
+
+    // Mixed `Cleaner -> CleanItems` batch: `helm_item` and `some-future-tool` succeed, while
+    // `tainted_cache` (with `.env`) and `user_repo` (outside cache) fail per-item without
+    // aborting valid items!
+    let mixed_items = vec![
+        helm_item,
+        make_file_item(
+            "tainted-secret",
+            tainted_cache.clone(),
+            Some(xdg_cache.clone()),
+            32,
+        ),
+        make_file_item(
+            "future-tool",
+            arbitrary_tool_cache.clone(),
+            Some(xdg_cache.clone()),
+            32,
+        ),
+        make_file_item(
+            "user-repo",
+            user_repo.clone(),
+            Some(home.join("Projects")),
+            32,
+        ),
+    ];
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::CleanItems {
+                items: mixed_items,
+                mode: DeletionMode::Permanent,
+                allow_active: false,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("mixed CleanItems batch must emit CleanCompleted instead of aborting");
+
+    let mut summary = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let CoreEvent::CleanCompleted(s) = ev {
+            summary = Some(s);
+        }
+    }
+    let summary = summary.expect("CleanCompleted");
+    assert_eq!(summary.succeeded_count, 2);
+    assert_eq!(summary.failed_count, 2);
+    assert!(!helm_cache.exists());
+    assert!(!arbitrary_tool_cache.exists());
+    assert!(tainted_cache.join("plugins/diff/.env").exists());
+    assert!(user_repo.join(".git/HEAD").exists());
+
+    // Remaining OS tool caches (`yay`, `mac_future_cache`, `win_local_cache`) clean via SafetyGuard.
+    let guard = custom_guard;
+    for (id, target, root) in [
+        ("yay", yay_cache.clone(), xdg_cache),
+        ("mac-future", mac_future_cache.clone(), mac_caches),
+        (
+            "win-cache",
+            win_local_cache.clone(),
+            home.join("AppData/Local/SomeTool"),
+        ),
+    ] {
+        let sum = guard
+            .execute_clean(
+                &[make_file_item(id, target.clone(), Some(root), 32)],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .unwrap_or_else(|e| panic!("cache {id} must clean cleanly: {e:?}"));
+        assert_eq!(sum.succeeded_count, 1);
+        assert!(!target.exists());
+    }
+}

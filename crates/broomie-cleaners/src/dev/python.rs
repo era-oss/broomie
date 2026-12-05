@@ -18,8 +18,9 @@ impl CleanerModule for PythonDevCleaner {
         CleanerMeta {
             id: "dev.python".to_string(),
             name: "Python Package & Tooling Caches".to_string(),
-            description: "pip, uv, poetry, ruff, mypy, pre-commit, conda, and micromamba caches"
-                .to_string(),
+            description:
+                "pip, uv, poetry, ruff, mypy, pre-commit, prek, conda, and micromamba caches"
+                    .to_string(),
             category: CleanerCategory::DevGlobal,
             risk: RiskLevel::Safe,
         }
@@ -38,7 +39,8 @@ impl CleanerModule for PythonDevCleaner {
             || is_program_in_path("micromamba")
             || is_program_in_path("ruff")
             || is_program_in_path("mypy")
-            || is_program_in_path("pre-commit");
+            || is_program_in_path("pre-commit")
+            || is_program_in_path("prek");
 
         if has_any {
             SupportStatus::Supported
@@ -225,6 +227,30 @@ impl CleanerModule for PythonDevCleaner {
                 CleanerCategory::DevGlobal,
                 &["pre-commit"],
                 &pre_commit_specs,
+                ctx,
+                cancel,
+            )
+            .await?,
+        );
+
+        let prek_specs = [DevTargetSpec {
+            label: "prek Hook Cache",
+            env_overrides: &[("PREK_HOME", "")],
+            templates: &[
+                "$XDG_CACHE_HOME/prek",
+                "~/.cache/prek",
+                "~/Library/Caches/prek",
+                "%LOCALAPPDATA%/prek",
+            ],
+            risk: RiskLevel::Safe,
+            notes: Some("Cached prek hook repositories and toolchains (recreated automatically)"),
+        }];
+        items.extend(
+            scan_dev_targets(
+                "dev.python",
+                CleanerCategory::DevGlobal,
+                &["prek"],
+                &prek_specs,
                 ctx,
                 cancel,
             )

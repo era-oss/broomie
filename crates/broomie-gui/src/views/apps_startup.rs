@@ -5,27 +5,30 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use broomie_core::Language;
 use broomie_core::analyzer::{
-    BrowserExtensionInfo, PersistenceCategory, RemnantConfidence, StartupBackend, UpgradeDecision,
+    BrowserExtensionInfo, InstalledApp, PersistenceCategory, RemnantConfidence, RemnantKind,
+    StartupBackend, UpgradeDecision,
 };
 use broomie_core::platform::TrustStatus;
 use broomie_i18n::tr;
-use rune::{Align, Color, Cx, El, Tx, col, el, icon, row, spacer, text};
+use rune::{Align, Color, Cx, El, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Cell, Checkbox, ControlSize, SortDir, Switch, Table, TableColumn,
-    TableStyle, TextInput, glyphs,
+    Button, ButtonVariant, Cell, Checkbox, ControlSize, IconButton, IconButtonVariant, RollingText,
+    SortDir, Switch, Table, TableColumn, TableStyle, TextInput, glyphs,
 };
 
 use crate::components::inspector::{
-    HubTabItem, StickyActionDock, empty_state, hub_tabs_bar_with_badges, kv_row, neutral_badge,
-    section_card, status_pill, unified_empty_state,
+    HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, apply_card_surface, empty_state,
+    h_divider, hub_tabs_bar_with_badges, kv_row, metric_tile_v2, neutral_badge, section_card,
+    status_pill, unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::tools::is_dev_package_manager;
 use crate::state::{
-    AppSortBy, AppsSubView, FilePickTarget, GuiAction, GuiListKind, GuiState,
-    RemnantConfidenceFilter, TaskSlot, format_app_source, format_bytes,
-    format_persistence_category, format_persistence_scope, format_remnant_confidence,
-    format_remnant_kind, format_trust_status, is_package_pinned, recompute_upgrade_plan_counts,
+    AppSortBy, AppsSubView, FilePickTarget, GuiAction, GuiListKind, GuiState, OrphanSortBy,
+    RemnantConfidenceFilter, TaskSlot, abbreviate_home_path, format_app_source, format_bytes,
+    format_persistence_category, format_persistence_scope, format_remnant_confidence_localized,
+    format_remnant_kind_localized, format_trust_status, friendly_orphan_title_localized,
+    is_package_pinned, recompute_upgrade_plan_counts,
 };
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar;
@@ -119,7 +122,7 @@ pub fn render<S: GuiHost>(
         AppsSubView::Uninstaller => {
             render_uninstaller(host, state, theme, win_h, reduced_motion, dispatch)
         }
-        AppsSubView::Orphans => render_orphans(state, theme, dispatch),
+        AppsSubView::Orphans => render_orphans(state, theme, reduced_motion, dispatch),
         AppsSubView::Outdated => render_outdated(state, theme, reduced_motion, dispatch),
         AppsSubView::Startup => render_startup(state, theme, dispatch),
         AppsSubView::Extensions => render_extensions(state, theme, dispatch),
@@ -176,6 +179,16 @@ fn app_monogram_color(theme: &BroomieTheme, name: &str) -> Color {
 }
 
 fn app_monogram_avatar(theme: &BroomieTheme, name: &str, key: String) -> El {
+    app_monogram_avatar_sized(theme, name, 28.0, 7.0, key)
+}
+
+fn app_monogram_avatar_sized(
+    theme: &BroomieTheme,
+    name: &str,
+    size: f32,
+    radius: f32,
+    key: String,
+) -> El {
     let k = &theme.kit;
     let tint = app_monogram_color(theme, name);
     let initials = app_monogram_initials(name);
@@ -194,16 +207,77 @@ fn app_monogram_avatar(theme: &BroomieTheme, name: &str, key: String) -> El {
     } else {
         tint
     };
+    let font = if size >= 40.0 {
+        k.ty.ui_medium
+    } else {
+        k.ty.small_medium
+    };
     el().key(key)
-        .size(28.0, 28.0)
+        .size(size, size)
         .shrink()
         .center()
-        .radius(7.0)
+        .radius(radius)
         .continuous_corners()
         .fill(fill)
         .border(1.0, border)
         .a11y_hidden()
-        .child(text(initials).font(k.ty.small_medium).color(fg))
+        .child(text(initials).font(font).color(fg))
+}
+
+/// Renders an application's decoded real icon when cached & ready, with crisp subtle framing
+/// for Dark/StudioLight contrast, or falls back immediately to Broomie's App Monogram.
+pub(crate) fn app_icon_or_monogram(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    app: &InstalledApp,
+    size: f32,
+    radius: f32,
+    frame_key: String,
+    icon_key: String,
+) -> El {
+    let Some(img) = state.widgets.app_icons.get_ready(app) else {
+        return app_monogram_avatar_sized(theme, &app.name, size, radius, frame_key);
+    };
+    let k = &theme.kit;
+    let inset = if size >= 40.0 { 4.0 } else { 2.0 };
+    let inner_size = (size - inset * 2.0).max(12.0);
+    let inner_radius = (radius - 2.0).max(3.0);
+    let surface_fill = if theme.is_high_contrast() {
+        k.c.layer_02
+    } else if theme.dark {
+        k.c.layer_02.alpha(0.75)
+    } else {
+        k.c.layer_01
+    };
+    let mut tile = el()
+        .key(frame_key)
+        .size(size, size)
+        .shrink()
+        .center()
+        .radius(radius)
+        .continuous_corners()
+        .fill(surface_fill)
+        .border(1.0, k.c.border_weak)
+        .a11y_hidden()
+        .child(
+            el().key(icon_key)
+                .size(inner_size, inner_size)
+                .radius(inner_radius)
+                .continuous_corners()
+                .pixels_fit(img.pixels(), SurfaceFit::Fit),
+        );
+    if size >= 40.0 && !theme.is_high_contrast() {
+        tile = tile.shadow(
+            0.0,
+            6.0,
+            if theme.dark {
+                Color::BLACK.alpha(0.35)
+            } else {
+                Color::BLACK.alpha(0.10)
+            },
+        );
+    }
+    tile
 }
 
 fn render_apps_dropzone_banner(state: &GuiState, theme: &BroomieTheme, lang: Language) -> El {
@@ -558,8 +632,8 @@ fn render_uninstaller<S: GuiHost>(
                     Language::Vi => "Nguồn",
                 },
             )
-            .width(88.0)
-            .min(72.0)
+            .width(108.0)
+            .min(96.0)
             .sortable(),
         )
         .column(
@@ -570,8 +644,8 @@ fn render_uninstaller<S: GuiHost>(
                     Language::Vi => "Ứng dụng + Tàn dư",
                 },
             )
-            .width(136.0)
-            .min(112.0)
+            .width(172.0)
+            .min(152.0)
             .align(Align::End)
             .sortable(),
         )
@@ -615,10 +689,14 @@ fn render_uninstaller<S: GuiHost>(
                             .min_w(0.0)
                             .gap(10.0)
                             .center_y()
-                            .child(app_monogram_avatar(
+                            .child(app_icon_or_monogram(
+                                gui,
                                 &theme_cell,
-                                &app.name,
+                                app,
+                                30.0,
+                                7.0,
                                 format!("installed-app-avatar-{i}"),
+                                format!("installed-app-icon-{i}"),
                             ))
                             .child(
                                 col()
@@ -657,7 +735,7 @@ fn render_uninstaller<S: GuiHost>(
                     let mut size_labels = row()
                         .w_full()
                         .min_w(0.0)
-                        .gap(4.0)
+                        .gap(6.0)
                         .justify_end()
                         .center_y()
                         .child(
@@ -991,31 +1069,397 @@ fn render_install_trace_card<S: GuiHost>(
     )
 }
 
+fn orphan_age_badge_info(lang: Language, reason: &str) -> Option<(&'static str, bool)> {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("> 30 days") || lower.contains(">30 days") {
+        Some((
+            match lang {
+                Language::En => "Stale >30d",
+                Language::Vi => "Cũ >30 ngày",
+            },
+            true,
+        ))
+    } else if lower.contains("within 30 days") {
+        Some((
+            match lang {
+                Language::En => "Recent <30d",
+                Language::Vi => "Gần đây <30 ngày",
+            },
+            false,
+        ))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn localize_orphan_reason<'a>(lang: Language, reason: &'a str) -> Cow<'a, str> {
+    if lang == Language::En {
+        return Cow::Borrowed(reason);
+    }
+    match reason {
+        "Ambiguous, short, or vendor-like name; manual review recommended" => {
+            Cow::Borrowed("Tên thư mục ngắn, mơ hồ hoặc theo nhà cung cấp; nên kiểm tra thủ công")
+        }
+        "Reverse-DNS bundle identifier with no matching installed app or sibling" => {
+            Cow::Borrowed("Mã gói reverse-DNS không khớp với ứng dụng nào đang cài đặt")
+        }
+        "Uninstalled app data with no matching installed app or sibling and mtime > 30 days" => {
+            Cow::Borrowed("Dữ liệu ứng dụng đã gỡ, không khớp ứng dụng đang cài và đã quá 30 ngày")
+        }
+        "Standalone app-named entry with no matching installed app (modified within 30 days)" => {
+            Cow::Borrowed(
+                "Thư mục tên ứng dụng độc lập không khớp ứng dụng đang cài (sửa trong 30 ngày qua)",
+            )
+        }
+        other => Cow::Borrowed(other),
+    }
+}
+
+fn orphan_size_heat_color(theme: &BroomieTheme, ratio: f32) -> Color {
+    let k = &theme.kit;
+    if ratio >= 0.72 {
+        k.c.warning.fg
+    } else if ratio >= 0.28 {
+        k.c.text_accent
+    } else {
+        k.c.text_base
+    }
+}
+
+fn render_orphan_size_bar(theme: &BroomieTheme, ratio: f32) -> El {
+    let k = &theme.kit;
+    let clamped = ratio.clamp(0.0, 1.0);
+    let fill = orphan_size_heat_color(theme, clamped);
+    let track = el()
+        .w_full()
+        .h(4.0)
+        .radius(2.0)
+        .continuous_corners()
+        .fill(if theme.is_high_contrast() {
+            k.c.bg_deep
+        } else {
+            k.c.layer_03
+        })
+        .a11y_hidden();
+    if clamped <= 0.005 {
+        return track;
+    }
+    track.child(
+        el().w_frac(clamped.max(0.06))
+            .h(4.0)
+            .radius(2.0)
+            .continuous_corners()
+            .fill(fill),
+    )
+}
+
+fn render_orphans_banner(theme: &BroomieTheme, lang: Language) -> El {
+    let k = &theme.kit;
+    let icon_bg = if theme.is_high_contrast() {
+        k.c.layer_02
+    } else {
+        k.c.info.fg.alpha(if theme.dark { 0.16 } else { 0.11 })
+    };
+    let banner = row()
+        .key("orphans-banner")
+        .role("status")
+        .label(format!(
+            "{}: {}",
+            tr(lang, "gui.apps.orphans_banner_title"),
+            tr(lang, "gui.apps.orphans_banner_detail")
+        ))
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            el().size(28.0, 28.0)
+                .shrink()
+                .center()
+                .radius(7.0)
+                .continuous_corners()
+                .fill(icon_bg)
+                .a11y_hidden()
+                .child(icon(&glyphs::FOLDER, 14.0).color(k.c.info.fg)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(200.0)
+                .gap(2.0)
+                .child(
+                    text(tr(lang, "gui.apps.orphans_banner_title"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    text(tr(lang, "gui.apps.orphans_banner_detail"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                ),
+        )
+        .child(status_pill(
+            theme,
+            tr(lang, "gui.apps.orphans_trash_safe_badge"),
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+        ));
+    apply_card_surface(banner, theme, k.radius.md)
+}
+
 fn render_orphans<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
     let orphans = state.filtered_orphaned_app_data();
+    let scanning_apps = state.running_tasks.iter().any(|t| t.slot == TaskSlot::Apps);
+    let all_entries = &state.orphaned_app_data;
 
-    let total_selected_bytes: u64 = state
-        .orphaned_app_data
+    let total_bytes: u64 = all_entries
+        .iter()
+        .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes));
+    let total_selected_bytes: u64 = all_entries
         .iter()
         .filter(|o| state.selected_orphan_ids.contains(&o.id))
         .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes));
 
-    let conf_options: [(Option<RemnantConfidenceFilter>, &str); 4] = [
-        (None, "All"),
-        (Some(RemnantConfidenceFilter::High), "High"),
-        (Some(RemnantConfidenceFilter::Medium), "Medium"),
-        (Some(RemnantConfidenceFilter::Low), "Low"),
+    let mut high_count = 0usize;
+    let mut med_count = 0usize;
+    let mut low_count = 0usize;
+    let mut high_bytes = 0u64;
+    let mut unique_apps: BTreeSet<String> = BTreeSet::new();
+    let mut kind_counts: [usize; 5] = [0; 5];
+    for entry in all_entries {
+        unique_apps.insert(entry.app_guess.to_ascii_lowercase());
+        match entry.confidence {
+            RemnantConfidence::High => {
+                high_count += 1;
+                high_bytes = high_bytes.saturating_add(entry.size_bytes);
+            }
+            RemnantConfidence::Medium => med_count += 1,
+            RemnantConfidence::Low => low_count += 1,
+        }
+        let kind_idx = match entry.kind {
+            RemnantKind::Data => 0,
+            RemnantKind::Cache => 1,
+            RemnantKind::Config => 2,
+            RemnantKind::Log => 3,
+            RemnantKind::LaunchAgent => 4,
+        };
+        kind_counts[kind_idx] += 1;
+    }
+
+    let high_ratio = if total_bytes > 0 {
+        (high_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let selected_ratio = if total_bytes > 0 {
+        (total_selected_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // KPI Summary Strip
+    let kpi_strip = row()
+        .key("orphans-kpi-strip")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .flex_wrap()
+        .child(
+            metric_tile_v2(
+                "orphans-kpi-reclaimable",
+                tr(lang, "gui.apps.orphans_kpi_reclaimable"),
+                format_bytes(total_bytes),
+            )
+            .size(MetricTileSize::Compact)
+            .accent(k.c.text_accent)
+            .detail(match lang {
+                Language::En => format!("{} former app(s)", unique_apps.len()),
+                Language::Vi => format!("{} ứng dụng cũ", unique_apps.len()),
+            })
+            .build(theme)
+            .shrink(),
+        )
+        .child(
+            metric_tile_v2(
+                "orphans-kpi-entries",
+                tr(lang, "gui.apps.orphans_kpi_entries"),
+                all_entries.len().to_string(),
+            )
+            .size(MetricTileSize::Compact)
+            .detail(match lang {
+                Language::En => format!("{high_count} high · {med_count} med · {low_count} low"),
+                Language::Vi => format!("{high_count} cao · {med_count} TB · {low_count} thấp"),
+            })
+            .build(theme)
+            .shrink(),
+        )
+        .child(
+            metric_tile_v2(
+                "orphans-kpi-high",
+                tr(lang, "gui.apps.orphans_kpi_high"),
+                format_bytes(high_bytes),
+            )
+            .size(MetricTileSize::Compact)
+            .accent(k.c.success.fg)
+            .detail(match lang {
+                Language::En => format!("{high_count} safest item(s)"),
+                Language::Vi => format!("{high_count} mục an toàn nhất"),
+            })
+            .progress(high_ratio, k.c.success.fg)
+            .build(theme)
+            .shrink(),
+        )
+        .child(
+            metric_tile_v2(
+                "orphans-kpi-selected",
+                tr(lang, "gui.apps.orphans_kpi_selected"),
+                format_bytes(total_selected_bytes),
+            )
+            .size(MetricTileSize::Compact)
+            .accent(if state.selected_orphan_ids.is_empty() {
+                k.c.text_muted
+            } else {
+                k.c.info.fg
+            })
+            .rolling(true)
+            .reduced_motion(reduced_motion)
+            .detail(match lang {
+                Language::En => format!(
+                    "{} of {} selected",
+                    state.selected_orphan_ids.len(),
+                    all_entries.len()
+                ),
+                Language::Vi => format!(
+                    "Đã chọn {}/{} mục",
+                    state.selected_orphan_ids.len(),
+                    all_entries.len()
+                ),
+            })
+            .progress(selected_ratio, k.c.info.fg)
+            .build(theme)
+            .shrink(),
+        );
+
+    // Controls Card: Row 1 = Search + Sort, Row 2 = Confidence + Kind filters, Row 3 = Bulk selection
+    let search_input = el().w(292.0).shrink().min_w(160.0).child(
+        TextInput::new(&state.widgets.orphan_search_edit)
+            .placeholder(tr(lang, "gui.apps.orphans_search_placeholder"))
+            .label(tr(lang, "gui.apps.orphans_search_placeholder"))
+            .leading_icon(&glyphs::SEARCH)
+            .clear_button()
+            .width(None)
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.orphan_search_edit)
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                let q = s.gui().widgets.orphan_search_edit.text.clone();
+                dispatch(s, tx, GuiAction::SetOrphanSearchQuery(q));
+            })
+            .build(k)
+            .key("orphans-search-input"),
+    );
+
+    let mut search_sort_row = row()
+        .key("orphans-search-sort-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(search_input)
+        .child(
+            text(format!("{}:", tr(lang, "key.sort")))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+
+    for sort_by in OrphanSortBy::ALL {
+        let active = state.orphan_sort_by == sort_by;
+        let sort_label = match (sort_by, lang) {
+            (OrphanSortBy::Confidence, Language::En) => "Confidence",
+            (OrphanSortBy::Confidence, Language::Vi) => "Độ tin cậy",
+            (OrphanSortBy::Size, Language::En) => "Size",
+            (OrphanSortBy::Size, Language::Vi) => "Dung lượng",
+            (OrphanSortBy::Name, Language::En) => "App",
+            (OrphanSortBy::Name, Language::Vi) => "Ứng dụng",
+            (OrphanSortBy::Kind, Language::En) => "Category",
+            (OrphanSortBy::Kind, Language::Vi) => "Loại",
+        };
+        search_sort_row = search_sort_row.child(
+            Button::new(sort_label)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetOrphanSortBy(sort_by));
+                })
+                .build(k)
+                .key(format!("orphans-sort-{}", sort_by.key_slug())),
+        );
+    }
+    search_sort_row = search_sort_row.child(
+        Button::new(match (state.orphan_sort_desc, lang) {
+            (true, Language::En) => "↓ Desc",
+            (false, Language::En) => "↑ Asc",
+            (true, Language::Vi) => "↓ Giảm",
+            (false, Language::Vi) => "↑ Tăng",
+        })
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleOrphanSortDir);
+        })
+        .build(k)
+        .key("orphans-sort-dir-btn"),
+    );
+
+    let conf_options: [(Option<RemnantConfidenceFilter>, &str, usize, &str); 4] = [
+        (
+            None,
+            tr(lang, "upgrade.filter_all"),
+            all_entries.len(),
+            "all",
+        ),
+        (
+            Some(RemnantConfidenceFilter::High),
+            format_remnant_confidence_localized(lang, RemnantConfidence::High),
+            high_count,
+            "high",
+        ),
+        (
+            Some(RemnantConfidenceFilter::Medium),
+            format_remnant_confidence_localized(lang, RemnantConfidence::Medium),
+            med_count,
+            "medium",
+        ),
+        (
+            Some(RemnantConfidenceFilter::Low),
+            format_remnant_confidence_localized(lang, RemnantConfidence::Low),
+            low_count,
+            "low",
+        ),
     ];
 
-    let mut filter_row = row()
+    let mut conf_row = row()
         .key("orphans-confidence-filters")
-        .w_full()
+        .min_w(0.0)
         .gap(6.0)
         .flex_wrap()
         .center_y()
@@ -1024,10 +1468,15 @@ fn render_orphans<S: GuiHost>(
                 .font(k.ty.small_medium)
                 .color(k.c.text_muted),
         );
-    for (opt, label) in conf_options {
+    for (opt, label, count, slug) in conf_options {
         let active = state.orphan_confidence_filter == opt;
-        filter_row = filter_row.child(
-            Button::new(label)
+        let btn_label = if !all_entries.is_empty() {
+            format!("{label} ({count})")
+        } else {
+            label.to_string()
+        };
+        conf_row = conf_row.child(
+            Button::new(btn_label)
                 .variant(if active {
                     ButtonVariant::Submit
                 } else {
@@ -1037,36 +1486,174 @@ fn render_orphans<S: GuiHost>(
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetOrphanConfidenceFilter(opt));
                 })
-                .build(k),
+                .build(k)
+                .key(format!("orphans-conf-{slug}")),
         );
     }
 
-    let action_bar = row()
-        .w_full()
-        .gap(8.0)
+    let kind_defs: [(RemnantKind, usize, &str); 5] = [
+        (RemnantKind::Data, kind_counts[0], "data"),
+        (RemnantKind::Cache, kind_counts[1], "cache"),
+        (RemnantKind::Config, kind_counts[2], "config"),
+        (RemnantKind::Log, kind_counts[3], "log"),
+        (RemnantKind::LaunchAgent, kind_counts[4], "launchagent"),
+    ];
+    let mut kind_row = row()
+        .key("orphans-kind-filters")
+        .min_w(0.0)
+        .gap(6.0)
         .flex_wrap()
         .center_y()
-        .child(neutral_badge(
-            theme,
-            format!(
-                "{} / {} selected ({})",
-                state.selected_orphan_ids.len(),
-                orphans.len(),
-                format_bytes(total_selected_bytes)
-            ),
-        ))
         .child(
-            Button::new(tr(lang, "gui.apps.clean_orphans"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .disabled(state.selected_orphan_ids.is_empty())
+            text(format!("{}:", tr(lang, "gui.apps.orphans_filter_kind")))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            Button::new(tr(lang, "upgrade.filter_all"))
+                .variant(if state.orphan_kind_filter.is_none() {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RequestCleanOrphans);
+                    dispatch(s, tx, GuiAction::SetOrphanKindFilter(None));
                 })
                 .build(k)
-                .key("orphans-clean-btn"),
+                .key("orphans-kind-all"),
+        );
+    for (kind, count, slug) in kind_defs {
+        let active = state.orphan_kind_filter == Some(kind);
+        if count == 0 && !active && !all_entries.is_empty() {
+            continue;
+        }
+        let label = format_remnant_kind_localized(lang, kind);
+        let btn_label = if count > 0 {
+            format!("{label} ({count})")
+        } else {
+            label.to_string()
+        };
+        kind_row = kind_row.child(
+            Button::new(btn_label)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetOrphanKindFilter(Some(kind)));
+                })
+                .build(k)
+                .key(format!("orphans-kind-{slug}")),
+        );
+    }
+
+    let filters_wrap = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(14.0)
+        .flex_wrap()
+        .center_y()
+        .child(conf_row)
+        .child(kind_row);
+
+    let all_visible_selected = state.are_all_filtered_orphans_selected();
+    let high_btn_label = if high_count > 0 {
+        format!(
+            "{} ({high_count})",
+            tr(lang, "gui.apps.orphans_select_high")
+        )
+    } else {
+        tr(lang, "gui.apps.orphans_select_high").to_string()
+    };
+    let mut bulk_row = row()
+        .key("orphans-bulk-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            Button::new(high_btn_label)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(high_count == 0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectHighConfidenceOrphans);
+                })
+                .build(k)
+                .key("orphans-select-high-btn"),
+        )
+        .child(
+            Button::new(tr(
+                lang,
+                if all_visible_selected {
+                    "gui.apps.orphans_deselect_visible"
+                } else {
+                    "gui.apps.orphans_select_visible"
+                },
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Mini)
+            .disabled(orphans.is_empty())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleSelectAllOrphans);
+            })
+            .build(k)
+            .key("orphans-select-all-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "gui.apps.orphans_clear_sel"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .disabled(state.selected_orphan_ids.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ClearOrphanSelection);
+                })
+                .build(k)
+                .key("orphans-clear-sel-btn"),
         );
 
+    if state.has_active_orphan_filters() {
+        bulk_row = bulk_row.child(
+            Button::new(tr(lang, "gui.apps.orphans_reset_filters"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ResetOrphanFilters);
+                })
+                .build(k)
+                .key("orphans-reset-filters-btn"),
+        );
+    }
+
+    bulk_row = bulk_row.child(spacer()).child(
+        text(match lang {
+            Language::En => format!("Showing {} of {}", orphans.len(), all_entries.len()),
+            Language::Vi => format!("Hiển thị {}/{}", orphans.len(), all_entries.len()),
+        })
+        .font(k.ty.small)
+        .color(k.c.text_faint),
+    );
+
+    let controls_card = apply_card_surface(
+        col()
+            .key("orphans-controls-card")
+            .w_full()
+            .min_w(0.0)
+            .padding(12.0)
+            .gap(8.0)
+            .child(search_sort_row)
+            .child(filters_wrap)
+            .child(h_divider(theme))
+            .child(bulk_row),
+        theme,
+        k.radius.md,
+    );
+
+    // Main List / Scanning / Empty State
     let (start, end, page_bar) = pagination_bar(
         theme,
         "orphans",
@@ -1075,106 +1662,331 @@ fn render_orphans<S: GuiHost>(
         state,
         dispatch,
     );
-    let mut list_col = col().w_full().min_h(0.0).gap(6.0);
-    if let Some(bar) = page_bar {
-        list_col = list_col.child(bar);
-    }
-    if orphans.is_empty() {
-        list_col = list_col.child(empty_state(
-            theme,
-            "orphans-empty",
-            tr(lang, "gui.apps.tab_orphaned"),
-            "No orphaned application remnants match the current filter.",
-        ));
+
+    let list_section = if orphans.is_empty() && scanning_apps {
+        skeleton_table_rows(theme, "orphans-scanning-skeleton", 6, reduced_motion)
+    } else if orphans.is_empty() {
+        if all_entries.is_empty() {
+            let scan_cta = Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshActiveSection);
+                })
+                .build(k)
+                .key("orphans-empty-refresh-btn");
+            unified_empty_state(
+                theme,
+                "orphans-empty",
+                &glyphs::CHECK,
+                Some(k.c.success.fg),
+                tr(lang, "gui.apps.orphans_empty_clean_title"),
+                tr(lang, "gui.apps.orphans_empty_clean_hint"),
+                Some(scan_cta),
+            )
+        } else {
+            let reset_cta = Button::new(tr(lang, "gui.apps.orphans_reset_filters"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ResetOrphanFilters);
+                })
+                .build(k)
+                .key("orphans-empty-reset-btn");
+            unified_empty_state(
+                theme,
+                "orphans-empty",
+                &glyphs::SEARCH,
+                Some(k.c.info.fg),
+                tr(lang, "gui.apps.orphans_empty_filter_title"),
+                tr(lang, "gui.apps.orphans_empty_filter_hint"),
+                Some(reset_cta),
+            )
+        }
     } else {
+        let max_bytes = orphans
+            .iter()
+            .map(|e| e.size_bytes)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let active_inspect_id = state.selected_orphan_entry().map(|e| e.id.as_str());
+        let reveal_label = tr(lang, "dev.inspector.reveal");
+        let copy_label = tr(lang, "dev.inspector.copy_path");
+
+        let mut rows_col = col()
+            .key("orphans-list-card")
+            .w_full()
+            .min_w(0.0)
+            .padding(6.0)
+            .gap(2.0);
+
         for (offset, entry) in orphans[start..end].iter().enumerate() {
+            if offset > 0 {
+                rows_col = rows_col.child(h_divider(theme));
+            }
             let i = start + offset;
-            let id = entry.id.clone();
-            let checked = state.selected_orphan_ids.contains(&id);
+            let id_toggle = entry.id.clone();
+            let id_inspect = entry.id.clone();
+            let path_reveal = entry.path.clone();
+            let path_copy = entry.path.clone();
+            let checked = state.selected_orphan_ids.contains(&entry.id);
+            let inspected = active_inspect_id == Some(entry.id.as_str());
             let conf_role = match entry.confidence {
                 RemnantConfidence::High => k.c.success,
                 RemnantConfidence::Medium => k.c.warning,
                 RemnantConfidence::Low => k.c.info,
             };
-            list_col = list_col.child(
-                row()
-                    .key(format!("orphan-row-{i}"))
-                    .w_full()
-                    .padding(10.0)
-                    .gap(10.0)
-                    .items_start()
-                    .radius(k.radius.sm)
-                    .fill(if checked { k.c.layer_02 } else { k.c.layer_01 })
-                    .border(1.0, k.c.border_muted)
-                    .child(
-                        Checkbox::new(checked)
-                            .label(format!(
-                                "{} [{} • {}] — {} ({})",
-                                entry.app_guess,
-                                format_remnant_confidence(entry.confidence),
-                                format_remnant_kind(entry.kind),
-                                entry.path.display(),
-                                format_bytes(entry.size_bytes)
-                            ))
-                            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::ToggleOrphanEntry(id.clone()));
-                            })
-                            .build(k),
-                    )
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .gap(4.0)
-                            .child(
-                                row()
-                                    .w_full()
-                                    .gap(6.0)
-                                    .center_y()
-                                    .flex_wrap()
-                                    .child(
-                                        text(&entry.app_guess)
-                                            .font(k.ty.ui_medium)
-                                            .color(k.c.text_base),
-                                    )
-                                    .child(status_pill(
-                                        theme,
-                                        format_remnant_confidence(entry.confidence),
-                                        conf_role.fg,
-                                        conf_role.bg,
-                                        conf_role.border,
-                                    ))
-                                    .child(neutral_badge(theme, format_remnant_kind(entry.kind)))
-                                    .child(
-                                        text(format_bytes(entry.size_bytes))
-                                            .font(k.ty.mono)
-                                            .color(k.c.text_accent),
-                                    ),
-                            )
-                            .child(
-                                text(entry.path.display().to_string())
-                                    .font(k.ty.mono)
-                                    .color(k.c.text_muted)
-                                    .wrap(),
-                            )
-                            .child(
-                                text(&entry.reason)
-                                    .font(k.ty.small)
-                                    .color(k.c.text_faint)
-                                    .wrap(),
-                            ),
-                    ),
-            );
+            let display_title = friendly_orphan_title_localized(lang, &entry.app_guess);
+            let conf_label = format_remnant_confidence_localized(lang, entry.confidence);
+            let kind_label = format_remnant_kind_localized(lang, entry.kind);
+            let abbrev_path = abbreviate_home_path(&entry.path);
+            let reason_text = localize_orphan_reason(lang, &entry.reason);
+            let ratio = entry.size_bytes as f32 / max_bytes as f32;
+
+            let mut header_row = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(&display_title)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(status_pill(
+                    theme,
+                    conf_label,
+                    conf_role.fg,
+                    conf_role.bg,
+                    conf_role.border,
+                ))
+                .child(neutral_badge(theme, kind_label));
+
+            if let Some((age_label, is_stale)) = orphan_age_badge_info(lang, &entry.reason) {
+                if is_stale {
+                    header_row = header_row.child(neutral_badge(theme, age_label));
+                } else {
+                    header_row = header_row.child(status_pill(
+                        theme,
+                        age_label,
+                        k.c.warning.fg,
+                        k.c.warning.bg,
+                        k.c.warning.border,
+                    ));
+                }
+            }
+
+            let inspect_body = col()
+                .key(format!("orphan-item-{i}"))
+                .role("button")
+                .label(format!(
+                    "{} ({}) [{} · {}] — {} ({})",
+                    display_title,
+                    entry.app_guess,
+                    conf_label,
+                    kind_label,
+                    abbrev_path,
+                    format_bytes(entry.size_bytes)
+                ))
+                .w_full()
+                .min_w(0.0)
+                .gap(3.0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::InspectOrphanEntry(id_inspect.clone()));
+                })
+                .child(header_row)
+                .child(
+                    text(&abbrev_path)
+                        .font(theme.ty_mono_path)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .w_full(),
+                )
+                .child(
+                    text(reason_text.as_ref())
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .truncate()
+                        .w_full(),
+                );
+
+            let leading = row()
+                .shrink()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    Checkbox::new(checked)
+                        .label(format!(
+                            "{} ({})",
+                            display_title,
+                            format_bytes(entry.size_bytes)
+                        ))
+                        .hide_label()
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleOrphanEntry(id_toggle.clone()));
+                        })
+                        .build(k)
+                        .key(format!("orphan-item-check-{i}")),
+                )
+                .child(app_monogram_avatar(
+                    theme,
+                    &display_title,
+                    format!("orphan-avatar-{i}"),
+                ));
+
+            let trailing = col()
+                .w(88.0)
+                .shrink()
+                .items_end()
+                .gap(4.0)
+                .child(
+                    text(format_bytes(entry.size_bytes))
+                        .font(theme.ty_mono_num)
+                        .color(orphan_size_heat_color(theme, ratio)),
+                )
+                .child(render_orphan_size_bar(theme, ratio));
+
+            let row_el = InteractiveRow::new(
+                format!("orphan-row-{i}"),
+                format!(
+                    "{} [{} · {}] — {}",
+                    entry.app_guess,
+                    conf_label,
+                    kind_label,
+                    format_bytes(entry.size_bytes)
+                ),
+                inspect_body,
+            )
+            .selected(inspected)
+            .accent(conf_role.fg)
+            .padding(10.0, 9.0)
+            .leading(leading)
+            .hover_action(
+                IconButton::new(&glyphs::FOLDER)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .label(reveal_label)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RevealPath(path_reveal.clone()));
+                    })
+                    .build(k)
+                    .key(format!("orphan-reveal-{i}")),
+            )
+            .hover_action(
+                IconButton::new(&glyphs::COPY)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .label(copy_label)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
+                    })
+                    .build(k)
+                    .key(format!("orphan-copy-{i}")),
+            )
+            .trailing(trailing)
+            .build(theme);
+
+            rows_col = rows_col.child(row_el);
         }
+
+        let card = apply_card_surface(rows_col, theme, k.radius.lg);
+        if let Some(bar) = page_bar {
+            col().w_full().min_w(0.0).gap(8.0).child(bar).child(card)
+        } else {
+            card
+        }
+    };
+
+    // Floating Frosted-Glass Sticky Action Dock
+    let selected_count_badge = match lang {
+        Language::En => format!(
+            "{} / {} selected",
+            state.selected_orphan_ids.len(),
+            all_entries.len()
+        ),
+        Language::Vi => format!(
+            "Đã chọn {}/{}",
+            state.selected_orphan_ids.len(),
+            all_entries.len()
+        ),
+    };
+    let clean_cta_label = if state.selected_orphan_ids.is_empty() {
+        tr(lang, "gui.apps.clean_orphans").to_string()
+    } else {
+        format!(
+            "{} ({})",
+            tr(lang, "gui.apps.clean_orphans"),
+            state.selected_orphan_ids.len()
+        )
+    };
+    let mut dock_trailing = Vec::new();
+    if !state.selected_orphan_ids.is_empty() {
+        dock_trailing.push(
+            Button::new(tr(lang, "gui.apps.orphans_clear_sel"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ClearOrphanSelection);
+                })
+                .build(k)
+                .key("orphans-dock-clear-btn"),
+        );
     }
+    dock_trailing.push(
+        Button::new(clean_cta_label)
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .disabled(state.selected_orphan_ids.is_empty())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RequestCleanOrphans);
+            })
+            .build(k)
+            .key("orphans-clean-btn"),
+    );
+
+    let sticky_dock = StickyActionDock::new("orphans-sticky-dock")
+        .leading(neutral_badge(theme, selected_count_badge))
+        .leading(
+            RollingText::new(
+                "orphans-dock-bytes-rolling",
+                format_bytes(total_selected_bytes),
+            )
+            .font(theme.ty_kpi)
+            .color(if state.selected_orphan_ids.is_empty() {
+                k.c.text_muted
+            } else {
+                k.c.text_accent
+            })
+            .duration(0.36)
+            .reduced_motion(reduced_motion)
+            .build(k),
+        )
+        .center(status_pill(
+            theme,
+            tr(lang, "gui.apps.orphans_trash_safe_badge"),
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+        ))
+        .trailing_items(dock_trailing)
+        .build(theme)
+        .role("region");
 
     col()
         .w_full()
+        .min_w(0.0)
         .min_h(0.0)
-        .gap(8.0)
-        .child(filter_row)
-        .child(action_bar)
-        .child(list_col)
+        .gap(12.0)
+        .child(render_orphans_banner(theme, lang))
+        .child(kpi_strip)
+        .child(controls_card)
+        .child(list_section)
+        .child(el().w_full().h(104.0).a11y_hidden())
+        .child(sticky_dock)
 }
 
 fn manager_display_info(manager: &str) -> (Cow<'_, str>, &'static str) {

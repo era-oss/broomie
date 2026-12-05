@@ -1519,3 +1519,134 @@ async fn v050_diagnostic_log_dedupes_in_memory_entry_against_fmt_detail_line() {
         "non-matching persisted error entry must still be included"
     );
 }
+
+#[tokio::test]
+async fn v050_clean_collector_basket_allows_env_example_and_isolates_safety_violations_in_mixed_batch()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let pid = std::process::id();
+
+    // 1. Exact reproduction of Diagnostic Report #2: directory containing `.claude/.../.env.example`
+    let skill_dir = home.join(format!(
+        "Sync/Organization/BINO/Projects/Applications/bino-ios-{pid}/.claude/skills/mcp-management"
+    ));
+    let env_example = skill_dir.join("scripts/.env.example");
+    write_file(&env_example, b"OPENAI_API_KEY=your-key-here\n");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let backend =
+        RealCoreBackend::with_context(linux_profile(), paths, BroomieConfig::default(), Some(db))
+            .expect("rw backend");
+
+    let dry_evs = dispatch(
+        &backend,
+        CoreCommand::CleanCollectorBasket {
+            items: vec![BasketItem {
+                path: skill_dir.clone(),
+                size_bytes: 29,
+                is_dir: true,
+                category: FileVisualCategory::Other,
+            }],
+            mode: DeletionMode::DryRun,
+        },
+    )
+    .await;
+    let dry_sum = dry_evs
+        .iter()
+        .find_map(|ev| match ev {
+            CoreEvent::CleanCompleted(s) => Some(s),
+            _ => None,
+        })
+        .expect("CleanCompleted DryRun");
+    assert_eq!(dry_sum.succeeded_count, 1);
+    assert_eq!(dry_sum.failed_count, 0);
+
+    let live_evs = dispatch(
+        &backend,
+        CoreCommand::CleanCollectorBasket {
+            items: vec![BasketItem {
+                path: skill_dir.clone(),
+                size_bytes: 29,
+                is_dir: true,
+                category: FileVisualCategory::Other,
+            }],
+            mode: DeletionMode::Permanent,
+        },
+    )
+    .await;
+    let live_sum = live_evs
+        .iter()
+        .find_map(|ev| match ev {
+            CoreEvent::CleanCompleted(s) => Some(s),
+            _ => None,
+        })
+        .expect("CleanCompleted Permanent");
+    assert_eq!(live_sum.succeeded_count, 1);
+    assert_eq!(live_sum.failed_count, 0);
+    assert!(!skill_dir.exists());
+
+    // 2. Mixed Collector Basket batch where one item contains a real `.env` secret:
+    //    valid items still clean, protected item stays untouched and is recorded as Failed.
+    let good_a = home.join(format!("Downloads/basket-good-a-{pid}.bin"));
+    let good_b = home.join(format!("Downloads/basket-good-b-{pid}.bin"));
+    let bad_dir = home.join(format!("Downloads/basket-secret-{pid}"));
+    let real_env = bad_dir.join(".env.production");
+    write_file(&good_a, b"good-a");
+    write_file(&good_b, b"good-b");
+    write_file(&real_env, b"PROD_SECRET=keep-me\n");
+
+    let mixed_evs = dispatch(
+        &backend,
+        CoreCommand::CleanCollectorBasket {
+            items: vec![
+                BasketItem {
+                    path: good_a.clone(),
+                    size_bytes: 6,
+                    is_dir: false,
+                    category: FileVisualCategory::Other,
+                },
+                BasketItem {
+                    path: bad_dir.clone(),
+                    size_bytes: 20,
+                    is_dir: true,
+                    category: FileVisualCategory::Other,
+                },
+                BasketItem {
+                    path: good_b.clone(),
+                    size_bytes: 6,
+                    is_dir: false,
+                    category: FileVisualCategory::Other,
+                },
+            ],
+            mode: DeletionMode::Permanent,
+        },
+    )
+    .await;
+    let mixed_sum = mixed_evs
+        .iter()
+        .find_map(|ev| match ev {
+            CoreEvent::CleanCompleted(s) => Some(s),
+            _ => None,
+        })
+        .expect("CleanCompleted mixed basket");
+
+    assert_eq!(mixed_sum.succeeded_count, 2);
+    assert_eq!(mixed_sum.failed_count, 1);
+    assert_eq!(mixed_sum.outcomes.len(), 3);
+    assert_eq!(mixed_sum.outcomes[0].outcome, "Deleted");
+    assert_eq!(mixed_sum.outcomes[1].outcome, "Failed");
+    assert!(
+        mixed_sum.outcomes[1]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("protected path")),
+        "expected protected path failure reason, got {:?}",
+        mixed_sum.outcomes[1].error
+    );
+    assert_eq!(mixed_sum.outcomes[2].outcome, "Deleted");
+    assert!(!good_a.exists());
+    assert!(!good_b.exists());
+    assert!(real_env.exists(), "real .env.production must remain intact");
+}

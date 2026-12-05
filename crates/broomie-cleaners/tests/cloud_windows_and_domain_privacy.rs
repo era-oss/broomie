@@ -30,7 +30,7 @@ fn fake_profile(os: OsKind, privilege: PrivilegeLevel) -> PlatformProfile {
     PlatformProfile {
         os,
         arch: "x86_64".to_string(),
-        hostname: "wave4-m3-test".to_string(),
+        hostname: "test-host".to_string(),
         is_wsl: false,
         is_container: false,
         desktop_env: None,

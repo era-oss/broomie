@@ -1015,7 +1015,7 @@ fn developer_cleanup_redesigned_ui_zero_overflow_across_viewports_themes_and_loc
 }
 
 #[test]
-fn wave_b1_dev_cleanup_inspect_vs_select_popover_staleness_and_sticky_dock() {
+fn dev_cleanup_inspect_vs_select_popover_staleness_and_sticky_dock() {
     use broomie_core::cleaners::ProjectActivityStatus;
 
     let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
@@ -1247,8 +1247,9 @@ fn pass1_dev_subtabs_row_click_opens_inspector_and_agent_storage_badges_match_ki
     rt.frame(0.0);
     rt.frame(0.05);
 
-    // 1. AiModels: clicking second model opens Global Right Inspector on ai:qwen2
-    let (mx, my) = rt.find("ai-model-item-1").expect("ai-model-item-1");
+    // 1. AiModels (default Size Desc: row 0 = ai:qwen2 9.2GB, row 1 = ai:llama3 4.8GB)
+    // Clicking row 0 opens Global Right Inspector on ai:qwen2.
+    let (mx, my) = rt.find("ai-model-item-0").expect("ai-model-item-0");
     rt.pointer_down(mx, my);
     rt.pointer_up(mx, my);
     rt.frame(0.0);
@@ -1294,9 +1295,10 @@ fn pass1_dev_subtabs_row_click_opens_inspector_and_agent_storage_badges_match_ki
         "must not label non-vacuum AgentStorage entries as generic 'Stale Transcripts'"
     );
 
+    // AgentStorage default Size Desc: row 0 = ag:cline-ckpt (256M), row 1 = ag:claude-tr (120M), row 2 = ag:codex-logs (64M).
     let (sx, sy) = rt
-        .find("agent-storage-item-1")
-        .expect("agent-storage-item-1");
+        .find("agent-storage-item-2")
+        .expect("agent-storage-item-2");
     rt.pointer_down(sx, sy);
     rt.pointer_up(sx, sy);
     rt.frame(0.0);
@@ -1313,7 +1315,8 @@ fn pass1_dev_subtabs_row_click_opens_inspector_and_agent_storage_badges_match_ki
     );
     assert!(rt.find("dev-inspector-agent-storage").is_some());
 
-    // 3. GitHygiene: clicking worktree row opens Global Right Inspector without toggling selection
+    // 3. GitHygiene (default Size Desc: row 0 = wt-beta 32M, row 1 = wt-alpha 18M):
+    // clicking worktree row opens Global Right Inspector without toggling selection.
     rt.update(|s, tx| {
         GuiHost::dispatch_action(
             s,
@@ -1322,7 +1325,7 @@ fn pass1_dev_subtabs_row_click_opens_inspector_and_agent_storage_badges_match_ki
         );
     });
     rt.frame(0.0);
-    let (wx, wy) = rt.find("git-worktree-item-1").expect("git-worktree-item-1");
+    let (wx, wy) = rt.find("git-worktree-item-0").expect("git-worktree-item-0");
     rt.pointer_down(wx, wy);
     rt.pointer_up(wx, wy);
     rt.frame(0.0);
@@ -1334,4 +1337,104 @@ fn pass1_dev_subtabs_row_click_opens_inspector_and_agent_storage_badges_match_ki
     );
     assert!(!rt.state.selected_worktree_ids.contains(&wt_b_id));
     assert!(rt.find("dev-inspector-git-worktree").is_some());
+}
+
+#[test]
+fn dev_caches_default_permanent_uses_calm_modal_while_git_worktrees_stay_trash_and_danger_gated() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+    assert_eq!(state.deletion_mode, DeletionMode::Trash);
+    assert_eq!(state.dev_deletion_mode, DeletionMode::Permanent);
+    assert_eq!(state.git_worktree_deletion_mode, DeletionMode::Trash);
+
+    state.section = GuiSection::DevCaches;
+    state.dev_caches_subview = DevCachesSubView::DevCaches;
+    let item_rust = make_dev_item(
+        "perm-rust-1",
+        "dev.rust",
+        "Cargo Registry Cache",
+        "/Users/dev/.cargo/registry/cache",
+        1_250_000_000,
+        CleanMethod::FileDelete,
+        true,
+    );
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Dev,
+        items: vec![item_rust],
+        total_bytes: 1_250_000_000,
+        selected_bytes: 1_250_000_000,
+        duration_ms: 8,
+    }));
+
+    let wt_dirty = GitWorktreeInfo {
+        repo_root: PathBuf::from("/Users/dev/repo"),
+        worktree_name: "dirty-wt".to_string(),
+        worktree_path: PathBuf::from("/Users/dev/.claude/worktrees/dirty-wt"),
+        gitdir_admin_path: PathBuf::from("/Users/dev/repo/.git/worktrees/dirty-wt"),
+        is_dirty: true,
+        dirty_count: 2,
+        size_bytes: 12_000_000,
+        branch: Some("wip".to_string()),
+        ..Default::default()
+    };
+    let wt_id = wt_dirty.clean_item_id();
+    state.apply_event(CoreEvent::GitHygieneReady(Box::new(GitHygieneReport {
+        repos: Vec::new(),
+        worktrees: vec![wt_dirty],
+        total_orphaned_worktree_bytes: 0,
+        total_bloated_git_bytes: 0,
+    })));
+    state.toggle_worktree_selection(&wt_id);
+
+    let mut rt = new_headless_runtime(state, (1280.0, 820.0));
+    rt.frame(0.0);
+
+    // Click Clean Selected on DevCaches -> opens calm Permanent modal (no danger ack checkbox, enabled immediately).
+    let (cx, cy) = rt.find("dev-clean-btn").expect("dev-clean-btn");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+    let modal = rt
+        .state
+        .confirm_modal
+        .as_ref()
+        .expect("dev clean confirm modal");
+    assert!(matches!(
+        modal.action,
+        GuiConfirmAction::CleanItems {
+            section: GuiSection::DevCaches,
+            mode: DeletionMode::Permanent,
+            ..
+        }
+    ));
+    assert!(!modal.is_danger);
+    assert!(!modal.requires_checkbox);
+    assert!(rt.find("confirm-dev-permanent-hint").is_some());
+    assert!(rt.find("confirm-danger-ack").is_none());
+    assert!(!find_key_disabled(&rt, "confirm-execute-btn"));
+
+    // Dismiss modal, switch to GitHygiene -> stays DeletionMode::Trash & requires danger ack when dirty.
+    let (canx, cany) = rt.find("confirm-cancel-btn").expect("cancel btn");
+    rt.pointer_down(canx, cany);
+    rt.pointer_up(canx, cany);
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SetDevCachesSubView(DevCachesSubView::GitHygiene),
+        );
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.git_worktree_deletion_mode, DeletionMode::Trash);
+    let (wx, wy) = rt
+        .find("git-hygiene-clean-wt-btn")
+        .expect("git-hygiene-clean-wt-btn");
+    rt.pointer_down(wx, wy);
+    rt.pointer_up(wx, wy);
+    rt.frame(0.0);
+    assert!(rt.find("confirm-danger-ack").is_some());
+    assert!(find_key_disabled(&rt, "confirm-execute-btn"));
 }

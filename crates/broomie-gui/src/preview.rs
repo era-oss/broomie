@@ -166,6 +166,8 @@ pub fn apply_scene_preset(state: &mut GuiState, scene_id: &str) {
         "apps" => {
             state.section = GuiSection::AppsStartup;
             state.apps_subview = AppsSubView::Uninstaller;
+            #[cfg(feature = "rune-ui")]
+            state.widgets.app_icons.preload_sync(&state.installed_apps);
             if let Some(first) = state.installed_apps.first() {
                 state.selected_app_id = Some(first.identifier.clone());
                 #[cfg(feature = "rune-ui")]

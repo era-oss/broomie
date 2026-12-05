@@ -4535,6 +4535,10 @@ pub fn collect_hidden_space_insights(paths: &StandardPaths) -> Vec<HiddenSpaceIn
         })
         .collect();
 
+    if cfg!(target_os = "linux") && is_real_home_dir(&paths.home) {
+        insights.extend(crate::btrfs::collect_live_btrfs_hidden_space_insights());
+    }
+
     insights.sort_by(|a, b| {
         b.size_bytes
             .cmp(&a.size_bytes)

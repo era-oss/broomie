@@ -382,7 +382,7 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&linux_prof))
             .count(),
-        12
+        14
     );
     assert_eq!(
         builtins
@@ -400,7 +400,7 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .count(),
         8
     );
-    assert_eq!(builtins.rules().len(), 33);
+    assert_eq!(builtins.rules().len(), 35);
     assert!(
         builtins
             .rules()
@@ -753,6 +753,29 @@ async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_rea
         )]
     );
 
+    // 4b. TOCTOU expired sudo -n guard: empty password when passwordless=false fails cleanly
+    //     without calling validate_password (`sudo -S -k`), preventing PAM lockout increments.
+    let (tx_empty, mut rx_empty) = mpsc::channel(16);
+    let empty_res = backend
+        .execute(
+            CoreCommand::ApplyOptimization {
+                recommendation: Box::new(elevated_rec.clone()),
+                dry_run: false,
+                credential: ElevationCredential::Password(ElevationPassword::new(String::new())),
+            },
+            tx_empty,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("empty password when sudo -n is inactive must fail");
+    assert!(matches!(empty_res, BroomieError::ElevationAuthFailed(_)));
+    assert!(matches!(
+        rx_empty.try_recv().ok(),
+        Some(CoreEvent::ElevationAuthFailed(_))
+    ));
+    assert_eq!(runner.validate_calls(), 2);
+    assert_eq!(runner.executed_commands().len(), 1);
+
     let logs = backend
         .storage()
         .expect("storage")
@@ -779,7 +802,7 @@ async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_rea
     let ro_scan = dispatch(&ro_backend, CoreCommand::ScanOptimizations).await;
     assert!(matches!(
         ro_scan.as_slice(),
-        [CoreEvent::OptimizationsReady(r)] if r.scanned_rules == 12
+        [CoreEvent::OptimizationsReady(r)] if r.scanned_rules == 14
     ));
 
     let (tx_ro, _rx_ro) = mpsc::channel(8);
@@ -892,7 +915,7 @@ async fn real_core_backend_non_elevated_command_and_failure_audit() {
 }
 
 #[test]
-fn wave2_pure_parsers_cover_all_10_new_rules() {
+fn optimization_parsers_cover_all_system_and_desktop_rules() {
     // 1. VPN route detection (macOS + Linux)
     let mac_vpn = "\
    route to: default
@@ -1047,7 +1070,7 @@ Exec=/opt/missing/hidden
 }
 
 #[test]
-fn wave2_disk_backed_rules_emit_complete_four_part_summaries() {
+fn disk_backed_optimization_rules_emit_complete_four_part_summaries() {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");
 
@@ -1714,4 +1737,267 @@ async fn macos_colima_and_lima_fstrim_discovery_validation_parsing_and_commands(
         }
         other => panic!("unexpected dry-run events: {other:?}"),
     }
+}
+
+#[test]
+fn paccache_dry_run_parser_and_recommendations_cross_platform() {
+    use broomie_core::{
+        PaccacheDryRunSummary, build_paccache_recommendations, parse_paccache_dry_run_output,
+    };
+
+    let sample_dk1 = "\n==> finished dry run: 124 candidates (disk space saved: 2.15 GiB)\n";
+    let parsed = parse_paccache_dry_run_output(sample_dk1).expect("parse paccache -dk1");
+    assert_eq!(parsed.candidate_count, 124);
+    assert_eq!(parsed.size_display, "2.15 GiB");
+    assert!(parsed.reclaimable_bytes > 2 * 1024 * 1024 * 1024);
+
+    let none_out = "==> no candidate packages found for pruning\n";
+    let parsed_none = parse_paccache_dry_run_output(none_out).expect("parse empty paccache");
+    assert_eq!(parsed_none.candidate_count, 0);
+    assert_eq!(parsed_none.reclaimable_bytes, 0);
+
+    let sample_mib = "==> finished dry run: 3 candidates (disk space saved: 42.5 MiB)\n";
+    let parsed_mib = parse_paccache_dry_run_output(sample_mib).expect("parse MiB paccache");
+    assert_eq!(parsed_mib.candidate_count, 3);
+    assert!(parsed_mib.reclaimable_bytes >= 44_000_000);
+
+    assert!(parse_paccache_dry_run_output("unrelated text").is_none());
+
+    let linux_prof = linux_profile(PrivilegeLevel::User);
+    let recs = build_paccache_recommendations(
+        &linux_prof,
+        Some(&parsed),
+        Some(&PaccacheDryRunSummary {
+            candidate_count: 3,
+            reclaimable_bytes: 44_564_480,
+            size_display: "42.5 MiB".to_string(),
+        }),
+    );
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].id, "opt.system.paccache_keep1");
+    assert_eq!(recs[0].risk, OptimizationRisk::Safe);
+    assert_eq!(recs[1].id, "opt.system.paccache_uninstalled");
+    assert_eq!(recs[1].risk, OptimizationRisk::Safe);
+    match &recs[0].action {
+        OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation,
+        } => {
+            assert_eq!(program, "paccache");
+            assert_eq!(args, &vec!["-rk1".to_string()]);
+            assert!(requires_elevation.is_some());
+        }
+        other => panic!("expected command for keep1, got {other:?}"),
+    }
+    match &recs[1].action {
+        OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation,
+        } => {
+            assert_eq!(program, "paccache");
+            assert_eq!(args, &vec!["-ruk0".to_string()]);
+            assert!(requires_elevation.is_some());
+        }
+        other => panic!("expected command for uninstalled, got {other:?}"),
+    }
+
+    // Zero noise on macOS and Windows
+    assert!(
+        build_paccache_recommendations(&macos_profile(), Some(&parsed), Some(&parsed)).is_empty()
+    );
+    assert!(
+        build_paccache_recommendations(&windows_profile(), Some(&parsed), Some(&parsed)).is_empty()
+    );
+}
+
+#[tokio::test]
+async fn btrfs_metadata_balance_evaluation_and_guardrails_cross_platform() {
+    use broomie_core::analyzer::{BtrfsBalanceStatus, BtrfsMetadataAllocation, HiddenSpaceInsight};
+    use broomie_core::{
+        HiddenSpaceInsightGuidance, classify_hidden_space_insight, evaluate_btrfs_metadata_balance,
+        parse_btrfs_usage_metadata,
+    };
+    use std::path::Path;
+
+    let gib = 1024_u64 * 1024 * 1024;
+    let bloated_meta = BtrfsMetadataAllocation {
+        uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+        mount_point: PathBuf::from("/"),
+        profile_label: "DUP".to_string(),
+        is_dup: true,
+        dup_multiplier: 2,
+        bytes_used: 18 * gib,
+        total_bytes: 28 * gib + 512 * 1024 * 1024,
+        disk_used: 36 * gib,
+        disk_total: 57 * gib,
+        sparse_bytes: 10 * gib + 512 * 1024 * 1024,
+        physical_sparse_bytes: 21 * gib,
+        data_bytes_used: Some(120 * gib),
+        data_total_bytes: Some(140 * gib),
+        exclusive_operation: Some("none".to_string()),
+    };
+
+    // Non-Linux or non-root mount returns None
+    assert!(evaluate_btrfs_metadata_balance(&macos_profile(), &bloated_meta, None).is_none());
+    let mut home_meta = bloated_meta.clone();
+    home_meta.mount_point = PathBuf::from("/home");
+    assert!(
+        evaluate_btrfs_metadata_balance(&linux_profile(PrivilegeLevel::User), &home_meta, None)
+            .is_none()
+    );
+
+    // Fallback `btrfs filesystem usage -b` parser
+    let usage_out = "\
+Data,single: Size:150323855360, Used:128849018880 (85.71%)\n\
+Metadata,DUP: Size:30601641984, Used:17958584320 (58.69%)\n";
+    let parsed_usage =
+        parse_btrfs_usage_metadata(usage_out, Path::new("/")).expect("parse btrfs usage");
+    assert!(parsed_usage.is_dup);
+    assert_eq!(parsed_usage.bytes_used, 17_958_584_320);
+    assert_eq!(parsed_usage.total_bytes, 30_601_641_984);
+
+    // Idle + bloated on Linux / emits strict `-musage=50 /` manual-only recommendation
+    let linux_user = linux_profile(PrivilegeLevel::User);
+    let rec = evaluate_btrfs_metadata_balance(
+        &linux_user,
+        &bloated_meta,
+        Some(&BtrfsBalanceStatus::Idle),
+    )
+    .expect("bloated btrfs metadata recommendation");
+    assert_eq!(rec.id, "opt.storage.btrfs_metadata_balance");
+    assert_eq!(rec.risk, OptimizationRisk::Caution);
+    assert_eq!(rec.category, OptimizationCategory::Filesystem);
+    assert!(!rec.reversible);
+    match &rec.action {
+        OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation,
+        } => {
+            assert_eq!(program, "btrfs");
+            assert_eq!(
+                args,
+                &vec![
+                    "balance".to_string(),
+                    "start".to_string(),
+                    "-musage=50".to_string(),
+                    "/".to_string(),
+                ]
+            );
+            assert!(requires_elevation.is_some());
+        }
+        other => panic!("expected command for idle balance, got {other:?}"),
+    }
+
+    // Active or paused balance downgrades to Advisory so we NEVER collide
+    let mut busy_meta = bloated_meta.clone();
+    busy_meta.exclusive_operation = Some("balance".to_string());
+    let advisory_sysfs =
+        evaluate_btrfs_metadata_balance(&linux_user, &busy_meta, Some(&BtrfsBalanceStatus::Idle))
+            .expect("busy sysfs should still warn via advisory");
+    assert!(matches!(
+        advisory_sysfs.action,
+        OptimizationAction::Advisory { .. }
+    ));
+    let advisory_status = evaluate_btrfs_metadata_balance(
+        &linux_user,
+        &bloated_meta,
+        Some(&BtrfsBalanceStatus::Running {
+            detail: "Balance on '/' is running".to_string(),
+        }),
+    )
+    .expect("running balance status should produce advisory");
+    assert!(matches!(
+        advisory_status.action,
+        OptimizationAction::Advisory { .. }
+    ));
+
+    // Hidden space insight classifies `btrfs_metadata_bloat` as ManualOnly (never auto-executed)
+    let guidance = classify_hidden_space_insight(&HiddenSpaceInsight {
+        id: "btrfs_metadata_bloat".to_string(),
+        label: "Btrfs Metadata Chunk Bloat (DUP)".to_string(),
+        path: PathBuf::from("/"),
+        size_bytes: 21 * gib,
+        hint: "sparse metadata".to_string(),
+    });
+    match guidance {
+        HiddenSpaceInsightGuidance::ManualOnly { note_en, note_vi } => {
+            assert!(note_en.contains("musage=50"));
+            assert!(note_vi.contains("musage=50"));
+        }
+        other => panic!("expected ManualOnly guidance for btrfs_metadata_bloat, got {other:?}"),
+    }
+
+    // Engine guardrails via RealCoreBackend + MockElevationRunner:
+    // 1) Dry-run NEVER touches elevation runner
+    // 2) Tampered command (`btrfs balance start /`) MUST fail strictly before elevation
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let runner = Arc::new(MockElevationRunner::new().with_expected_password("mock-pw"));
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let backend = RealCoreBackend::with_context(
+        linux_user.clone(),
+        paths,
+        BroomieConfig::default(),
+        Some(db),
+    )
+    .expect("linux backend")
+    .with_elevation_runner(runner.clone());
+
+    let dry_evs = dispatch(
+        &backend,
+        CoreCommand::ApplyOptimization {
+            recommendation: Box::new(rec.clone()),
+            dry_run: true,
+            credential: ElevationCredential::NativePrompt,
+        },
+    )
+    .await;
+    match dry_evs.as_slice() {
+        [CoreEvent::OptimizationApplied(res)] => {
+            assert_eq!(res.outcome, OptimizationOutcome::DryRun);
+            assert!(res.dry_run);
+            assert!(res.detail.contains("-musage=50 /"));
+        }
+        other => panic!("unexpected dry-run events for btrfs balance: {other:?}"),
+    }
+    assert_eq!(runner.validate_calls(), 0);
+    assert!(runner.executed_commands().is_empty());
+
+    let mut tampered = rec.clone();
+    tampered.action = OptimizationAction::Command {
+        program: "btrfs".to_string(),
+        args: vec!["balance".to_string(), "start".to_string(), "/".to_string()],
+        requires_elevation: ElevationPlan::for_command(
+            &linux_user,
+            "btrfs",
+            &["balance", "start", "/"],
+            "Tampered unfiltered balance",
+        ),
+    };
+    let rejected_evs = dispatch(
+        &backend,
+        CoreCommand::ApplyOptimization {
+            recommendation: Box::new(tampered),
+            dry_run: false,
+            credential: ElevationCredential::Password(ElevationPassword::new(
+                "mock-pw".to_string(),
+            )),
+        },
+    )
+    .await;
+    match rejected_evs.as_slice() {
+        [CoreEvent::OptimizationApplied(res)] => {
+            assert_eq!(res.outcome, OptimizationOutcome::Failed);
+            assert!(res.detail.contains("-musage=50"));
+        }
+        other => panic!("expected Failed rejection for unfiltered balance, got {other:?}"),
+    }
+    assert_eq!(runner.validate_calls(), 0);
+    assert!(
+        runner.executed_commands().is_empty(),
+        "tampered unfiltered btrfs balance must be rejected BEFORE invoking elevation"
+    );
 }

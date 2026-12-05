@@ -11,6 +11,7 @@ use rune_kit::shell::PaneState;
 use rune_kit::{TableState, ToastStack, TreeModel};
 use zeroize::Zeroize;
 
+use crate::app_icons::AppIconCache;
 use crate::state::{GuiAction, GuiState, format_bytes};
 
 /// Node payload stored inside [`GuiWidgets::disk_tree_model`].
@@ -67,6 +68,7 @@ pub struct GuiWidgets {
     pub audit_table: TableState,
     pub search_edit: TextEdit,
     pub apps_search_edit: TextEdit,
+    pub orphan_search_edit: TextEdit,
     pub domain_search_edit: TextEdit,
     pub cloud_search_edit: TextEdit,
     pub palette_edit: TextEdit,
@@ -98,10 +100,11 @@ pub struct GuiWidgets {
     pub split_logs_ratio: f32,
     pub split_recovery_ratio: f32,
 
-    // Virtualized tree models & decoded thumbnail preview
+    // Virtualized tree models, decoded thumbnail preview, & bounded app icon cache
     pub disk_tree_model: TreeModel<DiskTreeNodeData>,
     pub recovery_tree_model: TreeModel<RecoveryTreeNodeData>,
     pub recovery_preview_pixels: Option<(u64, Pixels)>,
+    pub app_icons: AppIconCache,
 
     // Sonner-style collapsible toast stack machine & measured toast heights
     pub toast_stack: ToastStack<u64>,
@@ -121,6 +124,7 @@ impl Default for GuiWidgets {
             audit_table: TableState::new(),
             search_edit: TextEdit::default(),
             apps_search_edit: TextEdit::default(),
+            orphan_search_edit: TextEdit::default(),
             domain_search_edit: TextEdit::default(),
             cloud_search_edit: TextEdit::default(),
             palette_edit: TextEdit::default(),
@@ -152,6 +156,7 @@ impl Default for GuiWidgets {
             disk_tree_model: TreeModel::new().key("disk-tree-model"),
             recovery_tree_model: TreeModel::new().key("recovery-tree-model"),
             recovery_preview_pixels: None,
+            app_icons: AppIconCache::default(),
             toast_stack: ToastStack::default(),
             toast_heights: HashMap::new(),
         }
@@ -171,6 +176,7 @@ impl Clone for GuiWidgets {
             audit_table: TableState::new(),
             search_edit: self.search_edit.clone(),
             apps_search_edit: self.apps_search_edit.clone(),
+            orphan_search_edit: self.orphan_search_edit.clone(),
             domain_search_edit: self.domain_search_edit.clone(),
             cloud_search_edit: self.cloud_search_edit.clone(),
             palette_edit: self.palette_edit.clone(),
@@ -202,6 +208,7 @@ impl Clone for GuiWidgets {
             disk_tree_model: TreeModel::new().key("disk-tree-model"),
             recovery_tree_model: TreeModel::new().key("recovery-tree-model"),
             recovery_preview_pixels: self.recovery_preview_pixels.clone(),
+            app_icons: self.app_icons.clone(),
             toast_stack: self.toast_stack.clone(),
             toast_heights: self.toast_heights.clone(),
         }

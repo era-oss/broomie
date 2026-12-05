@@ -1128,6 +1128,7 @@ fn v0_3_0_zero_loss_dedupe_cloud_domains_snapshots_apps_sentinel_ui() {
         estimated_size_bytes: Some(120 * 1024 * 1024),
         installed_at: None,
         source: AppSource::Flatpak,
+        icon_path: None,
     };
     rt.update(|s, _tx| {
         s.section = GuiSection::AppsStartup;
@@ -1812,6 +1813,7 @@ fn headless_v0_5_0_uninstall_ux_error_traceability_and_adaptive_paging() {
             } else {
                 AppSource::Pacman
             },
+            icon_path: None,
         })
         .collect();
     let remnants = vec![AppRemnant {
@@ -1983,6 +1985,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
             container_other_volumes_bytes: 5_000_000_000,
             unreadable_or_hidden_bytes: 25_000_000_000,
             cloud_placeholder_apparent_bytes: 0,
+            btrfs_audit: None,
             notes: vec!["APFS container accounting reconciled".to_string()],
         },
     )));
@@ -3295,6 +3298,8 @@ async fn hidden_space_insight_live_dispatch_guards_busy_slot_and_refreshes_on_su
         last_tray_poll: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
         app_handle,
     };
 
@@ -3791,6 +3796,8 @@ async fn live_clear_logs_persists_watermark_across_reload_and_restart() {
         last_tray_poll: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
         app_handle,
     };
 
@@ -3977,6 +3984,8 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
         last_tray_poll: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
         app_handle,
     };
 
@@ -4126,6 +4135,7 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
         install_path: Some(PathBuf::from("/Applications/DemoApp.app")),
         estimated_size_bytes: Some(10_000),
         installed_at: None,
+        icon_path: None,
     };
     let app2 = InstalledApp {
         name: "KeepApp".to_string(),
@@ -4135,6 +4145,7 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
         install_path: Some(PathBuf::from("/Applications/KeepApp.app")),
         estimated_size_bytes: Some(20_000),
         installed_at: None,
+        icon_path: None,
     };
     let rem1 = AppRemnant {
         app_name: "DemoApp".to_string(),
@@ -4179,6 +4190,8 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
         last_tray_poll: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
         app_handle,
     };
 
@@ -4446,6 +4459,8 @@ async fn live_run_safe_fixes_and_clean_safe_items_dispatch_end_to_end() {
         last_tray_poll: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
         app_handle,
     };
 
@@ -4780,6 +4795,8 @@ async fn live_read_only_mode_blocks_safe_fixes_and_clean_safe_with_toast() {
         last_tray_poll: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
         app_handle,
     };
 
@@ -4904,6 +4921,8 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
         last_tray_poll: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
         app_handle,
     };
 
@@ -5053,7 +5072,7 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
     });
 }
 
-fn wave_a_primary_mods() -> rune::Mods {
+fn primary_shortcut_mods() -> rune::Mods {
     if cfg!(target_os = "macos") {
         rune::Mods {
             cmd: true,
@@ -5067,9 +5086,9 @@ fn wave_a_primary_mods() -> rune::Mods {
     }
 }
 
-fn wave_a_key_runtime(state: GuiState) -> rune::Runtime<GuiState> {
+fn headless_key_runtime(state: GuiState) -> rune::Runtime<GuiState> {
     let mut rt = App::new(AppSpec::new(
-        "test-wave-a-keys",
+        "test-keyboard-shortcuts",
         (1240.0, 820.0),
         || unreachable!(),
         super::view_gui,
@@ -5084,18 +5103,18 @@ fn wave_a_key_runtime(state: GuiState) -> rune::Runtime<GuiState> {
 }
 
 #[test]
-fn wave_a_cmd_1_to_8_switches_hubs_and_contextual_cmd_f_focuses_active_search() {
+fn cmd_1_to_8_switches_hubs_and_contextual_cmd_f_focuses_active_search() {
     use crate::state::{AppsSubView, GuiHub, RecoverySubTab};
 
     let backend = MockCoreBackend::new();
-    let mut rt = wave_a_key_runtime(GuiState::new(backend.profile(), backend.config()));
+    let mut rt = headless_key_runtime(GuiState::new(backend.profile(), backend.config()));
 
     // 1. ⌘1..8 switch to every top-level hub's default section.
     for (idx, hub) in GuiHub::ALL.iter().enumerate() {
         let digit = (idx + 1).to_string();
         rt.key(rune::KeyEvent {
             key: rune::Key::Text(digit),
-            mods: wave_a_primary_mods(),
+            mods: primary_shortcut_mods(),
         });
         rt.frame(0.0);
         assert_eq!(rt.state.section, hub.default_section());
@@ -5113,7 +5132,7 @@ fn wave_a_cmd_1_to_8_switches_hubs_and_contextual_cmd_f_focuses_active_search() 
     );
     rt.key(rune::KeyEvent {
         key: rune::Key::Text("f".into()),
-        mods: wave_a_primary_mods(),
+        mods: primary_shortcut_mods(),
     });
     rt.frame(0.0);
     rt.update(|_, tx| {
@@ -5129,7 +5148,7 @@ fn wave_a_cmd_1_to_8_switches_hubs_and_contextual_cmd_f_focuses_active_search() 
     );
     rt.key(rune::KeyEvent {
         key: rune::Key::Text("f".into()),
-        mods: wave_a_primary_mods(),
+        mods: primary_shortcut_mods(),
     });
     rt.frame(0.0);
     rt.update(|_, tx| {
@@ -5155,16 +5174,16 @@ fn wave_a_cmd_1_to_8_switches_hubs_and_contextual_cmd_f_focuses_active_search() 
 }
 
 #[test]
-fn wave_a_shortcuts_cheatsheet_guards_text_focus_and_toggles_cleanly() {
+fn shortcuts_cheatsheet_guards_text_focus_and_toggles_cleanly() {
     let backend = MockCoreBackend::new();
     let mut state = GuiState::new(backend.profile(), backend.config());
     state.section = GuiSection::Cleaner;
-    let mut rt = wave_a_key_runtime(state);
+    let mut rt = headless_key_runtime(state);
 
     // Focus header search first: typing `?` into a text input MUST NOT open Shortcuts Cheatsheet!
     rt.key(rune::KeyEvent {
         key: rune::Key::Text("f".into()),
-        mods: wave_a_primary_mods(),
+        mods: primary_shortcut_mods(),
     });
     rt.frame(0.0);
     rt.update(|_, tx| assert!(tx.focus_within("header-search-input")));
@@ -5202,7 +5221,7 @@ fn wave_a_shortcuts_cheatsheet_guards_text_focus_and_toggles_cleanly() {
 }
 
 #[test]
-fn wave_a_keyboard_list_nav_and_inspect_cleaner_item_semantics() {
+fn keyboard_list_nav_and_inspect_cleaner_item_semantics() {
     use crate::state::GuiAction;
     use broomie_core::analyzer::DiskTreeNode;
     use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
@@ -5252,7 +5271,7 @@ fn wave_a_keyboard_list_nav_and_inspect_cleaner_item_semantics() {
         selected_bytes: 0,
         duration_ms: 1,
     });
-    let mut rt = wave_a_key_runtime(state);
+    let mut rt = headless_key_runtime(state);
 
     // InspectCleanerItem opens inspector and selects item WITHOUT toggling its clean checkbox.
     rt.update(|s, tx| {
@@ -5299,13 +5318,51 @@ fn wave_a_keyboard_list_nav_and_inspect_cleaner_item_semantics() {
     rt.frame(0.0);
     assert_eq!(rt.state.keyboard_list_cursor, Some(0));
 
+    // Default sort is Size Desc, so index 0 is clean:beta (8192 B) and index 1 is clean:alpha (4096 B).
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text(" ".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(rt.state.selected_clean_ids.contains("clean:beta"));
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.selected_cleaner_item_id.as_deref(),
+        Some("clean:beta")
+    );
+    assert!(rt.state.widgets.inspector_pane.is_open());
+
+    // Re-sort to Size Asc: inspector remains bound to clean:beta, while fresh j/Space/Enter
+    // targets the new top item (clean:alpha, 4096 B).
+    rt.update(|s, tx| {
+        super::dispatch::dispatch_headless(s, tx, GuiAction::ToggleCleanerSortDir);
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.selected_cleaner_item_id.as_deref(),
+        Some("clean:beta")
+    );
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("j".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
     rt.key(rune::KeyEvent {
         key: rune::Key::Text(" ".into()),
         mods: rune::Mods::default(),
     });
     rt.frame(0.0);
     assert!(rt.state.selected_clean_ids.contains("clean:alpha"));
-
     rt.key(rune::KeyEvent {
         key: rune::Key::Enter,
         mods: rune::Mods::default(),
@@ -5315,7 +5372,6 @@ fn wave_a_keyboard_list_nav_and_inspect_cleaner_item_semantics() {
         rt.state.selected_cleaner_item_id.as_deref(),
         Some("clean:alpha")
     );
-    assert!(rt.state.widgets.inspector_pane.is_open());
 
     // Backspace inside Disk::SpaceLens walks back up a drilled breadcrumb level.
     rt.update(|s, _tx| {
@@ -5354,7 +5410,7 @@ fn wave_a_keyboard_list_nav_and_inspect_cleaner_item_semantics() {
 }
 
 #[test]
-fn wave_a_command_palette_fuzzy_search_and_studio_light_switch() {
+fn command_palette_fuzzy_search_and_studio_light_switch() {
     use crate::state::{CommandPaletteAction, GuiAction};
     use broomie_core::{Language, ThemeKind};
 
@@ -5367,11 +5423,11 @@ fn wave_a_command_palette_fuzzy_search_and_studio_light_switch() {
     );
 
     let backend = MockCoreBackend::new();
-    let mut rt = wave_a_key_runtime(GuiState::new(backend.profile(), backend.config()));
+    let mut rt = headless_key_runtime(GuiState::new(backend.profile(), backend.config()));
 
     rt.key(rune::KeyEvent {
         key: rune::Key::Text("k".into()),
-        mods: wave_a_primary_mods(),
+        mods: primary_shortcut_mods(),
     });
     rt.frame(0.0);
     assert!(rt.state.command_palette.open);
@@ -5392,7 +5448,7 @@ fn wave_a_command_palette_fuzzy_search_and_studio_light_switch() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock, clippy::expect_used)]
-async fn wave_a_onboarding_steps_skip_persistence_and_drop_files_routing() {
+async fn onboarding_steps_skip_persistence_and_drop_files_routing() {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -5479,9 +5535,10 @@ async fn wave_a_onboarding_steps_skip_persistence_and_drop_files_routing() {
         estimated_size_bytes: Some(150_000_000),
         installed_at: None,
         source: AppSource::MacAppBundle,
+        icon_path: None,
     });
     let spec = AppSpec::new(
-        "test-wave-a",
+        "test-onboarding-and-drop",
         (1240.0, 820.0),
         || unreachable!(),
         view_app_state,
@@ -5512,6 +5569,8 @@ async fn wave_a_onboarding_steps_skip_persistence_and_drop_files_routing() {
         last_tray_poll: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
         app_handle,
     };
 
@@ -5594,7 +5653,7 @@ async fn wave_a_onboarding_steps_skip_persistence_and_drop_files_routing() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock, clippy::expect_used)]
-async fn wave_c_shared_state_hooks_and_live_dispatch() {
+async fn shared_state_hooks_and_live_dispatch() {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -5784,7 +5843,7 @@ async fn wave_c_shared_state_hooks_and_live_dispatch() {
     });
 
     let spec = AppSpec::new(
-        "test-wave-c",
+        "test-live-dispatch",
         (1280.0, 900.0),
         || unreachable!(),
         view_app_state,
@@ -5813,6 +5872,8 @@ async fn wave_c_shared_state_hooks_and_live_dispatch() {
         last_tray_poll: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
         app_handle,
     };
 
@@ -6127,6 +6188,8 @@ async fn pass1_gui_core_regressions_verified() {
         last_tray_poll: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
         app_handle,
     };
     let mut live_rt = Runtime::new(
@@ -6183,6 +6246,7 @@ async fn pass1_gui_core_regressions_verified() {
                 install_path: Some(PathBuf::from("/Applications/DemoDrop.app")),
                 installed_at: None,
                 estimated_size_bytes: Some(1024),
+                icon_path: None,
             }],
             remnants: Vec::new(),
         });
@@ -6230,5 +6294,2339 @@ async fn pass1_gui_core_regressions_verified() {
 
     live_rt.update(|s, _tx| {
         s.tasks.cancel_all();
+    });
+}
+
+#[test]
+fn force_update_slot_cancel_prep_gate_disconnect_toast_and_orphans_cmd_f() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let mut gui = GuiState::from_backend(backend.as_ref());
+
+    // 1. on_slot_cancelled clears update_force_after_check alongside other update flags.
+    gui.update_checking = true;
+    gui.update_applying = true;
+    gui.update_prompt_after_check = true;
+    gui.update_force_after_check = true;
+    gui.update_progress = Some(broomie_core::UpdateProgress::stage(
+        broomie_core::UpdateStage::Checking,
+        "Checking",
+    ));
+    super::tasks::on_slot_cancelled(&mut gui, TaskSlot::Update);
+    assert!(!gui.update_checking);
+    assert!(!gui.update_applying);
+    assert!(!gui.update_prompt_after_check);
+    assert!(!gui.update_force_after_check);
+    assert!(gui.update_progress.is_none());
+
+    // 2. Force-update pre-apply daemon shutdown gate aborts if cancelled or superseded.
+    assert!(super::dispatch::should_proceed_after_force_update_prep(
+        7, 7, true
+    ));
+    assert!(!super::dispatch::should_proceed_after_force_update_prep(
+        8, 7, true
+    ));
+    assert!(!super::dispatch::should_proceed_after_force_update_prep(
+        7, 7, false
+    ));
+
+    // 3. Intentional force-update detach suppresses spurious disconnect warning toasts.
+    assert_eq!(
+        super::tray_poll::effective_disconnect_toast(true, Some("Disconnected".to_string())),
+        None
+    );
+    assert_eq!(
+        super::tray_poll::effective_disconnect_toast(false, Some("Disconnected".to_string())),
+        Some("Disconnected".to_string())
+    );
+
+    // 4. Cmd+F / Ctrl+F on AppsStartup -> Orphans focuses orphans-search-input.
+    gui.section = GuiSection::AppsStartup;
+    gui.apps_subview = crate::state::AppsSubView::Orphans;
+    assert_eq!(
+        super::tray_poll::contextual_search_focus_key(&gui),
+        Some("orphans-search-input")
+    );
+}
+
+#[tokio::test]
+async fn empty_trash_command_palette_modal_dispatch_and_auto_reload() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use broomie_core::recovery::{EmptyTrashSummary, TrashItem};
+    use broomie_core::{BroomieConfig, Language};
+    use rune::{Env, Runtime};
+    use tempfile::TempDir;
+    use tokio::sync::{Notify, mpsc};
+
+    use super::dispatch::{dispatch_headless, dispatch_live};
+    use super::tasks::handle_slot_post_completion;
+    use super::tray_poll::RuneAppState;
+    use crate::state::{CommandPaletteAction, GuiAction, GuiConfirmAction, GuiToastLevel};
+
+    struct RecordingEmptyTrashBackend {
+        inner: MockCoreBackend,
+        recorded: Arc<Mutex<Vec<CoreCommand>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl CoreBackend for RecordingEmptyTrashBackend {
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+
+        fn runtime_info(&self) -> broomie_core::BackendRuntimeInfo {
+            self.inner.runtime_info()
+        }
+
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            _events: mpsc::Sender<CoreEvent>,
+            _cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.recorded.lock().expect("lock").push(cmd);
+            self.notify.notify_waiters();
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    // 1. Command Palette matches Empty Trash in both EN and VI.
+    let en_entries =
+        crate::components::modals::filtered_palette_entries(Language::En, "empty trash");
+    assert!(
+        en_entries
+            .iter()
+            .any(|e| e.action == CommandPaletteAction::EmptyTrash),
+        "EN palette should expose Empty OS Trash"
+    );
+    let vi_entries = crate::components::modals::filtered_palette_entries(Language::Vi, "thùng rác");
+    assert!(
+        vi_entries
+            .iter()
+            .any(|e| e.action == CommandPaletteAction::EmptyTrash),
+        "VI palette should expose Empty OS Trash"
+    );
+
+    // 2. Read-only mode blocks RequestEmptyTrash immediately with Warn toast and no modal.
+    let ro_backend = MockCoreBackend::new().with_read_only(true);
+    let mut ro_rt = headless_key_runtime(GuiState::from_backend(&ro_backend));
+    ro_rt.update(|s, tx| {
+        dispatch_headless(s, tx, GuiAction::RequestEmptyTrash);
+    });
+    assert!(ro_rt.state.confirm_modal.is_none());
+    assert!(
+        ro_rt
+            .state
+            .toasts
+            .iter()
+            .any(|t| t.level == GuiToastLevel::Warn)
+    );
+
+    // 3. Loaded & empty Trash shows Info toast instead of danger confirmation dialog.
+    let mock_backend = MockCoreBackend::new();
+    let mut empty_rt = headless_key_runtime(GuiState::from_backend(&mock_backend));
+    empty_rt.update(|s, tx| {
+        s.recovery.loaded_once = true;
+        s.recovery.trash_items.clear();
+        dispatch_headless(s, tx, GuiAction::RequestEmptyTrash);
+    });
+    assert!(empty_rt.state.confirm_modal.is_none());
+    assert!(
+        empty_rt
+            .state
+            .toasts
+            .iter()
+            .any(|t| t.level == GuiToastLevel::Info)
+    );
+
+    // 4. Live runtime: Palette Execute -> Danger Modal (requires checkbox) -> dispatches CoreCommand::EmptyTrash
+    //    -> CoreEvent::TrashEmptied clears trash & post_clean_trash_pending_bytes -> post-completion reloads Trash & metrics.
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(Notify::new());
+    let backend: Arc<dyn CoreBackend> = Arc::new(RecordingEmptyTrashBackend {
+        inner: MockCoreBackend::new(),
+        recorded: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+    let mut state = GuiState::from_backend(backend.as_ref());
+    state.config = BroomieConfig::default();
+    state.post_clean_trash_pending_bytes = 2048;
+    state.recovery.loaded_once = true;
+    state.recovery.trash_items = vec![
+        TrashItem {
+            id: "trash-1".to_string(),
+            name: "old.log".to_string(),
+            trash_path: PathBuf::from("/tmp/mock-trash/files/old.log"),
+            metadata_path: None,
+            original_path: Some(PathBuf::from("/tmp/old.log")),
+            deleted_at: None,
+            size_bytes: 1024,
+            is_dir: false,
+            source_trash_dir: PathBuf::from("/tmp/mock-trash"),
+        },
+        TrashItem {
+            id: "trash-2".to_string(),
+            name: "cache.bin".to_string(),
+            trash_path: PathBuf::from("/tmp/mock-trash/files/cache.bin"),
+            metadata_path: None,
+            original_path: Some(PathBuf::from("/tmp/cache.bin")),
+            deleted_at: None,
+            size_bytes: 1024,
+            is_dir: false,
+            source_trash_dir: PathBuf::from("/tmp/mock-trash"),
+        },
+    ];
+    state
+        .recovery
+        .selected_trash_ids
+        .insert("trash-1".to_string());
+
+    let temp_dir = TempDir::new().expect("tempdir");
+    let config_path = temp_dir.path().join("config.toml");
+    let spec = AppSpec::new(
+        "test-empty-trash-live",
+        (1240.0, 820.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let home = backend.paths().home;
+    let app_state = RuneAppState {
+        gui: state,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            backend,
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        app_handle,
+    };
+    let mut live_rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1240.0, 820.0),
+        Env::new(true, 1.0),
+    );
+    let _ = config_path;
+
+    live_rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::ExecutePaletteAction(CommandPaletteAction::EmptyTrash),
+        );
+    });
+    let modal = live_rt
+        .state
+        .gui
+        .confirm_modal
+        .clone()
+        .expect("empty trash confirm modal");
+    assert!(matches!(modal.action, GuiConfirmAction::EmptyTrash));
+    assert!(modal.is_danger);
+    assert!(modal.requires_checkbox);
+    assert_eq!(modal.item_count, 2);
+    assert_eq!(modal.total_bytes, 2048);
+
+    // Must not execute before checkbox acknowledgement.
+    live_rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    assert!(live_rt.state.gui.confirm_modal.is_some());
+    assert!(recorded.lock().expect("lock").is_empty());
+
+    // Acknowledge danger checkbox & confirm -> spawns CoreCommand::EmptyTrash { dry_run: false }.
+    live_rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::SetConfirmDangerAck(true));
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    assert!(live_rt.state.gui.confirm_modal.is_none());
+
+    tokio::time::timeout(Duration::from_secs(2), notify.notified())
+        .await
+        .expect("EmptyTrash command recorded");
+    assert!(
+        recorded
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|c| matches!(c, CoreCommand::EmptyTrash { dry_run: false }))
+    );
+
+    // Apply CoreEvent::TrashEmptied -> clears trash list, pending bytes, sets summary & queues auto-reload.
+    recorded.lock().expect("lock").clear();
+    live_rt.update(|s, _tx| {
+        s.gui
+            .apply_event(CoreEvent::TrashEmptied(EmptyTrashSummary {
+                dry_run: false,
+                items_removed: 2,
+                bytes_freed: 2048,
+                failed_count: 0,
+                errors: Vec::new(),
+                permission_notices: Vec::new(),
+                trash_roots: vec![PathBuf::from("/tmp/mock-trash")],
+            }));
+        handle_slot_post_completion(s, TaskSlot::RecoveryEmptyTrash, false, false);
+    });
+    assert!(live_rt.state.gui.recovery.trash_items.is_empty());
+    assert!(live_rt.state.gui.recovery.selected_trash_ids.is_empty());
+    assert_eq!(live_rt.state.gui.post_clean_trash_pending_bytes, 0);
+    assert!(!live_rt.state.gui.recovery_trash_reload_needed);
+    assert!(
+        live_rt
+            .state
+            .gui
+            .recovery
+            .last_empty_trash_summary
+            .is_some()
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), notify.notified())
+        .await
+        .expect("post-empty reload queued");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let reloaded = recorded.lock().expect("lock").clone();
+    assert!(
+        reloaded
+            .iter()
+            .any(|c| matches!(c, CoreCommand::ScanTrashAndAuditUndo)),
+        "expected ScanTrashAndAuditUndo auto-reload, got {reloaded:?}"
+    );
+    assert!(
+        reloaded
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SampleResources)),
+        "expected dashboard resource refresh, got {reloaded:?}"
+    );
+
+    live_rt.update(|s, _tx| {
+        s.tasks.cancel_all();
+    });
+}
+
+#[test]
+fn dev_caches_permanent_default_and_scoped_deletion_modes_persist() {
+    use super::dispatch::dispatch_headless;
+    use crate::state::{DevCachesSubView, GuiAction, GuiConfirmAction};
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::{CleanItemOutcome, CleanSummary, DeletionMode, ScanProfile, ScanSummary};
+
+    let backend = MockCoreBackend::new();
+    let mut rt = headless_key_runtime(GuiState::from_backend(&backend));
+    assert_eq!(rt.state.deletion_mode, DeletionMode::Trash);
+    assert_eq!(rt.state.dev_deletion_mode, DeletionMode::Permanent);
+    assert_eq!(rt.state.git_worktree_deletion_mode, DeletionMode::Trash);
+
+    let dev_item = CleanItem {
+        id: "dev.rust:target".to_string(),
+        cleaner_id: "dev.rust".to_string(),
+        label: "Cargo target".to_string(),
+        path: PathBuf::from("/tmp/project/target"),
+        allowed_root: Some(PathBuf::from("/tmp/project")),
+        size_bytes: 512_000,
+        file_count: 10,
+        category: CleanerCategory::DevProject,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+
+    rt.update(|s, tx| {
+        s.section = GuiSection::DevCaches;
+        s.dev_caches_subview = DevCachesSubView::DevCaches;
+        s.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Dev,
+            items: vec![dev_item.clone()],
+            total_bytes: 512_000,
+            selected_bytes: 512_000,
+            duration_ms: 5,
+        }));
+        dispatch_headless(s, tx, GuiAction::RequestCleanDevCaches);
+    });
+
+    // DevCaches in Permanent mode uses calm space-reclaim confirmation (not danger-gated).
+    let modal = rt.state.confirm_modal.clone().expect("dev clean modal");
+    assert!(!modal.is_danger);
+    assert!(!modal.requires_checkbox);
+    assert!(matches!(
+        modal.action,
+        GuiConfirmAction::CleanItems {
+            section: GuiSection::DevCaches,
+            mode: DeletionMode::Permanent,
+            ..
+        }
+    ));
+
+    // Completing live Permanent clean on DevCaches keeps dev_deletion_mode at Permanent (never auto-resets to Trash).
+    rt.update(|s, tx| {
+        s.record_pending_dev_clean_batch(
+            GuiSection::DevCaches,
+            Some(DevCachesSubView::DevCaches),
+            std::slice::from_ref(&dev_item),
+        );
+        dispatch_headless(s, tx, GuiAction::ConfirmModalExecute);
+        s.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "dev-perm-1".to_string(),
+            mode: DeletionMode::Permanent,
+            freed_bytes: 512_000,
+            succeeded_count: 1,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: vec![CleanItemOutcome {
+                item_id: dev_item.id.clone(),
+                path: dev_item.path.clone(),
+                size_bytes: 512_000,
+                outcome: "Deleted".to_string(),
+                error: None,
+            }],
+        }));
+    });
+    assert_eq!(rt.state.dev_deletion_mode, DeletionMode::Permanent);
+    assert_eq!(rt.state.post_clean_trash_pending_bytes, 0);
+
+    // Switching mode inside DevCaches::DevCaches leaves Cleaner & GitHygiene modes isolated.
+    rt.update(|s, tx| {
+        dispatch_headless(s, tx, GuiAction::SetDeletionMode(DeletionMode::DryRun));
+    });
+    assert_eq!(rt.state.dev_deletion_mode, DeletionMode::DryRun);
+    assert_eq!(rt.state.deletion_mode, DeletionMode::Trash);
+    assert_eq!(rt.state.git_worktree_deletion_mode, DeletionMode::Trash);
+
+    // Live Cleaner CleanCompleted in Trash mode tracks pending OS Trash bytes until TrashEmptied.
+    rt.update(|s, _tx| {
+        s.section = GuiSection::Cleaner;
+        s.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "clean-trash-1".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 8_192,
+            succeeded_count: 1,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: Vec::new(),
+        }));
+    });
+    assert_eq!(rt.state.post_clean_trash_pending_bytes, 8_192);
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn live_elevation_always_confirms_then_auto_skips_toctou_fallback_and_native_preference() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::platform::{
+        ElevationCredential, ElevationPlan, ElevationTool, LinuxDistro, OsKind, PlatformProfile,
+    };
+    use broomie_core::{
+        ElevationPreference, OptimizationAction, OptimizationCategory, OptimizationRecommendation,
+        OptimizationRisk, OptimizationSeverity, OptimizationSummary, ScanSummary,
+    };
+    use rune::Env;
+
+    use super::dispatch::{
+        apply_elevation_confirm_resolution, apply_elevation_probe_result, dispatch_live,
+    };
+    use super::tray_poll::RuneAppState;
+    use crate::preview::audit_runtime_layout;
+    use crate::state::GuiAction;
+
+    struct ElevationRecordingBackend {
+        inner: MockCoreBackend,
+        profile: PlatformProfile,
+        passwordless: Arc<AtomicBool>,
+        probe_calls: Arc<AtomicUsize>,
+        commands: Arc<Mutex<Vec<CoreCommand>>>,
+    }
+
+    impl CoreBackend for ElevationRecordingBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut log) = self.commands.lock() {
+                log.push(cmd.clone());
+            }
+            self.inner.execute(cmd, events, cancel)
+        }
+
+        fn profile(&self) -> PlatformProfile {
+            self.profile.clone()
+        }
+
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+
+        fn has_passwordless_elevation(&self) -> bool {
+            self.probe_calls.fetch_add(1, Ordering::SeqCst);
+            self.passwordless.load(Ordering::SeqCst)
+        }
+    }
+
+    let base_mock = MockCoreBackend::new().with_elevation_password("secret");
+    let mut profile = base_mock.profile();
+    profile.os = OsKind::Linux(LinuxDistro::Arch);
+    profile.privilege = PrivilegeLevel::User;
+    profile.elevation_tools = vec![ElevationTool::Pkexec, ElevationTool::Sudo];
+    let mut tty_profile = profile.clone();
+    tty_profile.elevation_tools = vec![ElevationTool::Sudo];
+
+    let make_elev_item = |requires_tty: bool| {
+        let p = if requires_tty { &tty_profile } else { &profile };
+        let plan = ElevationPlan::for_command(
+            p,
+            "journalctl",
+            &["--vacuum-size=64M"],
+            "Vacuum system journal",
+        )
+        .expect("elevation plan");
+        CleanItem {
+            id: "elev-live-1".to_string(),
+            cleaner_id: "system.journal".to_string(),
+            label: "System journal".to_string(),
+            path: PathBuf::from("/var/log/journal"),
+            allowed_root: None,
+            size_bytes: 2 * 1024 * 1024,
+            file_count: 3,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Moderate,
+            method: CleanMethod::CliCommand {
+                program: "journalctl".to_string(),
+                args: vec!["--vacuum-size=64M".to_string()],
+            },
+            selected_by_default: true,
+            requires_elevation: Some(plan),
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }
+    };
+
+    let passwordless = Arc::new(AtomicBool::new(true));
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let backend: Arc<dyn CoreBackend> = Arc::new(ElevationRecordingBackend {
+        inner: base_mock,
+        profile: profile.clone(),
+        passwordless: Arc::clone(&passwordless),
+        probe_calls: Arc::clone(&probe_calls),
+        commands: Arc::clone(&recorded),
+    });
+
+    let spec = AppSpec::new(
+        "test-live-elevation",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let gui = GuiState::from_backend(backend.as_ref());
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        app_handle,
+    };
+
+    let mut rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 900.0), Env::new(true, 1.0));
+
+    // 1. Even with sudo -n active, RequestCleanCleaner MUST open ConfirmModal first (never skip!)
+    //    and MUST NOT block the UI thread synchronously probing sudo -n.
+    let item_non_tty = make_elev_item(false);
+    rt.update(|s, tx| {
+        s.gui.section = GuiSection::Cleaner;
+        s.gui.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![item_non_tty.clone()],
+            total_bytes: item_non_tty.size_bytes,
+            selected_bytes: item_non_tty.size_bytes,
+            duration_ms: 4,
+        }));
+        dispatch_live(s, tx, GuiAction::RequestCleanCleaner);
+        assert!(s.gui.confirm_modal.is_some());
+        assert!(s.gui.elevation_prompt.is_none());
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    });
+
+    // Wait for the spawned blocking probe task to complete, then deliver result via handler.
+    for _ in 0..25 {
+        if probe_calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(probe_calls.load(Ordering::SeqCst) >= 1);
+    rt.update(|s, _tx| {
+        let g = s.gui.elevation_probe_gen;
+        // Stale generation must be ignored; matching generation updates badge state.
+        apply_elevation_probe_result(s, g.wrapping_sub(1), false);
+        let probe_active = s.backend.has_passwordless_elevation();
+        apply_elevation_probe_result(s, g, probe_active);
+    });
+    assert!(rt.state.gui.passwordless_elevation_active);
+    let mut modal_rt = new_headless_runtime(rt.state.gui.clone(), (1280.0, 900.0));
+    modal_rt.frame(0.0);
+    assert!(modal_rt.find("confirm-elevation-badge").is_some());
+    let modal_audit = audit_runtime_layout(&modal_rt, (1280.0, 900.0));
+    assert!(
+        modal_audit.overflow_elements.is_empty(),
+        "confirm modal overflow: {:#?}",
+        modal_audit.overflow_elements
+    );
+
+    // 2. Confirming opens direct non-interactive sudo -n dispatch and skips ElevationModal.
+    probe_calls.store(0, Ordering::SeqCst);
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+        let action = GuiConfirmAction::CleanItems {
+            section: GuiSection::Cleaner,
+            items: vec![item_non_tty.clone()],
+            mode: DeletionMode::Trash,
+        };
+        let prompt = s
+            .gui
+            .build_elevation_prompt_for_confirm(&action)
+            .expect("clean elevation prompt");
+        let g = s.gui.elevation_probe_gen;
+        apply_elevation_confirm_resolution(s, g, true, prompt);
+    });
+    for _ in 0..25 {
+        if !recorded.lock().expect("lock").is_empty() && probe_calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(probe_calls.load(Ordering::SeqCst) >= 1);
+    assert!(rt.state.gui.confirm_modal.is_none());
+    assert!(rt.state.gui.elevation_prompt.is_none());
+    assert!(rt.state.gui.pending_passwordless_fallback.is_some());
+    assert!(recorded.lock().expect("lock").iter().any(|cmd| {
+        matches!(
+            cmd,
+            CoreCommand::CleanItemsElevated {
+                credential: ElevationCredential::Password(p),
+                ..
+            } if p.expose().is_empty()
+        )
+    }));
+
+    // 2b. When sudo -n is inactive under Auto with password support, ElevationModal opens cleanly.
+    rt.update(|s, tx| {
+        s.gui.clear_pending_passwordless_fallback();
+        let action = GuiConfirmAction::CleanItems {
+            section: GuiSection::Cleaner,
+            items: vec![item_non_tty.clone()],
+            mode: DeletionMode::Trash,
+        };
+        let prompt = s
+            .gui
+            .build_elevation_prompt_for_confirm(&action)
+            .expect("clean prompt");
+        let g = s.gui.elevation_probe_gen;
+        apply_elevation_confirm_resolution(s, g, false, prompt);
+        assert!(s.gui.elevation_prompt.is_some());
+        dispatch_live(s, tx, GuiAction::CancelElevation);
+    });
+
+    // 3. TOCTOU expiration mid-flight cleanly opens ElevationModal with fallback hint.
+    rt.update(|s, tx| {
+        let action = GuiConfirmAction::CleanItems {
+            section: GuiSection::Cleaner,
+            items: vec![item_non_tty.clone()],
+            mode: DeletionMode::Trash,
+        };
+        let prompt = s
+            .gui
+            .build_elevation_prompt_for_confirm(&action)
+            .expect("prompt");
+        let g = s.gui.elevation_probe_gen;
+        apply_elevation_confirm_resolution(s, g, true, prompt);
+        s.gui.apply_event(CoreEvent::ElevationAuthFailed(
+            "sudo: a password is required".to_string(),
+        ));
+        assert!(s.gui.pending_passwordless_fallback.is_none());
+        assert!(!s.gui.passwordless_elevation_active);
+        let prompt = s
+            .gui
+            .elevation_prompt
+            .as_ref()
+            .expect("fallback modal opened");
+        assert_eq!(prompt.attempts, 1);
+        assert!(
+            prompt
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("sudo: a password is required"))
+        );
+        dispatch_live(s, tx, GuiAction::CancelElevation);
+    });
+
+    // 4. NativePrompt with pkexec (requires_tty=false) bypasses sudo -n and runs NativePrompt directly.
+    recorded.lock().expect("lock").clear();
+    passwordless.store(true, Ordering::SeqCst);
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetElevationPreference(ElevationPreference::NativePrompt),
+        );
+        dispatch_live(s, tx, GuiAction::RequestCleanCleaner);
+        assert!(s.gui.confirm_modal.is_some());
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    rt.frame(0.0);
+    assert!(rt.state.gui.elevation_prompt.is_none());
+    assert!(recorded.lock().expect("lock").iter().any(|cmd| {
+        matches!(
+            cmd,
+            CoreCommand::CleanItemsElevated {
+                credential: ElevationCredential::NativePrompt,
+                ..
+            }
+        )
+    }));
+
+    // 5. NativePrompt with TTY-only sudo falls back to ElevationModal instead of hanging headless.
+    let item_tty = make_elev_item(true);
+    rt.update(|s, tx| {
+        s.gui.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![item_tty.clone()],
+            total_bytes: item_tty.size_bytes,
+            selected_bytes: item_tty.size_bytes,
+            duration_ms: 2,
+        }));
+        dispatch_live(s, tx, GuiAction::RequestCleanCleaner);
+        assert!(s.gui.confirm_modal.is_some());
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        let prompt = s.gui.elevation_prompt.as_ref().expect("tty fallback modal");
+        assert!(prompt.error.is_some());
+        dispatch_live(s, tx, GuiAction::CancelElevation);
+    });
+
+    // 6. ConfirmPendingOptimization, RequestElevateItem & RunTouchId show ConfirmModal first, then auto-skip.
+    recorded.lock().expect("lock").clear();
+    let elev_opt = OptimizationRecommendation {
+        id: "opt-elev-live".to_string(),
+        title: "Flush DNS".to_string(),
+        category: OptimizationCategory::System,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Moderate,
+        summary: OptimizationSummary {
+            root_cause: "Stale DNS cache".to_string(),
+            evidence: Vec::new(),
+            why_it_matters: "Reset resolver".to_string(),
+            expected_outcome: "Flushes systemd-resolved cache".to_string(),
+            rollback_note: None,
+        },
+        action: OptimizationAction::Command {
+            program: "resolvectl".to_string(),
+            args: vec!["flush-caches".to_string()],
+            requires_elevation: item_non_tty.requires_elevation.clone(),
+        },
+        reversible: false,
+    };
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetElevationPreference(ElevationPreference::Auto),
+        );
+        let opt_action = GuiConfirmAction::ApplyOptimization {
+            recommendation: Box::new(elev_opt.clone()),
+            dry_run: false,
+        };
+        let opt_prompt = s
+            .gui
+            .build_elevation_prompt_for_confirm(&opt_action)
+            .expect("opt prompt");
+        let g = s.gui.elevation_probe_gen;
+        apply_elevation_confirm_resolution(s, g, true, opt_prompt);
+        s.gui.pending_opt_confirm = Some(elev_opt);
+        dispatch_live(s, tx, GuiAction::ConfirmPendingOptimization);
+    });
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if recorded.lock().expect("lock").iter().any(|cmd| {
+            matches!(
+                cmd,
+                CoreCommand::ApplyOptimization {
+                    credential: ElevationCredential::Password(p),
+                    ..
+                } if p.expose().is_empty()
+            )
+        }) {
+            break;
+        }
+    }
+    assert!(recorded.lock().expect("lock").iter().any(|cmd| {
+        matches!(
+            cmd,
+            CoreCommand::ApplyOptimization {
+                credential: ElevationCredential::Password(p),
+                ..
+            } if p.expose().is_empty()
+        )
+    }));
+
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::RequestElevateItem("elev-live-1".to_string()),
+        );
+        assert!(s.gui.confirm_modal.is_some());
+        dispatch_live(s, tx, GuiAction::ConfirmModalCancel);
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::RunTouchId {
+                enabled: true,
+                dry_run: false,
+            },
+        );
+        assert!(matches!(
+            s.gui.confirm_modal.as_ref().map(|m| &m.action),
+            Some(GuiConfirmAction::SetTouchId {
+                enabled: true,
+                dry_run: false
+            })
+        ));
+        dispatch_live(s, tx, GuiAction::ConfirmModalCancel);
+
+        // 7. SetElevationPreference + SaveSettings persists the new preference cleanly.
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetElevationPreference(ElevationPreference::InAppPassword),
+        );
+        dispatch_live(s, tx, GuiAction::SaveSettings);
+    });
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        rt.frame(0.0);
+        if recorded.lock().expect("lock").iter().any(|cmd| {
+            matches!(
+                cmd,
+                CoreCommand::SaveConfig(cfg)
+                    if cfg.elevation_preference == ElevationPreference::InAppPassword
+            )
+        }) {
+            break;
+        }
+    }
+    assert!(recorded.lock().expect("lock").iter().any(|cmd| {
+        matches!(
+            cmd,
+            CoreCommand::SaveConfig(cfg)
+                if cfg.elevation_preference == ElevationPreference::InAppPassword
+        )
+    }));
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn gui_session_elevation_password_caching_and_lock() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::platform::{
+        ElevationCredential, ElevationPlan, ElevationTool, LinuxDistro, OsKind, PlatformProfile,
+    };
+    use broomie_core::{
+        CleanSummary, ElevationPreference, OptimizationAction, OptimizationApplyResult,
+        OptimizationCategory, OptimizationOutcome, OptimizationRecommendation, OptimizationRisk,
+        OptimizationSeverity, OptimizationSummary, ScanSummary,
+    };
+    use rune::Env;
+
+    use super::dispatch::{apply_elevation_confirm_resolution, dispatch_live};
+    use super::tray_poll::RuneAppState;
+    use crate::preview::audit_runtime_layout;
+    use crate::state::{CommandPaletteAction, GuiAction, GuiConfirmAction, SettingsTab};
+
+    struct DynamicElevationBackend {
+        inner: MockCoreBackend,
+        profile: PlatformProfile,
+        passwordless: Arc<AtomicBool>,
+        expected_password: Arc<Mutex<String>>,
+        commands: Arc<Mutex<Vec<CoreCommand>>>,
+    }
+
+    impl CoreBackend for DynamicElevationBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut log) = self.commands.lock() {
+                log.push(cmd.clone());
+            }
+            let expected = self
+                .expected_password
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let invalid = match &cmd {
+                CoreCommand::CleanItemsElevated {
+                    credential: ElevationCredential::Password(p),
+                    ..
+                }
+                | CoreCommand::ApplyOptimization {
+                    credential: ElevationCredential::Password(p),
+                    ..
+                } if p.expose() != expected => Some("sudo: incorrect password attempt".to_string()),
+                _ => None,
+            };
+            if let Some(msg) = invalid {
+                return Box::pin(async move {
+                    events
+                        .send(CoreEvent::ElevationAuthFailed(msg.clone()))
+                        .await
+                        .expect("send elevation auth failed event");
+                    Err(BroomieError::ElevationAuthFailed(msg))
+                });
+            }
+            self.inner.execute(cmd, events, cancel)
+        }
+
+        fn profile(&self) -> PlatformProfile {
+            self.profile.clone()
+        }
+
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+
+        fn has_passwordless_elevation(&self) -> bool {
+            self.passwordless.load(Ordering::SeqCst)
+        }
+    }
+
+    let expected_password = Arc::new(Mutex::new("secret".to_string()));
+    let passwordless = Arc::new(AtomicBool::new(false));
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let base_mock = MockCoreBackend::new().with_passwordless_elevation(false);
+    let mut profile = base_mock.profile();
+    profile.os = OsKind::Linux(LinuxDistro::Arch);
+    profile.privilege = PrivilegeLevel::User;
+    profile.elevation_tools = vec![ElevationTool::Pkexec, ElevationTool::Sudo];
+
+    let plan = ElevationPlan::for_command(
+        &profile,
+        "journalctl",
+        &["--vacuum-size=64M"],
+        "Vacuum system journal",
+    )
+    .expect("plan");
+    let item = CleanItem {
+        id: "elev-sess-1".to_string(),
+        cleaner_id: "system.journal".to_string(),
+        label: "System journal".to_string(),
+        path: PathBuf::from("/var/log/journal"),
+        allowed_root: None,
+        size_bytes: 4096,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "journalctl".to_string(),
+            args: vec!["--vacuum-size=64M".to_string()],
+        },
+        selected_by_default: true,
+        requires_elevation: Some(plan.clone()),
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+    let elev_opt = OptimizationRecommendation {
+        id: "opt.sess.tune".to_string(),
+        title: "Elevated VM Tune".to_string(),
+        category: OptimizationCategory::Memory,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Moderate,
+        summary: OptimizationSummary {
+            root_cause: "High swappiness".to_string(),
+            evidence: vec!["60".to_string()],
+            why_it_matters: "Reduce swap".to_string(),
+            expected_outcome: "10".to_string(),
+            rollback_note: None,
+        },
+        action: OptimizationAction::Command {
+            program: "sysctl".to_string(),
+            args: vec!["-w".to_string(), "vm.swappiness=10".to_string()],
+            requires_elevation: Some(plan),
+        },
+        reversible: true,
+    };
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(DynamicElevationBackend {
+        inner: base_mock,
+        profile: profile.clone(),
+        passwordless: Arc::clone(&passwordless),
+        expected_password: Arc::clone(&expected_password),
+        commands: Arc::clone(&recorded),
+    });
+
+    let spec = AppSpec::new(
+        "test-gui-session-pwd-cache",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let gui = GuiState::from_backend(backend.as_ref());
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        app_handle,
+    };
+    let mut rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 900.0), Env::new(true, 1.0));
+
+    // 1. Fresh GUI starts with empty session cache.
+    assert!(!rt.state.gui.has_cached_session_elevation_password());
+
+    // 2. First elevated clean opens ConfirmModal -> ElevationModal when sudo -n is inactive.
+    rt.update(|s, tx| {
+        s.gui.config.elevation_preference = ElevationPreference::Auto;
+        s.gui.settings_draft.elevation_preference = ElevationPreference::Auto;
+        s.gui.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![item.clone()],
+            total_bytes: 4096,
+            selected_bytes: 4096,
+            duration_ms: 1,
+        }));
+        s.gui.deletion_mode = DeletionMode::Permanent;
+        s.gui.selected_clean_ids.insert(item.id.clone());
+        dispatch_live(s, tx, GuiAction::RequestCleanCleaner);
+        assert!(s.gui.confirm_modal.is_some());
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        let action = GuiConfirmAction::CleanItems {
+            section: crate::state::GuiSection::Cleaner,
+            items: vec![item.clone()],
+            mode: DeletionMode::Permanent,
+        };
+        let prompt = s
+            .gui
+            .build_elevation_prompt_for_confirm(&action)
+            .expect("clean prompt");
+        let g = s.gui.elevation_probe_gen;
+        apply_elevation_confirm_resolution(s, g, false, prompt);
+    });
+    assert!(rt.state.gui.elevation_prompt.is_some());
+
+    // 3. Wrong password must NOT cache and keeps prompt open.
+    recorded.lock().expect("lock").clear();
+    rt.update(|s, tx| {
+        s.gui.widgets.password_edit.text = "wrongpass".to_string();
+        dispatch_live(s, tx, GuiAction::SubmitPasswordElevation);
+    });
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if recorded.lock().expect("lock").iter().any(|cmd| {
+            matches!(
+                cmd,
+                CoreCommand::CleanItemsElevated {
+                    credential: ElevationCredential::Password(p),
+                    ..
+                } if p.expose() == "wrongpass"
+            )
+        }) {
+            break;
+        }
+    }
+    rt.update(|s, _tx| {
+        s.gui.apply_event(CoreEvent::ElevationAuthFailed(
+            "sudo: incorrect password attempt".to_string(),
+        ));
+    });
+    assert!(!rt.state.gui.has_cached_session_elevation_password());
+    assert!(rt.state.gui.pending_elevation_password.is_none());
+    assert_eq!(
+        rt.state
+            .gui
+            .elevation_prompt
+            .as_ref()
+            .expect("prompt stays open")
+            .attempts,
+        1
+    );
+
+    // 4. Correct password succeeds, closes prompt, and caches in memory.
+    recorded.lock().expect("lock").clear();
+    rt.update(|s, tx| {
+        s.gui.widgets.password_edit.text = "secret".to_string();
+        dispatch_live(s, tx, GuiAction::SubmitPasswordElevation);
+    });
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if recorded.lock().expect("lock").iter().any(|cmd| {
+            matches!(
+                cmd,
+                CoreCommand::CleanItemsElevated {
+                    credential: ElevationCredential::Password(p),
+                    ..
+                } if p.expose() == "secret"
+            )
+        }) {
+            break;
+        }
+    }
+    rt.update(|s, _tx| {
+        s.gui.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "elev-sess-1".to_string(),
+            mode: DeletionMode::Permanent,
+            freed_bytes: 4096,
+            succeeded_count: 1,
+            failed_count: 0,
+            skipped_count: 0,
+            outcomes: Vec::new(),
+        }));
+    });
+    assert!(rt.state.gui.elevation_prompt.is_none());
+    assert!(rt.state.gui.has_cached_session_elevation_password());
+
+    // 5. Settings -> Permissions shows session cached pill + Lock button cleanly (0 overflow).
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Settings));
+        dispatch_live(s, tx, GuiAction::SetSettingsTab(SettingsTab::Permissions));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("settings-elevation-session-pill").is_some());
+    assert!(rt.find("settings-clear-elevation-cache").is_some());
+    let mut perm_rt = new_headless_runtime(rt.state.gui.clone(), (1280.0, 900.0));
+    perm_rt.frame(0.0);
+    let perm_audit = audit_runtime_layout(&perm_rt, (1280.0, 900.0));
+    assert!(
+        perm_audit.overflow_elements.is_empty(),
+        "Settings Permissions overflow with session cache pill: {:#?}",
+        perm_audit.overflow_elements
+    );
+
+    // 6. Second elevated action: Confirm is still required, shows badge, then skips ElevationModal.
+    recorded.lock().expect("lock").clear();
+    rt.update(|s, tx| {
+        s.gui.pending_opt_confirm = Some(elev_opt.clone());
+        let (lvl, badge) = s
+            .gui
+            .optimization_confirm_elevation_badge(&elev_opt)
+            .expect("opt cached badge");
+        assert_eq!(lvl, crate::state::GuiToastLevel::Success);
+        assert!(badge.contains("cached for this session"));
+        let opt_action = GuiConfirmAction::ApplyOptimization {
+            recommendation: Box::new(elev_opt.clone()),
+            dry_run: false,
+        };
+        let opt_prompt = s
+            .gui
+            .build_elevation_prompt_for_confirm(&opt_action)
+            .expect("opt prompt");
+        dispatch_live(s, tx, GuiAction::ConfirmPendingOptimization);
+        let g = s.gui.elevation_probe_gen;
+        apply_elevation_confirm_resolution(s, g, false, opt_prompt);
+    });
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if recorded.lock().expect("lock").iter().any(|cmd| {
+            matches!(
+                cmd,
+                CoreCommand::ApplyOptimization {
+                    credential: ElevationCredential::Password(p),
+                    ..
+                } if p.expose() == "secret"
+            )
+        }) {
+            break;
+        }
+    }
+    rt.update(|s, _tx| {
+        s.gui
+            .apply_event(CoreEvent::OptimizationApplied(OptimizationApplyResult {
+                id: elev_opt.id.clone(),
+                title: elev_opt.title.clone(),
+                outcome: OptimizationOutcome::Applied,
+                detail: "ok".to_string(),
+                dry_run: false,
+            }));
+    });
+    assert!(rt.state.gui.elevation_prompt.is_none());
+    assert!(rt.state.gui.pending_cached_elevation_fallback.is_none());
+    assert!(recorded.lock().expect("lock").iter().any(|cmd| {
+        matches!(
+            cmd,
+            CoreCommand::ApplyOptimization {
+                credential: ElevationCredential::Password(p),
+                ..
+            } if p.expose() == "secret"
+        )
+    }));
+
+    // 7. Auto-invalidation if password changes mid-session (attempts == 1, NOT double-counted!).
+    *expected_password.lock().expect("lock") = "rotated-secret".to_string();
+    rt.update(|s, tx| {
+        s.gui.pending_opt_confirm = Some(elev_opt.clone());
+        let opt_action = GuiConfirmAction::ApplyOptimization {
+            recommendation: Box::new(elev_opt.clone()),
+            dry_run: false,
+        };
+        let opt_prompt = s
+            .gui
+            .build_elevation_prompt_for_confirm(&opt_action)
+            .expect("opt prompt");
+        dispatch_live(s, tx, GuiAction::ConfirmPendingOptimization);
+        let g = s.gui.elevation_probe_gen;
+        apply_elevation_confirm_resolution(s, g, false, opt_prompt);
+        assert!(s.gui.pending_cached_elevation_fallback.is_some());
+        s.gui.apply_event(CoreEvent::ElevationAuthFailed(
+            "sudo: incorrect password attempt".to_string(),
+        ));
+    });
+    assert!(!rt.state.gui.has_cached_session_elevation_password());
+    let reopened = rt
+        .state
+        .gui
+        .elevation_prompt
+        .as_ref()
+        .expect("ElevationModal reopened cleanly");
+    assert_eq!(reopened.attempts, 1);
+    assert!(
+        reopened
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("no longer valid"))
+    );
+
+    // 8. Re-authenticate with rotated password, then lock via Command Palette action.
+    recorded.lock().expect("lock").clear();
+    rt.update(|s, tx| {
+        s.gui.widgets.password_edit.text = "rotated-secret".to_string();
+        dispatch_live(s, tx, GuiAction::SubmitPasswordElevation);
+    });
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if recorded.lock().expect("lock").iter().any(|cmd| {
+            matches!(
+                cmd,
+                CoreCommand::ApplyOptimization {
+                    credential: ElevationCredential::Password(p),
+                    ..
+                } if p.expose() == "rotated-secret"
+            )
+        }) {
+            break;
+        }
+    }
+    rt.update(|s, _tx| {
+        s.gui
+            .apply_event(CoreEvent::OptimizationApplied(OptimizationApplyResult {
+                id: elev_opt.id.clone(),
+                title: elev_opt.title.clone(),
+                outcome: OptimizationOutcome::Applied,
+                detail: "ok".to_string(),
+                dry_run: false,
+            }));
+    });
+    assert!(rt.state.gui.has_cached_session_elevation_password());
+
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::ExecutePaletteAction(CommandPaletteAction::ClearSessionElevationPassword),
+        );
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.gui.has_cached_session_elevation_password());
+    assert!(rt.find("settings-clear-elevation-cache").is_none());
+
+    // 9. Fresh GuiState starts empty.
+    let fresh = GuiState::from_backend(backend.as_ref());
+    assert!(!fresh.has_cached_session_elevation_password());
+}
+
+#[test]
+fn uninstaller_renders_real_app_icons_and_monogram_fallback_in_rows_and_inspector() {
+    use broomie_core::analyzer::{AppSource, InstalledApp};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let png_path = tmp.path().join("alpha.png");
+    let svg_path = tmp.path().join("beta.svg");
+    let icns_path = tmp.path().join("gamma.icns");
+    let corrupt_path = tmp.path().join("delta.png");
+
+    let mut png_bytes = Vec::new();
+    let rgba_img = image::RgbaImage::from_pixel(64, 64, image::Rgba([59, 130, 246, 255]));
+    rgba_img
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode png");
+    std::fs::write(&png_path, &png_bytes).expect("write png");
+
+    std::fs::write(
+        &svg_path,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="14" fill="#10b981"/><path d="M20 34l8 8 16-20" stroke="#fff" stroke-width="6" fill="none" stroke-linecap="round"/></svg>"##,
+    )
+    .expect("write svg");
+
+    let icns_chunk_len = (8 + png_bytes.len()) as u32;
+    let icns_total_len = 8 + icns_chunk_len;
+    let mut icns_bytes = Vec::with_capacity(icns_total_len as usize);
+    icns_bytes.extend_from_slice(b"icns");
+    icns_bytes.extend_from_slice(&icns_total_len.to_be_bytes());
+    icns_bytes.extend_from_slice(b"ic11");
+    icns_bytes.extend_from_slice(&icns_chunk_len.to_be_bytes());
+    icns_bytes.extend_from_slice(&png_bytes);
+    std::fs::write(&icns_path, &icns_bytes).expect("write icns");
+    std::fs::write(&corrupt_path, b"corrupt-icon").expect("write corrupt");
+
+    let apps = vec![
+        InstalledApp {
+            name: "Alpha Studio".to_string(),
+            identifier: "com.example.alpha".to_string(),
+            version: Some("2.4.0".to_string()),
+            install_path: Some(PathBuf::from("/usr/share/applications/alpha.desktop")),
+            estimated_size_bytes: Some(120 * 1024 * 1024),
+            installed_at: None,
+            source: AppSource::Other,
+            icon_path: Some(png_path),
+        },
+        InstalledApp {
+            name: "Beta Terminal".to_string(),
+            identifier: "org.example.beta".to_string(),
+            version: Some("1.9.1".to_string()),
+            install_path: Some(PathBuf::from("/usr/share/applications/beta.desktop")),
+            estimated_size_bytes: Some(42 * 1024 * 1024),
+            installed_at: None,
+            source: AppSource::Flatpak,
+            icon_path: Some(svg_path),
+        },
+        InstalledApp {
+            name: "Cedar Mac".to_string(),
+            identifier: "com.example.cedar".to_string(),
+            version: Some("3.1.0".to_string()),
+            install_path: Some(PathBuf::from("/Applications/Cedar.app")),
+            estimated_size_bytes: Some(260 * 1024 * 1024),
+            installed_at: None,
+            source: AppSource::MacAppBundle,
+            icon_path: Some(icns_path),
+        },
+        InstalledApp {
+            name: "Delta Corrupt".to_string(),
+            identifier: "com.example.delta".to_string(),
+            version: Some("0.9.0".to_string()),
+            install_path: None,
+            estimated_size_bytes: Some(16 * 1024 * 1024),
+            installed_at: None,
+            source: AppSource::Pacman,
+            icon_path: Some(corrupt_path),
+        },
+        InstalledApp {
+            name: "Epsilon Cli".to_string(),
+            identifier: "epsilon-cli".to_string(),
+            version: Some("0.5.0".to_string()),
+            install_path: None,
+            estimated_size_bytes: Some(4 * 1024 * 1024),
+            installed_at: None,
+            source: AppSource::Pacman,
+            icon_path: None,
+        },
+    ];
+
+    let mut state = GuiState::from_backend(&MockCoreBackend::new());
+    state.section = GuiSection::AppsStartup;
+    state.apps_subview = crate::state::AppsSubView::Uninstaller;
+    state.apps_sort_by = crate::state::AppSortBy::Name;
+    state.apps_sort_desc = false;
+    state.installed_apps = apps;
+    state.selected_app_id = Some("com.example.alpha".to_string());
+    state.widgets.inspector_pane.set_open(true);
+
+    // 1. Before icons are loaded, every row & inspector gracefully falls back to App Monogram.
+    let mut rt = new_headless_runtime(state, (1280.0, 820.0));
+    rt.frame(0.0);
+    assert!(rt.find("installed-app-avatar-0").is_some());
+    assert!(rt.find("installed-app-icon-0").is_none());
+    assert!(rt.find("inspector-app-avatar").is_some());
+    assert!(rt.find("inspector-app-icon").is_none());
+
+    // 2. Once icons finish decoding, valid PNG/SVG/ICNS rows + inspector render real icons,
+    // while corrupt & missing icon rows continue rendering App Monogram cleanly.
+    rt.update(|s, _tx| {
+        let list = s.installed_apps.clone();
+        s.widgets.app_icons.preload_sync(&list);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("installed-app-icon-0").is_some(), "PNG row icon");
+    assert!(rt.find("installed-app-icon-1").is_some(), "SVG row icon");
+    assert!(rt.find("installed-app-icon-2").is_some(), "ICNS row icon");
+    assert!(
+        rt.find("installed-app-icon-3").is_none(),
+        "corrupt icon must fall back to monogram"
+    );
+    assert!(
+        rt.find("installed-app-icon-4").is_none(),
+        "None icon_path must fall back to monogram"
+    );
+    assert!(rt.find("installed-app-avatar-3").is_some());
+    assert!(rt.find("installed-app-avatar-4").is_some());
+    assert!(
+        rt.find("inspector-app-icon").is_some(),
+        "selected app with decoded icon renders inspector icon"
+    );
+
+    // 3. Selecting a monogram-only app swaps inspector cleanly back to App Monogram.
+    rt.update(|s, _tx| {
+        s.selected_app_id = Some("epsilon-cli".to_string());
+    });
+    rt.frame(0.0);
+    assert!(rt.find("inspector-app-avatar").is_some());
+    assert!(rt.find("inspector-app-icon").is_none());
+}
+
+#[tokio::test]
+async fn clean_completed_never_promotes_password_in_trash_or_dry_run_and_mutation_replacement_clears_pending_auth()
+ {
+    use std::time::{Duration, Instant};
+
+    use broomie_core::CleanSummary;
+    use broomie_core::platform::ElevationPassword;
+    use rune::Env;
+
+    use super::dispatch::dispatch_live;
+    use super::tasks::ActiveSlot;
+    use super::tray_poll::RuneAppState;
+    use crate::state::GuiAction;
+
+    // 1. CleanCompleted must NEVER promote pending_elevation_password in Trash or DryRun mode;
+    //    only Permanent / Shred with zero failures and >=1 success may promote it.
+    for (mode, should_promote) in [
+        (DeletionMode::DryRun, false),
+        (DeletionMode::Trash, false),
+        (DeletionMode::Permanent, true),
+        (DeletionMode::Shred, true),
+    ] {
+        let mut gui = GuiState::from_backend(&MockCoreBackend::new());
+        gui.pending_elevation_password =
+            Some(ElevationPassword::new("candidate-secret".to_string()));
+        gui.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: format!("sess-{mode:?}"),
+            mode,
+            succeeded_count: 1,
+            failed_count: 0,
+            skipped_count: 0,
+            freed_bytes: 1024,
+            outcomes: Vec::new(),
+        }));
+        assert!(
+            gui.pending_elevation_password.is_none(),
+            "pending password must be consumed/cleared for {mode:?}"
+        );
+        if should_promote {
+            assert_eq!(
+                gui.cached_session_elevation_password()
+                    .as_ref()
+                    .map(|p| p.expose()),
+                Some("candidate-secret"),
+                "mode {mode:?} should promote verified elevation password"
+            );
+        } else {
+            assert!(
+                gui.cached_session_elevation_password().is_none(),
+                "mode {mode:?} must NEVER promote unverified elevation password"
+            );
+        }
+    }
+
+    // 2. Replacing an in-flight Mutation task via dispatch_live (e.g. SaveSettings) must cancel
+    //    the prior Mutation slot and run on_slot_cancelled, clearing pending_elevation_password
+    //    and resetting elevation_prompt.submitting = false while keeping settings_save_pending.
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let spec = AppSpec::new(
+        "test-mutation-replacement",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let gui = GuiState::from_backend(backend.as_ref());
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        app_handle,
+    };
+
+    let mut rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 900.0), Env::new(true, 1.0));
+
+    let prior_cancel = CancellationToken::new();
+    let prior_cancel_check = prior_cancel.clone();
+    rt.update(move |s, tx| {
+        s.tasks.slots.insert(
+            TaskSlot::Mutation,
+            ActiveSlot {
+                gen_id: 99,
+                cancel: prior_cancel,
+            },
+        );
+        s.gui.pending_elevation_password =
+            Some(ElevationPassword::new("unverified-pwd".to_string()));
+        s.gui.elevation_prompt = Some(GuiElevationPrompt {
+            target: ElevationTarget::TouchId {
+                enabled: true,
+                dry_run: false,
+            },
+            items: Vec::new(),
+            elevated_items: Vec::new(),
+            optimization: None,
+            mode: None,
+            password_supported: true,
+            error: None,
+            attempts: 0,
+            submitting: true,
+        });
+
+        dispatch_live(s, tx, GuiAction::SaveSettings);
+
+        assert!(
+            prior_cancel_check.is_cancelled(),
+            "prior Mutation task must be cancelled when replaced"
+        );
+        assert!(
+            s.gui.pending_elevation_password.is_none(),
+            "pending_elevation_password must be cleared when Mutation task is replaced"
+        );
+        assert!(
+            !s.gui
+                .elevation_prompt
+                .as_ref()
+                .expect("prompt remains visible")
+                .submitting,
+            "elevation_prompt.submitting must reset to false when Mutation task is replaced"
+        );
+        assert!(
+            s.gui.settings_save_pending,
+            "new SaveSettings mutation must keep settings_save_pending = true"
+        );
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+#[tokio::test]
+async fn request_elevate_item_in_dev_caches_uses_active_deletion_mode_and_headless_confirm_parity()
+{
+    use std::time::Instant;
+
+    use broomie_core::ScanSummary;
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::platform::{ElevationPlan, ElevationTool, LinuxDistro, OsKind};
+    use rune::Env;
+
+    use super::dispatch::{dispatch_headless, dispatch_live};
+    use super::tray_poll::RuneAppState;
+    use crate::state::{DevCachesSubView, GuiAction, PermissionId};
+
+    let mock_backend = MockCoreBackend::new();
+    let mut linux_profile = mock_backend.profile();
+    linux_profile.os = OsKind::Linux(LinuxDistro::Arch);
+    linux_profile.privilege = PrivilegeLevel::User;
+    linux_profile.elevation_tools = vec![ElevationTool::Sudo];
+    let plan = ElevationPlan::for_command(
+        &linux_profile,
+        "rm",
+        &["-rf", "/var/lib/docker/buildkit"],
+        "Root-owned Docker cache",
+    )
+    .expect("elevation plan");
+
+    let dev_elev_item = CleanItem {
+        id: "dev-elev-1".to_string(),
+        cleaner_id: "dev.docker".to_string(),
+        label: "Docker System Cache".to_string(),
+        path: PathBuf::from("/var/lib/docker/buildkit"),
+        allowed_root: None,
+        size_bytes: 512 * 1024 * 1024,
+        file_count: 42,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: Some(plan),
+        active_pids: Vec::new(),
+        notes: None,
+        activity: None,
+    };
+
+    // 1. Headless dispatch: DevCaches defaults to Permanent while global deletion_mode is Trash.
+    //    RequestElevateItem must open confirm_modal (matching live) in DeletionMode::Permanent!
+    let mut gui = GuiState::from_backend(&mock_backend);
+    gui.section = GuiSection::DevCaches;
+    gui.dev_caches_subview = DevCachesSubView::DevCaches;
+    gui.deletion_mode = DeletionMode::Trash;
+    gui.dev_deletion_mode = DeletionMode::Permanent;
+    gui.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Dev,
+        items: vec![dev_elev_item.clone()],
+        total_bytes: dev_elev_item.size_bytes,
+        selected_bytes: 0,
+        duration_ms: 3,
+    }));
+
+    let mut rt = new_headless_runtime(gui, (1280.0, 820.0));
+    rt.update(|s, tx| {
+        dispatch_headless(
+            s,
+            tx,
+            GuiAction::RequestElevateItem("dev-elev-1".to_string()),
+        );
+    });
+    assert!(
+        rt.state.elevation_prompt.is_none(),
+        "headless RequestElevateItem must open confirm_modal first, not skip straight to elevation_prompt"
+    );
+    assert!(
+        matches!(
+            rt.state.confirm_modal.as_ref().map(|m| &m.action),
+            Some(GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                mode: DeletionMode::Permanent,
+                ..
+            })
+        ),
+        "headless RequestElevateItem in DevCaches must use Permanent mode (active_deletion_mode)"
+    );
+
+    // 2. Headless GrantPermission(TouchIdSudo) on macOS User opens confirm_modal first (matching live).
+    rt.update(|s, tx| {
+        s.confirm_modal = None;
+        s.elevation_prompt = None;
+        s.profile.os = OsKind::MacOs {
+            version: "15.0".to_string(),
+        };
+        s.profile.privilege = PrivilegeLevel::User;
+        s.touchid_status = None;
+        dispatch_headless(s, tx, GuiAction::GrantPermission(PermissionId::TouchIdSudo));
+    });
+    assert!(
+        rt.state.elevation_prompt.is_none(),
+        "headless GrantPermission(TouchIdSudo) must not bypass confirm_modal"
+    );
+    assert!(matches!(
+        rt.state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(GuiConfirmAction::SetTouchId {
+            enabled: true,
+            dry_run: false
+        })
+    ));
+
+    // 3. Live dispatch: RequestElevateItem in DevCaches opens confirm_modal in Permanent mode.
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let spec = AppSpec::new(
+        "test-dev-elev-live",
+        (1280.0, 820.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let mut live_gui = GuiState::from_backend(backend.as_ref());
+    live_gui.section = GuiSection::DevCaches;
+    live_gui.dev_caches_subview = DevCachesSubView::DevCaches;
+    live_gui.deletion_mode = DeletionMode::Trash;
+    live_gui.dev_deletion_mode = DeletionMode::Permanent;
+    live_gui.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Dev,
+        items: vec![dev_elev_item.clone()],
+        total_bytes: dev_elev_item.size_bytes,
+        selected_bytes: 0,
+        duration_ms: 3,
+    }));
+    let app_state = RuneAppState {
+        gui: live_gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        app_handle,
+    };
+    let mut live_rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 820.0), Env::new(true, 1.0));
+    live_rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::RequestElevateItem("dev-elev-1".to_string()),
+        );
+    });
+    assert!(
+        matches!(
+            live_rt.state.gui.confirm_modal.as_ref().map(|m| &m.action),
+            Some(GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                mode: DeletionMode::Permanent,
+                ..
+            })
+        ),
+        "live RequestElevateItem in DevCaches must use Permanent mode (active_deletion_mode)"
+    );
+}
+
+#[test]
+fn dev_caches_keyboard_nav_matches_global_then_project_visual_order() {
+    use broomie_core::ScanSummary;
+    use broomie_core::cleaners::{
+        CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
+    };
+
+    use crate::state::DevCachesSubView;
+
+    // Larger project artifact vs smaller global toolchain cache under default Size Desc sort:
+    // Visually Global renders FIRST (cursor 0), Project renders SECOND (cursor 1).
+    let large_project = CleanItem {
+        id: "dev:proj-big".to_string(),
+        cleaner_id: "dev.rust_target".to_string(),
+        label: "big-app/target".to_string(),
+        path: PathBuf::from("/tmp/big-app/target"),
+        allowed_root: None,
+        size_bytes: 2_000_000_000,
+        file_count: 500,
+        category: CleanerCategory::DevProject,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        notes: None,
+        activity: Some(ProjectActivityStatus::Stale { idle_days: 45 }),
+    };
+    let small_global = CleanItem {
+        id: "dev:global-small".to_string(),
+        cleaner_id: "dev.go_cache".to_string(),
+        label: "Go Build Cache".to_string(),
+        path: PathBuf::from("/tmp/go-build"),
+        allowed_root: None,
+        size_bytes: 100_000_000,
+        file_count: 20,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        notes: None,
+        activity: None,
+    };
+
+    let mut gui = GuiState::from_backend(&MockCoreBackend::new());
+    gui.config.onboarding_completed = true;
+    gui.section = GuiSection::DevCaches;
+    gui.dev_caches_subview = DevCachesSubView::DevCaches;
+    gui.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Dev,
+        items: vec![large_project, small_global],
+        total_bytes: 2_100_000_000,
+        selected_bytes: 0,
+        duration_ms: 4,
+    }));
+
+    let mut rt = headless_key_runtime(gui);
+    rt.frame(0.0);
+
+    // Cursor 0 (`j` -> `Space` -> `Enter`) must target Global item (`dev:global-small`), not the larger Project item!
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("j".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text(" ".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.keyboard_list_cursor, Some(0));
+    assert!(rt.state.is_item_selected("dev:global-small"));
+    assert!(!rt.state.is_item_selected("dev:proj-big"));
+    assert_eq!(
+        rt.state.selected_dev_item_id.as_deref(),
+        Some("dev:global-small")
+    );
+
+    // Cursor 1 (`j` -> `Enter`) must target Project item (`dev:proj-big`).
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("j".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.keyboard_list_cursor, Some(1));
+    assert_eq!(
+        rt.state.selected_dev_item_id.as_deref(),
+        Some("dev:proj-big")
+    );
+}
+
+#[test]
+fn hygiene_stale_days_and_toggle_backfill_missing_builtin_profiles() {
+    use super::dispatch::dispatch_headless;
+    use crate::state::GuiAction;
+
+    // Simulate an older saved config that predates `dev-cache-sweep`.
+    let mut gui = GuiState::from_backend(&MockCoreBackend::new());
+    gui.config
+        .hygiene_profiles
+        .retain(|p| p.name != "dev-cache-sweep");
+    gui.settings_draft
+        .hygiene_profiles
+        .retain(|p| p.name != "dev-cache-sweep");
+    assert!(
+        !gui.config
+            .hygiene_profiles
+            .iter()
+            .any(|p| p.name == "dev-cache-sweep")
+    );
+
+    let mut rt = new_headless_runtime(gui, (1280.0, 820.0));
+    rt.update(|s, tx| {
+        dispatch_headless(
+            s,
+            tx,
+            GuiAction::SetHygieneStaleDays {
+                profile_name: "dev-cache-sweep".to_string(),
+                stale_days: 14,
+            },
+        );
+    });
+    let cfg_prof = rt
+        .state
+        .config
+        .hygiene_profiles
+        .iter()
+        .find(|p| p.name == "dev-cache-sweep")
+        .expect("dev-cache-sweep backfilled into config");
+    assert_eq!(cfg_prof.stale_days, Some(14));
+    let draft_prof = rt
+        .state
+        .settings_draft
+        .hygiene_profiles
+        .iter()
+        .find(|p| p.name == "dev-cache-sweep")
+        .expect("dev-cache-sweep backfilled into settings_draft");
+    assert_eq!(draft_prof.stale_days, Some(14));
+
+    // Also verify ToggleHygieneProfileEnabled & SetHygieneProfileInterval backfill missing builtins.
+    rt.update(|s, tx| {
+        s.settings_draft
+            .hygiene_profiles
+            .retain(|p| p.name != "daily-safe");
+        dispatch_headless(
+            s,
+            tx,
+            GuiAction::ToggleHygieneProfileEnabled("daily-safe".to_string()),
+        );
+        dispatch_headless(
+            s,
+            tx,
+            GuiAction::SetHygieneProfileInterval {
+                profile_name: "daily-safe".to_string(),
+                interval_hours: 48,
+            },
+        );
+    });
+    let daily = rt
+        .state
+        .settings_draft
+        .hygiene_profiles
+        .iter()
+        .find(|p| p.name == "daily-safe")
+        .expect("daily-safe backfilled into settings_draft");
+    assert!(daily.enabled);
+    assert_eq!(daily.interval_hours, 48);
+}
+
+#[test]
+fn vi_localization_covers_btrfs_app_inspector_optimize_confirm_modal_and_hygiene_cards() {
+    use broomie_core::analyzer::{
+        AppSource, BtrfsMetadataAllocation, BtrfsMountEntry, BtrfsVolumeAudit, InstalledApp,
+        SnapperConfigSummary, VolumeSpaceBreakdown,
+    };
+    use broomie_core::{
+        Language, OptimizationAction, OptimizationCategory, OptimizationRecommendation,
+        OptimizationReport, OptimizationRisk, OptimizationSeverity, OptimizationSummary,
+    };
+
+    use crate::state::{AppsSubView, GuiConfirmModal, OptimizeSubView};
+
+    let collect_labels = |rt: &rune::Runtime<GuiState>| -> Vec<String> {
+        let mut labels: Vec<String> = rt
+            .accessibility_tree()
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().map(str::to_owned))
+            .collect();
+        for el in rt.elements() {
+            if let Some(t) = el.text {
+                labels.push(t);
+            }
+        }
+        labels
+    };
+
+    // 1. Disk Btrfs/Snapper VI strings
+    let gib = 1024_u64 * 1024 * 1024;
+    let mut disk_gui = GuiState::from_backend(&MockCoreBackend::new());
+    disk_gui.config.lang = Language::Vi;
+    disk_gui.settings_draft.lang = Language::Vi;
+    disk_gui.section = GuiSection::Disk;
+    disk_gui.disk_subview = DiskSubView::Insights;
+    disk_gui.volume_space_breakdown = Some(VolumeSpaceBreakdown {
+        mount_point: PathBuf::from("/"),
+        filesystem: "btrfs".to_string(),
+        total_bytes: 500 * gib,
+        used_bytes: 200 * gib,
+        available_bytes: 300 * gib,
+        scanned_bytes: 150 * gib,
+        purgeable_bytes: 0,
+        apfs_local_snapshots_bytes: 0,
+        apfs_snapshots: Vec::new(),
+        container_other_volumes_bytes: 0,
+        unreadable_or_hidden_bytes: 0,
+        cloud_placeholder_apparent_bytes: 0,
+        btrfs_audit: Some(BtrfsVolumeAudit {
+            mounts: vec![BtrfsMountEntry {
+                device: "/dev/mapper/root".to_string(),
+                mount_point: PathBuf::from("/"),
+                subvol: Some("/@".to_string()),
+                options: "rw,compress=zstd:3".to_string(),
+            }],
+            metadata: Some(BtrfsMetadataAllocation {
+                uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+                mount_point: PathBuf::from("/"),
+                profile_label: "DUP".to_string(),
+                is_dup: true,
+                dup_multiplier: 2,
+                bytes_used: gib,
+                total_bytes: 4 * gib,
+                disk_used: 2 * gib,
+                disk_total: 8 * gib,
+                sparse_bytes: 3 * gib,
+                physical_sparse_bytes: 6 * gib,
+                data_bytes_used: None,
+                data_total_bytes: None,
+                exclusive_operation: None,
+            }),
+            snapper_configs: vec![SnapperConfigSummary {
+                name: "root".to_string(),
+                subvolume: PathBuf::from("/"),
+                fstype: "btrfs".to_string(),
+                number_limit: Some("5".to_string()),
+                timeline_create: true,
+            }],
+            snapper_snapshots: Vec::new(),
+            btrfs_subvolumes: Vec::new(),
+            accessible_snapshot_count: None,
+            root_required_for_snapshots: true,
+            cli_hints: Vec::new(),
+        }),
+        notes: Vec::new(),
+    });
+    let mut disk_rt = new_headless_runtime(disk_gui, (1280.0, 820.0));
+    disk_rt.frame(0.0);
+    let disk_labels = collect_labels(&disk_rt);
+    assert!(
+        disk_labels.iter().any(|l| l.contains("thưa thớt")),
+        "expected VI Btrfs sparse label"
+    );
+    assert!(
+        disk_labels.iter().any(|l| l.contains("vật lý thưa thớt")),
+        "expected VI Btrfs sparse physical label"
+    );
+    assert!(
+        disk_labels
+            .iter()
+            .any(|l| l.contains("Cần quyền quản trị (root)")),
+        "expected VI Btrfs root-required label"
+    );
+
+    // 2. App Details Inspector VI `Đường dẫn` + breakable path wrapping & Confirm Modal VI deletion mode
+    let mut app_gui = GuiState::from_backend(&MockCoreBackend::new());
+    app_gui.config.lang = Language::Vi;
+    app_gui.settings_draft.lang = Language::Vi;
+    app_gui.section = GuiSection::AppsStartup;
+    app_gui.apps_subview = AppsSubView::Uninstaller;
+    app_gui.installed_apps = vec![InstalledApp {
+        name: "Chromium".to_string(),
+        identifier: "chromium".to_string(),
+        version: Some("134.0".to_string()),
+        install_path: Some(PathBuf::from("/usr/share/applications/chromium.desktop")),
+        estimated_size_bytes: Some(365 * 1024 * 1024),
+        installed_at: None,
+        source: AppSource::Pacman,
+        icon_path: None,
+    }];
+    app_gui.selected_app_id = Some("chromium".to_string());
+    app_gui.widgets.inspector_pane.set_open(true);
+    let mut app_rt = new_headless_runtime(app_gui.clone(), (1280.0, 820.0));
+    app_rt.frame(0.0);
+    let app_labels = collect_labels(&app_rt);
+    assert!(
+        app_labels
+            .iter()
+            .any(|l| l.starts_with("Đường dẫn:") && l.contains('\u{200B}')),
+        "expected VI Path label with breakable path token in App Details inspector"
+    );
+
+    app_gui.confirm_modal = Some(GuiConfirmModal {
+        title: "Xác nhận".to_string(),
+        message: "Test".to_string(),
+        is_danger: true,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 1024,
+        mode: Some(DeletionMode::Permanent),
+        action: GuiConfirmAction::CleanItems {
+            section: GuiSection::DevCaches,
+            items: Vec::new(),
+            mode: DeletionMode::Permanent,
+        },
+    });
+    let mut modal_rt = new_headless_runtime(app_gui, (1280.0, 820.0));
+    modal_rt.frame(0.0);
+    let modal_labels = collect_labels(&modal_rt);
+    assert!(
+        modal_labels.iter().any(|l| l.contains("Xóa vĩnh viễn")),
+        "expected localized VI deletion mode in confirm modal"
+    );
+
+    // 3. Optimize inline confirm + Auto-Hygiene VI descriptions & category badges
+    let mut opt_gui = GuiState::from_backend(&MockCoreBackend::new());
+    opt_gui.config.lang = Language::Vi;
+    opt_gui.settings_draft.lang = Language::Vi;
+    opt_gui.section = GuiSection::Optimize;
+    opt_gui.optimize_subview = OptimizeSubView::Hygiene;
+    let mut hygiene_rt = new_headless_runtime(opt_gui.clone(), (1280.0, 820.0));
+    hygiene_rt.frame(0.0);
+    let hygiene_labels = collect_labels(&hygiene_rt);
+    assert!(
+        hygiene_labels
+            .iter()
+            .any(|l| l.contains("Dọn dẹp an toàn hằng ngày")),
+        "expected VI built-in hygiene description"
+    );
+    assert!(
+        hygiene_labels.iter().any(|l| l == "Hệ thống"),
+        "expected VI localized category badge on hygiene cards"
+    );
+
+    let rec = OptimizationRecommendation {
+        id: "opt.test.vi".to_string(),
+        title: "Test Opt".to_string(),
+        category: OptimizationCategory::Storage,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        reversible: true,
+        summary: OptimizationSummary {
+            root_cause: "Root".to_string(),
+            evidence: vec!["Ev".to_string()],
+            why_it_matters: "Why".to_string(),
+            expected_outcome: "Out".to_string(),
+            rollback_note: Some("Note".to_string()),
+        },
+        action: OptimizationAction::Command {
+            program: "echo".to_string(),
+            args: vec!["ok".to_string()],
+            requires_elevation: None,
+        },
+    };
+    opt_gui.optimize_subview = OptimizeSubView::Rules;
+    opt_gui.optimizations = Some(OptimizationReport {
+        recommendations: vec![rec.clone()],
+        scanned_rules: 1,
+        duration_ms: 1,
+    });
+    opt_gui.selected_opt_id = Some(rec.id.clone());
+    opt_gui.pending_opt_confirm = Some(rec);
+    opt_gui.widgets.inspector_pane.set_open(true);
+    let mut opt_rt = new_headless_runtime(opt_gui, (1280.0, 820.0));
+    opt_rt.frame(0.0);
+    let opt_labels = collect_labels(&opt_rt);
+    assert!(
+        opt_labels
+            .iter()
+            .any(|l| l.contains("Kiểm tra lệnh ở trên rồi xác nhận thực thi:")),
+        "expected VI optimize inline confirm hint"
+    );
+    assert!(
+        opt_labels.iter().any(|l| l == "Xác nhận & Áp dụng"),
+        "expected VI optimize confirm button"
+    );
+}
+
+#[tokio::test]
+async fn dev_caches_scan_skeleton_tracks_dev_scan_and_empty_trash_post_completion_syncs_tasks() {
+    use std::time::Instant;
+
+    use rune::Env;
+
+    use super::tasks::handle_slot_post_completion;
+    use super::tray_poll::RuneAppState;
+    use crate::state::{DevCachesSubView, RunningTaskInfo};
+
+    // 1. DevCaches scan skeleton activates for TaskSlot::DevScan, NOT TaskSlot::CleanerScan.
+    let mut gui = GuiState::from_backend(&MockCoreBackend::new());
+    gui.section = GuiSection::DevCaches;
+    gui.dev_caches_subview = DevCachesSubView::DevCaches;
+    gui.running_tasks = vec![RunningTaskInfo {
+        slot: TaskSlot::CleanerScan,
+        label: "Scanning".to_string(),
+        detail: String::new(),
+        total_steps: 1,
+        completed_steps: 0,
+        started_at_ms: 0,
+        progress_fraction: None,
+    }];
+    let mut rt_cleaner = new_headless_runtime(gui.clone(), (1280.0, 820.0));
+    rt_cleaner.frame(0.0);
+    assert!(
+        rt_cleaner.find("dev-scan-skeleton").is_none(),
+        "CleanerScan must not trigger DevCaches scan skeleton"
+    );
+
+    gui.running_tasks[0].slot = TaskSlot::DevScan;
+    let mut rt_dev = new_headless_runtime(gui, (1280.0, 820.0));
+    rt_dev.frame(0.0);
+    assert!(
+        rt_dev.find("dev-scan-skeleton").is_some(),
+        "DevScan must trigger DevCaches scan skeleton"
+    );
+
+    // 2. handle_slot_post_completion(RecoveryEmptyTrash) syncs running_tasks & busy immediately.
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let spec = AppSpec::new(
+        "test-empty-trash-post",
+        (1280.0, 820.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let mut post_gui = GuiState::from_backend(backend.as_ref());
+    post_gui.recovery_trash_reload_needed = true;
+    post_gui.busy = false;
+    let app_state = RuneAppState {
+        gui: post_gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        app_handle,
+    };
+    let mut live_rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 820.0), Env::new(true, 1.0));
+    live_rt.update(|s, _tx| {
+        handle_slot_post_completion(s, TaskSlot::RecoveryEmptyTrash, false, false);
+        assert!(!s.gui.recovery_trash_reload_needed);
+        assert!(
+            s.gui
+                .running_tasks
+                .iter()
+                .any(|t| t.slot == TaskSlot::RecoveryMeta),
+            "RecoveryMeta follow-up task must be synced into running_tasks"
+        );
+        assert!(
+            s.gui
+                .running_tasks
+                .iter()
+                .any(|t| t.slot == TaskSlot::DashboardInit),
+            "DashboardInit follow-up task must be synced into running_tasks"
+        );
+        assert!(
+            s.gui.busy,
+            "busy must reflect newly spawned follow-up tasks"
+        );
     });
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -9,8 +10,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, expand_glob_path, is_excluded, is_protected_cleaner_target, is_real_dir,
-    make_item_id, measure_path, run_blocking_scan,
+    ProtectedScanContext, emit_progress, expand_glob_path, is_excluded,
+    is_protected_cleaner_target, is_real_dir, make_item_id, measure_dir_if_safe_for_clean,
+    measure_path, run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -57,6 +59,7 @@ const MACOS_SKIPPED_CACHE_NAMES: &[&str] = &[
     "golangci-lint",
     "Yarn",
     "ms-playwright",
+    "puppeteer",
     "Cypress",
     "pip",
     "uv",
@@ -66,6 +69,7 @@ const MACOS_SKIPPED_CACHE_NAMES: &[&str] = &[
     "ruff",
     "mypy",
     "pre-commit",
+    "prek",
     "turbo",
     "deno",
     "zig",
@@ -101,6 +105,10 @@ const MACOS_SKIPPED_CACHE_NAMES: &[&str] = &[
     "mlx",
     "orca",
     "node",
+    "nx",
+    "pnpm",
+    "bun",
+    "trivy",
     "bazel",
     "nix",
     "mamba",
@@ -188,8 +196,26 @@ pub fn collect_macos_candidates(
     profile: &PlatformProfile,
     paths: &StandardPaths,
 ) -> Vec<MacosCandidate> {
+    let protected_ctx = ProtectedScanContext::for_paths(paths);
+    collect_macos_candidates_inner(
+        profile,
+        paths,
+        &protected_ctx,
+        None,
+        &CancellationToken::new(),
+    )
+    .unwrap_or_default()
+}
+
+fn collect_macos_candidates_inner(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    protected_ctx: &ProtectedScanContext,
+    mut premeasured: Option<&mut HashMap<PathBuf, (u64, u64)>>,
+    cancel: &CancellationToken,
+) -> Result<Vec<MacosCandidate>, CleanerError> {
     if !matches!(profile.os, OsKind::MacOs { .. }) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let needs_elev = profile.privilege != PrivilegeLevel::Root;
@@ -200,12 +226,22 @@ pub fn collect_macos_candidates(
         && let Ok(matched) = expand_glob_path(&caches_glob)
     {
         for path in matched {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if should_skip_macos_library_cache(&name) {
+            if should_skip_macos_library_cache(&name) || is_protected_cleaner_target(&path) {
                 continue;
+            }
+            let Some(measured) = measure_dir_if_safe_for_clean(&path, protected_ctx, cancel)?
+            else {
+                continue;
+            };
+            if let Some(cache_map) = premeasured.as_deref_mut() {
+                cache_map.insert(path.clone(), measured);
             }
             candidates.push(MacosCandidate {
                 id_suffix: format!("cache:{name}"),
@@ -226,13 +262,23 @@ pub fn collect_macos_candidates(
         && let Ok(entries) = std::fs::read_dir(&logs_dir)
     {
         for entry in entries.flatten() {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
             let path = entry.path();
             if !std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink()) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if should_skip_macos_library_log(&name) {
+            if should_skip_macos_library_log(&name) || is_protected_cleaner_target(&path) {
                 continue;
+            }
+            let Some(measured) = measure_dir_if_safe_for_clean(&path, protected_ctx, cancel)?
+            else {
+                continue;
+            };
+            if let Some(cache_map) = premeasured.as_deref_mut() {
+                cache_map.insert(path.clone(), measured);
             }
             let is_diag = name == "DiagnosticReports";
             candidates.push(MacosCandidate {
@@ -320,7 +366,7 @@ pub fn collect_macos_candidates(
         });
     }
 
-    candidates
+    Ok(candidates)
 }
 
 #[async_trait]
@@ -361,7 +407,15 @@ impl CleanerModule for MacosSystemCleaner {
         let cancel_bg = cancel.clone();
 
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
-            let candidates = collect_macos_candidates(&profile, &paths);
+            let protected_ctx = ProtectedScanContext::for_paths(&paths);
+            let mut premeasured = HashMap::new();
+            let candidates = collect_macos_candidates_inner(
+                &profile,
+                &paths,
+                &protected_ctx,
+                Some(&mut premeasured),
+                &cancel_bg,
+            )?;
             let mut items = Vec::new();
             let mut total_files = 0u64;
             let mut total_bytes = 0u64;
@@ -379,6 +433,15 @@ impl CleanerModule for MacosSystemCleaner {
 
                 let (size_bytes, file_count) = if cand.id_suffix == "tmutil" {
                     (0, 1)
+                } else if let Some(&(b, f)) = premeasured.get(&cand.path) {
+                    (b, f)
+                } else if matches!(cand.method, CleanMethod::FileDelete) {
+                    let Some(measured) =
+                        measure_dir_if_safe_for_clean(&cand.path, &protected_ctx, &cancel_bg)?
+                    else {
+                        continue;
+                    };
+                    measured
                 } else {
                     measure_path(&cand.path, &cancel_bg)?
                 };

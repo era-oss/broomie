@@ -367,6 +367,8 @@ fn state_apply_event_handles_auxiliary_events() {
         unit_path: None,
         interval_minutes: Some(60),
         detail: "active".to_string(),
+        active: Some(true),
+        ..Default::default()
     }));
     assert!(state.status_message.contains("systemd-user"));
 
@@ -1911,10 +1913,10 @@ mod rune_headless_tests {
         rt.frame(0.0);
 
         assert!(rt.find("cleaner-clean-btn").is_some());
-        // Cleaner items are sorted by id in MockCoreBackend/merge_scan_summary; find the elevated item index.
+        // Cleaner items render in filtered_cleaner_items() sort order; find the elevated item index.
         let elev_idx = rt
             .state
-            .cleaner_items()
+            .filtered_cleaner_items()
             .iter()
             .position(|item| item.requires_elevation.is_some())
             .expect("elevated cleaner item present");
@@ -1922,6 +1924,15 @@ mod rune_headless_tests {
         let (x, y) = rt.find(&elev_btn_key).expect("elevate item button");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
+        rt.frame(0.0);
+
+        // Clicking Elevate opens the Confirm Modal first (matching live dispatch),
+        // and confirming opens the shared Elevation Modal.
+        assert!(rt.state.confirm_modal.is_some());
+        assert!(rt.state.elevation_prompt.is_none());
+        let (cfx, cfy) = rt.find("confirm-execute-btn").expect("confirm-execute-btn");
+        rt.pointer_down(cfx, cfy);
+        rt.pointer_up(cfx, cfy);
         rt.frame(0.0);
 
         assert!(rt.state.elevation_prompt.is_some());
@@ -2865,6 +2876,7 @@ mod rune_headless_tests {
                 estimated_size_bytes: Some(1_048_576),
                 installed_at: None,
                 source: broomie_core::analyzer::AppSource::MacAppBundle,
+                icon_path: None,
             });
         state.selected_app_id = Some("com.example.sample".to_string());
         state.duplicates = Some(DuplicateReport {
@@ -3088,22 +3100,29 @@ mod rune_headless_tests {
         });
 
         let elev_idx = state
-            .cleaner_items()
+            .filtered_cleaner_items()
             .iter()
             .position(|item| item.requires_elevation.is_some())
             .expect("elevated item");
-        let elev_id = state.cleaner_items()[elev_idx].id.clone();
+        let elev_id = state.filtered_cleaner_items()[elev_idx].id.clone();
         let was_selected = state.is_item_selected(&elev_id);
 
         let mut rt = new_headless_runtime(state, (1280.0, 960.0));
         rt.frame(0.0);
 
-        // Clicking sibling Elevate opens modal WITHOUT toggling item selection!
+        // Clicking sibling Elevate opens confirm modal WITHOUT toggling item selection,
+        // and confirming opens elevation prompt cleanly!
         let (ex, ey) = rt
             .find(&format!("elevate-item-{elev_idx}"))
             .expect("sibling elevate button");
         rt.pointer_down(ex, ey);
         rt.pointer_up(ex, ey);
+        rt.frame(0.0);
+        assert!(rt.state.confirm_modal.is_some());
+        assert_eq!(rt.state.is_item_selected(&elev_id), was_selected);
+        let (cfx, cfy) = rt.find("confirm-execute-btn").expect("confirm-execute-btn");
+        rt.pointer_down(cfx, cfy);
+        rt.pointer_up(cfx, cfy);
         rt.frame(0.0);
         assert!(rt.state.elevation_prompt.is_some());
         assert_eq!(rt.state.is_item_selected(&elev_id), was_selected);
@@ -3252,6 +3271,8 @@ mod rune_headless_tests {
             unit_path: Some(PathBuf::from("/tmp/broomie-radar.timer")),
             interval_minutes: Some(60),
             detail: "Active".to_string(),
+            active: Some(true),
+            ..Default::default()
         });
         state.audit_logs = vec![AuditRecord {
             id: Some(1),
@@ -3357,6 +3378,7 @@ mod rune_headless_tests {
             estimated_size_bytes: Some(50_000_000),
             installed_at: None,
             source: broomie_core::analyzer::AppSource::MacAppBundle,
+            icon_path: None,
         }];
         state.selected_app_id = Some("com.crowdstrike.falcon".to_string());
         state.apply_event(CoreEvent::UninstallConfigRefsReady {
@@ -3822,6 +3844,8 @@ fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence
             unit_path: Some(PathBuf::from("/tmp/broomie-hygiene-weekly-dev.timer")),
             interval_minutes: Some(10_080),
             detail: "Enabled".to_string(),
+            active: Some(true),
+            ..Default::default()
         },
     });
     assert!(state.hygiene_timers.contains_key("weekly-dev"));
@@ -3998,6 +4022,8 @@ fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence
         categories: vec![CleanerCategory::System],
         max_bytes_per_run: None,
         dry_run_only: false,
+        permanent_delete: false,
+        stale_days: None,
     };
 }
 
@@ -4207,7 +4233,10 @@ fn headless_self_update_check_confirm_cancel_progress_and_restart_flow() {
         .confirm_modal
         .clone()
         .expect("confirm modal opened");
-    assert!(matches!(modal.action, GuiConfirmAction::ApplyUpdate));
+    assert!(matches!(
+        modal.action,
+        GuiConfirmAction::ApplyUpdate { force: false }
+    ));
     assert_eq!(modal.title, "Confirm Self-Update");
     assert!(modal.message.contains("v0.6.0 -> v0.7.0"));
     assert!(modal.message.contains("macOS app (verified DMG"));
@@ -5772,6 +5801,7 @@ async fn gui_v0_5_0_commands_uninstall_ux_and_error_traceability() {
             estimated_size_bytes: Some(100),
             installed_at: Some(Utc.with_ymd_and_hms(2025, 5, 1, 0, 0, 0).unwrap()),
             source: AppSource::Pacman,
+            icon_path: None,
         },
         InstalledApp {
             name: "Beta".to_string(),
@@ -5781,6 +5811,7 @@ async fn gui_v0_5_0_commands_uninstall_ux_and_error_traceability() {
             estimated_size_bytes: Some(500),
             installed_at: Some(Utc.with_ymd_and_hms(2026, 2, 1, 0, 0, 0).unwrap()),
             source: AppSource::Flatpak,
+            icon_path: None,
         },
     ];
     state.apps_sort_by = AppSortBy::Size;
@@ -7315,6 +7346,7 @@ fn headless_uninstall_system_app_warning_and_leftover_review_modal() {
         estimated_size_bytes: Some(40 * 1024 * 1024),
         installed_at: None,
         source: AppSource::MacAppBundle,
+        icon_path: None,
     };
     let brave = InstalledApp {
         name: "Brave Browser".to_string(),
@@ -7324,6 +7356,7 @@ fn headless_uninstall_system_app_warning_and_leftover_review_modal() {
         estimated_size_bytes: Some(250 * 1024 * 1024),
         installed_at: None,
         source: AppSource::MacAppBundle,
+        icon_path: None,
     };
     let remnants = vec![
         AppRemnant {
@@ -8384,7 +8417,7 @@ async fn headless_dashboard_and_cleaner_safe_fix_buttons_open_confirm_and_audit_
 
 #[cfg(feature = "rune-ui")]
 #[test]
-fn wave_a_dev_caches_and_recovery_right_inspectors_render_real_details_without_empty_panes() {
+fn dev_caches_and_recovery_right_inspectors_render_real_details_without_empty_panes() {
     use broomie_core::cleaners::ProjectActivityStatus;
     use broomie_core::recovery::{
         DestinationCheck, MediaCategory, PreviewKind, PreviewPayload, Recoverability,
@@ -8550,7 +8583,7 @@ fn wave_a_dev_caches_and_recovery_right_inspectors_render_real_details_without_e
 
 #[cfg(feature = "rune-ui")]
 #[test]
-fn wave_a_shell_960x620_sidebar_groups_header_search_and_modals_have_zero_overflow() {
+fn shell_960x620_sidebar_groups_header_search_and_modals_have_zero_overflow() {
     use broomie_core::Language;
     use broomie_gui::{GuiHub, new_headless_runtime};
 
@@ -8634,4 +8667,1120 @@ fn wave_a_shell_960x620_sidebar_groups_header_search_and_modals_have_zero_overfl
         );
         rt.update(|s, _tx| s.command_palette.open = false);
     }
+}
+
+#[tokio::test]
+async fn adapter_apply_gui_update_rejects_busy_daemon_and_force_overrides() {
+    use broomie_core::{DEFAULT_UPDATE_REPO, is_daemon_busy_error_message};
+
+    let backend = Arc::new(MockCoreBackend::new().with_simulated_daemon_busy(2, 0));
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+
+    let err = adapter
+        .apply_gui_update(&mut state, DEFAULT_UPDATE_REPO.to_string())
+        .await
+        .expect_err("non-forced GUI self-update must reject busy daemon");
+    assert!(
+        is_daemon_busy_error_message(&err.to_string()),
+        "unexpected error message: {err}"
+    );
+
+    adapter
+        .apply_gui_update_with_force(&mut state, DEFAULT_UPDATE_REPO.to_string(), true)
+        .await
+        .expect("forced GUI self-update must succeed");
+    assert!(state.last_update_apply.is_some());
+}
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn headless_self_update_with_background_work_surfaces_force_update_en_vi() {
+    use broomie_core::{
+        BackgroundJobInfo, BackgroundJobState, Language, UpdateCheckResult, UpdateMethod,
+    };
+    use broomie_gui::state::{GuiAction, RunningTaskInfo, TaskSlot};
+    use broomie_gui::{GuiConfirmAction, GuiHost, new_headless_runtime};
+
+    let backend = MockCoreBackend::new();
+    let release = UpdateCheckResult {
+        current_version: "0.8.0".to_string(),
+        latest_version: "0.9.0".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.9.0".to_string(),
+        asset_name: Some("broomie-gui-x86_64-unknown-linux-gnu.AppImage".to_string()),
+        notes_excerpt: Some("## Release\n\n- Force update test".to_string()),
+        checked_at: Some(chrono::Utc::now()),
+        ..Default::default()
+    };
+
+    for lang in [Language::En, Language::Vi] {
+        let mut state = GuiState::from_backend(&backend);
+        state.config.lang = lang;
+        state.update_method = UpdateMethod::BinarySwap;
+        state.section = GuiSection::Update;
+        state.update_check = Some(release.clone());
+        state.running_tasks.push(RunningTaskInfo {
+            slot: TaskSlot::CleanerScan,
+            label: "Cleaner Scan".to_string(),
+            detail: String::new(),
+            total_steps: 1,
+            completed_steps: 0,
+            started_at_ms: 0,
+            progress_fraction: None,
+        });
+        state.background_jobs.push(BackgroundJobInfo {
+            job_id: "job-42".to_string(),
+            label: "Smart Care scan".to_string(),
+            state: BackgroundJobState::Running,
+            started_at: chrono::Utc::now(),
+            finished_at: None,
+            event_count: 1,
+            error: None,
+        });
+
+        let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+        rt.frame(0.0);
+
+        // 1. Update view surfaces background warning banner & Force Update buttons.
+        assert!(rt.find("update-bg-running-banner").is_some());
+        assert!(rt.find("update-apply-btn").is_some());
+        assert!(rt.find("update-force-btn").is_some());
+        assert!(rt.find("update-bg-force-btn").is_some());
+
+        // 2. Normal Apply opens modal with background warning & confirm-force-update-btn.
+        rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::ApplyVerifiedUpdate));
+        rt.frame(0.0);
+        let modal = rt.state.confirm_modal.clone().expect("modal open");
+        assert!(matches!(
+            modal.action,
+            GuiConfirmAction::ApplyUpdate { force: false }
+        ));
+        assert!(rt.find("confirm-update-bg-warning").is_some());
+        assert!(rt.find("confirm-force-update-btn").is_some());
+
+        // Normal execute while blocked keeps modal open and refuses to start applying.
+        rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalExecute));
+        rt.frame(0.0);
+        assert!(rt.state.confirm_modal.is_some());
+        assert!(!rt.state.update_applying);
+
+        // Clicking ConfirmForceUpdate cancels non-update running tasks and starts applying.
+        rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::ConfirmForceUpdate));
+        rt.frame(0.0);
+        assert!(rt.state.confirm_modal.is_none());
+        assert!(rt.state.update_applying);
+        assert!(
+            rt.state
+                .running_tasks
+                .iter()
+                .all(|t| t.slot == TaskSlot::Update)
+        );
+
+        // 3. Direct ForceApplyUpdate opens danger Force Update confirmation.
+        rt.update(|s, _tx| {
+            s.update_applying = false;
+            s.update_progress = None;
+        });
+        rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::ForceApplyUpdate));
+        rt.frame(0.0);
+        let force_modal = rt.state.confirm_modal.clone().expect("force modal open");
+        assert!(matches!(
+            force_modal.action,
+            GuiConfirmAction::ApplyUpdate { force: true }
+        ));
+        assert!(force_modal.is_danger);
+
+        // 4. Runtime DaemonBusy error redirects cleanly to Force Update confirm modal.
+        rt.update(|s, _tx| {
+            s.confirm_modal = None;
+            s.apply_event(CoreEvent::Error(
+                broomie_core::BroomieError::DaemonBusy {
+                    active_jobs: 2,
+                    active_mutating_tasks: 0,
+                }
+                .to_string(),
+            ));
+        });
+        rt.frame(0.0);
+        assert!(matches!(
+            rt.state.confirm_modal.as_ref().map(|m| &m.action),
+            Some(GuiConfirmAction::ApplyUpdate { force: true })
+        ));
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+#[tokio::test]
+async fn headless_empty_trash_recovery_cleaner_cta_and_screenshot_audit() {
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::recovery::{EmptyTrashSummary, TrashItem};
+    use broomie_core::{
+        CleanItemOutcome, CleanSummary, DeletionMode, Language, ScanProfile, ScanSummary, ThemeKind,
+    };
+    use broomie_gui::preview::{audit_runtime_layout, render_runtime_png_cpu};
+    use broomie_gui::state::RecoverySubTab;
+    use broomie_gui::{GuiAction, GuiConfirmAction, GuiHost, new_headless_runtime};
+    use std::path::Path;
+
+    fn is_el_disabled(rt: &rune::Runtime<GuiState>, key: &str) -> bool {
+        !rt.elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some(key))
+            .expect("element present")
+            .focusable
+    }
+
+    let screenshot_dir = std::env::var_os("BROOMIE_EMPTY_TRASH_SCREENSHOT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(dir) = &screenshot_dir {
+        std::fs::create_dir_all(dir).expect("create screenshot dir");
+    }
+
+    let trash_items = vec![
+        TrashItem {
+            id: "t-1".to_string(),
+            name: "build-artifacts.tar.zst".to_string(),
+            trash_path: PathBuf::from("/tmp/mock-trash/files/build-artifacts.tar.zst"),
+            metadata_path: None,
+            original_path: Some(PathBuf::from("/Users/dev/project/build-artifacts.tar.zst")),
+            deleted_at: None,
+            size_bytes: 84_000_000,
+            is_dir: false,
+            source_trash_dir: PathBuf::from("/tmp/mock-trash"),
+        },
+        TrashItem {
+            id: "t-2".to_string(),
+            name: "old-dmg-installer.dmg".to_string(),
+            trash_path: PathBuf::from("/tmp/mock-trash/files/old-dmg-installer.dmg"),
+            metadata_path: None,
+            original_path: Some(PathBuf::from("/Users/dev/Downloads/old-dmg-installer.dmg")),
+            deleted_at: None,
+            size_bytes: 156_000_000,
+            is_dir: false,
+            source_trash_dir: PathBuf::from("/tmp/mock-trash"),
+        },
+    ];
+
+    // 1. Recovery -> TrashUndo: disabled when empty or read-only; Danger confirm modal & live cleanup when populated.
+    let ro_backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new().with_read_only(true));
+    let mut ro_state = GuiState::from_backend(ro_backend.as_ref());
+    ro_state.section = GuiSection::Recovery;
+    ro_state.recovery.sub_tab = RecoverySubTab::TrashUndo;
+    ro_state.recovery.loaded_once = true;
+    ro_state.recovery.trash_items = trash_items.clone();
+    let mut ro_rt = new_headless_runtime(ro_state, (1280.0, 820.0));
+    ro_rt.frame(0.0);
+    assert!(is_el_disabled(&ro_rt, "recovery-trash-empty-btn"));
+
+    let empty_backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let mut empty_state = GuiState::from_backend(empty_backend.as_ref());
+    empty_state.section = GuiSection::Recovery;
+    empty_state.recovery.sub_tab = RecoverySubTab::TrashUndo;
+    empty_state.recovery.loaded_once = true;
+    empty_state.recovery.trash_items.clear();
+    let mut empty_rt = new_headless_runtime(empty_state, (1280.0, 820.0));
+    empty_rt.frame(0.0);
+    assert!(is_el_disabled(&empty_rt, "recovery-trash-empty-btn"));
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let mut state = GuiState::from_backend(backend.as_ref());
+    state.config.theme = ThemeKind::Adaptive;
+    state.config.lang = Language::En;
+    state.section = GuiSection::Recovery;
+    state.recovery.sub_tab = RecoverySubTab::TrashUndo;
+    state.recovery.loaded_once = true;
+    state.recovery.trash_items = trash_items;
+
+    let mut rt = new_headless_runtime(state, (1280.0, 820.0));
+    rt.frame(0.0);
+    rt.frame(0.05);
+    assert!(!is_el_disabled(&rt, "recovery-trash-empty-btn"));
+    let recovery_audit = audit_runtime_layout(&rt, (1280.0, 820.0));
+    assert_eq!(recovery_audit.toolbar_count, 1);
+    assert!(
+        recovery_audit.overflow_elements.is_empty(),
+        "Recovery TrashUndo overflow: {:#?}",
+        recovery_audit.overflow_elements
+    );
+    if let Some(dir) = &screenshot_dir {
+        let p = Path::new(dir).join("recovery_trash_undo_empty_btn.png");
+        render_runtime_png_cpu(&mut rt, &p).expect("render recovery PNG");
+    }
+
+    // Click Empty Trash -> opens Danger Confirm Modal with disabled Execute until checkbox checked.
+    let (ex, ey) = rt
+        .find("recovery-trash-empty-btn")
+        .expect("recovery-trash-empty-btn");
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let modal = rt
+        .state
+        .confirm_modal
+        .as_ref()
+        .expect("empty trash modal open");
+    assert!(matches!(modal.action, GuiConfirmAction::EmptyTrash));
+    assert!(modal.is_danger);
+    assert!(modal.requires_checkbox);
+    assert!(is_el_disabled(&rt, "confirm-execute-btn"));
+
+    let modal_audit = audit_runtime_layout(&rt, (1280.0, 820.0));
+    assert!(
+        modal_audit.overflow_elements.is_empty(),
+        "EmptyTrash modal overflow: {:#?}",
+        modal_audit.overflow_elements
+    );
+    if let Some(dir) = &screenshot_dir {
+        let p = Path::new(dir).join("empty_trash_danger_modal.png");
+        render_runtime_png_cpu(&mut rt, &p).expect("render empty trash modal PNG");
+    }
+
+    // Toggle danger checkbox -> enables confirm-execute-btn; simulate TrashEmptied event.
+    let (ax, ay) = rt.find("confirm-danger-ack").expect("confirm-danger-ack");
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.0);
+    assert!(!is_el_disabled(&rt, "confirm-execute-btn"));
+
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalExecute);
+        s.apply_event(CoreEvent::TrashEmptied(EmptyTrashSummary {
+            dry_run: false,
+            items_removed: 2,
+            bytes_freed: 240_000_000,
+            failed_count: 0,
+            errors: Vec::new(),
+            permission_notices: Vec::new(),
+            trash_roots: vec![PathBuf::from("/tmp/mock-trash")],
+        }));
+    });
+    rt.frame(0.0);
+    assert!(rt.state.confirm_modal.is_none());
+    assert!(rt.find("recovery-trash-last-empty-pill").is_some());
+    assert!(is_el_disabled(&rt, "recovery-trash-empty-btn"));
+
+    // 2. Cleaner after Trash-mode clean: surfaces pending Trash notice + CTA & zero overflow on 960x620 VI StudioLight.
+    let mut cleaner_state = GuiState::from_backend(backend.as_ref());
+    cleaner_state.config.theme = ThemeKind::StudioLight;
+    cleaner_state.config.lang = Language::Vi;
+    cleaner_state.section = GuiSection::Cleaner;
+    cleaner_state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![CleanItem {
+            id: "sys.cache:1".to_string(),
+            cleaner_id: "system.cache".to_string(),
+            label: "Shader Cache".to_string(),
+            path: PathBuf::from("/tmp/shader-cache"),
+            allowed_root: None,
+            size_bytes: 120_000_000,
+            file_count: 42,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }],
+        total_bytes: 120_000_000,
+        selected_bytes: 120_000_000,
+        duration_ms: 4,
+    }));
+    cleaner_state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "clean-vi-1".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 120_000_000,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: "sys.cache:1".to_string(),
+            path: PathBuf::from("/tmp/shader-cache"),
+            size_bytes: 120_000_000,
+            outcome: "Trashed".to_string(),
+            error: None,
+        }],
+    }));
+    let mut cleaner_rt = new_headless_runtime(cleaner_state, (960.0, 620.0));
+    cleaner_rt.frame(0.0);
+    cleaner_rt.frame(0.05);
+    assert!(cleaner_rt.find("cleaner-trash-pending-banner").is_some());
+    assert!(cleaner_rt.find("cleaner-trash-pending-empty-btn").is_some());
+    assert!(cleaner_rt.find("cleaner-empty-trash-btn").is_some());
+    assert!(
+        cleaner_rt
+            .find("cleaner-post-clean-impact-empty-trash-btn")
+            .is_some()
+    );
+    let cleaner_audit = audit_runtime_layout(&cleaner_rt, (960.0, 620.0));
+    assert_eq!(cleaner_audit.toolbar_count, 1);
+    assert!(
+        cleaner_audit.overflow_elements.is_empty(),
+        "Cleaner 960x620 VI post-clean overflow: {:#?}",
+        cleaner_audit.overflow_elements
+    );
+    if let Some(dir) = &screenshot_dir {
+        let p = Path::new(dir).join("cleaner_post_clean_trash_pending_vi.png");
+        render_runtime_png_cpu(&mut cleaner_rt, &p).expect("render cleaner VI PNG");
+    }
+
+    // Clicking Cleaner pending Empty Trash CTA opens EmptyTrash danger confirmation modal.
+    let (bx, by) = cleaner_rt
+        .find("cleaner-trash-pending-empty-btn")
+        .expect("cleaner-trash-pending-empty-btn");
+    cleaner_rt.pointer_down(bx, by);
+    cleaner_rt.pointer_up(bx, by);
+    cleaner_rt.frame(0.0);
+    assert!(matches!(
+        cleaner_rt.state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(GuiConfirmAction::EmptyTrash)
+    ));
+
+    // 3. DevCaches default Permanent mode + calm confirm modal screenshot at 1280x820 Dark EN.
+    if let Some(dir) = &screenshot_dir {
+        let mut dev_state = GuiState::from_backend(backend.as_ref());
+        dev_state.config.theme = ThemeKind::Adaptive;
+        dev_state.config.lang = Language::En;
+        dev_state.section = GuiSection::DevCaches;
+        dev_state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Dev,
+            items: vec![CleanItem {
+                id: "dev.rust:cargo-cache".to_string(),
+                cleaner_id: "dev.rust".to_string(),
+                label: "Cargo Registry Cache".to_string(),
+                path: PathBuf::from("/Users/dev/.cargo/registry/cache"),
+                allowed_root: None,
+                size_bytes: 950_000_000,
+                file_count: 340,
+                category: CleanerCategory::DevGlobal,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                notes: None,
+            }],
+            total_bytes: 950_000_000,
+            selected_bytes: 950_000_000,
+            duration_ms: 4,
+        }));
+        let mut dev_rt = new_headless_runtime(dev_state, (1280.0, 820.0));
+        dev_rt.frame(0.0);
+        let (dx, dy) = dev_rt.find("dev-clean-btn").expect("dev-clean-btn");
+        dev_rt.pointer_down(dx, dy);
+        dev_rt.pointer_up(dx, dy);
+        dev_rt.frame(0.0);
+        dev_rt.settle_all();
+        dev_rt.frame(0.0);
+        let dev_audit = audit_runtime_layout(&dev_rt, (1280.0, 820.0));
+        assert!(
+            dev_audit.overflow_elements.is_empty(),
+            "DevCaches calm permanent modal overflow: {:#?}",
+            dev_audit.overflow_elements
+        );
+        let p = Path::new(dir).join("dev_caches_permanent_default_modal.png");
+        render_runtime_png_cpu(&mut dev_rt, &p).expect("render dev caches permanent modal PNG");
+    }
+}
+
+#[test]
+fn state_dev_cache_sweep_schedule_and_ensured_profiles() {
+    use broomie_core::{
+        CleanItemOutcome, CleanSummary, DeletionMode, Language, monitor::TimerStatus,
+    };
+    use broomie_gui::state::build_run_hygiene_confirm_modal;
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state
+        .config
+        .hygiene_profiles
+        .retain(|p| p.name != "dev-cache-sweep");
+    state
+        .settings_draft
+        .hygiene_profiles
+        .retain(|p| p.name != "dev-cache-sweep");
+    let ensured = state.ensured_hygiene_profiles();
+    assert_eq!(ensured.len(), 4);
+    assert!(
+        ensured
+            .iter()
+            .any(|p| p.is_dev_cache_sweep() && p.uses_permanent_delete())
+    );
+
+    let confirm_en =
+        build_run_hygiene_confirm_modal(Language::En, "dev-cache-sweep".to_string(), true);
+    assert_eq!(confirm_en.mode, Some(DeletionMode::Permanent));
+    assert!(!confirm_en.is_danger);
+    assert!(!confirm_en.requires_checkbox);
+    assert!(confirm_en.message.contains("permanently deleted"));
+
+    let confirm_vi =
+        build_run_hygiene_confirm_modal(Language::Vi, "dev-cache-sweep".to_string(), true);
+    assert_eq!(confirm_vi.mode, Some(DeletionMode::Permanent));
+    assert!(confirm_vi.message.contains("xóa vĩnh viễn"));
+
+    state.apply_event(CoreEvent::HygieneProfileCompleted {
+        profile_name: "dev-cache-sweep".to_string(),
+        summary: CleanSummary {
+            session_id: "hyg-dev-sweep-1".to_string(),
+            mode: DeletionMode::Permanent,
+            succeeded_count: 1,
+            skipped_count: 0,
+            failed_count: 0,
+            freed_bytes: 4096,
+            outcomes: vec![CleanItemOutcome {
+                item_id: "dev.rust:target".to_string(),
+                path: PathBuf::from("/tmp/target"),
+                outcome: "Deleted".to_string(),
+                size_bytes: 4096,
+                error: None,
+            }],
+        },
+    });
+    assert!(state.hygiene_last_runs.contains_key("dev-cache-sweep"));
+
+    state.apply_event(CoreEvent::HygieneTimerUpdated {
+        profile_name: "dev-cache-sweep".to_string(),
+        status: TimerStatus {
+            installed: true,
+            backend: "systemd-user".to_string(),
+            unit_path: Some(PathBuf::from("/tmp/broomie-hygiene-dev-cache-sweep.timer")),
+            interval_minutes: Some(72 * 60),
+            detail: "active".to_string(),
+            active: Some(true),
+            last_run_at: Some("2026-12-05T10:00:00Z".to_string()),
+            next_run_at: Some("2026-12-08T10:00:00Z".to_string()),
+        },
+    });
+    assert_eq!(
+        state
+            .hygiene_last_runs
+            .get("dev-cache-sweep")
+            .map(String::as_str),
+        Some("2026-12-05T10:00:00Z")
+    );
+}
+
+#[cfg(feature = "rune-ui")]
+#[tokio::test]
+async fn headless_dev_cache_sweep_schedule_cadence_permanent_confirm_and_screenshots() {
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::monitor::TimerStatus;
+    use broomie_core::{DeletionMode, Language, ScanProfile, ScanSummary, ThemeKind};
+    use broomie_gui::preview::{audit_runtime_layout, render_runtime_png_cpu};
+    use broomie_gui::state::{CommandPaletteAction, OptimizeSubView};
+    use broomie_gui::{GuiAction, GuiConfirmAction, GuiHost, new_headless_runtime};
+    use std::path::Path;
+
+    let screenshot_dir = std::env::var_os("BROOMIE_DEV_SWEEP_SCREENSHOT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(dir) = &screenshot_dir {
+        std::fs::create_dir_all(dir).expect("create dev sweep screenshot dir");
+    }
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state.config.theme = ThemeKind::Adaptive;
+    state.config.lang = Language::En;
+    state.section = GuiSection::DevCaches;
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Dev,
+        items: vec![CleanItem {
+            id: "dev.rust:cargo-cache".to_string(),
+            cleaner_id: "dev.rust".to_string(),
+            label: "Cargo Registry Cache".to_string(),
+            path: PathBuf::from("/Users/dev/.cargo/registry/cache"),
+            allowed_root: None,
+            size_bytes: 1_250_000_000,
+            file_count: 420,
+            category: CleanerCategory::DevGlobal,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: true,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            notes: None,
+        }],
+        total_bytes: 1_250_000_000,
+        selected_bytes: 1_250_000_000,
+        duration_ms: 4,
+    }));
+    state.apply_event(CoreEvent::HygieneTimerUpdated {
+        profile_name: "dev-cache-sweep".to_string(),
+        status: TimerStatus {
+            installed: true,
+            backend: "systemd-user".to_string(),
+            unit_path: Some(PathBuf::from("/tmp/broomie-hygiene-dev-cache-sweep.timer")),
+            interval_minutes: Some(72 * 60),
+            detail: "active".to_string(),
+            active: Some(true),
+            last_run_at: Some("2026-12-05T10:00:00Z".to_string()),
+            next_run_at: Some("2026-12-08T10:00:00Z".to_string()),
+        },
+    });
+    // Trigger Dev Caches -> Manage Schedule banner CTA
+    state.refresh_dev_sweep_steps();
+    let mut rt = new_headless_runtime(state, (1280.0, 820.0));
+    rt.frame(0.0);
+    assert!(rt.find("dev-cache-schedule-banner").is_some());
+    assert!(rt.find("dev-manage-schedule-btn").is_some());
+    let dev_banner_audit = audit_runtime_layout(&rt, (1280.0, 820.0));
+    assert!(
+        dev_banner_audit.overflow_elements.is_empty(),
+        "DevCaches schedule banner overflow: {:#?}",
+        dev_banner_audit.overflow_elements
+    );
+    if let Some(dir) = &screenshot_dir {
+        let p = Path::new(dir).join("dev_caches_schedule_banner_1280x820.png");
+        render_runtime_png_cpu(&mut rt, &p).expect("render dev caches schedule banner PNG");
+    }
+
+    let (mx, my) = rt
+        .find("dev-manage-schedule-btn")
+        .expect("dev-manage-schedule-btn");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.section, GuiSection::Optimize);
+    assert_eq!(rt.state.optimize_subview, OptimizeSubView::Hygiene);
+    assert!(rt.find("hygiene-card-dev-cache-sweep").is_some());
+    assert!(rt.find("hygiene-card-daily-safe").is_some());
+    assert!(rt.find("hygiene-dev-sweep-steps").is_some());
+    assert!(rt.find("hygiene-dev-sweep-toggle-btn").is_some());
+    assert!(rt.find("hygiene-dev-sweep-cadence-24").is_some());
+    assert!(rt.find("hygiene-dev-sweep-cadence-72").is_some());
+    assert!(rt.find("hygiene-dev-sweep-cadence-168").is_some());
+    assert!(rt.find("hygiene-dev-sweep-stale-3").is_some());
+    assert!(rt.find("hygiene-dev-sweep-stale-7").is_some());
+    assert!(rt.find("hygiene-dev-sweep-stale-14").is_some());
+
+    let dark_audit = audit_runtime_layout(&rt, (1280.0, 820.0));
+    assert!(
+        dark_audit.overflow_elements.is_empty(),
+        "Dev Cache Sweep Dark EN 1280x820 overflow: {:#?}",
+        dark_audit.overflow_elements
+    );
+    if let Some(dir) = &screenshot_dir {
+        let p = Path::new(dir).join("dev_cache_sweep_dark_en_1280x820.png");
+        render_runtime_png_cpu(&mut rt, &p).expect("render dark EN dev cache sweep PNG");
+    }
+
+    // Switch cadence -> Weekly (168h) & Stale Age -> 14d & Disable Schedule
+    let (cx, cy) = rt
+        .find("hygiene-dev-sweep-cadence-168")
+        .expect("cadence-168 btn");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state
+            .config
+            .hygiene_profiles
+            .iter()
+            .find(|p| p.name == "dev-cache-sweep")
+            .expect("profile")
+            .interval_hours,
+        168
+    );
+
+    let (sx, sy) = rt.find("hygiene-dev-sweep-stale-14").expect("stale-14 btn");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state
+            .config
+            .hygiene_profiles
+            .iter()
+            .find(|p| p.name == "dev-cache-sweep")
+            .expect("profile")
+            .stale_days,
+        Some(14)
+    );
+
+    // Run Now opens calm Permanent Delete confirm modal without checkbox friction
+    let (rx, ry) = rt
+        .find("hygiene-dev-sweep-run-btn")
+        .expect("hygiene-dev-sweep-run-btn");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.0);
+    let modal = rt
+        .state
+        .confirm_modal
+        .as_ref()
+        .expect("run confirm modal open");
+    assert_eq!(modal.mode, Some(DeletionMode::Permanent));
+    assert!(!modal.is_danger);
+    assert!(!modal.requires_checkbox);
+    assert!(matches!(
+        modal.action,
+        GuiConfirmAction::RunHygieneProfile {
+            ref profile_name,
+            dry_run: false,
+        } if profile_name == "dev-cache-sweep"
+    ));
+    assert!(rt.find("confirm-dev-permanent-hint").is_some());
+    rt.update(|s, _| s.confirm_modal = None);
+    rt.frame(0.0);
+
+    // Command palette DryRunDevCacheSweep works cleanly
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::ExecutePaletteAction(CommandPaletteAction::DryRunDevCacheSweep),
+        );
+    });
+    assert!(rt.state.status_message.contains("Dry-running"));
+
+    // Verify compact 960x620 StudioLight Vietnamese layout has zero overflow
+    let mut vi_state = GuiState::from_backend(&backend);
+    vi_state.config.theme = ThemeKind::StudioLight;
+    vi_state.config.lang = Language::Vi;
+    vi_state.settings_draft.theme = ThemeKind::StudioLight;
+    vi_state.settings_draft.lang = Language::Vi;
+    vi_state.section = GuiSection::Optimize;
+    vi_state.optimize_subview = OptimizeSubView::Hygiene;
+    vi_state.refresh_dev_sweep_steps();
+    let mut vi_rt = new_headless_runtime(vi_state, (960.0, 620.0));
+    vi_rt.frame(0.0);
+    vi_rt.settle_all();
+    vi_rt.frame(0.0);
+    let vi_audit = audit_runtime_layout(&vi_rt, (960.0, 620.0));
+    assert!(
+        vi_audit.overflow_elements.is_empty(),
+        "Dev Cache Sweep StudioLight VI 960x620 overflow: {:#?}",
+        vi_audit.overflow_elements
+    );
+    if let Some(dir) = &screenshot_dir {
+        let p = Path::new(dir).join("dev_cache_sweep_light_vi_960x620.png");
+        render_runtime_png_cpu(&mut vi_rt, &p).expect("render studio light VI dev cache sweep PNG");
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+#[tokio::test]
+async fn gui_btrfs_volume_breakdown_and_optimize_inspector_cross_platform() {
+    use broomie_core::analyzer::VolumeSpaceBreakdown;
+    use broomie_core::analyzer::btrfs::{
+        BtrfsMetadataAllocation, BtrfsMountEntry, BtrfsVolumeAudit, SnapperConfigSummary,
+    };
+    use broomie_core::platform::{
+        ElevationPlan, LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel,
+    };
+    use broomie_core::{
+        Language, OptimizationAction, OptimizationCategory, OptimizationRecommendation,
+        OptimizationReport, OptimizationRisk, OptimizationSeverity, OptimizationSummary,
+    };
+    use broomie_gui::preview::audit_runtime_layout;
+    use broomie_gui::state::OptimizeSubView;
+    use broomie_gui::{GuiAction, GuiHost, new_headless_runtime};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    let base_profile = state.profile.clone();
+    let gib = 1024_u64 * 1024 * 1024;
+    state.volume_space_breakdown = Some(VolumeSpaceBreakdown {
+        mount_point: PathBuf::from("/"),
+        filesystem: "btrfs".to_string(),
+        total_bytes: 500 * gib,
+        used_bytes: 200 * gib,
+        available_bytes: 300 * gib,
+        scanned_bytes: 150 * gib,
+        purgeable_bytes: 0,
+        apfs_local_snapshots_bytes: 0,
+        apfs_snapshots: Vec::new(),
+        container_other_volumes_bytes: 0,
+        unreadable_or_hidden_bytes: 0,
+        cloud_placeholder_apparent_bytes: 0,
+        btrfs_audit: Some(BtrfsVolumeAudit {
+            mounts: vec![BtrfsMountEntry {
+                device: "/dev/mapper/root".to_string(),
+                mount_point: PathBuf::from("/"),
+                subvol: Some("/@".to_string()),
+                options: "rw,compress=zstd:3".to_string(),
+            }],
+            metadata: Some(BtrfsMetadataAllocation {
+                uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+                mount_point: PathBuf::from("/"),
+                profile_label: "DUP".to_string(),
+                is_dup: true,
+                dup_multiplier: 2,
+                bytes_used: 18 * gib,
+                total_bytes: 28 * gib,
+                disk_used: 36 * gib,
+                disk_total: 56 * gib,
+                sparse_bytes: 10 * gib,
+                physical_sparse_bytes: 20 * gib,
+                data_bytes_used: None,
+                data_total_bytes: None,
+                exclusive_operation: Some("none".to_string()),
+            }),
+            snapper_configs: vec![SnapperConfigSummary {
+                name: "root".to_string(),
+                subvolume: PathBuf::from("/"),
+                fstype: "btrfs".to_string(),
+                number_limit: Some("5".to_string()),
+                timeline_create: true,
+            }],
+            snapper_snapshots: Vec::new(),
+            btrfs_subvolumes: Vec::new(),
+            accessible_snapshot_count: None,
+            root_required_for_snapshots: true,
+            cli_hints: vec!["sudo snapper -c root list".to_string()],
+        }),
+        notes: Vec::new(),
+    });
+    state.section = GuiSection::Disk;
+
+    let mut disk_rt = new_headless_runtime(state, (1280.0, 800.0));
+    disk_rt.frame(0.0);
+    disk_rt.settle_all();
+    disk_rt.frame(0.0);
+    let disk_audit = audit_runtime_layout(&disk_rt, (1280.0, 800.0));
+    assert!(
+        disk_audit.overflow_elements.is_empty(),
+        "GUI Disk Btrfs audit overflow: {:#?}",
+        disk_audit.overflow_elements
+    );
+
+    let linux_prof = PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        privilege: PrivilegeLevel::User,
+        ..base_profile
+    };
+    let btrfs_rec = OptimizationRecommendation {
+        id: "opt.storage.btrfs_metadata_balance".to_string(),
+        title: "Light Btrfs Metadata Balance (-musage=50 /)".to_string(),
+        category: OptimizationCategory::Filesystem,
+        severity: OptimizationSeverity::Warning,
+        risk: OptimizationRisk::Caution,
+        summary: OptimizationSummary {
+            root_cause: "Sparse Btrfs metadata chunks".to_string(),
+            evidence: vec!["18.0 GiB used / 28.0 GiB allocated".to_string()],
+            why_it_matters: "Prevent false ENOSPC".to_string(),
+            expected_outcome: "Runs btrfs balance start -musage=50 /".to_string(),
+            rollback_note: None,
+        },
+        action: OptimizationAction::Command {
+            program: "btrfs".to_string(),
+            args: vec![
+                "balance".to_string(),
+                "start".to_string(),
+                "-musage=50".to_string(),
+                "/".to_string(),
+            ],
+            requires_elevation: ElevationPlan::for_command(
+                &linux_prof,
+                "btrfs",
+                &["balance", "start", "-musage=50", "/"],
+                "Run safe light Btrfs metadata balance",
+            ),
+        },
+        reversible: false,
+    };
+    let pac_rec = OptimizationRecommendation {
+        id: "opt.system.paccache_keep1".to_string(),
+        title: "Prune Installed Pacman Cache Keeping Latest 1".to_string(),
+        category: OptimizationCategory::System,
+        severity: OptimizationSeverity::Info,
+        risk: OptimizationRisk::Safe,
+        summary: OptimizationSummary {
+            root_cause: "Old package archives cached".to_string(),
+            evidence: vec!["124 candidates (2.15 GiB)".to_string()],
+            why_it_matters: "Save disk space safely".to_string(),
+            expected_outcome: "Runs paccache -rk1".to_string(),
+            rollback_note: None,
+        },
+        action: OptimizationAction::Command {
+            program: "paccache".to_string(),
+            args: vec!["-rk1".to_string()],
+            requires_elevation: ElevationPlan::for_command(
+                &linux_prof,
+                "paccache",
+                &["-rk1"],
+                "Prune pacman cache",
+            ),
+        },
+        reversible: false,
+    };
+
+    let mut opt_state = GuiState::from_backend(&backend);
+    opt_state.section = GuiSection::Optimize;
+    opt_state.optimize_subview = OptimizeSubView::Rules;
+    opt_state.optimizations = Some(OptimizationReport {
+        recommendations: vec![btrfs_rec, pac_rec],
+        scanned_rules: 2,
+        duration_ms: 1,
+    });
+    opt_state.selected_opt_id = Some("opt.storage.btrfs_metadata_balance".to_string());
+
+    let mut opt_rt = new_headless_runtime(opt_state, (1280.0, 800.0));
+    opt_rt.frame(0.0);
+    opt_rt.settle_all();
+    opt_rt.frame(0.0);
+    assert!(opt_rt.find("opt-command-box").is_some());
+    assert!(opt_rt.find("opt-btrfs-balance-explain").is_some());
+    let opt_audit = audit_runtime_layout(&opt_rt, (1280.0, 800.0));
+    assert!(
+        opt_audit.overflow_elements.is_empty(),
+        "GUI Optimize Btrfs inspector overflow: {:#?}",
+        opt_audit.overflow_elements
+    );
+
+    // Selecting paccache shows its safe downgrade explanation banner, and RequestApplyOptimization
+    // always opens a confirmation modal before elevating.
+    opt_rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SelectOptimization("opt.system.paccache_keep1".to_string()),
+        );
+    });
+    opt_rt.frame(0.0);
+    assert!(opt_rt.find("opt-paccache-explain").is_some());
+
+    opt_rt.update(|s, tx| {
+        s.config.lang = Language::Vi;
+        s.settings_draft.lang = Language::Vi;
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SelectOptimization("opt.storage.btrfs_metadata_balance".to_string()),
+        );
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::RequestApplyOptimization("opt.storage.btrfs_metadata_balance".to_string()),
+        );
+    });
+    opt_rt.frame(0.0);
+    opt_rt.settle_all();
+    opt_rt.frame(0.0);
+    assert!(
+        opt_rt
+            .state
+            .pending_opt_confirm
+            .as_ref()
+            .is_some_and(|p| p.id == "opt.storage.btrfs_metadata_balance")
+    );
+    let vi_opt_audit = audit_runtime_layout(&opt_rt, (1280.0, 800.0));
+    assert!(
+        vi_opt_audit.overflow_elements.is_empty(),
+        "GUI Optimize VI pending confirm overflow: {:#?}",
+        vi_opt_audit.overflow_elements
+    );
+}
+
+#[test]
+fn gui_state_btrfs_audit_and_optimize_metadata_cross_platform() {
+    use broomie_core::analyzer::VolumeSpaceBreakdown;
+    use broomie_core::analyzer::btrfs::{BtrfsMetadataAllocation, BtrfsVolumeAudit};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    let gib = 1024_u64 * 1024 * 1024;
+    state.apply_event(CoreEvent::VolumeSpaceBreakdownReady(Box::new(
+        VolumeSpaceBreakdown {
+            mount_point: PathBuf::from("/"),
+            filesystem: "btrfs".to_string(),
+            total_bytes: 500 * gib,
+            used_bytes: 200 * gib,
+            available_bytes: 300 * gib,
+            scanned_bytes: 150 * gib,
+            purgeable_bytes: 0,
+            apfs_local_snapshots_bytes: 0,
+            apfs_snapshots: Vec::new(),
+            container_other_volumes_bytes: 0,
+            unreadable_or_hidden_bytes: 0,
+            cloud_placeholder_apparent_bytes: 0,
+            btrfs_audit: Some(BtrfsVolumeAudit {
+                mounts: Vec::new(),
+                metadata: Some(BtrfsMetadataAllocation {
+                    uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+                    mount_point: PathBuf::from("/"),
+                    profile_label: "DUP".to_string(),
+                    is_dup: true,
+                    dup_multiplier: 2,
+                    bytes_used: 18 * gib,
+                    total_bytes: 28 * gib,
+                    disk_used: 36 * gib,
+                    disk_total: 56 * gib,
+                    sparse_bytes: 10 * gib,
+                    physical_sparse_bytes: 20 * gib,
+                    data_bytes_used: None,
+                    data_total_bytes: None,
+                    exclusive_operation: Some("none".to_string()),
+                }),
+                snapper_configs: Vec::new(),
+                snapper_snapshots: Vec::new(),
+                btrfs_subvolumes: Vec::new(),
+                accessible_snapshot_count: None,
+                root_required_for_snapshots: true,
+                cli_hints: vec!["sudo btrfs subvolume list /".to_string()],
+            }),
+            notes: Vec::new(),
+        },
+    )));
+    let vb = state
+        .volume_space_breakdown
+        .as_ref()
+        .expect("btrfs volume breakdown stored");
+    assert!(
+        vb.btrfs_audit
+            .as_ref()
+            .unwrap()
+            .metadata
+            .as_ref()
+            .unwrap()
+            .is_bloated()
+    );
+}
+
+#[test]
+fn gui_state_session_elevation_password_redacts_debug_and_handles_invalidation() {
+    use broomie_core::{ElevationPreference, OptimizationRecommendation};
+    use broomie_gui::{GuiAction, GuiConfirmAction};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state.profile.privilege = PrivilegeLevel::User;
+    state.profile.elevation_tools = vec![ElevationTool::Pkexec, ElevationTool::Sudo];
+    assert!(!state.has_cached_session_elevation_password());
+
+    // Never promote on DryRun or Trash-mode failed CleanCompleted.
+    state.pending_elevation_password = Some(ElevationPassword::new("unverified".to_string()));
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "dry-run-sess".to_string(),
+        mode: DeletionMode::DryRun,
+        freed_bytes: 0,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: Vec::new(),
+    }));
+    assert!(!state.has_cached_session_elevation_password());
+    assert!(state.pending_elevation_password.is_none());
+
+    state.pending_elevation_password = Some(ElevationPassword::new("trash-unverified".to_string()));
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "trash-sess".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 0,
+        succeeded_count: 0,
+        failed_count: 1,
+        skipped_count: 0,
+        outcomes: Vec::new(),
+    }));
+    assert!(!state.has_cached_session_elevation_password());
+    assert!(state.pending_elevation_password.is_none());
+
+    // Promote only on verified Applied / Permanent completion.
+    state.pending_elevation_password = Some(ElevationPassword::new("super-secret-42".to_string()));
+    state.apply_event(CoreEvent::OptimizationApplied(OptimizationApplyResult {
+        id: "opt.test".to_string(),
+        title: "Test".to_string(),
+        outcome: OptimizationOutcome::Applied,
+        detail: "ok".to_string(),
+        dry_run: false,
+    }));
+    assert!(state.has_cached_session_elevation_password());
+    assert!(state.pending_elevation_password.is_none());
+
+    // Debug output must NEVER leak cached secret.
+    let dbg = format!("{state:?}");
+    assert!(!dbg.contains("super-secret-42"));
+
+    // Confirm badge reflects cached session password when sudo -n is inactive.
+    state.config.elevation_preference = ElevationPreference::Auto;
+    state.passwordless_elevation_active = false;
+    let plan = ElevationPlan::for_command(
+        &state.profile,
+        "journalctl",
+        &["--vacuum-size=1M"],
+        "Vacuum journal",
+    )
+    .expect("plan");
+    let item = CleanItem {
+        id: "elev-cache-badge".to_string(),
+        cleaner_id: "system.journal".to_string(),
+        label: "Journal".to_string(),
+        path: PathBuf::from("/var/log/journal"),
+        allowed_root: None,
+        size_bytes: 1024,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "journalctl".to_string(),
+            args: vec!["--vacuum-size=1M".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: Some(plan),
+        active_pids: Vec::new(),
+        activity: None,
+        notes: None,
+    };
+    let action = GuiConfirmAction::CleanItems {
+        section: GuiSection::Cleaner,
+        items: vec![item],
+        mode: DeletionMode::Permanent,
+    };
+    let prompt = state
+        .build_elevation_prompt_for_confirm(&action)
+        .expect("prompt");
+    state.confirm_modal = Some(broomie_gui::GuiConfirmModal {
+        title: "Confirm".to_string(),
+        message: "Confirm".to_string(),
+        is_danger: true,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 1024,
+        mode: Some(DeletionMode::Permanent),
+        action,
+    });
+    let (lvl, badge) = state
+        .confirm_modal_elevation_badge()
+        .expect("session cached badge");
+    assert_eq!(lvl, GuiToastLevel::Success);
+    assert!(badge.contains("cached for this session"));
+
+    // Cached-password auth failure invalidates cache and opens prompt cleanly.
+    state.pending_cached_elevation_fallback = Some(prompt);
+    state.apply_event(CoreEvent::ElevationAuthFailed(
+        "sudo: incorrect password".to_string(),
+    ));
+    assert!(!state.has_cached_session_elevation_password());
+    let reopened = state
+        .elevation_prompt
+        .as_ref()
+        .expect("reopened prompt on cached failure");
+    assert_eq!(reopened.attempts, 1);
+    assert!(
+        reopened
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("no longer valid"))
+    );
+
+    // Manual clear zeros & clears cached password.
+    state.session_elevation_password = Some(ElevationPassword::new("another".to_string()));
+    state.clear_session_elevation_password();
+    assert!(!state.has_cached_session_elevation_password());
+    let _unused: Option<OptimizationRecommendation> = None;
+    let _unused_act = GuiAction::ClearSessionElevationPassword;
 }

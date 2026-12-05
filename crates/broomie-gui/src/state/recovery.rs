@@ -8,10 +8,11 @@ use broomie_core::monitor::{SmartPredictiveReport, SmartTrendDelta};
 use broomie_core::recovery::{
     AuditUndoSession, ConflictPolicy, DdrescueOptions, DdrescueProgress, DdrescueSummary,
     DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection,
-    DrivePermissionNotice, EncryptionStatus, LostPartitionReport, MediaCategory, Mp4RepairReport,
-    PreviewPayload, Recoverability, RecoveryCandidate, RecoveryExportSummary, RecoveryScanProgress,
-    RecoveryScanSummary, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem, TrashPermissionNotice,
-    VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VirtualTreeNode,
+    DrivePermissionNotice, EmptyTrashSummary, EncryptionStatus, LostPartitionReport, MediaCategory,
+    Mp4RepairReport, PreviewPayload, Recoverability, RecoveryCandidate, RecoveryExportSummary,
+    RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem,
+    TrashPermissionNotice, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome,
+    VirtualTreeNode,
 };
 
 /// Preset block/skip size options for the 4-phase `ddrescue` imager (`None` = engine default 64 KiB).
@@ -147,6 +148,7 @@ pub struct RecoveryState {
     pub trash_restore_dest: Option<PathBuf>,
     pub trash_dest_check: Option<(PathBuf, PathBuf, DestinationCheck)>,
     pub last_export_summary: Option<RecoveryExportSummary>,
+    pub last_empty_trash_summary: Option<EmptyTrashSummary>,
 
     // Tier 2: Read-Only CoW Snapshots
     pub snapshots: Vec<SnapshotInfo>,
@@ -230,6 +232,7 @@ impl Default for RecoveryState {
             trash_restore_dest: None,
             trash_dest_check: None,
             last_export_summary: None,
+            last_empty_trash_summary: None,
             snapshots: Vec::new(),
             selected_snapshot_id: None,
             snapshot_rel_path: PathBuf::new(),

@@ -1,8 +1,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
 use crate::app::{
-    AppState, CleanerSubView, DevSubView, DiskSubView, MonitorSubView, RadarSubView,
-    RecoverySubView, TabId, ToolsSubView,
+    AppState, CleanerCategoryFilter, CleanerSubView, CleanupSortBy, CloudSortBy, DevEcosystem,
+    DevSortBy, DevSubView, DiskSubView, DomainFilterMode, DomainSortBy, MonitorSubView,
+    OrphanConfidenceFilter, OrphanSortBy, RadarSubView, RecoverySubView, TabId, ToolsSubView,
 };
 
 /// Semantic actions driving the Elm/TEA update loop.
@@ -31,6 +32,7 @@ pub enum Action {
     ToggleElevationMode,
     ExecuteElevation,
     CopyElevationCmd,
+    ClearSessionElevationPassword,
     ReapSelected,
     ForceTreeKill,
     ReapParent,
@@ -51,6 +53,24 @@ pub enum Action {
     SortProcesses,
     CycleAppsSort,
     ToggleAppsSortDir,
+    CycleCleanupSort,
+    ToggleCleanupSortDir,
+    SortCleanupBySize,
+    SetCleanerItemsSort(CleanupSortBy),
+    SetOsTracesSort(CleanupSortBy),
+    SetExternalSort(CleanupSortBy),
+    SetDomainSort(DomainSortBy),
+    SetCloudSort(CloudSortBy),
+    CycleDevSort,
+    ToggleDevSortDir,
+    SetDevSort(DevSortBy),
+    CycleOrphanSort,
+    ToggleOrphanSortDir,
+    SetOrphanSort(OrphanSortBy),
+    SetCleanerCategoryFilter(CleanerCategoryFilter),
+    SetDomainFilterMode(DomainFilterMode),
+    SetDevEcosystemFilter(Option<DevEcosystem>),
+    SetOrphanConfidenceFilter(OrphanConfidenceFilter),
     InspectVolumeSpaceBreakdown,
     CycleDiskColorMode,
     BasketAddFocused,
@@ -72,15 +92,21 @@ pub enum Action {
     ToggleDomainAllowlist,
     CleanSafeItems,
     CopyBugReport,
+    CopyAllBugReports,
+    SaveDiagnosticReport,
     CopyOptimizationCmd,
+    DryRunSelectedOptimization,
     CopyReleaseUrl,
     ApplyUpdate,
+    ForceUpdate,
+    ConfirmForceUpdate,
     ClearDiagnosticLogs,
     DismissToasts,
     CycleLargeThreshold,
     ToggleDiskBarMode,
     ToggleMediaDupeMode,
     RecoveryUndo,
+    RecoveryEmptyTrash,
     RecoveryToggleScanMode,
     RecoveryToggleTreeView,
     RecoveryCreateImage,
@@ -159,7 +185,10 @@ pub enum Action {
     PromptDiffMachineBundles,
     RunHygieneProfile { dry_run: bool },
     CycleHygieneProfile,
+    CycleHygieneCadence,
     ToggleHygieneTimer,
+    ToggleDevCacheSweepSchedule,
+    RunDevCacheSweep { dry_run: bool },
     ToggleTouchId { dry_run: bool },
     ScanUniversalApps,
     SlimUniversalApps,
@@ -192,8 +221,11 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         return Action::Noop;
     }
 
-    // Global quit shortcut
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    // Global quit shortcut (handles Ctrl+c, Ctrl+Shift+C / CapsLock, and raw ETX \x03)
+    if (matches!(key.code, KeyCode::Char('c' | 'C'))
+        && key.modifiers.contains(KeyModifiers::CONTROL))
+        || key.code == KeyCode::Char('\x03')
+    {
         return Action::Quit;
     }
 
@@ -287,6 +319,16 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
                 _ => Action::Noop,
             };
         }
+        if let Some(modal) = &state.confirm_modal
+            && matches!(
+                modal.action,
+                crate::app::ConfirmAction::ApplyUpdate
+                    | crate::app::ConfirmAction::ForceApplyUpdate
+            )
+            && matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F'))
+        {
+            return Action::ConfirmForceUpdate;
+        }
         return match key.code {
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => Action::Confirm,
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
@@ -366,6 +408,8 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('e') => {
             if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Upgrades {
                 Action::ExportMachineBundle
+            } else if state.active_tab == TabId::Logs {
+                Action::SaveDiagnosticReport
             } else {
                 Action::OpenElevationModal
             }
@@ -383,6 +427,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
                 Action::CopyElevationCmd
             }
         }
+        KeyCode::Char('Y') if state.active_tab == TabId::Logs => Action::CopyAllBugReports,
         KeyCode::Char('f')
             if state.active_tab == TabId::Cleaner
                 && state.cleaner_subview == CleanerSubView::Items =>
@@ -547,6 +592,12 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::CycleHygieneProfile
         }
+        KeyCode::Char('G')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Optimize =>
+        {
+            Action::CycleHygieneCadence
+        }
         KeyCode::Char('n')
             if state.active_tab == TabId::Tools
                 && state.tools_subview == ToolsSubView::Optimize =>
@@ -583,6 +634,12 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::PromptSlimUniversalAppsRoot
         }
+        KeyCode::Char('D')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Optimize =>
+        {
+            Action::DryRunSelectedOptimization
+        }
         KeyCode::Char('x')
             if state.active_tab == TabId::Tools
                 && state.tools_subview == ToolsSubView::Settings =>
@@ -601,6 +658,21 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::GrantSelectedPermission
         }
+        KeyCode::Char('K')
+            if state.active_tab == TabId::Tools
+                && matches!(
+                    state.tools_subview,
+                    ToolsSubView::Settings | ToolsSubView::Permissions
+                ) =>
+        {
+            Action::ClearSessionElevationPassword
+        }
+        KeyCode::Char('x')
+            if state.active_tab == TabId::Tools
+                && state.tools_subview == ToolsSubView::Permissions =>
+        {
+            Action::ClearSessionElevationPassword
+        }
         KeyCode::Char('p') | KeyCode::Char('P') if state.active_tab == TabId::Cleaner => {
             Action::GenerateCleanupPlan
         }
@@ -618,6 +690,21 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::PromptExternalVolumeScan
         }
+        KeyCode::Char('v')
+            if state.active_tab == TabId::Cleaner
+                && state.cleaner_subview == CleanerSubView::External =>
+        {
+            Action::CycleCleanupSort
+        }
+        KeyCode::Char('o')
+            if state.active_tab == TabId::Cleaner
+                && state.cleaner_subview != CleanerSubView::External =>
+        {
+            Action::CycleCleanupSort
+        }
+        KeyCode::Char('O') if state.active_tab == TabId::Cleaner => Action::ToggleCleanupSortDir,
+        KeyCode::Char('o') if state.active_tab == TabId::DevCaches => Action::CycleDevSort,
+        KeyCode::Char('O') if state.active_tab == TabId::DevCaches => Action::ToggleDevSortDir,
         KeyCode::Char('i')
             if state.active_tab == TabId::Cleaner || state.active_tab == TabId::DevCaches =>
         {
@@ -727,6 +814,16 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::ToggleAppsSortDir
         }
+        KeyCode::Char('o')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Orphans =>
+        {
+            Action::CycleOrphanSort
+        }
+        KeyCode::Char('O')
+            if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Orphans =>
+        {
+            Action::ToggleOrphanSortDir
+        }
         KeyCode::Char('b')
             if state.active_tab == TabId::Tools && state.tools_subview == ToolsSubView::Apps =>
         {
@@ -774,6 +871,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             Action::CleanSentinelLeftovers
         }
         KeyCode::Char('u') if state.active_tab == TabId::Update => Action::ApplyUpdate,
+        KeyCode::Char('F') if state.active_tab == TabId::Update => Action::ForceUpdate,
 
         // Recovery-specific keys
         KeyCode::Char('u')
@@ -781,6 +879,13 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
                 && state.recovery_subview == RecoverySubView::TrashUndo =>
         {
             Action::RecoveryUndo
+        }
+        KeyCode::Char('E')
+            if (state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::TrashUndo)
+                || state.active_tab == TabId::Cleaner =>
+        {
+            Action::RecoveryEmptyTrash
         }
         KeyCode::Char('m')
             if state.active_tab == TabId::Recovery

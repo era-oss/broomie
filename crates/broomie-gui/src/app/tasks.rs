@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use broomie_core::recovery::RecoveryCandidate;
@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::tray_poll::{RuneAppState, is_daemon_ipc_disconnect_error, schedule_toast_prune};
+use crate::app_icons::AppIconLoader;
 use crate::state::{GuiSection, GuiState, GuiToastLevel, format_bytes, now_epoch_ms};
 pub use crate::state::{RunningTaskInfo, TaskSlot};
 
@@ -39,6 +40,7 @@ pub struct GuiTaskManager {
     next_gen: u64,
     last_diag_id: Arc<AtomicU64>,
     pub(super) last_jobs_poll: Instant,
+    icon_loader: AppIconLoader,
 }
 
 impl GuiTaskManager {
@@ -48,6 +50,13 @@ impl GuiTaskManager {
         handle: AppHandle<RuneAppState>,
         last_diag_id: Arc<AtomicU64>,
     ) -> Self {
+        let icon_wake_handle = handle.clone();
+        let icon_loader = AppIconLoader::new(
+            rt.clone(),
+            Arc::new(move || {
+                icon_wake_handle.wake();
+            }),
+        );
         Self {
             rt,
             backend,
@@ -57,7 +66,57 @@ impl GuiTaskManager {
             next_gen: 1,
             last_diag_id,
             last_jobs_poll: Instant::now(),
+            icon_loader,
         }
+    }
+
+    /// Queues non-blocking background decoding for the currently selected and filtered
+    /// Uninstaller applications (bounded by [`crate::app_icons::MAX_CACHED_APP_ICONS`]).
+    pub(super) fn enqueue_visible_app_icons(&self, gui: &mut GuiState) {
+        if gui.installed_apps.is_empty() {
+            return;
+        }
+        let budget = gui.widgets.app_icons.capacity();
+        let mut considered = 0usize;
+        let mut missing = Vec::new();
+        let mut touches = Vec::new();
+
+        if let Some(sel) = gui.selected_installed_app()
+            && let Some(source) = crate::app_icons::app_icon_source(sel)
+        {
+            considered = considered.saturating_add(1);
+            if gui.widgets.app_icons.contains(&source) {
+                touches.push(source);
+            } else {
+                missing.push(source);
+            }
+        }
+        for app in gui.filtered_installed_apps() {
+            if considered >= budget {
+                break;
+            }
+            let Some(source) = crate::app_icons::app_icon_source(app) else {
+                continue;
+            };
+            considered = considered.saturating_add(1);
+            if !gui.widgets.app_icons.contains(&source) {
+                missing.push(source);
+            }
+        }
+
+        for src in touches {
+            gui.widgets.app_icons.touch(&src);
+        }
+        for src in missing {
+            self.icon_loader
+                .enqueue_source(&mut gui.widgets.app_icons, src);
+        }
+    }
+
+    /// Drains finished background app icon handles into `gui.widgets.app_icons`.
+    /// Returns `true` when at least one icon changed state and merits a UI repaint.
+    pub(super) fn drain_app_icon_results(&mut self, gui: &mut GuiState) -> bool {
+        self.icon_loader.drain_results(&mut gui.widgets.app_icons)
     }
 
     pub(super) fn active_count(&self) -> usize {
@@ -133,7 +192,7 @@ impl GuiTaskManager {
     /// daemon. Used for self-update so the install target / relaunch PID is this GUI process.
     pub(super) fn spawn_local_command(&mut self, slot: TaskSlot, cmd: CoreCommand) {
         let backend: Arc<dyn CoreBackend> = if self.backend.daemon_control().is_some() {
-            match RealCoreBackend::new() {
+            match RealCoreBackend::new_with_paths(self.backend.paths()) {
                 Ok(local) => Arc::new(local),
                 Err(err) => {
                     tracing::warn!(%err, "local backend unavailable; routing command via daemon");
@@ -212,8 +271,13 @@ impl GuiTaskManager {
                 });
 
                 let handle_ref = handle.clone();
+                let saw_auth_failed = Arc::new(AtomicBool::new(false));
+                let saw_auth_failed_ev = Arc::clone(&saw_auth_failed);
                 drain_batched_events(ev_rx, move |prog, candidates, ev| {
                     let has_ev = ev.is_some();
+                    if matches!(ev, Some(CoreEvent::ElevationAuthFailed(_))) {
+                        saw_auth_failed_ev.store(true, Ordering::Release);
+                    }
                     let prog_meta = prog.as_ref().and_then(progress_update_from_event);
                     handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
                         if s.tasks.is_current(slot, gen_id) {
@@ -245,10 +309,15 @@ impl GuiTaskManager {
                                     }
                                     _ => None,
                                 };
+                                let is_uninstaller_ready =
+                                    matches!(ev, CoreEvent::UninstallerReady { .. });
                                 s.gui.apply_event(reconcile_live_update_event(
                                     ev,
                                     env!("CARGO_PKG_VERSION"),
                                 ));
+                                if is_uninstaller_ready {
+                                    s.tasks.enqueue_visible_app_icons(&mut s.gui);
+                                }
                                 if let Some(root) = refresh_disk_root {
                                     s.gui.preserve_disk_breadcrumb_on_next_scan = true;
                                     s.tasks.spawn_commands(
@@ -289,13 +358,15 @@ impl GuiTaskManager {
                         break;
                     }
                     Ok(Err(BroomieError::ElevationAuthFailed(msg))) => {
-                        let handle_ref = handle.clone();
-                        handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
-                            if s.tasks.is_current(slot, gen_id) {
-                                s.gui.apply_event(CoreEvent::ElevationAuthFailed(msg));
-                                schedule_toast_prune(&s.gui, tx);
-                            }
-                        });
+                        if !saw_auth_failed.load(Ordering::Acquire) {
+                            let handle_ref = handle.clone();
+                            handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
+                                if s.tasks.is_current(slot, gen_id) {
+                                    s.gui.apply_event(CoreEvent::ElevationAuthFailed(msg));
+                                    schedule_toast_prune(&s.gui, tx);
+                                }
+                            });
+                        }
                         break;
                     }
                     Ok(Err(err)) => {
@@ -457,10 +528,26 @@ pub(super) fn handle_slot_post_completion(
             s.spawn_command(TaskSlot::Apps, CoreCommand::ScanForcedUninstall { target });
         }
     }
+    if slot == TaskSlot::RecoveryEmptyTrash && s.gui.recovery_trash_reload_needed {
+        s.gui.recovery_trash_reload_needed = false;
+        s.spawn_command(TaskSlot::RecoveryMeta, CoreCommand::ScanTrashAndAuditUndo);
+        s.spawn_commands(
+            TaskSlot::DashboardInit,
+            vec![
+                CoreCommand::SampleResources,
+                CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+                CoreCommand::EvaluateSmartCareContext {
+                    policy_override: None,
+                },
+            ],
+        );
+    }
     if slot == TaskSlot::Mutation && s.gui.apps_reload_needed {
         s.gui.apps_reload_needed = false;
         s.refresh_apps_after_cleanup();
     }
+    s.sync_task_state();
+    s.gui.busy = !s.gui.running_tasks.is_empty();
 }
 
 fn progress_update_from_event(ev: &CoreEvent) -> Option<(Option<f32>, String)> {
@@ -603,6 +690,7 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
             gui.update_checking = false;
             gui.update_applying = false;
             gui.update_prompt_after_check = false;
+            gui.update_force_after_check = false;
             if gui
                 .update_progress
                 .as_ref()
@@ -620,6 +708,9 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
         TaskSlot::RecoveryExport => {
             gui.recovery.exporting = false;
         }
+        TaskSlot::RecoveryEmptyTrash => {
+            gui.recovery_trash_reload_needed = false;
+        }
         TaskSlot::CleanerScan => {
             gui.smart_care_scanning = false;
             gui.smart_care_auto_prompt_after_scan = false;
@@ -633,6 +724,7 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
             gui.dev_clean_rescan_needed = None;
             gui.settings_save_pending = false;
             gui.smart_care_applying = false;
+            gui.clear_pending_elevation_auth();
             if let Some(prompt) = &mut gui.elevation_prompt {
                 prompt.submitting = false;
             }
@@ -810,9 +902,9 @@ pub(super) fn build_section_commands(
                 CoreCommand::AuditSecretHygiene { max_files: 64 },
                 CoreCommand::AuditPrivacyPermissions,
             ];
-            for profile in &gui.config.hygiene_profiles {
+            for profile in gui.ensured_hygiene_profiles() {
                 cmds.push(CoreCommand::HygieneTimerStatus {
-                    profile_name: profile.name.clone(),
+                    profile_name: profile.name,
                 });
             }
             (TaskSlot::Optimize, cmds)

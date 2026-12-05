@@ -12,6 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Sparkline, Wrap};
 
+use crate::action::Action;
 use crate::i18n::tr;
 use crate::theme::ThemePalette;
 
@@ -1064,6 +1065,249 @@ pub(crate) fn truncate_display(s: &str, max_width: usize) -> String {
     }
     out.push('…');
     out
+}
+
+pub(crate) struct FilterPillSpec {
+    pub label: String,
+    pub active: bool,
+    pub action: Action,
+}
+
+pub(crate) struct SortBarSpec {
+    pub cycle_key: &'static str,
+    pub sort_label: String,
+    pub desc: bool,
+    pub cycle_action: Action,
+    pub toggle_dir_action: Action,
+}
+
+/// Renders a single-row filter + sort strip, keeping the sort control visible even on narrow panes
+/// and recording exact clickable pill rectangles in `action_areas_out`.
+pub(crate) fn render_filter_and_sort_strip(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    filters: &[FilterPillSpec],
+    sort: SortBarSpec,
+    lang: Language,
+    palette: &ThemePalette,
+    action_areas_out: &mut Vec<(Action, Rect)>,
+) {
+    if area.width < 8 || area.height == 0 {
+        return;
+    }
+
+    let max_w = area.width as usize;
+    let arrow = if sort.desc { "↓" } else { "↑" };
+    let sort_word = match lang {
+        Language::En => "Sort",
+        Language::Vi => "Sắp xếp",
+    };
+    let use_full_sort = max_w >= 54 || (filters.is_empty() && max_w >= 34);
+    let sort_pill = if use_full_sort {
+        format!(" [{}] {sort_word}: {} ", sort.cycle_key, sort.sort_label)
+    } else {
+        format!(" [{}] {} ", sort.cycle_key, sort.sort_label)
+    };
+    let dir_pill = if use_full_sort {
+        format!(" [O] {arrow} ")
+    } else {
+        format!(" [O]{arrow} ")
+    };
+
+    let sort_pill_w = display_width(&sort_pill);
+    let dir_pill_w = display_width(&dir_pill);
+    let sort_group_w = sort_pill_w + 1 + dir_pill_w;
+
+    // Ultra-narrow safety fallback (< ~24 cols in probe tests)
+    if sort_group_w > max_w {
+        let compact = truncate_display(
+            &format!("[{}] {} {arrow}", sort.cycle_key, sort.sort_label),
+            max_w,
+        );
+        let w = display_width(&compact) as u16;
+        action_areas_out.push((
+            sort.cycle_action,
+            Rect::new(area.x, area.y, w.min(area.width), 1),
+        ));
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                compact,
+                palette.pill_secondary_style(),
+            ))),
+            area,
+        );
+        return;
+    }
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cursor_x = area.x;
+    let mut used_left = 0usize;
+
+    if !filters.is_empty() {
+        let left_budget = max_w.saturating_sub(sort_group_w + 1);
+        if left_budget >= 8 {
+            spans.push(Span::styled("[f] ", palette.muted_style()));
+            cursor_x = cursor_x.saturating_add(4);
+            used_left = 4;
+
+            // Check if all pills fit naturally; otherwise guarantee the active pill is rendered first.
+            let total_pills_w: usize = filters.iter().map(|f| display_width(&f.label) + 3).sum();
+            let ordered_indices: Vec<usize> = if used_left + total_pills_w <= left_budget {
+                (0..filters.len()).collect()
+            } else {
+                let mut idxs = Vec::with_capacity(filters.len());
+                if let Some(active_pos) = filters.iter().position(|f| f.active) {
+                    idxs.push(active_pos);
+                }
+                for (i, filter) in filters.iter().enumerate() {
+                    if !filter.active {
+                        idxs.push(i);
+                    }
+                }
+                idxs
+            };
+
+            for idx in ordered_indices {
+                let f = &filters[idx];
+                let pill_text = format!(" {} ", f.label);
+                let pill_w = display_width(&pill_text);
+                if used_left + pill_w + 1 > left_budget {
+                    continue;
+                }
+                let style = if f.active {
+                    palette.pill_accent_style()
+                } else {
+                    palette.muted_style()
+                };
+                action_areas_out.push((
+                    f.action.clone(),
+                    Rect::new(cursor_x, area.y, pill_w as u16, 1),
+                ));
+                spans.push(Span::styled(pill_text, style));
+                spans.push(Span::raw(" "));
+                cursor_x = cursor_x.saturating_add(pill_w as u16 + 1);
+                used_left += pill_w + 1;
+            }
+        }
+    }
+
+    let gap = max_w.saturating_sub(used_left + sort_group_w);
+    if gap > 0 {
+        spans.push(Span::raw(" ".repeat(gap)));
+        cursor_x = cursor_x.saturating_add(gap as u16);
+    }
+
+    action_areas_out.push((
+        sort.cycle_action,
+        Rect::new(cursor_x, area.y, sort_pill_w as u16, 1),
+    ));
+    spans.push(Span::styled(sort_pill, palette.pill_secondary_style()));
+    cursor_x = cursor_x.saturating_add(sort_pill_w as u16);
+
+    spans.push(Span::raw(" "));
+    cursor_x = cursor_x.saturating_add(1);
+
+    action_areas_out.push((
+        sort.toggle_dir_action,
+        Rect::new(cursor_x, area.y, dir_pill_w as u16, 1),
+    ));
+    spans.push(Span::styled(dir_pill, palette.pill_accent_style()));
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// Renders a single-row clickable sort options bar when no category/ecosystem filter pills share
+/// the row, falling back cleanly to compact `[key] Sort [O] ↓` on narrow panes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_sort_options_strip(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    cycle_key: &'static str,
+    options: &[(String, bool, Action)],
+    desc: bool,
+    cycle_action: Action,
+    toggle_dir_action: Action,
+    lang: Language,
+    palette: &ThemePalette,
+    action_areas_out: &mut Vec<(Action, Rect)>,
+) {
+    if area.width < 8 || area.height == 0 {
+        return;
+    }
+
+    let arrow = if desc { "↓" } else { "↑" };
+    let sort_word = match lang {
+        Language::En => "Sort",
+        Language::Vi => "Sắp xếp",
+    };
+    let prefix = format!("[{cycle_key}] {sort_word}: ");
+    let prefix_w = display_width(&prefix);
+    let dir_pill = format!(" [O] {arrow} ");
+    let dir_w = display_width(&dir_pill);
+
+    let pills: Vec<(String, bool, &Action)> = options
+        .iter()
+        .map(|(lbl, active, act)| {
+            let txt = if *active {
+                format!(" {lbl} {arrow} ")
+            } else {
+                format!(" {lbl} ")
+            };
+            (txt, *active, act)
+        })
+        .collect();
+    let total_pills_w: usize = pills.iter().map(|(t, _, _)| display_width(t) + 1).sum();
+
+    if prefix_w + total_pills_w + dir_w <= area.width as usize {
+        let mut spans = vec![Span::styled(prefix, palette.muted_style())];
+        let mut cursor_x = area.x.saturating_add(prefix_w as u16);
+        for (pill_txt, active, act) in pills {
+            let w = display_width(&pill_txt);
+            let style = if active {
+                palette.pill_accent_style()
+            } else {
+                palette.pill_secondary_style()
+            };
+            action_areas_out.push((act.clone(), Rect::new(cursor_x, area.y, w as u16, 1)));
+            spans.push(Span::styled(pill_txt, style));
+            spans.push(Span::raw(" "));
+            cursor_x = cursor_x.saturating_add(w as u16 + 1);
+        }
+        let used = prefix_w + total_pills_w;
+        let gap = (area.width as usize).saturating_sub(used + dir_w);
+        if gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+            cursor_x = cursor_x.saturating_add(gap as u16);
+        }
+        action_areas_out.push((
+            toggle_dir_action,
+            Rect::new(cursor_x, area.y, dir_w as u16, 1),
+        ));
+        spans.push(Span::styled(dir_pill, palette.pill_accent_style()));
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+
+    let active_label = options
+        .iter()
+        .find(|(_, active, _)| *active)
+        .map(|(lbl, _, _)| lbl.clone())
+        .unwrap_or_default();
+    render_filter_and_sort_strip(
+        frame,
+        area,
+        &[],
+        SortBarSpec {
+            cycle_key,
+            sort_label: active_label,
+            desc,
+            cycle_action,
+            toggle_dir_action,
+        },
+        lang,
+        palette,
+        action_areas_out,
+    );
 }
 
 #[cfg(test)]

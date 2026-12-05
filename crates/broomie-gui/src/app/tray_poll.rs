@@ -86,6 +86,17 @@ pub(crate) fn fallback_to_standalone_with(
     true
 }
 
+pub(crate) fn effective_disconnect_toast(
+    force_update_detaching: bool,
+    toast_msg: Option<String>,
+) -> Option<String> {
+    if force_update_detaching {
+        None
+    } else {
+        toast_msg
+    }
+}
+
 pub(crate) fn should_hide_to_tray(minimize_to_tray: bool, has_tray: bool) -> bool {
     minimize_to_tray && has_tray
 }
@@ -165,6 +176,8 @@ pub struct RuneAppState {
     pub(super) last_tray_poll: Instant,
     pub(super) last_auto_fetched_snapshot: Option<String>,
     pub(super) last_auto_fetched_source: Option<PathBuf>,
+    pub(super) force_update_detaching_gen: Option<u64>,
+    pub(super) force_update_prep_gen: u64,
     pub(super) app_handle: AppHandle<RuneAppState>,
 }
 
@@ -188,6 +201,9 @@ impl RuneAppState {
     }
 
     pub(super) fn cancel_slot(&mut self, slot: TaskSlot) {
+        if slot == TaskSlot::Update {
+            self.force_update_prep_gen = self.force_update_prep_gen.wrapping_add(1);
+        }
         self.tasks.cancel_slot(slot);
         on_slot_cancelled(&mut self.gui, slot);
         self.sync_task_state();
@@ -228,20 +244,24 @@ impl RuneAppState {
         if !is_daemon {
             return;
         }
-        let standalone: Arc<dyn CoreBackend> = match RealCoreBackend::new() {
-            Ok(local) => Arc::new(local),
-            Err(err) => {
-                tracing::error!(%err, "failed to create local RealCoreBackend fallback");
-                self.gui.push_toast(
-                    GuiToastLevel::Error,
-                    "Daemon",
-                    format!("Daemon disconnected and local fallback failed: {err}"),
-                    None,
-                );
-                schedule_toast_prune(&self.gui, tx);
-                return;
-            }
-        };
+        let standalone: Arc<dyn CoreBackend> =
+            match RealCoreBackend::new_with_paths(self.backend.paths()) {
+                Ok(local) => Arc::new(local),
+                Err(err) => {
+                    tracing::error!(%err, "failed to create local RealCoreBackend fallback");
+                    self.gui.push_toast(
+                        GuiToastLevel::Error,
+                        "Daemon",
+                        format!("Daemon disconnected and local fallback failed: {err}"),
+                        None,
+                    );
+                    schedule_toast_prune(&self.gui, tx);
+                    return;
+                }
+            };
+        let detaching = self.force_update_detaching_gen.is_some();
+        let keep_busy_for_force_update = detaching && self.gui.update_applying;
+        let toast_msg = effective_disconnect_toast(detaching, toast_msg);
         if fallback_to_standalone_with(
             &mut self.gui,
             &mut self.backend,
@@ -250,6 +270,9 @@ impl RuneAppState {
             toast_msg,
             toast_level,
         ) {
+            if keep_busy_for_force_update {
+                self.gui.busy = true;
+            }
             self.sync_tray_menu();
             schedule_toast_prune(&self.gui, tx);
         }
@@ -458,6 +481,8 @@ impl RuneAppState {
                         dispatch_live(self, tx, GuiAction::SmartCareScan);
                     }
                     "quit" => {
+                        self.gui.clear_session_elevation_password();
+                        self.gui.widgets.clear_password();
                         self.tray = None;
                         self.last_tray_fingerprint = None;
                         tx.quit();
@@ -555,10 +580,11 @@ fn surface_file_dialog_error(app: &mut RuneAppState, title: &str, detail: &str, 
 /// Returns the contextual search widget key that `⌘F` / `Ctrl+F` focuses for the active view.
 pub(crate) fn contextual_search_focus_key(gui: &GuiState) -> Option<&'static str> {
     match gui.section {
-        GuiSection::AppsStartup if gui.apps_subview == AppsSubView::Uninstaller => {
-            Some("apps-search-input")
-        }
-        GuiSection::AppsStartup => None,
+        GuiSection::AppsStartup => match gui.apps_subview {
+            AppsSubView::Uninstaller => Some("apps-search-input"),
+            AppsSubView::Orphans => Some("orphans-search-input"),
+            _ => None,
+        },
         GuiSection::Optimize => Some("opt-search-input"),
         GuiSection::Recovery => match gui.recovery.sub_tab {
             RecoverySubTab::TrashUndo => Some("recovery-trash-search"),
@@ -769,6 +795,17 @@ pub(super) fn handle_global_key_capture(s: &mut RuneAppState, ev: &KeyEvent, tx:
 pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     s.drain_tray_events(tx);
+
+    if s.window_visible
+        && s.gui.section == GuiSection::AppsStartup
+        && s.gui.apps_subview == AppsSubView::Uninstaller
+        && !s.gui.installed_apps.is_empty()
+    {
+        s.tasks.enqueue_visible_app_icons(&mut s.gui);
+    }
+    if s.tasks.drain_app_icon_results(&mut s.gui) {
+        changed = true;
+    }
 
     let now_ms = now_epoch_ms();
     if s.gui.prune_expired_toasts(now_ms) {

@@ -2,6 +2,7 @@
 //! uninstaller remnants, and startup manager.
 
 pub mod browser_extensions;
+pub mod btrfs;
 pub mod disk_snapshot;
 pub mod disk_tree;
 pub mod duplicates;
@@ -22,6 +23,15 @@ pub mod uninstaller;
 pub mod upgrade;
 
 pub use browser_extensions::{BrowserExtensionInfo, list_browser_extensions};
+pub use btrfs::{
+    BtrfsBalanceStatus, BtrfsMetadataAllocation, BtrfsMountEntry, BtrfsSubvolumeEntry,
+    BtrfsVolumeAudit, SnapperConfigSummary, SnapperSnapshotEntry,
+    collect_btrfs_hidden_space_insights_from_audit, collect_live_btrfs_hidden_space_insights,
+    format_btrfs_binary_bytes, parse_btrfs_balance_status, parse_btrfs_subvolume_list_output,
+    parse_mountinfo_btrfs_mounts, parse_snapper_config, parse_snapper_list_output,
+    probe_btrfs_volume_audit, probe_btrfs_volume_audit_from_roots,
+    read_btrfs_metadata_allocation_at, read_snapper_configs_in, resolve_btrfs_sysfs_uuid_in,
+};
 pub use disk_snapshot::{
     DiskPathDelta, DiskSnapshotDiff, NcduExportError, diff_disk_snapshots, export_ncdu_json,
     import_ncdu_json,
@@ -106,7 +116,8 @@ pub use uninstaller::{
     find_orphaned_windows_entries, infer_windows_silent_uninstall_plan,
     is_personal_user_data_remnant, is_system_app, is_system_scoped_path, list_installed_apps,
     matches_bundle_id_dot_boundary, official_uninstaller_warning, parse_info_plist_strings_name,
-    parse_lsbom_paths, parse_windows_silent_uninstall_plan, parse_windows_uninstall_entries,
+    parse_lsbom_paths, parse_windows_display_icon_path, parse_windows_silent_uninstall_plan,
+    parse_windows_uninstall_entries, resolve_linux_icon_in_roots, resolve_macos_bundle_icon_path,
     scan_config_references, system_app_reason,
 };
 pub use upgrade::{

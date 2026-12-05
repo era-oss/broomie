@@ -407,7 +407,8 @@ pub(crate) fn command_supports_update_notice(cmd: &Option<Commands>) -> bool {
             HygieneSubcommand::List { json }
             | HygieneSubcommand::Run { json, .. }
             | HygieneSubcommand::InstallTimer { json, .. }
-            | HygieneSubcommand::UninstallTimer { json, .. } => !*json,
+            | HygieneSubcommand::UninstallTimer { json, .. }
+            | HygieneSubcommand::Status { json, .. } => !*json,
         },
         Some(Commands::Rules(a)) => match &a.command {
             RulesSubcommand::ImportCleanerml { json, .. }

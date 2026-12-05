@@ -24,7 +24,7 @@ use broomie_core::{
     Language, OptimizationAction, OptimizationRecommendation, ScanProfile, UpdatePackage,
     build_slim_execution_plan, build_touchid_elevation_plan, classify_hidden_space_insight,
     clean_item_from_duplicate_path, clean_item_from_hygiene_path, default_hygiene_profiles,
-    format_bug_report, render_sudo_local_with_tid,
+    render_sudo_local_with_tid,
 };
 use chrono::Utc;
 use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -38,14 +38,22 @@ use crate::error::TuiError;
 use crate::i18n::{language_name, next_language, tr};
 use crate::theme::{next_theme, theme_name};
 
+use super::clipboard::ClipboardWriter;
+use super::diagnostics_report::{
+    diagnostic_reports_dir, format_filtered_diagnostic_report, format_selected_diagnostic_report,
+    parse_diagnostic_report_count, save_diagnostic_report_to_dir,
+};
+
 use super::state::{
     AiModelListRow, AppSortBy, AppState, BusyOp, CleanerCategoryFilter, CleanerSubView,
-    CommandPaletteState, ConfirmAction, ConfirmModal, DASHBOARD_ACTIONS_COUNT, DevSubView,
-    DiskSubView, DomainFilterMode, DupeListRow, ElevationModal, ElevationTarget, FocusPane,
-    GitHygieneRow, LARGE_FILE_THRESHOLDS_MB, LogFilter, LogSessionFilter, MediaDupeListRow,
-    MonitorSubView, ProcessSort, PromptAction, PromptModal, RadarSubView, RecoverySubView,
-    SETTINGS_COUNT, StatusLevel, TabId, ToolsSubView, TuiEffect, UpgradeManagerFilter, clamp_index,
-    find_relative_breadcrumb, rect_contains, sanitize_drive_image_stem, shift_index, shift_wrap,
+    CleanupSortBy, CloudSortBy, CommandPaletteState, ConfirmAction, ConfirmModal,
+    DASHBOARD_ACTIONS_COUNT, DevEcosystem, DevSortBy, DevSubView, DiskSubView, DomainFilterMode,
+    DomainSortBy, DupeListRow, ElevationModal, ElevationTarget, FocusPane, GitHygieneRow,
+    LARGE_FILE_THRESHOLDS_MB, LogFilter, LogSessionFilter, MediaDupeListRow, MonitorSubView,
+    OrphanConfidenceFilter, OrphanSortBy, ProcessSort, PromptAction, PromptModal, RadarSubView,
+    RecoverySubView, SETTINGS_COUNT, StatusLevel, TabId, ToolsSubView, TuiEffect,
+    UpgradeManagerFilter, clamp_index, find_relative_breadcrumb, rect_contains,
+    sanitize_drive_image_stem, shift_index, shift_wrap,
 };
 
 impl AppState {
@@ -54,7 +62,14 @@ impl AppState {
         let mut effects = Vec::new();
         match action {
             Action::Noop => {}
-            Action::Quit => effects.push(TuiEffect::Quit),
+            Action::Quit => {
+                self.clear_session_elevation_password();
+                self.clear_pending_passwordless_fallback();
+                if let Some(modal) = &mut self.elevation_modal {
+                    modal.password.zeroize();
+                }
+                effects.push(TuiEffect::Quit);
+            }
             Action::ToggleHelp => {
                 self.show_help = !self.show_help;
                 self.help_scroll = 0;
@@ -167,6 +182,62 @@ impl AppState {
                 self.apps_sort_desc = !self.apps_sort_desc;
                 self.tools_selected = 0;
                 self.mark_dirty_and_clamp_selections();
+            }
+            Action::CycleCleanupSort => {
+                self.cycle_active_cleaner_sort();
+            }
+            Action::ToggleCleanupSortDir => {
+                self.toggle_active_cleaner_sort_dir();
+            }
+            Action::SortCleanupBySize => {
+                self.sort_active_cleaner_by_size();
+            }
+            Action::SetCleanerItemsSort(sort) => {
+                self.apply_cleaner_items_sort(Some(sort), false);
+            }
+            Action::SetOsTracesSort(sort) => {
+                self.apply_os_traces_sort(Some(sort), false);
+            }
+            Action::SetExternalSort(sort) => {
+                self.apply_external_sort(Some(sort), false);
+            }
+            Action::SetDomainSort(sort) => {
+                self.apply_domain_sort(Some(sort), false);
+            }
+            Action::SetCloudSort(sort) => {
+                self.apply_cloud_sort(Some(sort), false);
+            }
+            Action::CycleDevSort => {
+                let next = self.dev_sort_by.next();
+                self.apply_dev_sort(Some(next), false);
+            }
+            Action::ToggleDevSortDir => {
+                self.apply_dev_sort(None, true);
+            }
+            Action::SetDevSort(sort) => {
+                self.apply_dev_sort(Some(sort), false);
+            }
+            Action::CycleOrphanSort => {
+                let next = self.orphan_sort_by.next();
+                self.apply_orphan_sort(Some(next), false);
+            }
+            Action::ToggleOrphanSortDir => {
+                self.apply_orphan_sort(None, true);
+            }
+            Action::SetOrphanSort(sort) => {
+                self.apply_orphan_sort(Some(sort), false);
+            }
+            Action::SetCleanerCategoryFilter(filter) => {
+                self.set_cleaner_category_filter(filter);
+            }
+            Action::SetDomainFilterMode(mode) => {
+                self.set_domain_filter_mode(mode);
+            }
+            Action::SetDevEcosystemFilter(eco) => {
+                self.set_dev_ecosystem_filter(eco);
+            }
+            Action::SetOrphanConfidenceFilter(conf) => {
+                self.set_orphan_confidence_filter(conf);
             }
             Action::InspectVolumeSpaceBreakdown => {
                 self.active_tab = TabId::Disk;
@@ -313,6 +384,7 @@ impl AppState {
                         && let Some(mut modal) = self.elevation_modal.take()
                     {
                         modal.password.zeroize();
+                        self.clear_pending_elevation_auth();
                     }
                 } else if self.confirm_modal.is_some() {
                     self.confirm_modal = None;
@@ -354,23 +426,31 @@ impl AppState {
                     {
                         effects.extend(self.apply_action(cmd.action.clone()));
                     }
+                } else if self
+                    .confirm_modal
+                    .as_ref()
+                    .is_some_and(|m| m.action == ConfirmAction::ApplyUpdate)
+                    && self.has_active_background_for_update()
+                {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "update.bg_pause_hint"),
+                    );
                 } else if let Some(modal) = self.confirm_modal.take() {
                     match modal.action {
                         ConfirmAction::CleanSelected => {
                             let items = self.selected_items_for_active_clean_tab();
                             if !items.is_empty() {
-                                let mode = self.cleaner_deletion_mode;
+                                let mode = self.active_deletion_mode();
                                 let needs_elevation = self.profile.privilege
                                     == PrivilegeLevel::User
                                     && items.iter().any(|i| i.requires_elevation.is_some());
                                 if needs_elevation {
                                     let password_supported =
                                         self.can_password_elevate_items(&items);
-                                    self.elevation_modal = Some(ElevationModal::for_batch(
-                                        items,
-                                        mode,
-                                        password_supported,
-                                    ));
+                                    let modal =
+                                        ElevationModal::for_batch(items, mode, password_supported);
+                                    effects.extend(self.resolve_elevated_confirm(modal));
                                 } else {
                                     let label = tr(self.language, "status.cleaning").to_string();
                                     self.start_busy(BusyOp::Clean, Some(label));
@@ -392,11 +472,9 @@ impl AppState {
                                 if needs_elevation {
                                     let password_supported =
                                         self.can_password_elevate_items(&items);
-                                    self.elevation_modal = Some(ElevationModal::for_batch(
-                                        items,
-                                        mode,
-                                        password_supported,
-                                    ));
+                                    let modal =
+                                        ElevationModal::for_batch(items, mode, password_supported);
+                                    effects.extend(self.resolve_elevated_confirm(modal));
                                 } else {
                                     let label = tr(self.language, "status.cleaning").to_string();
                                     self.start_busy(BusyOp::Clean, Some(label));
@@ -475,11 +553,12 @@ impl AppState {
                                     let password_supported =
                                         self.profile.supports_password_elevation()
                                             && plan.sudo_stdin_command().is_some();
-                                    self.elevation_modal = Some(ElevationModal::for_optimization(
+                                    let modal = ElevationModal::for_optimization(
                                         rec,
                                         plan,
                                         password_supported,
-                                    ));
+                                    );
+                                    effects.extend(self.resolve_elevated_confirm(modal));
                                 } else {
                                     let label = tr(self.language, "status.optimizing").to_string();
                                     self.start_busy(BusyOp::ApplyOptimization, Some(label));
@@ -516,7 +595,11 @@ impl AppState {
                             effects.push(TuiEffect::DispatchCore(CoreCommand::ApplyUpdate {
                                 repo: DEFAULT_UPDATE_REPO.to_string(),
                                 target_package: UpdatePackage::Cli,
+                                force: false,
                             }));
+                        }
+                        ConfirmAction::ForceApplyUpdate => {
+                            effects.extend(self.start_force_apply_update());
                         }
                         ConfirmAction::RecoveryUndoSession {
                             session_id: _,
@@ -530,6 +613,23 @@ impl AppState {
                                 conflict_policy: self.recovery_conflict_policy,
                                 dry_run: self.recovery_dry_run,
                             }));
+                        }
+                        ConfirmAction::RecoveryEmptyTrash => {
+                            if self.backend_read_only {
+                                let msg =
+                                    tr(self.language, "gui.cleaner.read_only_blocked").to_string();
+                                self.set_banner_only(StatusLevel::Warning, msg.clone());
+                                self.push_toast(StatusLevel::Warning, "recovery", msg);
+                            } else {
+                                let label = match self.language {
+                                    Language::En => "Emptying OS Trash...".to_string(),
+                                    Language::Vi => "Đang dọn sạch Thùng rác...".to_string(),
+                                };
+                                self.start_busy(BusyOp::RecoveryEmptyTrash, Some(label));
+                                effects.push(TuiEffect::DispatchCore(CoreCommand::EmptyTrash {
+                                    dry_run: false,
+                                }));
+                            }
                         }
                         ConfirmAction::RecoveryRestoreTrash { item_ids, dest_dir } => {
                             let label = tr(self.language, "recovery.status.exporting").to_string();
@@ -668,9 +768,25 @@ impl AppState {
                             ));
                         }
                         ConfirmAction::CleanAiOrphans { items }
-                        | ConfirmAction::CleanAgentStorage { items }
-                        | ConfirmAction::CleanGitWorktrees { items }
-                        | ConfirmAction::CleanOsTraces { items } => {
+                        | ConfirmAction::CleanAgentStorage { items } => {
+                            let label = tr(self.language, "status.cleaning").to_string();
+                            self.start_busy(BusyOp::Clean, Some(label));
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItems {
+                                items,
+                                mode: self.dev_deletion_mode,
+                                allow_active: false,
+                            }));
+                        }
+                        ConfirmAction::CleanGitWorktrees { items } => {
+                            let label = tr(self.language, "status.cleaning").to_string();
+                            self.start_busy(BusyOp::Clean, Some(label));
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItems {
+                                items,
+                                mode: self.git_worktree_deletion_mode,
+                                allow_active: false,
+                            }));
+                        }
+                        ConfirmAction::CleanOsTraces { items } => {
                             let label = tr(self.language, "status.cleaning").to_string();
                             self.start_busy(BusyOp::Clean, Some(label));
                             effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItems {
@@ -842,8 +958,8 @@ impl AppState {
                                 {
                                     let pwd_ok = self.profile.supports_password_elevation()
                                         && plan.sudo_stdin_command().is_some();
-                                    self.elevation_modal =
-                                        Some(ElevationModal::for_touchid(enabled, plan, pwd_ok));
+                                    let modal = ElevationModal::for_touchid(enabled, plan, pwd_ok);
+                                    effects.extend(self.resolve_elevated_confirm(modal));
                                 } else {
                                     self.start_busy(BusyOp::TouchId, None);
                                     effects.push(TuiEffect::DispatchCore(
@@ -892,8 +1008,8 @@ impl AppState {
                                 });
                                 let pwd_ok = self.profile.supports_password_elevation()
                                     && elev.sudo_stdin_command().is_some();
-                                self.elevation_modal =
-                                    Some(ElevationModal::for_slim(paths, elev, pwd_ok));
+                                let modal = ElevationModal::for_slim(paths, elev, pwd_ok);
+                                effects.extend(self.resolve_elevated_confirm(modal));
                             } else {
                                 self.start_busy(BusyOp::UniversalApps, None);
                                 effects.push(TuiEffect::DispatchCore(
@@ -957,7 +1073,7 @@ impl AppState {
             }
             Action::SelectSafe => {
                 if self.active_tab == TabId::Tools && self.tools_subview == ToolsSubView::Optimize {
-                    self.request_apply_selected_optimization();
+                    effects.extend(self.request_apply_selected_optimization());
                 } else {
                     self.select_safe_items();
                 }
@@ -1277,11 +1393,11 @@ impl AppState {
                                 None,
                             )
                         };
-                        self.confirm_modal = Some(ConfirmModal {
+                        effects.extend(self.open_confirm_modal(
                             title,
                             message,
-                            action: ConfirmAction::CleanSelected,
-                        });
+                            ConfirmAction::CleanSelected,
+                        ));
                     }
                 }
             }
@@ -1319,50 +1435,23 @@ impl AppState {
                     modal.password.zeroize();
                     modal.submitting = true;
                     modal.error_message = None;
-                    match modal.target.clone() {
-                        ElevationTarget::CleanBatch => {
-                            let items = modal.items.clone();
-                            let mode = modal.mode;
-                            let label = tr(self.language, "status.cleaning").to_string();
-                            self.start_busy(BusyOp::Clean, Some(label));
-                            effects.push(TuiEffect::DispatchCore(
-                                CoreCommand::CleanItemsElevated {
-                                    items,
-                                    mode,
-                                    allow_active: false,
-                                    credential: ElevationCredential::Password(pwd),
-                                },
-                            ));
-                        }
-                        ElevationTarget::Optimize(recommendation) => {
-                            let label = tr(self.language, "status.optimizing").to_string();
-                            self.start_busy(BusyOp::ApplyOptimization, Some(label));
-                            effects.push(TuiEffect::DispatchCore(CoreCommand::ApplyOptimization {
-                                recommendation: Box::new(*recommendation),
-                                dry_run: false,
-                                credential: ElevationCredential::Password(pwd),
-                            }));
-                        }
-                        ElevationTarget::TouchId { enabled } => {
-                            self.start_busy(BusyOp::TouchId, None);
-                            effects.push(TuiEffect::DispatchCore(CoreCommand::SetTouchId {
-                                enabled,
-                                dry_run: false,
-                                credential: ElevationCredential::Password(pwd),
-                            }));
-                        }
-                        ElevationTarget::Slim { paths } => {
-                            self.start_busy(BusyOp::UniversalApps, None);
-                            effects.push(TuiEffect::DispatchCore(CoreCommand::SlimUniversalApps {
-                                paths,
-                                dry_run: false,
-                                credential: ElevationCredential::Password(pwd),
-                            }));
-                        }
+                    let modal_snapshot = modal.clone();
+                    if !pwd.is_empty() {
+                        self.pending_elevation_password = Some(pwd.clone());
+                    } else {
+                        self.clear_pending_elevation_password_only();
                     }
+                    self.clear_pending_cached_elevation_fallback();
+                    effects.push(self.dispatch_elevation_modal_with_credential(
+                        &modal_snapshot,
+                        ElevationCredential::Password(pwd),
+                    ));
                 }
             }
             Action::ExecuteElevation => {
+                if self.elevation_modal.as_ref().is_some_and(|m| !m.submitting) {
+                    self.clear_pending_elevation_auth();
+                }
                 if let Some(modal) = &mut self.elevation_modal
                     && !modal.submitting
                 {
@@ -1457,6 +1546,9 @@ impl AppState {
                     }
                 }
             }
+            Action::ClearSessionElevationPassword => {
+                self.trigger_clear_session_elevation_password();
+            }
             Action::CopyElevationCmd => {
                 if self.elevation_modal.is_none()
                     && self.active_tab == TabId::Tools
@@ -1496,6 +1588,9 @@ impl AppState {
             Action::CopyOptimizationCmd => {
                 effects.extend(self.copy_selected_optimization());
             }
+            Action::DryRunSelectedOptimization => {
+                effects.extend(self.dry_run_selected_optimization());
+            }
             Action::CopyReleaseUrl => {
                 let url = self
                     .update_check
@@ -1510,6 +1605,20 @@ impl AppState {
             Action::ApplyUpdate => {
                 if self.active_tab == TabId::Update {
                     effects.extend(self.request_apply_update());
+                }
+            }
+            Action::ForceUpdate => {
+                effects.extend(self.request_force_update());
+            }
+            Action::ConfirmForceUpdate => {
+                if let Some(modal) = &self.confirm_modal
+                    && matches!(
+                        modal.action,
+                        ConfirmAction::ApplyUpdate | ConfirmAction::ForceApplyUpdate
+                    )
+                {
+                    self.confirm_modal = None;
+                    effects.extend(self.start_force_apply_update());
                 }
             }
             Action::ReapSelected => {
@@ -1655,7 +1764,7 @@ impl AppState {
                 return self.toggle_auto_start();
             }
             Action::CycleCleanerCategoryFilter => {
-                self.cleaner_category_filter = match self.cleaner_category_filter {
+                let next = match self.cleaner_category_filter {
                     CleanerCategoryFilter::All => CleanerCategoryFilter::System,
                     CleanerCategoryFilter::System => CleanerCategoryFilter::UserCache,
                     CleanerCategoryFilter::UserCache => CleanerCategoryFilter::Browser,
@@ -1664,20 +1773,16 @@ impl AppState {
                     CleanerCategoryFilter::Privacy => CleanerCategoryFilter::Installers,
                     CleanerCategoryFilter::Installers => CleanerCategoryFilter::All,
                 };
-                self.cleaner_selected = 0;
-                self.inspector_scroll = 0;
-                self.inspector_max_scroll = None;
+                self.set_cleaner_category_filter(next);
             }
             Action::CycleDomainFilterMode => {
-                self.domain_filter_mode = match self.domain_filter_mode {
+                let next = match self.domain_filter_mode {
                     DomainFilterMode::All => DomainFilterMode::Protected,
                     DomainFilterMode::Protected => DomainFilterMode::Unprotected,
                     DomainFilterMode::Unprotected => DomainFilterMode::SuggestedLogins,
                     DomainFilterMode::SuggestedLogins => DomainFilterMode::All,
                 };
-                self.domain_selected = 0;
-                self.inspector_scroll = 0;
-                self.inspector_max_scroll = None;
+                self.set_domain_filter_mode(next);
             }
             Action::ToggleDomainAllowlist => {
                 effects.extend(self.toggle_selected_domain_allowlist());
@@ -1690,8 +1795,13 @@ impl AppState {
                 }
             }
             Action::CycleDevEcosystemFilter => {
+                let saved = {
+                    let items = self.dev_items();
+                    capture_focus_key(&items, self.dev_selected, |i| i.id.clone())
+                };
                 self.cycle_dev_ecosystem_filter();
-                self.dev_selected = 0;
+                let items = self.dev_items();
+                self.dev_selected = restore_focus_index(&items, saved, 0, |i| i.id.clone());
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
             }
@@ -1712,22 +1822,21 @@ impl AppState {
                 self.logs_selected = 0;
             }
             Action::CopyBugReport => {
-                let filtered = self.filtered_diagnostic_logs();
-                if let Some(entry) = filtered
-                    .get(clamp_index(self.logs_selected, filtered.len()))
-                    .copied()
-                {
-                    let report = format_bug_report(entry, &self.profile);
-                    effects.push(TuiEffect::CopyClipboard(report));
-                    let msg = tr(self.language, "status.bug_report_copied").to_string();
-                    self.set_banner_only(StatusLevel::Success, msg.clone());
-                    self.push_toast(StatusLevel::Success, "logs", msg);
+                if let Some(report) = self.selected_diagnostic_report() {
+                    effects.extend(self.emit_diagnostic_copy(report, None));
                 } else {
-                    self.set_banner(
-                        StatusLevel::Info,
-                        tr(self.language, "status.no_log_selected"),
-                    );
+                    self.push_no_log_to_copy_error(false);
                 }
+            }
+            Action::CopyAllBugReports => {
+                if let Some((count, report)) = self.filtered_diagnostic_report() {
+                    effects.extend(self.emit_diagnostic_copy(report, Some(count)));
+                } else {
+                    self.push_no_log_to_copy_error(true);
+                }
+            }
+            Action::SaveDiagnosticReport => {
+                self.save_diagnostic_report_action();
             }
             Action::ClearDiagnosticLogs => {
                 let cutoff = Utc::now();
@@ -1822,6 +1931,70 @@ impl AppState {
                 } else {
                     self.set_banner(StatusLevel::Info, tr(self.language, "recovery.undo.empty"));
                 }
+            }
+            Action::RecoveryEmptyTrash => {
+                if self.backend_read_only {
+                    let msg = tr(self.language, "gui.cleaner.read_only_blocked").to_string();
+                    self.set_banner_only(StatusLevel::Warning, msg.clone());
+                    self.push_toast(StatusLevel::Warning, "recovery", msg);
+                    return effects;
+                }
+                if self.recovery_trash_scanned
+                    && self.recovery_trash_items.is_empty()
+                    && self.recovery_trash_permission_notices.is_empty()
+                    && self.post_clean_trash_pending_bytes == 0
+                {
+                    let msg = match self.language {
+                        Language::En => "OS Trash is already empty.".to_string(),
+                        Language::Vi => "Thùng rác HĐH hiện đang trống.".to_string(),
+                    };
+                    self.set_banner_only(StatusLevel::Info, msg.clone());
+                    self.push_toast(StatusLevel::Info, "recovery", msg);
+                    return effects;
+                }
+                let item_count = self.recovery_trash_items.len();
+                let total_bytes: u64 = self
+                    .recovery_trash_items
+                    .iter()
+                    .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+                let size_str = format_bytes(total_bytes.max(self.post_clean_trash_pending_bytes));
+                let title = match self.language {
+                    Language::En => "Empty OS Trash".to_string(),
+                    Language::Vi => "Dọn sạch Thùng rác HĐH".to_string(),
+                };
+                let message = match self.language {
+                    Language::En => {
+                        if item_count > 0 {
+                            format!(
+                                "PERMANENTLY EMPTY OS Trash ({item_count} item(s), {size_str})?\n\nAll trashed files and folders will be permanently deleted and cannot be undone."
+                            )
+                        } else if self.post_clean_trash_pending_bytes > 0 {
+                            format!(
+                                "PERMANENTLY EMPTY OS Trash (at least {size_str} moved to Trash)?\n\nAll trashed files and folders will be permanently deleted and cannot be undone."
+                            )
+                        } else {
+                            "PERMANENTLY EMPTY OS Trash?\n\nAll accessible items currently in OS Trash / Recycle Bin will be permanently deleted and cannot be undone.".to_string()
+                        }
+                    }
+                    Language::Vi => {
+                        if item_count > 0 {
+                            format!(
+                                "DỌN SẠCH VĨNH VIỄN Thùng rác HĐH ({item_count} mục, {size_str})?\n\nToàn bộ tệp và thư mục trong Thùng rác sẽ bị xóa vĩnh viễn và không thể hoàn tác."
+                            )
+                        } else if self.post_clean_trash_pending_bytes > 0 {
+                            format!(
+                                "DỌN SẠCH VĨNH VIỄN Thùng rác HĐH (ít nhất {size_str} vừa chuyển vào Thùng rác)?\n\nToàn bộ tệp và thư mục trong Thùng rác sẽ bị xóa vĩnh viễn và không thể hoàn tác."
+                            )
+                        } else {
+                            "DỌN SẠCH VĨNH VIỄN Thùng rác HĐH?\n\nTất cả mục có thể truy cập trong Thùng rác HĐH sẽ bị xóa vĩnh viễn và không thể hoàn tác.".to_string()
+                        }
+                    }
+                };
+                self.confirm_modal = Some(ConfirmModal {
+                    title,
+                    message,
+                    action: ConfirmAction::RecoveryEmptyTrash,
+                });
             }
             Action::RecoveryToggleScanMode => {
                 self.recovery_scan_mode = match self.recovery_scan_mode {
@@ -2094,8 +2267,9 @@ impl AppState {
                 } else {
                     ScanProfile::Deep
                 };
-                let deletion_mode = if self.active_tab == TabId::Cleaner {
-                    self.cleaner_deletion_mode
+                let deletion_mode = if matches!(self.active_tab, TabId::Cleaner | TabId::DevCaches)
+                {
+                    self.active_deletion_mode()
                 } else {
                     DeletionMode::Trash
                 };
@@ -2110,11 +2284,20 @@ impl AppState {
                 }));
             }
             Action::ToggleShredMode => {
-                self.cleaner_deletion_mode = match self.cleaner_deletion_mode {
-                    DeletionMode::Shred => DeletionMode::Trash,
+                let fallback = if self.active_tab == TabId::DevCaches
+                    && self.dev_subview != DevSubView::GitHygiene
+                {
+                    DeletionMode::Permanent
+                } else {
+                    DeletionMode::Trash
+                };
+                let target_mode = self.active_deletion_mode_mut();
+                *target_mode = match *target_mode {
+                    DeletionMode::Shred => fallback,
                     _ => DeletionMode::Shred,
                 };
-                if self.cleaner_deletion_mode == DeletionMode::Shred {
+                let active_mode = self.active_deletion_mode();
+                if active_mode == DeletionMode::Shred {
                     self.set_banner(
                         StatusLevel::Warning,
                         tr(self.language, "privacy.nist_ssd_note"),
@@ -2125,9 +2308,10 @@ impl AppState {
                         },
                     ));
                 } else {
+                    let lbl = self.deletion_mode_label(active_mode);
                     let msg = match self.language {
-                        Language::En => "Deletion mode: Trash (safe)".to_string(),
-                        Language::Vi => "Chế độ xóa: Thùng rác (an toàn)".to_string(),
+                        Language::En => format!("Deletion Mode: {lbl}"),
+                        Language::Vi => format!("Chế độ xóa: {lbl}"),
                     };
                     self.set_banner(StatusLevel::Info, msg);
                 }
@@ -2373,20 +2557,22 @@ impl AppState {
                 ));
             }
             Action::CycleDeletionMode => {
-                self.cleaner_deletion_mode = match self.cleaner_deletion_mode {
+                let target_mode = self.active_deletion_mode_mut();
+                *target_mode = match *target_mode {
                     DeletionMode::DryRun => DeletionMode::Trash,
                     DeletionMode::Trash => DeletionMode::Permanent,
                     DeletionMode::Permanent => DeletionMode::Shred,
                     DeletionMode::Shred => DeletionMode::DryRun,
                 };
-                if self.cleaner_deletion_mode == DeletionMode::Shred {
+                let active_mode = self.active_deletion_mode();
+                if active_mode == DeletionMode::Shred {
                     effects.push(TuiEffect::DispatchCore(
                         CoreCommand::ProbeVolumeSanitization {
                             path: self.paths.home.clone(),
                         },
                     ));
                 }
-                let lbl = self.deletion_mode_label(self.cleaner_deletion_mode);
+                let lbl = self.deletion_mode_label(active_mode);
                 let msg = match self.language {
                     Language::En => format!("Deletion Mode: {lbl}"),
                     Language::Vi => format!("Chế độ xóa: {lbl}"),
@@ -2956,9 +3142,8 @@ impl AppState {
                 }
             }
             Action::CycleOrphanConfidenceFilter => {
-                self.orphan_confidence_filter = self.orphan_confidence_filter.next();
-                self.orphan_selected = 0;
-                self.mark_dirty_and_clamp_selections();
+                let next = self.orphan_confidence_filter.next();
+                self.set_orphan_confidence_filter(next);
             }
             Action::CycleExtensionFilter => {
                 self.extension_filter = self.extension_filter.next();
@@ -3058,66 +3243,90 @@ impl AppState {
             }
             Action::RunHygieneProfile { dry_run } => {
                 let profiles = self.hygiene_profiles_list();
-                if let Some(prof) =
-                    profiles.get(clamp_index(self.hygiene_profile_selected, profiles.len()))
+                if let Some(prof) = profiles
+                    .get(clamp_index(self.hygiene_profile_selected, profiles.len()))
+                    .cloned()
                 {
-                    let name = prof.name.clone();
-                    if dry_run {
-                        self.start_busy(BusyOp::HygieneProfile, None);
-                        effects.push(TuiEffect::DispatchCore(CoreCommand::RunHygieneProfile {
-                            profile_name: name,
-                            dry_run: true,
-                        }));
-                    } else {
-                        let msg = match self.language {
-                            Language::En => format!("Run Auto-Hygiene profile '{name}' live?"),
-                            Language::Vi => format!("Chạy thật hồ sơ Tự động dọn '{name}'?"),
-                        };
-                        self.confirm_modal = Some(ConfirmModal {
-                            title: tr(self.language, "tools.sub_optimize").to_string(),
-                            message: msg,
-                            action: ConfirmAction::RunHygieneProfile {
-                                profile_name: name,
-                                dry_run: false,
-                            },
-                        });
-                    }
+                    effects.extend(self.prompt_run_hygiene_profile(&prof, dry_run));
                 }
             }
             Action::CycleHygieneProfile => {
-                let len = self.hygiene_profiles_list().len();
+                let profiles = self.hygiene_profiles_list();
+                let len = profiles.len();
                 if len > 0 {
                     self.hygiene_profile_selected = (self.hygiene_profile_selected + 1) % len;
-                    let name = self.hygiene_profiles_list()[self.hygiene_profile_selected]
-                        .name
-                        .clone();
+                    let prof = &profiles[self.hygiene_profile_selected];
+                    let name = prof.name.clone();
+                    if prof.is_dev_cache_sweep() {
+                        self.refresh_dev_sweep_steps();
+                    }
                     self.set_banner(StatusLevel::Info, format!("Hygiene Profile: {name}"));
                     effects.push(TuiEffect::DispatchCore(CoreCommand::HygieneTimerStatus {
                         profile_name: name,
                     }));
                 }
             }
-            Action::ToggleHygieneTimer => {
+            Action::CycleHygieneCadence => {
                 let profiles = self.hygiene_profiles_list();
-                if let Some(prof) =
-                    profiles.get(clamp_index(self.hygiene_profile_selected, profiles.len()))
+                if let Some(prof) = profiles
+                    .get(clamp_index(self.hygiene_profile_selected, profiles.len()))
+                    .cloned()
                 {
+                    let cadences = broomie_core::HYGIENE_CADENCE_HOURS;
+                    let next_hours = cadences
+                        .iter()
+                        .position(|&h| h == prof.interval_hours)
+                        .map(|idx| cadences[(idx + 1) % cadences.len()])
+                        .unwrap_or(cadences[0]);
                     let installed = self
                         .hygiene_timer_statuses
                         .get(&prof.name)
                         .is_some_and(|t| t.installed);
-                    let name = prof.name.clone();
+                    let enabled = installed || prof.enabled;
+                    let cadence_lbl = match (self.language, next_hours) {
+                        (_, 24) => tr(self.language, "hygiene.cadence_daily").to_string(),
+                        (_, 72) => tr(self.language, "hygiene.cadence_every_3d").to_string(),
+                        (_, 168) => tr(self.language, "hygiene.cadence_weekly").to_string(),
+                        _ => format!("{next_hours}h"),
+                    };
+                    self.set_banner(
+                        StatusLevel::Info,
+                        format!(
+                            "{}: {} -> {cadence_lbl}",
+                            prof.name,
+                            tr(self.language, "hygiene.cadence_label")
+                        ),
+                    );
                     self.start_busy(BusyOp::HygieneTimer, None);
-                    if installed {
-                        effects.push(TuiEffect::DispatchCore(
-                            CoreCommand::UninstallHygieneTimer { profile_name: name },
-                        ));
-                    } else {
-                        effects.push(TuiEffect::DispatchCore(CoreCommand::InstallHygieneTimer {
-                            profile_name: name,
-                            interval_hours: Some(prof.interval_hours.max(1)),
-                        }));
-                    }
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::SetHygieneSchedule {
+                        profile_name: prof.name,
+                        enabled,
+                        interval_hours: next_hours,
+                        stale_days: prof.stale_days,
+                    }));
+                }
+            }
+            Action::ToggleHygieneTimer => {
+                let profiles = self.hygiene_profiles_list();
+                if let Some(prof) = profiles
+                    .get(clamp_index(self.hygiene_profile_selected, profiles.len()))
+                    .cloned()
+                {
+                    effects.extend(self.toggle_hygiene_profile_timer(&prof));
+                }
+            }
+            Action::ToggleDevCacheSweepSchedule => {
+                self.active_tab = TabId::Tools;
+                self.tools_subview = ToolsSubView::Optimize;
+                if let Some(prof) = self.select_dev_cache_sweep_profile() {
+                    effects.extend(self.toggle_hygiene_profile_timer(&prof));
+                }
+            }
+            Action::RunDevCacheSweep { dry_run } => {
+                self.active_tab = TabId::Tools;
+                self.tools_subview = ToolsSubView::Optimize;
+                if let Some(prof) = self.select_dev_cache_sweep_profile() {
+                    effects.extend(self.prompt_run_hygiene_profile(&prof, dry_run));
                 }
             }
             Action::ToggleTouchId { dry_run } => {
@@ -3141,16 +3350,14 @@ impl AppState {
                         }));
                     } else {
                         let action_lbl = if next_enabled { "Enable" } else { "Disable" };
-                        self.confirm_modal = Some(ConfirmModal {
-                            title: "Touch ID sudo".to_string(),
-                            message: format!(
-                                "{action_lbl} Touch ID (pam_tid.so) in /etc/pam.d/sudo_local?"
-                            ),
-                            action: ConfirmAction::SetTouchId {
+                        effects.extend(self.open_confirm_modal(
+                            "Touch ID sudo".to_string(),
+                            format!("{action_lbl} Touch ID (pam_tid.so) in /etc/pam.d/sudo_local?"),
+                            ConfirmAction::SetTouchId {
                                 enabled: next_enabled,
                                 dry_run: false,
                             },
-                        });
+                        ));
                     }
                 }
             }
@@ -3196,14 +3403,14 @@ impl AppState {
                             "Strip x86_64 slices from {} Universal .app bundle(s)? (backup cloned before lipo)",
                             paths.len()
                         );
-                        self.confirm_modal = Some(ConfirmModal {
-                            title: "Universal App Slimmer".to_string(),
-                            message: msg,
-                            action: ConfirmAction::SlimUniversalApps {
+                        effects.extend(self.open_confirm_modal(
+                            "Universal App Slimmer".to_string(),
+                            msg,
+                            ConfirmAction::SlimUniversalApps {
                                 paths,
                                 dry_run: false,
                             },
-                        });
+                        ));
                     }
                 }
             }
@@ -3623,6 +3830,21 @@ impl AppState {
                     .map(|(i, r)| (*i, *r))
                 {
                     effects.extend(self.select_subview_index(sub_idx));
+                } else if self.active_tab == TabId::Logs
+                    && let Some(action) = self
+                        .logs_action_areas
+                        .iter()
+                        .find(|(_, rect)| rect_contains(*rect, col, row))
+                        .map(|(act, _)| act.clone())
+                {
+                    return self.apply_action(action);
+                } else if let Some(action) = self
+                    .view_action_areas
+                    .iter()
+                    .find(|(_, rect)| rect_contains(*rect, col, row))
+                    .map(|(act, _)| act.clone())
+                {
+                    return self.apply_action(action);
                 } else if self.active_tab == TabId::Dashboard
                     && let Some((action_idx, _)) = self
                         .dashboard_action_areas
@@ -4039,12 +4261,15 @@ impl AppState {
                 self.update_manual_recheck = false;
                 let label = tr(self.language, "update.checking").to_string();
                 self.start_busy(BusyOp::UpdateCheck, Some(label));
-                vec![TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
-                    repo: DEFAULT_UPDATE_REPO.to_string(),
-                    target_package: UpdatePackage::Cli,
-                    force: false,
-                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                })]
+                vec![
+                    TuiEffect::SilentRefreshDaemonJobs,
+                    TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
+                        repo: DEFAULT_UPDATE_REPO.to_string(),
+                        target_package: UpdatePackage::Cli,
+                        force: false,
+                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    }),
+                ]
             }
             TabId::Recovery => self.effects_for_recovery_subview(),
         }
@@ -4340,12 +4565,15 @@ impl AppState {
                 self.update_manual_recheck = true;
                 let label = tr(self.language, "update.checking").to_string();
                 self.start_busy(BusyOp::UpdateCheck, Some(label));
-                vec![TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
-                    repo: DEFAULT_UPDATE_REPO.to_string(),
-                    target_package: UpdatePackage::Cli,
-                    force: true,
-                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                })]
+                vec![
+                    TuiEffect::SilentRefreshDaemonJobs,
+                    TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
+                        repo: DEFAULT_UPDATE_REPO.to_string(),
+                        target_package: UpdatePackage::Cli,
+                        force: true,
+                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    }),
+                ]
             }
             TabId::Recovery => match self.recovery_subview {
                 RecoverySubView::TrashUndo => {
@@ -5419,8 +5647,7 @@ impl AppState {
                 self.toggle_selected_startup()
             }
             TabId::Tools if self.tools_subview == ToolsSubView::Optimize => {
-                self.request_apply_selected_optimization();
-                Vec::new()
+                self.request_apply_selected_optimization()
             }
             TabId::Tools if self.tools_subview == ToolsSubView::Upgrades => {
                 self.request_apply_universal_upgrade()
@@ -5799,8 +6026,7 @@ impl AppState {
                 self.toggle_selected_startup()
             }
             TabId::Tools if self.tools_subview == ToolsSubView::Optimize => {
-                self.request_apply_selected_optimization();
-                Vec::new()
+                self.request_apply_selected_optimization()
             }
             TabId::Tools if self.tools_subview == ToolsSubView::Upgrades => {
                 self.request_apply_universal_upgrade()
@@ -5885,24 +6111,12 @@ impl AppState {
         }
     }
 
-    fn request_apply_update(&mut self) -> Vec<TuiEffect> {
-        let Some(check) = &self.update_check else {
-            self.update_manual_recheck = false;
-            let label = tr(self.language, "update.checking").to_string();
-            self.start_busy(BusyOp::UpdateCheck, Some(label));
-            return vec![TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
-                repo: DEFAULT_UPDATE_REPO.to_string(),
-                target_package: UpdatePackage::Cli,
-                force: false,
-                current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-            })];
-        };
-
-        if !check.update_available {
-            self.set_banner(StatusLevel::Info, tr(self.language, "update.up_to_date"));
-            return Vec::new();
-        }
-
+    pub(super) fn build_update_confirm_modal(
+        &self,
+        check: &broomie_core::UpdateCheckResult,
+        force: bool,
+        extra_note: Option<&str>,
+    ) -> ConfirmModal {
         let cur = check.current_version.trim_start_matches(['v', 'V']);
         let lat = check.latest_version.trim_start_matches(['v', 'V']);
         let asset_line = check
@@ -5910,7 +6124,7 @@ impl AppState {
             .as_deref()
             .unwrap_or("(auto-detected release archive)");
         let sha_note = tr(self.language, "update.sha256_verified_note");
-        let message = match self.language {
+        let mut message = match self.language {
             Language::En => {
                 format!("Upgrade broomie v{cur} → v{lat}?\n\nAsset: {asset_line}\n{sha_note}")
             }
@@ -5918,11 +6132,127 @@ impl AppState {
                 format!("Nâng cấp broomie v{cur} → v{lat}?\n\nGói tải: {asset_line}\n{sha_note}")
             }
         };
-        self.confirm_modal = Some(ConfirmModal {
-            title: tr(self.language, "update.apply_confirm_title").to_string(),
+        let bg_items = self.active_background_work_for_update();
+        if let Some(note) = extra_note {
+            message.push_str("\n\n");
+            message.push_str(note);
+        }
+        if !bg_items.is_empty() {
+            message.push_str("\n\n");
+            message.push_str(tr(self.language, "update.bg_running_title"));
+            message.push(':');
+            for item in &bg_items {
+                message.push_str("\n- ");
+                message.push_str(item);
+            }
+        }
+        if force {
+            message.push_str("\n\n");
+            message.push_str(tr(self.language, "update.force_warning"));
+        } else if !bg_items.is_empty() {
+            message.push_str("\n\n");
+            message.push_str(tr(self.language, "update.bg_pause_hint"));
+        }
+        ConfirmModal {
+            title: tr(
+                self.language,
+                if force {
+                    "update.force_confirm_title"
+                } else {
+                    "update.apply_confirm_title"
+                },
+            )
+            .to_string(),
             message,
-            action: ConfirmAction::ApplyUpdate,
-        });
+            action: if force {
+                ConfirmAction::ForceApplyUpdate
+            } else {
+                ConfirmAction::ApplyUpdate
+            },
+        }
+    }
+
+    pub(super) fn open_force_update_confirm_from_error(&mut self, error_msg: &str) {
+        if let Some(check) = self.update_check.clone() {
+            self.confirm_modal = Some(self.build_update_confirm_modal(
+                &check,
+                true,
+                Some(tr(self.language, "update.daemon_busy_redirect")),
+            ));
+        } else {
+            let message = format!(
+                "{}\n\n{}\n\n{}",
+                tr(self.language, "update.daemon_busy_redirect"),
+                error_msg,
+                tr(self.language, "update.force_warning"),
+            );
+            self.confirm_modal = Some(ConfirmModal {
+                title: tr(self.language, "update.force_confirm_title").to_string(),
+                message,
+                action: ConfirmAction::ForceApplyUpdate,
+            });
+        }
+    }
+
+    fn start_force_apply_update(&mut self) -> Vec<TuiEffect> {
+        let label = tr(self.language, "update.force_applying").to_string();
+        self.clear_non_update_busy();
+        self.start_busy(BusyOp::UpdateApply, Some(label));
+        vec![TuiEffect::PrepareAndApplyForceUpdate {
+            repo: DEFAULT_UPDATE_REPO.to_string(),
+            target_package: UpdatePackage::Cli,
+        }]
+    }
+
+    fn request_apply_update(&mut self) -> Vec<TuiEffect> {
+        self.update_force_after_check = false;
+        let Some(check) = self.update_check.clone() else {
+            self.update_manual_recheck = false;
+            let label = tr(self.language, "update.checking").to_string();
+            self.start_busy(BusyOp::UpdateCheck, Some(label));
+            return vec![
+                TuiEffect::SilentRefreshDaemonJobs,
+                TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
+                    repo: DEFAULT_UPDATE_REPO.to_string(),
+                    target_package: UpdatePackage::Cli,
+                    force: false,
+                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                }),
+            ];
+        };
+
+        if !check.update_available {
+            self.set_banner(StatusLevel::Info, tr(self.language, "update.up_to_date"));
+            return Vec::new();
+        }
+
+        self.confirm_modal = Some(self.build_update_confirm_modal(&check, false, None));
+        Vec::new()
+    }
+
+    fn request_force_update(&mut self) -> Vec<TuiEffect> {
+        let Some(check) = self.update_check.clone() else {
+            self.update_force_after_check = true;
+            self.update_manual_recheck = false;
+            let label = tr(self.language, "update.checking").to_string();
+            self.start_busy(BusyOp::UpdateCheck, Some(label));
+            return vec![
+                TuiEffect::SilentRefreshDaemonJobs,
+                TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
+                    repo: DEFAULT_UPDATE_REPO.to_string(),
+                    target_package: UpdatePackage::Cli,
+                    force: false,
+                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                }),
+            ];
+        };
+
+        if !check.update_available {
+            self.set_banner(StatusLevel::Info, tr(self.language, "update.up_to_date"));
+            return Vec::new();
+        }
+
+        self.confirm_modal = Some(self.build_update_confirm_modal(&check, true, None));
         Vec::new()
     }
 
@@ -5983,10 +6313,34 @@ impl AppState {
         }
     }
 
-    fn request_apply_selected_optimization(&mut self) {
+    fn dry_run_selected_optimization(&mut self) -> Vec<TuiEffect> {
         let Some(rec) = self.selected_optimization().cloned() else {
             self.set_banner(StatusLevel::Info, tr(self.language, "opt.no_selection"));
-            return;
+            return Vec::new();
+        };
+        match &rec.action {
+            OptimizationAction::Command { .. } => {
+                let label = format!("Dry-run: {}", rec.title);
+                self.start_busy(BusyOp::ApplyOptimization, Some(label));
+                vec![TuiEffect::DispatchCore(CoreCommand::ApplyOptimization {
+                    recommendation: Box::new(rec),
+                    dry_run: true,
+                    credential: ElevationCredential::NativePrompt,
+                })]
+            }
+            OptimizationAction::Advisory { .. } => {
+                let msg = tr(self.language, "opt.advisory_toast").to_string();
+                self.set_banner_only(StatusLevel::Info, msg.clone());
+                self.push_toast(StatusLevel::Info, "optimize", msg);
+                Vec::new()
+            }
+        }
+    }
+
+    fn request_apply_selected_optimization(&mut self) -> Vec<TuiEffect> {
+        let Some(rec) = self.selected_optimization().cloned() else {
+            self.set_banner(StatusLevel::Info, tr(self.language, "opt.no_selection"));
+            return Vec::new();
         };
         match &rec.action {
             OptimizationAction::Command {
@@ -5999,8 +6353,20 @@ impl AppState {
                     args,
                     requires_elevation.as_ref(),
                 );
+                let extra_explain = if rec.id == "opt.storage.btrfs_metadata_balance" {
+                    format!(
+                        "\n\n{}",
+                        tr(self.language, "opt.btrfs_metadata_balance.explain")
+                    )
+                } else if rec.id == "opt.system.paccache_keep1"
+                    || rec.id == "opt.system.paccache_uninstalled"
+                {
+                    format!("\n\n{}", tr(self.language, "opt.paccache.explain"))
+                } else {
+                    String::new()
+                };
                 let message = format!(
-                    "{}\n\n{}: {}\n{}: {}\n{}: {}",
+                    "{}\n\n{}: {}\n{}: {}\n{}: {}{extra_explain}",
                     rec.title,
                     tr(self.language, "opt.why_it_matters"),
                     rec.summary.why_it_matters,
@@ -6009,16 +6375,17 @@ impl AppState {
                     tr(self.language, "opt.command"),
                     cmd_preview,
                 );
-                self.confirm_modal = Some(ConfirmModal {
-                    title: tr(self.language, "modal.confirm_opt_title").to_string(),
+                self.open_confirm_modal(
+                    tr(self.language, "modal.confirm_opt_title").to_string(),
                     message,
-                    action: ConfirmAction::ApplyOptimization(Box::new(rec)),
-                });
+                    ConfirmAction::ApplyOptimization(Box::new(rec)),
+                )
             }
             OptimizationAction::Advisory { .. } => {
                 let msg = tr(self.language, "opt.advisory_toast").to_string();
                 self.set_banner_only(StatusLevel::Info, msg.clone());
                 self.push_toast(StatusLevel::Info, "optimize", msg);
+                Vec::new()
             }
         }
     }
@@ -6365,6 +6732,18 @@ impl AppState {
             32 => {
                 return vec![TuiEffect::RefreshDaemonJobs];
             }
+            33 => {
+                self.config.elevation_preference = self.config.elevation_preference.next();
+                self.config_dirty = true;
+                if self.config.elevation_preference.allows_passwordless_sudo()
+                    && let Some(probe) = self.start_passwordless_probe_if_needed()
+                {
+                    return vec![probe];
+                }
+            }
+            34 => {
+                self.trigger_clear_session_elevation_password();
+            }
             _ => {}
         }
         Vec::new()
@@ -6607,7 +6986,21 @@ impl AppState {
                 .all(|p| p.sudo_stdin_command().is_some())
     }
 
+    pub(super) fn trigger_clear_session_elevation_password(&mut self) {
+        if self.has_cached_session_elevation_password() {
+            self.clear_session_elevation_password();
+            let msg = tr(self.language, "elevation.session.locked_notice").to_string();
+            self.set_banner_only(StatusLevel::Info, msg.clone());
+            self.push_toast(StatusLevel::Info, "elevation", msg);
+        } else {
+            let msg = tr(self.language, "elevation.session.none_notice").to_string();
+            self.set_banner_only(StatusLevel::Info, msg.clone());
+            self.push_toast(StatusLevel::Info, "elevation", msg);
+        }
+    }
+
     pub(super) fn handle_elevation_submit_error(&mut self, msg: &str) {
+        self.clear_pending_elevation_auth();
         if let Some(modal) = &mut self.elevation_modal
             && modal.submitting
         {
@@ -6618,7 +7011,7 @@ impl AppState {
         }
     }
 
-    fn selected_items_for_active_clean_tab(&self) -> Vec<CleanItem> {
+    pub(crate) fn selected_items_for_active_clean_tab(&self) -> Vec<CleanItem> {
         match self.active_tab {
             TabId::Dashboard => self
                 .scan_summary
@@ -6873,6 +7266,254 @@ impl AppState {
         )]
     }
 
+    /// Formats the currently selected diagnostic entry (if any) as a redacted Markdown Diagnostic Report.
+    pub fn selected_diagnostic_report(&self) -> Option<String> {
+        let filtered = self.filtered_diagnostic_logs();
+        filtered
+            .get(clamp_index(self.logs_selected, filtered.len()))
+            .copied()
+            .map(|entry| format_selected_diagnostic_report(entry, &self.profile))
+    }
+
+    /// Formats all currently visible/filtered diagnostic entries as a redacted Markdown Diagnostic Report.
+    pub fn filtered_diagnostic_report(&self) -> Option<(usize, String)> {
+        let filtered = self.filtered_diagnostic_logs();
+        if filtered.is_empty() {
+            return None;
+        }
+        let report = format_filtered_diagnostic_report(
+            &filtered,
+            &self.profile,
+            self.log_filter,
+            self.log_session_filter,
+            self.search_input.value(),
+        );
+        Some((filtered.len(), report))
+    }
+
+    fn save_diagnostic_report_snapshot(
+        &mut self,
+        report: &str,
+    ) -> std::io::Result<std::path::PathBuf> {
+        let dir = diagnostic_reports_dir(&self.paths);
+        let path = save_diagnostic_report_to_dir(&dir, report, Utc::now())?;
+        self.last_saved_diagnostic_report_path = Some(path.clone());
+        Ok(path)
+    }
+
+    fn save_diagnostic_report_action(&mut self) {
+        let report_opt = if self.focus_pane == FocusPane::Inspector
+            || self.filtered_diagnostic_logs().len() <= 1
+        {
+            self.selected_diagnostic_report()
+                .or_else(|| self.filtered_diagnostic_report().map(|(_, r)| r))
+        } else {
+            self.filtered_diagnostic_report()
+                .map(|(_, r)| r)
+                .or_else(|| self.selected_diagnostic_report())
+        };
+        let Some(report) = report_opt else {
+            self.push_no_log_to_copy_error(false);
+            return;
+        };
+        match self.save_diagnostic_report_snapshot(&report) {
+            Ok(path) => {
+                let msg = match self.language {
+                    Language::En => format!("Saved diagnostic report to: {}", path.display()),
+                    Language::Vi => format!("Đã lưu báo cáo chẩn đoán tại: {}", path.display()),
+                };
+                self.set_banner_only(StatusLevel::Success, msg.clone());
+                self.push_toast(StatusLevel::Success, "logs", msg);
+            }
+            Err(err) => {
+                let msg = match self.language {
+                    Language::En => format!("Failed to save diagnostic report: {err}"),
+                    Language::Vi => format!("Không thể lưu báo cáo chẩn đoán: {err}"),
+                };
+                self.set_banner_only(StatusLevel::Error, msg.clone());
+                self.push_toast(StatusLevel::Error, "logs", msg);
+            }
+        }
+    }
+
+    fn diagnostic_success_message(&self, entry_count: Option<usize>) -> String {
+        if let Some(saved_path) = &self.last_saved_diagnostic_report_path {
+            let path_disp = saved_path.display();
+            return match (self.language, entry_count) {
+                (Language::En, None) => {
+                    format!("Copied diagnostic report & saved: {path_disp}")
+                }
+                (Language::Vi, None) => {
+                    format!("Đã sao chép báo cáo chẩn đoán & lưu tại: {path_disp}")
+                }
+                (Language::En, Some(1)) => {
+                    format!("Copied 1 diagnostic log & saved: {path_disp}")
+                }
+                (Language::En, Some(n)) => {
+                    format!("Copied {n} diagnostic logs & saved: {path_disp}")
+                }
+                (Language::Vi, Some(n)) => {
+                    format!("Đã sao chép {n} mục nhật ký chẩn đoán & lưu tại: {path_disp}")
+                }
+            };
+        }
+        match (self.language, entry_count) {
+            (Language::En, None) => "Copied diagnostic report to clipboard.".to_string(),
+            (Language::Vi, None) => "Đã sao chép báo cáo chẩn đoán vào clipboard.".to_string(),
+            (Language::En, Some(1)) => "Copied 1 diagnostic log to clipboard.".to_string(),
+            (Language::En, Some(n)) => format!("Copied {n} diagnostic logs to clipboard."),
+            (Language::Vi, Some(n)) => {
+                format!("Đã sao chép {n} mục nhật ký chẩn đoán vào clipboard.")
+            }
+        }
+    }
+
+    fn diagnostic_failure_message(&self, err_msg: &str) -> String {
+        if let Some(saved_path) = &self.last_saved_diagnostic_report_path {
+            let path_disp = saved_path.display();
+            return match self.language {
+                Language::En => {
+                    format!("Clipboard unavailable ({err_msg}) — saved report to: {path_disp}")
+                }
+                Language::Vi => format!(
+                    "Không thể sao chép vào clipboard ({err_msg}) — đã lưu báo cáo tại: {path_disp}"
+                ),
+            };
+        }
+        match self.language {
+            Language::En => {
+                format!("Clipboard unavailable ({err_msg}); view report in Detail pane.")
+            }
+            Language::Vi => {
+                format!(
+                    "Không thể sao chép vào clipboard ({err_msg}); xem chi tiết ở khung Chi tiết."
+                )
+            }
+        }
+    }
+
+    fn push_no_log_to_copy_error(&mut self, multi: bool) {
+        let msg = if multi {
+            match self.language {
+                Language::En => "No visible diagnostic logs to copy.".to_string(),
+                Language::Vi => "Không có nhật ký nào đang hiển thị để sao chép.".to_string(),
+            }
+        } else {
+            tr(self.language, "status.no_log_selected").to_string()
+        };
+        self.set_banner_only(StatusLevel::Error, msg.clone());
+        self.push_toast(StatusLevel::Error, "logs", msg);
+    }
+
+    fn emit_diagnostic_copy(
+        &mut self,
+        report: String,
+        entry_count: Option<usize>,
+    ) -> Vec<TuiEffect> {
+        if let Err(err) = self.save_diagnostic_report_snapshot(&report) {
+            tracing::debug!(%err, "skipped saving diagnostic report snapshot");
+        }
+        let msg = self.diagnostic_success_message(entry_count);
+        self.set_banner_only(StatusLevel::Success, msg.clone());
+        self.push_toast(StatusLevel::Success, "logs", msg);
+        vec![TuiEffect::CopyClipboard(report)]
+    }
+
+    fn apply_diagnostic_clipboard_outcome(
+        &mut self,
+        entry_count: Option<usize>,
+        result: Result<(), String>,
+    ) {
+        match result {
+            Ok(()) => {
+                let msg = self.diagnostic_success_message(entry_count);
+                self.set_banner_only(StatusLevel::Success, msg.clone());
+                let already_present = self.toasts.iter().any(|t| {
+                    t.source == "logs" && t.level == StatusLevel::Success && t.message == msg
+                });
+                if !already_present {
+                    self.push_toast(StatusLevel::Success, "logs", msg);
+                }
+            }
+            Err(err_msg) => {
+                self.toasts
+                    .retain(|t| !(t.source == "logs" && t.level == StatusLevel::Success));
+                let msg = self.diagnostic_failure_message(&err_msg);
+                self.set_banner_only(StatusLevel::Error, msg.clone());
+                self.push_toast(StatusLevel::Error, "logs", msg);
+            }
+        }
+    }
+
+    /// Copies the selected diagnostic entry's redacted Markdown report using an injectable
+    /// [`ClipboardWriter`], updating status banner and toast notifications cleanly.
+    pub fn copy_selected_diagnostic_report_with<W: ClipboardWriter + ?Sized>(
+        &mut self,
+        writer: &W,
+    ) -> Result<(), TuiError> {
+        let Some(report) = self.selected_diagnostic_report() else {
+            self.push_no_log_to_copy_error(false);
+            return Err(TuiError::Clipboard(
+                tr(self.language, "status.no_log_selected").to_string(),
+            ));
+        };
+        if let Err(err) = self.save_diagnostic_report_snapshot(&report) {
+            tracing::debug!(%err, "skipped saving diagnostic report snapshot");
+        }
+        let res = writer.write_text(&report);
+        let outcome = res.as_ref().map(|&()| ()).map_err(ToString::to_string);
+        self.apply_diagnostic_clipboard_outcome(None, outcome);
+        res
+    }
+
+    /// Copies all visible/filtered diagnostic entries as a redacted Markdown report using an
+    /// injectable [`ClipboardWriter`], updating status banner and toast notifications cleanly.
+    pub fn copy_all_diagnostic_reports_with<W: ClipboardWriter + ?Sized>(
+        &mut self,
+        writer: &W,
+    ) -> Result<(), TuiError> {
+        let Some((count, report)) = self.filtered_diagnostic_report() else {
+            self.push_no_log_to_copy_error(true);
+            return Err(TuiError::Clipboard(match self.language {
+                Language::En => "No visible diagnostic logs to copy.".to_string(),
+                Language::Vi => "Không có nhật ký nào đang hiển thị để sao chép.".to_string(),
+            }));
+        };
+        if let Err(err) = self.save_diagnostic_report_snapshot(&report) {
+            tracing::debug!(%err, "skipped saving diagnostic report snapshot");
+        }
+        let res = writer.write_text(&report);
+        let outcome = res.as_ref().map(|&()| ()).map_err(ToString::to_string);
+        self.apply_diagnostic_clipboard_outcome(Some(count), outcome);
+        res
+    }
+
+    /// Applies the asynchronous result of a [`TuiEffect::CopyClipboard`] operation.
+    pub fn apply_clipboard_result(&mut self, text: &str, result: Result<(), TuiError>) {
+        if let Some(entry_count) = parse_diagnostic_report_count(text) {
+            let outcome = result.as_ref().map(|&()| ()).map_err(ToString::to_string);
+            self.apply_diagnostic_clipboard_outcome(entry_count, outcome);
+        } else if text.starts_with("https://") || text.starts_with("http://") {
+            match result {
+                Ok(()) => {
+                    let msg = match self.language {
+                        Language::En => format!("Copied release URL to clipboard ({text})"),
+                        Language::Vi => format!("Đã sao chép URL phát hành vào clipboard ({text})"),
+                    };
+                    self.set_banner(StatusLevel::Success, msg);
+                }
+                Err(_) => {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        format!("{}{text}", tr(self.language, "status.clipboard_fallback")),
+                    );
+                }
+            }
+        } else {
+            self.copy_elevation_cmd_with(text, |_| result);
+        }
+    }
+
     /// Copies `cmd` using the provided clipboard writer, falling back to an in-TUI status banner
     /// with the copyable command on headless / display-less systems.
     pub fn copy_elevation_cmd_with<F>(&mut self, cmd: &str, copier: F)
@@ -6965,15 +7606,18 @@ impl AppState {
             }
             ToolsSubView::Optimize => {
                 let mut effects = Vec::new();
+                self.refresh_dev_sweep_steps();
                 if matches!(self.profile.os, OsKind::MacOs { .. }) && self.touchid_status.is_none()
                 {
                     effects.push(TuiEffect::DispatchCore(CoreCommand::GetTouchIdStatus));
                 }
-                if let Some(first_prof) = self.hygiene_profiles_list().first()
-                    && !self.hygiene_timer_statuses.contains_key(&first_prof.name)
+                let profiles = self.hygiene_profiles_list();
+                if let Some(active_prof) =
+                    profiles.get(clamp_index(self.hygiene_profile_selected, profiles.len()))
+                    && !self.hygiene_timer_statuses.contains_key(&active_prof.name)
                 {
                     effects.push(TuiEffect::DispatchCore(CoreCommand::HygieneTimerStatus {
-                        profile_name: first_prof.name.clone(),
+                        profile_name: active_prof.name.clone(),
                     }));
                 }
                 effects
@@ -6981,7 +7625,13 @@ impl AppState {
             ToolsSubView::Permissions => vec![TuiEffect::ProbeSystemPermissions {
                 probe_user_folders: false,
             }],
-            ToolsSubView::Settings => vec![TuiEffect::RefreshDaemonJobs],
+            ToolsSubView::Settings => {
+                let mut effects = vec![TuiEffect::RefreshDaemonJobs];
+                if let Some(probe) = self.start_passwordless_probe_if_needed() {
+                    effects.push(probe);
+                }
+                effects
+            }
             _ => Vec::new(),
         }
     }
@@ -7760,8 +8410,88 @@ impl AppState {
         if self.config.hygiene_profiles.is_empty() {
             default_hygiene_profiles()
         } else {
-            self.config.hygiene_profiles.clone()
+            let mut profiles = self.config.hygiene_profiles.clone();
+            for builtin in default_hygiene_profiles() {
+                if !profiles.iter().any(|p| p.name == builtin.name) {
+                    profiles.push(builtin);
+                }
+            }
+            profiles
         }
+    }
+
+    pub(crate) fn refresh_dev_sweep_steps(&mut self) {
+        let stale_days = self
+            .hygiene_profiles_list()
+            .into_iter()
+            .find(|p| p.is_dev_cache_sweep())
+            .map(|p| p.effective_stale_days(self.config.idle_days))
+            .unwrap_or(broomie_core::DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS);
+        self.dev_sweep_steps = broomie_core::inspect_dev_cache_sweep_steps(stale_days);
+    }
+
+    fn select_dev_cache_sweep_profile(&mut self) -> Option<broomie_core::config::HygieneProfile> {
+        self.refresh_dev_sweep_steps();
+        let profiles = self.hygiene_profiles_list();
+        let idx = profiles.iter().position(|p| p.is_dev_cache_sweep())?;
+        self.hygiene_profile_selected = idx;
+        profiles.into_iter().nth(idx)
+    }
+
+    fn prompt_run_hygiene_profile(
+        &mut self,
+        prof: &broomie_core::config::HygieneProfile,
+        dry_run: bool,
+    ) -> Vec<TuiEffect> {
+        let name = prof.name.clone();
+        if dry_run {
+            self.start_busy(BusyOp::HygieneProfile, None);
+            return vec![TuiEffect::DispatchCore(CoreCommand::RunHygieneProfile {
+                profile_name: name,
+                dry_run: true,
+            })];
+        }
+        let template = if prof.uses_permanent_delete() {
+            tr(self.language, "hygiene.confirm_live_permanent")
+        } else {
+            tr(self.language, "hygiene.confirm_live_trash")
+        };
+        let title = if prof.uses_permanent_delete() {
+            format!(
+                "{} · {}",
+                tr(self.language, "tools.sub_optimize"),
+                tr(self.language, "hygiene.permanent_delete_badge")
+            )
+        } else {
+            tr(self.language, "tools.sub_optimize").to_string()
+        };
+        self.confirm_modal = Some(ConfirmModal {
+            title,
+            message: template.replace("{profile}", &name),
+            action: ConfirmAction::RunHygieneProfile {
+                profile_name: name,
+                dry_run: false,
+            },
+        });
+        Vec::new()
+    }
+
+    fn toggle_hygiene_profile_timer(
+        &mut self,
+        prof: &broomie_core::config::HygieneProfile,
+    ) -> Vec<TuiEffect> {
+        let installed = self
+            .hygiene_timer_statuses
+            .get(&prof.name)
+            .is_some_and(|t| t.installed);
+        let next_enabled = !installed;
+        self.start_busy(BusyOp::HygieneTimer, None);
+        vec![TuiEffect::DispatchCore(CoreCommand::SetHygieneSchedule {
+            profile_name: prof.name.clone(),
+            enabled: next_enabled,
+            interval_hours: prof.interval_hours.max(1),
+            stale_days: prof.stale_days,
+        })]
     }
 
     fn request_clean_external_volume(&mut self) -> Vec<TuiEffect> {
@@ -8322,12 +9052,11 @@ impl AppState {
             0,
             Some(&allowlist_note),
         );
-        self.confirm_modal = Some(ConfirmModal {
-            title: tr(self.language, "privacy.domains").to_string(),
+        self.open_confirm_modal(
+            tr(self.language, "privacy.domains").to_string(),
             message,
-            action: ConfirmAction::CleanExplicitItems { items, mode },
-        });
-        Vec::new()
+            ConfirmAction::CleanExplicitItems { items, mode },
+        )
     }
 
     fn request_clean_cloud_items(&mut self) -> Vec<TuiEffect> {
@@ -8406,15 +9135,14 @@ impl AppState {
                 None,
             )
         };
-        self.confirm_modal = Some(ConfirmModal {
-            title: tr(self.language, "cloud.clean_selected").to_string(),
+        self.open_confirm_modal(
+            tr(self.language, "cloud.clean_selected").to_string(),
             message,
-            action: ConfirmAction::CleanExplicitItems {
+            ConfirmAction::CleanExplicitItems {
                 items: selected,
                 mode: self.cleaner_deletion_mode,
             },
-        });
-        Vec::new()
+        )
     }
 
     fn request_smart_care_run_safe_fixes(&mut self) -> Vec<TuiEffect> {
@@ -8786,12 +9514,21 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .map(|s| format!("\n\n{s}"))
             .unwrap_or_default();
-        match (self.language, self.cleaner_deletion_mode) {
+        let mode = self.active_deletion_mode();
+        let is_dev_cache_op =
+            self.active_tab == TabId::DevCaches && self.dev_subview != DevSubView::GitHygiene;
+        match (self.language, mode) {
             (Language::En, DeletionMode::Trash) => {
                 format!("Move {count} {subject_en} ({size_str}) to Trash?{elev_note}{suffix}")
             }
             (Language::Vi, DeletionMode::Trash) => format!(
                 "Chuyển {count} {subject_vi} ({size_str}) vào Thùng rác?{elev_note}{suffix}"
+            ),
+            (Language::En, DeletionMode::Permanent) if is_dev_cache_op => format!(
+                "Permanently delete {count} {subject_en} ({size_str})?{elev_note}\n\nReclaims disk space immediately instead of moving gigabytes of regenerable dev caches to OS Trash.{suffix}"
+            ),
+            (Language::Vi, DeletionMode::Permanent) if is_dev_cache_op => format!(
+                "Xóa vĩnh viễn {count} {subject_vi} ({size_str})?{elev_note}\n\nGiải phóng dung lượng ổ đĩa ngay lập tức thay vì đẩy hàng GB cache phát triển (có thể tạo lại) vào Thùng rác.{suffix}"
             ),
             (Language::En, DeletionMode::Permanent) => format!(
                 "PERMANENTLY DELETE {count} {subject_en} ({size_str})?{elev_note}\n\n{}{suffix}",
@@ -8817,4 +9554,357 @@ impl AppState {
             ),
         }
     }
+
+    fn emit_sort_banner(&mut self, sort_label: &str, desc: bool) {
+        let arrow = if desc { "↓" } else { "↑" };
+        let msg = match self.language {
+            Language::En => format!("Sort: {sort_label} {arrow}"),
+            Language::Vi => format!("Sắp xếp: {sort_label} {arrow}"),
+        };
+        self.set_banner(StatusLevel::Info, msg);
+    }
+
+    fn cycle_active_cleaner_sort(&mut self) {
+        match self.cleaner_subview {
+            CleanerSubView::Items => {
+                let next = self.cleaner_sort_by.next();
+                self.apply_cleaner_items_sort(Some(next), false);
+            }
+            CleanerSubView::OsTraces => {
+                let next = self.os_trace_sort_by.next();
+                self.apply_os_traces_sort(Some(next), false);
+            }
+            CleanerSubView::DomainPrivacy => {
+                let next = self.domain_sort_by.next();
+                self.apply_domain_sort(Some(next), false);
+            }
+            CleanerSubView::CloudStorage => {
+                let next = self.cloud_sort_by.next();
+                self.apply_cloud_sort(Some(next), false);
+            }
+            CleanerSubView::External => {
+                let next = self.external_sort_by.next();
+                self.apply_external_sort(Some(next), false);
+            }
+        }
+    }
+
+    fn toggle_active_cleaner_sort_dir(&mut self) {
+        match self.cleaner_subview {
+            CleanerSubView::Items => self.apply_cleaner_items_sort(None, true),
+            CleanerSubView::OsTraces => self.apply_os_traces_sort(None, true),
+            CleanerSubView::DomainPrivacy => self.apply_domain_sort(None, true),
+            CleanerSubView::CloudStorage => self.apply_cloud_sort(None, true),
+            CleanerSubView::External => self.apply_external_sort(None, true),
+        }
+    }
+
+    fn sort_active_cleaner_by_size(&mut self) {
+        match self.cleaner_subview {
+            CleanerSubView::Items => {
+                self.cleaner_sort_by = CleanupSortBy::Size;
+                self.cleaner_sort_desc = false;
+                self.apply_cleaner_items_sort(Some(CleanupSortBy::Size), true);
+            }
+            CleanerSubView::OsTraces => {
+                self.os_trace_sort_by = CleanupSortBy::Size;
+                self.os_trace_sort_desc = false;
+                self.apply_os_traces_sort(Some(CleanupSortBy::Size), true);
+            }
+            CleanerSubView::DomainPrivacy => {
+                self.domain_sort_by = DomainSortBy::Size;
+                self.domain_sort_desc = false;
+                self.apply_domain_sort(Some(DomainSortBy::Size), true);
+            }
+            CleanerSubView::CloudStorage => {
+                self.cloud_sort_by = CloudSortBy::Size;
+                self.cloud_sort_desc = false;
+                self.apply_cloud_sort(Some(CloudSortBy::Size), true);
+            }
+            CleanerSubView::External => {
+                self.external_sort_by = CleanupSortBy::Size;
+                self.external_sort_desc = false;
+                self.apply_external_sort(Some(CleanupSortBy::Size), true);
+            }
+        }
+    }
+
+    fn apply_cleaner_items_sort(&mut self, target: Option<CleanupSortBy>, toggle_dir: bool) {
+        let saved = {
+            let items = self.cleaner_items();
+            capture_focus_key(&items, self.cleaner_selected, |i| i.id.clone())
+        };
+        if let Some(next) = target {
+            update_sort_field(
+                &mut self.cleaner_sort_by,
+                &mut self.cleaner_sort_desc,
+                next,
+                next.default_desc(),
+            );
+        } else if toggle_dir {
+            self.cleaner_sort_desc = !self.cleaner_sort_desc;
+        }
+        let items = self.cleaner_items();
+        self.cleaner_selected =
+            restore_focus_index(&items, saved, self.cleaner_selected, |i| i.id.clone());
+        let lbl = self.cleaner_sort_by.label(self.language);
+        let desc = self.cleaner_sort_desc;
+        self.emit_sort_banner(lbl, desc);
+    }
+
+    fn apply_os_traces_sort(&mut self, target: Option<CleanupSortBy>, toggle_dir: bool) {
+        let saved = {
+            let traces = self.filtered_os_traces();
+            capture_focus_key(&traces, self.os_trace_selected, |t| t.id.clone())
+        };
+        if let Some(next) = target {
+            update_sort_field(
+                &mut self.os_trace_sort_by,
+                &mut self.os_trace_sort_desc,
+                next,
+                next.default_desc(),
+            );
+        } else if toggle_dir {
+            self.os_trace_sort_desc = !self.os_trace_sort_desc;
+        }
+        let traces = self.filtered_os_traces();
+        self.os_trace_selected =
+            restore_focus_index(&traces, saved, self.os_trace_selected, |t| t.id.clone());
+        let lbl = self.os_trace_sort_by.label_for_os_traces(self.language);
+        let desc = self.os_trace_sort_desc;
+        self.emit_sort_banner(lbl, desc);
+    }
+
+    fn apply_external_sort(&mut self, target: Option<CleanupSortBy>, toggle_dir: bool) {
+        let saved = {
+            let items = self.filtered_external_volume_items();
+            capture_focus_key(&items, self.external_volume_selected, |i| i.id.clone())
+        };
+        if let Some(next) = target {
+            update_sort_field(
+                &mut self.external_sort_by,
+                &mut self.external_sort_desc,
+                next,
+                next.default_desc(),
+            );
+        } else if toggle_dir {
+            self.external_sort_desc = !self.external_sort_desc;
+        }
+        let items = self.filtered_external_volume_items();
+        self.external_volume_selected =
+            restore_focus_index(&items, saved, self.external_volume_selected, |i| {
+                i.id.clone()
+            });
+        let lbl = self.external_sort_by.label(self.language);
+        let desc = self.external_sort_desc;
+        self.emit_sort_banner(lbl, desc);
+    }
+
+    fn apply_domain_sort(&mut self, target: Option<DomainSortBy>, toggle_dir: bool) {
+        let saved = {
+            let domains = self.filtered_browser_domains();
+            capture_focus_key(&domains, self.domain_selected, |d| d.domain.clone())
+        };
+        if let Some(next) = target {
+            update_sort_field(
+                &mut self.domain_sort_by,
+                &mut self.domain_sort_desc,
+                next,
+                next.default_desc(),
+            );
+        } else if toggle_dir {
+            self.domain_sort_desc = !self.domain_sort_desc;
+        }
+        let domains = self.filtered_browser_domains();
+        self.domain_selected =
+            restore_focus_index(&domains, saved, self.domain_selected, |d| d.domain.clone());
+        let lbl = self.domain_sort_by.label(self.language);
+        let desc = self.domain_sort_desc;
+        self.emit_sort_banner(lbl, desc);
+    }
+
+    fn apply_cloud_sort(&mut self, target: Option<CloudSortBy>, toggle_dir: bool) {
+        let saved = {
+            let items = self.cloud_clean_items();
+            capture_focus_key(&items, self.cloud_selected, |i| i.id.clone())
+        };
+        if let Some(next) = target {
+            update_sort_field(
+                &mut self.cloud_sort_by,
+                &mut self.cloud_sort_desc,
+                next,
+                next.default_desc(),
+            );
+        } else if toggle_dir {
+            self.cloud_sort_desc = !self.cloud_sort_desc;
+        }
+        let items = self.cloud_clean_items();
+        self.cloud_selected =
+            restore_focus_index(&items, saved, self.cloud_selected, |i| i.id.clone());
+        let lbl = self.cloud_sort_by.label(self.language);
+        let desc = self.cloud_sort_desc;
+        self.emit_sort_banner(lbl, desc);
+    }
+
+    fn apply_dev_sort(&mut self, target: Option<DevSortBy>, toggle_dir: bool) {
+        let saved_cache = {
+            let items = self.dev_items();
+            capture_focus_key(&items, self.dev_selected, |i| i.id.clone())
+        };
+        let saved_ai = {
+            let rows = self.ai_model_rows();
+            capture_focus_key(&rows, self.ai_model_selected, |r| *r)
+        };
+        let saved_agent = {
+            let entries = self.filtered_agent_storage_entries();
+            capture_focus_key(&entries, self.agent_storage_selected, |e| e.id.clone())
+        };
+        let saved_git = {
+            let rows = self.git_hygiene_rows();
+            capture_focus_key(&rows, self.git_hygiene_selected, |r| *r)
+        };
+        let saved_infra = {
+            let rows = self.dev_infra_rows();
+            capture_focus_key(&rows, self.dev_infra_selected, |r| *r)
+        };
+
+        if let Some(next) = target {
+            update_sort_field(
+                &mut self.dev_sort_by,
+                &mut self.dev_sort_desc,
+                next,
+                next.default_desc(),
+            );
+        } else if toggle_dir {
+            self.dev_sort_desc = !self.dev_sort_desc;
+        }
+
+        let items = self.dev_items();
+        self.dev_selected =
+            restore_focus_index(&items, saved_cache, self.dev_selected, |i| i.id.clone());
+        let ai_rows = self.ai_model_rows();
+        self.ai_model_selected =
+            restore_focus_index(&ai_rows, saved_ai, self.ai_model_selected, |r| *r);
+        let agent_entries = self.filtered_agent_storage_entries();
+        self.agent_storage_selected = restore_focus_index(
+            &agent_entries,
+            saved_agent,
+            self.agent_storage_selected,
+            |e| e.id.clone(),
+        );
+        let git_rows = self.git_hygiene_rows();
+        self.git_hygiene_selected =
+            restore_focus_index(&git_rows, saved_git, self.git_hygiene_selected, |r| *r);
+        let infra_rows = self.dev_infra_rows();
+        self.dev_infra_selected =
+            restore_focus_index(&infra_rows, saved_infra, self.dev_infra_selected, |r| *r);
+
+        let lbl = self.dev_sort_by.label(self.language);
+        let desc = self.dev_sort_desc;
+        self.emit_sort_banner(lbl, desc);
+    }
+
+    fn apply_orphan_sort(&mut self, target: Option<OrphanSortBy>, toggle_dir: bool) {
+        let saved = {
+            let entries = self.filtered_orphaned_app_data();
+            capture_focus_key(&entries, self.orphan_selected, |e| e.id.clone())
+        };
+        if let Some(next) = target {
+            update_sort_field(
+                &mut self.orphan_sort_by,
+                &mut self.orphan_sort_desc,
+                next,
+                next.default_desc(),
+            );
+        } else if toggle_dir {
+            self.orphan_sort_desc = !self.orphan_sort_desc;
+        }
+        let entries = self.filtered_orphaned_app_data();
+        self.orphan_selected =
+            restore_focus_index(&entries, saved, self.orphan_selected, |e| e.id.clone());
+        let lbl = self.orphan_sort_by.label(self.language);
+        let desc = self.orphan_sort_desc;
+        self.emit_sort_banner(lbl, desc);
+    }
+
+    fn set_cleaner_category_filter(&mut self, filter: CleanerCategoryFilter) {
+        let saved = {
+            let items = self.cleaner_items();
+            capture_focus_key(&items, self.cleaner_selected, |i| i.id.clone())
+        };
+        self.cleaner_category_filter = filter;
+        let items = self.cleaner_items();
+        self.cleaner_selected = restore_focus_index(&items, saved, 0, |i| i.id.clone());
+        self.inspector_scroll = 0;
+        self.inspector_max_scroll = None;
+    }
+
+    fn set_domain_filter_mode(&mut self, mode: DomainFilterMode) {
+        let saved = {
+            let domains = self.filtered_browser_domains();
+            capture_focus_key(&domains, self.domain_selected, |d| d.domain.clone())
+        };
+        self.domain_filter_mode = mode;
+        let domains = self.filtered_browser_domains();
+        self.domain_selected = restore_focus_index(&domains, saved, 0, |d| d.domain.clone());
+        self.inspector_scroll = 0;
+        self.inspector_max_scroll = None;
+    }
+
+    fn set_dev_ecosystem_filter(&mut self, eco: Option<DevEcosystem>) {
+        let saved = {
+            let items = self.dev_items();
+            capture_focus_key(&items, self.dev_selected, |i| i.id.clone())
+        };
+        self.dev_ecosystem_filter = eco;
+        let items = self.dev_items();
+        self.dev_selected = restore_focus_index(&items, saved, 0, |i| i.id.clone());
+        self.inspector_scroll = 0;
+        self.inspector_max_scroll = None;
+    }
+
+    fn set_orphan_confidence_filter(&mut self, conf: OrphanConfidenceFilter) {
+        let saved = {
+            let entries = self.filtered_orphaned_app_data();
+            capture_focus_key(&entries, self.orphan_selected, |e| e.id.clone())
+        };
+        self.orphan_confidence_filter = conf;
+        let entries = self.filtered_orphaned_app_data();
+        self.orphan_selected = restore_focus_index(&entries, saved, 0, |e| e.id.clone());
+        self.inspector_scroll = 0;
+        self.inspector_max_scroll = None;
+        self.mark_dirty_and_clamp_selections();
+    }
+}
+
+fn update_sort_field<S: Copy + Eq>(
+    sort_by: &mut S,
+    sort_desc: &mut bool,
+    target: S,
+    default_desc: bool,
+) {
+    if *sort_by == target {
+        *sort_desc = !*sort_desc;
+    } else {
+        *sort_by = target;
+        *sort_desc = default_desc;
+    }
+}
+
+fn capture_focus_key<T, K>(items: &[T], selected: usize, key: impl Fn(&T) -> K) -> Option<K> {
+    items.get(clamp_index(selected, items.len())).map(key)
+}
+
+fn restore_focus_index<T, K: PartialEq>(
+    items: &[T],
+    saved: Option<K>,
+    fallback: usize,
+    key: impl Fn(&T) -> K,
+) -> usize {
+    if let Some(saved_key) = saved
+        && let Some(pos) = items.iter().position(|item| key(item) == saved_key)
+    {
+        return pos;
+    }
+    clamp_index(fallback, items.len())
 }

@@ -5,7 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
-use crate::app::{AppState, ConfirmAction, TabId, clamp_index};
+use crate::app::{AppState, ConfirmAction, StatusLevel, TabId, ToolsSubView, clamp_index};
 use crate::components::widgets::{
     format_bytes, format_elevation_tool_label, glyphs, wrapped_line_count,
 };
@@ -159,27 +159,50 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     apply_backdrop_scrim(frame, area, &palette);
 
     let has_uninstall_review = state.uninstall_review.is_some();
+    let is_update_modal = matches!(
+        modal.action,
+        ConfirmAction::ApplyUpdate | ConfirmAction::ForceApplyUpdate
+    );
+    let has_bg_warning = matches!(modal.action, ConfirmAction::ApplyUpdate)
+        && state.has_active_background_for_update();
     let popup = if has_uninstall_review {
         adaptive_modal_rect(area, 78, 72, 60, 16)
-    } else if matches!(
-        modal.action,
-        ConfirmAction::ApplyOptimization(_) | ConfirmAction::ApplyUpdate
-    ) {
-        adaptive_modal_rect(area, 74, 58, 56, 12)
+    } else if matches!(modal.action, ConfirmAction::ApplyOptimization(_)) || is_update_modal {
+        adaptive_modal_rect(area, 76, 62, 58, 13)
     } else {
         adaptive_modal_rect(area, 64, 42, 54, 10)
     };
     frame.render_widget(Clear, popup);
 
+    let is_danger_modal = matches!(
+        modal.action,
+        ConfirmAction::ForceApplyUpdate | ConfirmAction::RecoveryEmptyTrash
+    ) || matches!(
+        &modal.action,
+        ConfirmAction::RunHygieneProfile {
+            profile_name,
+            dry_run: false,
+        } if profile_name == broomie_core::DEV_CACHE_SWEEP_PROFILE_NAME
+    ) || has_bg_warning;
+    let border_color = if is_danger_modal {
+        palette.danger
+    } else {
+        palette.warning
+    };
+    let title_color = if is_danger_modal {
+        palette.danger
+    } else {
+        palette.warning
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(palette.warning))
+        .border_style(Style::default().fg(border_color))
         .style(palette.elevated_surface_style())
         .title(Line::from(Span::styled(
             format!(" {} ", modal.title),
             Style::default()
-                .fg(palette.warning)
+                .fg(title_color)
                 .add_modifier(Modifier::BOLD),
         )));
     let inner = block.inner(popup);
@@ -350,22 +373,92 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .constraints([Constraint::Min(2), Constraint::Length(2)])
         .split(inner);
 
-    let body = Paragraph::new(modal.message.clone())
+    let mut body_text = ratatui::text::Text::from(modal.message.clone());
+    if let Some((level, badge)) = state.confirm_modal_elevation_badge() {
+        let badge_style = match level {
+            StatusLevel::Success => palette.pill_success_style(),
+            StatusLevel::Info => palette.pill_accent_style(),
+            _ => palette.pill_warning_style(),
+        };
+        let prefix = if level == StatusLevel::Success {
+            "✓ "
+        } else {
+            "• "
+        };
+        body_text.lines.push(Line::from(""));
+        body_text.lines.push(Line::from(Span::styled(
+            format!(" {prefix}{badge} "),
+            badge_style,
+        )));
+    }
+    let body = Paragraph::new(body_text)
         .wrap(Wrap { trim: false })
         .style(palette.elevated_surface_style());
     frame.render_widget(body, chunks[0]);
 
-    let footer_line = Line::from(vec![
-        Span::styled(
-            format!(" {} ", tr(state.language, "modal.btn_confirm")),
-            palette.pill_success_style(),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!(" {} ", tr(state.language, "modal.btn_cancel")),
-            palette.pill_secondary_style(),
-        ),
-    ]);
+    let footer_spans = match modal.action {
+        ConfirmAction::ForceApplyUpdate => vec![
+            Span::styled(
+                format!(" [Enter/y] {} ", tr(state.language, "update.force_btn")),
+                palette.pill_danger_style(),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                palette.pill_secondary_style(),
+            ),
+        ],
+        ConfirmAction::ApplyUpdate => vec![
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.btn_confirm")),
+                if has_bg_warning {
+                    palette.muted_style()
+                } else {
+                    palette.pill_success_style()
+                },
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!(" [f] {} ", tr(state.language, "update.force_btn")),
+                if has_bg_warning {
+                    palette.pill_danger_style()
+                } else {
+                    palette.pill_warning_style()
+                },
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                palette.pill_secondary_style(),
+            ),
+        ],
+        ConfirmAction::RecoveryEmptyTrash => {
+            let danger_btn = match state.language {
+                Language::En => "[Enter/y] Empty Trash Permanently",
+                Language::Vi => "[Enter/y] Dọn sạch Thùng rác vĩnh viễn",
+            };
+            vec![
+                Span::styled(format!(" {danger_btn} "), palette.pill_danger_style()),
+                Span::raw("  "),
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                    palette.pill_secondary_style(),
+                ),
+            ]
+        }
+        _ => vec![
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.btn_confirm")),
+                palette.pill_success_style(),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                palette.pill_secondary_style(),
+            ),
+        ],
+    };
+    let footer_line = Line::from(footer_spans);
     frame.render_widget(
         Paragraph::new(footer_line)
             .wrap(Wrap { trim: false })
@@ -831,18 +924,18 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         TabId::Dashboard => tr(state.language, "help.tab_dashboard"),
         TabId::Cleaner => match state.language {
             broomie_core::Language::En => {
-                "  [f] Category/Domain filter  [Space/a] Select/Safe  [F] Clean Safe Items  [u] Protect domain  [p/m] Plan/Shred"
+                "  [o/O] Sort & dir ([v/O] External)  [f] Filter  [Space/a] Select/Safe  [F] Clean Safe  [E] Empty Trash  [p/m] Plan/Shred"
             }
             broomie_core::Language::Vi => {
-                "  [f] Lọc nhóm/Tên miền  [Space/a] Chọn/An toàn  [F] Dọn mục an toàn  [u] Bảo vệ tên miền  [p/m] Kế hoạch/Hủy"
+                "  [o/O] Sắp xếp & chiều ([v/O] Ổ ngoài)  [f] Lọc  [Space/a] Chọn/An toàn  [F] Dọn an toàn  [E] Dọn Thùng rác  [p/m] Kế hoạch/Hủy"
             }
         },
         TabId::DevCaches => match state.language {
             broomie_core::Language::En => {
-                "  [f] Ecosystem filter  [Space/a] Select/Safe  [c] Clean/Remove Worktrees  [h/l] Subview"
+                "  [o/O] Sort & dir (Size/Name/Risk/Eco)  [f] Ecosystem filter  [Space/a] Select/Safe  [c] Clean/Remove Worktrees  [h/l] Subview"
             }
             broomie_core::Language::Vi => {
-                "  [f] Lọc hệ sinh thái  [Space/a] Chọn/An toàn  [c] Dọn/Xóa Worktree  [h/l] Mục con"
+                "  [o/O] Sắp xếp & chiều (Dung lượng/Tên/Rủi ro/Hệ)  [f] Lọc hệ sinh thái  [Space/a] Chọn/An toàn  [c] Dọn/Xóa Worktree  [h/l] Mục con"
             }
         },
         TabId::Disk => match state.language {
@@ -856,22 +949,36 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         TabId::Monitor => tr(state.language, "help.tab_monitor"),
         TabId::Agents => tr(state.language, "help.tab_agents"),
         TabId::JunkRadar => tr(state.language, "help.tab_radar"),
-        TabId::Tools => tr(state.language, "help.tab_tools"),
+        TabId::Tools => match (state.tools_subview, state.language) {
+            (ToolsSubView::Orphans, Language::En) => {
+                "  [o/O] Sort & dir (Size/Confidence/Name/Kind)  [f] Confidence filter  [Space/a] Select/High  [c] Clean  [h/l] Subview"
+            }
+            (ToolsSubView::Orphans, Language::Vi) => {
+                "  [o/O] Sắp xếp & chiều (Dung lượng/Độ tin cậy/Tên/Loại)  [f] Lọc độ tin cậy  [Space/a] Chọn/Cao  [c] Dọn  [h/l] Mục"
+            }
+            (ToolsSubView::Apps, Language::En) => {
+                "  [o/O] Sort & dir (Name/Size/Date/Source)  [f/x/u] Reset/Force/Review  [b/D] Trace  [h/l] Subview  [w] Inspector"
+            }
+            (ToolsSubView::Apps, Language::Vi) => {
+                "  [o/O] Sắp xếp & chiều (Tên/Dung lượng/Ngày/Nguồn)  [f/x/u] Đặt lại/Gỡ/Xem  [b/D] Theo dõi  [h/l] Mục  [w] Chi tiết"
+            }
+            _ => tr(state.language, "help.tab_tools"),
+        },
         TabId::Logs => match state.language {
             broomie_core::Language::En => {
-                "  [f] Severity filter  [o] Origin filter (All/Current/History)  [y] Copy report  [x] Clear logs"
+                "  [f] Level  [o] Origin  [y] Report  [Y] Copy All  [e] Save  [x] Clear"
             }
             broomie_core::Language::Vi => {
-                "  [f] Lọc mức độ  [o] Lọc nguồn phiên (Tất cả/Hiện tại/Lịch sử)  [y] Chép báo cáo  [x] Xóa log"
+                "  [f] Mức  [o] Phiên  [y] Báo cáo  [Y] Chép tất cả  [e] Lưu  [x] Xóa"
             }
         },
         TabId::Update => tr(state.language, "help.tab_update"),
         TabId::Recovery => match state.language {
             broomie_core::Language::En => {
-                "  [/]  Subview  [u] 1-Click Undo  [Space/c] Select/Export  [s/m/p] Scan/Mode/Preview"
+                "  [/]  Subview  [u] 1-Click Undo  [E] Empty Trash  [Space/c] Select/Export  [s/m/p] Scan/Mode/Preview"
             }
             broomie_core::Language::Vi => {
-                "  [/]  Mục  [u] Hoàn tác 1 chạm  [Space/c] Chọn/Xuất  [s/m/p] Quét/Chế độ/Xem trước"
+                "  [/]  Mục  [u] Hoàn tác 1 chạm  [E] Dọn sạch Thùng rác  [Space/c] Chọn/Xuất  [s/m/p] Quét/Chế độ/Xem trước"
             }
         },
     };
@@ -915,13 +1022,28 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         Line::from(tr(state.language, "help.ops_select")),
         Line::from(tr(state.language, "help.ops_safe")),
         Line::from(tr(state.language, "help.ops_clean")),
+        Line::from(match state.language {
+            broomie_core::Language::En => {
+                "  Cleanup Sort     [o] Cycle (Size/Name/Risk/Cat/Eco)  [O] Asc/Desc  ([v] External)"
+            }
+            broomie_core::Language::Vi => {
+                "  Sắp xếp dọn dẹp  [o] Đổi (Dung lượng/Tên/Rủi ro/Nhóm)  [O] Tăng/Giảm  ([v] Ổ ngoài)"
+            }
+        }),
         Line::from(tr(state.language, "help.ops_elevate")),
         Line::from(tr(state.language, "help.ops_elev_modal")),
         Line::from(tr(state.language, "help.ops_monitor")),
         Line::from(tr(state.language, "help.ops_radar")),
         Line::from(tr(state.language, "help.ops_agents")),
         Line::from(tr(state.language, "help.ops_disk")),
-        Line::from(tr(state.language, "help.ops_logs")),
+        Line::from(match state.language {
+            broomie_core::Language::En => {
+                "  Logs & Toasts    [f/o] Filter  [y/Y] Report/All  [e] Save  [x] Clear  [d] Toasts"
+            }
+            broomie_core::Language::Vi => {
+                "  Nhật ký & Toast  [f/o] Lọc  [y/Y] Báo cáo/Tất cả  [e] Lưu  [x] Xóa  [d] Toast"
+            }
+        }),
         Line::from(tr(state.language, "help.ops_mouse")),
     ];
 

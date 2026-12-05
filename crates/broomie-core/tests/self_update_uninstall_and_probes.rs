@@ -203,7 +203,7 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *broomie-aarch6
 }
 
 #[tokio::test]
-async fn mock_core_backend_emits_m2_events_and_respects_keep_data() {
+async fn mock_core_backend_emits_orphan_outdated_hw_net_events_and_respects_keep_data() {
     let mock = MockCoreBackend::new();
 
     let orphan_evs = dispatch(&mock, CoreCommand::ScanOrphanedAppData).await;
@@ -293,7 +293,7 @@ async fn mock_core_backend_emits_m2_events_and_respects_keep_data() {
 }
 
 #[tokio::test]
-async fn real_core_backend_handles_m2_commands_read_only_and_keep_data() {
+async fn real_core_backend_handles_orphan_outdated_hw_net_read_only_and_keep_data() {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");
     let orphan_bundle = home.join(".local/share/com.example.retired-suite");
@@ -317,7 +317,7 @@ async fn real_core_backend_handles_m2_commands_read_only_and_keep_data() {
     let paths = StandardPaths::for_home(home.clone());
     let profile = linux_x86_64_profile();
 
-    // First verify read-only mode allows all 4 new M2 read-only commands.
+    // First verify read-only mode allows all 4 read-only orphan, outdated, hardware, and network commands.
     let ro_backend = RealCoreBackend::with_context(
         profile.clone(),
         paths.clone(),

@@ -1399,13 +1399,33 @@ pub fn unified_empty_state(
     apply_card_surface(panel, theme, k.radius.lg)
 }
 
-/// Renders the shared 4-way Deletion Mode selector bar (`Dry-Run`, `Trash`, `Permanent`, `Shred`).
-/// Uses compact wrap-safe pill buttons so it fits cleanly inside both wide toolbars and narrow
-/// 330px right-hand inspector drawers without horizontal overflow.
+/// Renders the shared 4-way Deletion Mode selector bar (`Dry-Run`, `Trash`, `Permanent`, `Shred`)
+/// for general cleanup tabs, highlighting destructive modes and showing the safety auto-reset note.
 pub fn deletion_mode_bar<S: 'static>(
     theme: &BroomieTheme,
     lang: Language,
     current: DeletionMode,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    render_deletion_mode_bar(theme, lang, current, true, dispatch)
+}
+
+/// Renders the Developer Cleanup Deletion Mode selector bar where `Permanent` is the calm
+/// non-resetting default for regenerable dev caches (`Shred` remains danger-highlighted).
+pub fn dev_deletion_mode_bar<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    current: DeletionMode,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    render_deletion_mode_bar(theme, lang, current, false, dispatch)
+}
+
+fn render_deletion_mode_bar<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    current: DeletionMode,
+    auto_reset_to_trash: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -1429,7 +1449,9 @@ pub fn deletion_mode_bar<S: 'static>(
     for (mode, label) in modes {
         let active = mode == current;
         let variant = if active {
-            if matches!(mode, DeletionMode::Permanent | DeletionMode::Shred) {
+            if mode == DeletionMode::Shred
+                || (auto_reset_to_trash && mode == DeletionMode::Permanent)
+            {
                 ButtonVariant::Danger
             } else {
                 ButtonVariant::Submit
@@ -1462,7 +1484,7 @@ pub fn deletion_mode_bar<S: 'static>(
         )
         .child(pills);
 
-    if matches!(current, DeletionMode::Permanent | DeletionMode::Shred) {
+    if auto_reset_to_trash && matches!(current, DeletionMode::Permanent | DeletionMode::Shred) {
         wrap = wrap.child(status_pill(
             theme,
             tr(lang, "delete_mode.auto_reset_note"),
@@ -1472,6 +1494,76 @@ pub fn deletion_mode_bar<S: 'static>(
         ));
     }
     wrap
+}
+
+/// Descriptor for a single criterion pill inside [`sort_controls_bar`].
+pub struct SortPillItem<'a> {
+    pub label: &'a str,
+    pub key: String,
+    pub active: bool,
+    pub action: GuiAction,
+}
+
+/// Renders a compact, wrap-safe UI 2.0 Sort pill group (`Sort: [Opt1] ... [↓ Desc | ↑ Asc]`)
+/// matching the Orphaned App Data / Installed Apps pattern across all Cleanup views.
+#[allow(clippy::too_many_arguments)]
+pub fn sort_controls_bar<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    bar_key: impl Into<String>,
+    items: &[SortPillItem<'_>],
+    desc: bool,
+    dir_btn_key: impl Into<String>,
+    toggle_dir_action: GuiAction,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let mut bar = row()
+        .key(bar_key.into())
+        .shrink()
+        .min_w(0.0)
+        .gap(5.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(format!("{}:", tr(lang, "key.sort")))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+
+    for item in items {
+        let action = item.action.clone();
+        bar = bar.child(
+            Button::new(item.label)
+                .variant(if item.active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, action.clone());
+                })
+                .build(k)
+                .key(item.key.clone()),
+        );
+    }
+
+    let dir_label = if desc {
+        tr(lang, "gui.sort.dir_desc")
+    } else {
+        tr(lang, "gui.sort.dir_asc")
+    };
+    bar.child(
+        Button::new(dir_label)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, toggle_dir_action.clone());
+            })
+            .build(k)
+            .key(dir_btn_key.into()),
+    )
 }
 
 /// Renders a horizontal divider using the kit's tokens.

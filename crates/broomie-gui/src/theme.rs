@@ -14,7 +14,7 @@ use broomie_core::cleaners::RiskLevel;
 use broomie_core::monitor::{AgentState, HealthGrade};
 use broomie_core::{DiagnosticLevel, OptimizationSeverity};
 use rune::{Color, ColorScheme, Family, Shadow, TextStyle};
-use rune_kit::{Kit, PaletteFocus, PaletteSeed, StateColors};
+use rune_kit::{DialogMetrics, Kit, PaletteFocus, PaletteSeed, StateColors};
 
 use crate::state::DevEcosystem;
 
@@ -454,6 +454,108 @@ impl BroomieTheme {
         kit.c.warning = state_role(stops.bg_base, warn_fg, high_contrast);
         kit.c.danger = state_role(stops.bg_base, danger_fg, high_contrast);
         kit.c.info = state_role(stops.bg_base, info_fg, high_contrast);
+
+        // Modal backdrop scrim & crisp elevated modal perimeter across all themes.
+        // Kit::from_palette_focus defaults scrim to black@30% and overlay to a weak drop shadow
+        // with border_base ring; tune them so modals separate cleanly from the underlying page
+        // with zero visual bleed-through.
+        kit.c.scrim = if high_contrast {
+            Color::BLACK.alpha(0.76)
+        } else if is_light {
+            Color::BLACK.alpha(0.45)
+        } else {
+            Color::BLACK.alpha(0.64)
+        };
+
+        // Bake final `border_base` into non-overlay elevation rings so `elevation.overlay` can
+        // carry a distinct, crisper `border_strong` modal outline without `kit.ring` overwriting it.
+        let base_ring = kit.c.border_base;
+        for shadows in [
+            &mut kit.elevation.raised,
+            &mut kit.elevation.floating,
+            &mut kit.elevation.button_neutral,
+            &mut kit.elevation.button_contrast,
+            &mut kit.elevation.elements,
+            &mut kit.elevation.switch_off,
+            &mut kit.elevation.switch_on,
+            &mut kit.elevation.md,
+            &mut kit.elevation.knob,
+        ] {
+            for shadow in shadows.iter_mut() {
+                if shadow.blur == 0.0 {
+                    shadow.color = base_ring;
+                }
+            }
+        }
+        kit.ring = None;
+        kit.elevation.overlay = if high_contrast {
+            vec![Shadow {
+                x: 0.0,
+                y: 0.0,
+                blur: 0.0,
+                spread: 1.5,
+                color: kit.c.border_strong,
+                inset: false,
+            }]
+        } else if is_light {
+            vec![
+                Shadow {
+                    x: 0.0,
+                    y: 16.0,
+                    blur: 40.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.20),
+                    inset: false,
+                },
+                Shadow {
+                    x: 0.0,
+                    y: 4.0,
+                    blur: 12.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.10),
+                    inset: false,
+                },
+                Shadow {
+                    x: 0.0,
+                    y: 0.0,
+                    blur: 0.0,
+                    spread: 1.0,
+                    color: kit.c.border_strong,
+                    inset: false,
+                },
+            ]
+        } else {
+            vec![
+                Shadow {
+                    x: 0.0,
+                    y: 18.0,
+                    blur: 44.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.62),
+                    inset: false,
+                },
+                Shadow {
+                    x: 0.0,
+                    y: 4.0,
+                    blur: 14.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.36),
+                    inset: false,
+                },
+                Shadow {
+                    x: 0.0,
+                    y: 0.0,
+                    blur: 0.0,
+                    spread: 1.0,
+                    color: kit.c.border_strong,
+                    inset: false,
+                },
+            ]
+        };
+        kit.metrics.dialog = Some(DialogMetrics {
+            radius: kit.radius.lg,
+            ..DialogMetrics::kit(&kit)
+        });
 
         let (surface_glass, border_rim_top, border_rim_bottom, card_shadow, accent_glow) =
             if high_contrast {
@@ -895,5 +997,51 @@ mod tests {
             theme.ecosystem_color(DevEcosystem::Rust),
             theme.ecosystem_color(DevEcosystem::NodeJs)
         );
+    }
+
+    #[test]
+    fn modal_surfaces_are_opaque_with_distinct_scrim_and_perimeter_elevation_across_all_themes() {
+        let cases = [
+            (ThemeKind::StudioLight, false, 0.40_f32),
+            (ThemeKind::StudioLight, true, 0.40),
+            (ThemeKind::Adaptive, false, 0.40),
+            (ThemeKind::Adaptive, true, 0.60),
+            (ThemeKind::Catppuccin, true, 0.60),
+            (ThemeKind::TokyoNight, true, 0.60),
+            (ThemeKind::Gruvbox, true, 0.60),
+            (ThemeKind::Dracula, true, 0.60),
+            (ThemeKind::Nord, true, 0.60),
+            (ThemeKind::HighContrast, true, 0.70),
+        ];
+        for (kind, system_dark, min_scrim_alpha) in cases {
+            let theme = BroomieTheme::resolve(kind, system_dark);
+            let c = &theme.kit.c;
+            assert!(
+                (c.layer_01.a - 1.0).abs() < f32::EPSILON,
+                "{kind:?} (system_dark={system_dark}): dialog surface layer_01 must be fully opaque"
+            );
+            assert!(
+                (c.layer_02.a - 1.0).abs() < f32::EPSILON,
+                "{kind:?} (system_dark={system_dark}): inset surface layer_02 must be fully opaque"
+            );
+            assert!(
+                c.scrim.a >= min_scrim_alpha,
+                "{kind:?} (system_dark={system_dark}): modal scrim alpha {:.2} < {min_scrim_alpha:.2}",
+                c.scrim.a
+            );
+            assert!(
+                theme
+                    .kit
+                    .elevation
+                    .overlay
+                    .iter()
+                    .any(|s| s.blur == 0.0 && s.spread >= 1.0),
+                "{kind:?} (system_dark={system_dark}): overlay elevation must include crisp perimeter ring"
+            );
+            assert!(
+                theme.kit.metrics.dialog.is_some(),
+                "{kind:?}: dialog metrics must be configured"
+            );
+        }
     }
 }

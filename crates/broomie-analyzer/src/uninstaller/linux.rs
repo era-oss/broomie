@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use broomie_platform::{PackageManager, PlatformProfile, StandardPaths};
@@ -13,7 +14,10 @@ pub(super) fn collect_linux_installed_apps(
     paths: &StandardPaths,
     apps: &mut Vec<InstalledApp>,
 ) {
-    collect_linux_desktop_apps(paths, apps);
+    let mut resolver = LinuxIconThemeResolver::for_paths(paths);
+    let desktop_icon_lookup = collect_linux_desktop_apps(paths, &mut resolver, apps);
+
+    let pkg_start_idx = apps.len();
     if profile.has_pkg_manager(PackageManager::Pacman)
         && let Some(out) = run_command_optional_c_locale("pacman", &["-Qi"])
     {
@@ -46,6 +50,20 @@ pub(super) fn collect_linux_installed_apps(
         )
     {
         apps.extend(parse_flatpak_list(&out));
+    }
+
+    // Enrich package-manager and Flatpak entries using the already-parsed `.desktop` icon map
+    // (zero extra filesystem walks for pacman/apt/dnf) plus direct Flatpak app-ID icon lookup.
+    for app in &mut apps[pkg_start_idx..] {
+        if app.icon_path.is_some() {
+            continue;
+        }
+        let id_lower = app.identifier.to_ascii_lowercase();
+        if let Some(icon) = lookup_desktop_icon_for_pkg(&desktop_icon_lookup, &id_lower) {
+            app.icon_path = Some(icon);
+        } else if app.source == AppSource::Flatpak {
+            app.icon_path = resolver.resolve(&app.identifier);
+        }
     }
 }
 
@@ -96,13 +114,472 @@ fn xdg_data_root(paths: &StandardPaths) -> PathBuf {
     paths.home.join(".local").join("share")
 }
 
-fn collect_linux_desktop_apps(paths: &StandardPaths, out: &mut Vec<InstalledApp>) {
-    let mut dirs = vec![xdg_data_root(paths).join("applications")];
+const LINUX_ICON_EXTENSIONS: &[&str] = &["png", "svg", "svgz", "ico", "webp", "jpg", "jpeg", "bmp"];
+const LINUX_SCALABLE_EXTENSIONS: &[&str] = &["svg", "svgz", "png"];
+
+const PREFERRED_THEME_SUBDIRS: &[&str] = &[
+    // Primary apps context ordered by crispness for 28-48pt @1x-2x UI rendering
+    "128x128/apps",
+    "64x64/apps",
+    "96x96/apps",
+    "scalable/apps",
+    "256x256/apps",
+    "48x48/apps",
+    "128x128@2/apps",
+    "64x64@2/apps",
+    "512x512/apps",
+    "32x32/apps",
+    // Breeze-style `{context}/{size}` layout
+    "apps/64",
+    "apps/48",
+    "apps/scalable",
+    "apps/128",
+    "apps/32",
+    // Secondary desktop contexts occasionally referenced by `.desktop` `Icon=` keys
+    "128x128/categories",
+    "64x64/categories",
+    "scalable/categories",
+    "48x48/categories",
+    "128x128/devices",
+    "64x64/devices",
+    "scalable/devices",
+    "48x48/devices",
+    "128x128/mimetypes",
+    "64x64/mimetypes",
+    "scalable/mimetypes",
+    "48x48/mimetypes",
+    "128x128/places",
+    "64x64/places",
+    "scalable/places",
+    "48x48/places",
+    "scalable/status",
+    "scalable/actions",
+    "preferences/32",
+    "devices/64",
+    "places/64",
+];
+
+const FALLBACK_ICON_THEMES: &[&str] = &[
+    "hicolor",
+    "Papirus",
+    "Papirus-Dark",
+    "Adwaita",
+    "breeze",
+    "breeze-dark",
+    "Yaru",
+];
+
+fn is_supported_icon_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            LINUX_ICON_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
+fn resolve_absolute_icon_path(raw: &str) -> Option<PathBuf> {
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return None;
+    }
+    if p.is_file() && is_supported_icon_ext(p) {
+        return Some(p.to_path_buf());
+    }
+    if p.extension().is_none() {
+        for ext in ["png", "svg", "svgz", "ico"] {
+            let candidate = PathBuf::from(format!("{raw}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn read_gtk_icon_theme(path: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("gtk-icon-theme-name")
+        {
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_kde_icon_theme(path: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut in_icons = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_icons = trimmed == "[Icons]";
+            continue;
+        }
+        if in_icons
+            && let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "Theme"
+        {
+            let val = v.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn detect_active_linux_icon_theme(paths: &StandardPaths) -> Option<String> {
+    let config_root = parent_or_self_for_app_root(&paths.config_dir);
+    for candidate in [
+        config_root.join("gtk-4.0").join("settings.ini"),
+        config_root.join("gtk-3.0").join("settings.ini"),
+        paths
+            .home
+            .join(".config")
+            .join("gtk-4.0")
+            .join("settings.ini"),
+        paths
+            .home
+            .join(".config")
+            .join("gtk-3.0")
+            .join("settings.ini"),
+    ] {
+        if let Some(theme) = read_gtk_icon_theme(&candidate) {
+            return Some(theme);
+        }
+    }
+    for candidate in [
+        config_root.join("kdeglobals"),
+        paths.home.join(".config").join("kdeglobals"),
+    ] {
+        if let Some(theme) = read_kde_icon_theme(&candidate) {
+            return Some(theme);
+        }
+    }
+    None
+}
+
+fn read_theme_inherits(icon_roots: &[PathBuf], theme: &str) -> Vec<String> {
+    let mut inherited = Vec::new();
+    for root in icon_roots {
+        let index_path = root.join(theme).join("index.theme");
+        let Ok(content) = std::fs::read_to_string(&index_path) else {
+            continue;
+        };
+        let mut in_icon_theme = false;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_icon_theme = trimmed == "[Icon Theme]";
+                continue;
+            }
+            if !in_icon_theme {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == "Inherits"
+            {
+                for parent in v.split(',') {
+                    let p = parent.trim();
+                    if !p.is_empty() && !inherited.iter().any(|existing: &String| existing == p) {
+                        inherited.push(p.to_string());
+                    }
+                }
+            }
+        }
+        if !inherited.is_empty() {
+            break;
+        }
+    }
+    inherited
+}
+
+fn expand_theme_chain(icon_roots: &[PathBuf], seeds: &[String]) -> Vec<String> {
+    let mut ordered = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+
+    for seed in seeds {
+        let s = seed.trim();
+        if !s.is_empty() && visited.insert(s.to_string()) {
+            queue.push_back(s.to_string());
+        }
+    }
+    while let Some(theme) = queue.pop_front() {
+        ordered.push(theme.clone());
+        if ordered.len() >= 12 {
+            break;
+        }
+        for parent in read_theme_inherits(icon_roots, &theme) {
+            if visited.insert(parent.clone()) {
+                queue.push_back(parent);
+            }
+        }
+    }
+    for fallback in FALLBACK_ICON_THEMES {
+        if visited.insert((*fallback).to_string()) {
+            ordered.push((*fallback).to_string());
+        }
+    }
+    ordered
+}
+
+struct LinuxIconThemeResolver {
+    /// Existing theme subdirectories `(dir, is_scalable)` ordered by theme & size priority.
+    search_dirs: Vec<(PathBuf, bool)>,
+    /// Existing flat pixmaps directories.
+    pixmap_dirs: Vec<PathBuf>,
+    /// Per-scan memoization cache keyed by raw `Icon=` value.
+    cache: HashMap<String, Option<PathBuf>>,
+}
+
+impl LinuxIconThemeResolver {
+    fn for_paths(paths: &StandardPaths) -> Self {
+        let data_root = xdg_data_root(paths);
+        let mut icon_roots = Vec::new();
+        let mut pixmap_roots = Vec::new();
+        let push_unique = |list: &mut Vec<PathBuf>, path: PathBuf| {
+            if path.is_dir() && !list.contains(&path) {
+                list.push(path);
+            }
+        };
+
+        push_unique(&mut icon_roots, data_root.join("icons"));
+        push_unique(&mut icon_roots, paths.home.join(".icons"));
+        push_unique(
+            &mut icon_roots,
+            data_root
+                .join("flatpak")
+                .join("exports")
+                .join("share")
+                .join("icons"),
+        );
+        push_unique(&mut pixmap_roots, data_root.join("pixmaps"));
+
+        if is_real_home(&paths.home) {
+            push_unique(
+                &mut icon_roots,
+                PathBuf::from("/var/lib/flatpak/exports/share/icons"),
+            );
+            if let Ok(xdg_dirs) = std::env::var("XDG_DATA_DIRS") {
+                for dir in xdg_dirs.split(':').filter(|s| !s.is_empty()) {
+                    let base = PathBuf::from(dir);
+                    push_unique(&mut icon_roots, base.join("icons"));
+                    push_unique(&mut pixmap_roots, base.join("pixmaps"));
+                }
+            }
+            push_unique(&mut icon_roots, PathBuf::from("/usr/local/share/icons"));
+            push_unique(&mut icon_roots, PathBuf::from("/usr/share/icons"));
+            push_unique(&mut pixmap_roots, PathBuf::from("/usr/local/share/pixmaps"));
+            push_unique(&mut pixmap_roots, PathBuf::from("/usr/share/pixmaps"));
+        }
+
+        let mut seeds = Vec::new();
+        if let Some(active) = detect_active_linux_icon_theme(paths) {
+            seeds.push(active);
+        }
+        Self::from_roots(&icon_roots, &pixmap_roots, &seeds)
+    }
+
+    fn from_roots(
+        icon_roots: &[PathBuf],
+        pixmap_roots: &[PathBuf],
+        preferred_themes: &[String],
+    ) -> Self {
+        let themes = expand_theme_chain(icon_roots, preferred_themes);
+        let mut search_dirs = Vec::new();
+        let mut seen_dirs = HashSet::new();
+
+        for theme in &themes {
+            for root in icon_roots {
+                let theme_root = root.join(theme);
+                if !theme_root.is_dir() {
+                    continue;
+                }
+                for rel in PREFERRED_THEME_SUBDIRS {
+                    let dir = theme_root.join(rel);
+                    if dir.is_dir() && seen_dirs.insert(dir.clone()) {
+                        let is_scalable = rel.contains("scalable");
+                        search_dirs.push((dir, is_scalable));
+                    }
+                }
+            }
+        }
+
+        let pixmap_dirs: Vec<PathBuf> = pixmap_roots
+            .iter()
+            .filter(|d| d.is_dir())
+            .cloned()
+            .collect();
+
+        Self {
+            search_dirs,
+            pixmap_dirs,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn resolve(&mut self, raw_icon: &str) -> Option<PathBuf> {
+        let icon = raw_icon.trim();
+        if icon.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.cache.get(icon) {
+            return cached.clone();
+        }
+        let resolved = self.resolve_uncached(icon);
+        self.cache.insert(icon.to_string(), resolved.clone());
+        resolved
+    }
+
+    fn resolve_uncached(&self, icon: &str) -> Option<PathBuf> {
+        if Path::new(icon).is_absolute() {
+            return resolve_absolute_icon_path(icon);
+        }
+        // Reject path traversal in themed icon names.
+        if icon.contains('/') || icon.contains('\\') || icon.contains("..") {
+            return None;
+        }
+
+        // Some `.desktop` entries include a filename extension (e.g. `Icon=app.png`).
+        let (stem, explicit_ext) = match Path::new(icon).extension().and_then(|e| e.to_str()) {
+            Some(ext)
+                if LINUX_ICON_EXTENSIONS
+                    .iter()
+                    .any(|allowed| ext.eq_ignore_ascii_case(allowed)) =>
+            {
+                let stem = Path::new(icon)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(icon);
+                (stem, Some(ext))
+            }
+            _ => (icon, None),
+        };
+
+        for (dir, is_scalable) in &self.search_dirs {
+            if let Some(ext) = explicit_ext {
+                let exact = dir.join(format!("{stem}.{ext}"));
+                if exact.is_file() {
+                    return Some(exact);
+                }
+            }
+            let exts = if *is_scalable {
+                LINUX_SCALABLE_EXTENSIONS
+            } else {
+                LINUX_ICON_EXTENSIONS
+            };
+            for ext in exts {
+                let candidate = dir.join(format!("{stem}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+
+        for pix_dir in &self.pixmap_dirs {
+            if let Some(ext) = explicit_ext {
+                let exact = pix_dir.join(format!("{stem}.{ext}"));
+                if exact.is_file() {
+                    return Some(exact);
+                }
+            }
+            for ext in LINUX_ICON_EXTENSIONS {
+                let candidate = pix_dir.join(format!("{stem}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+
+        None
+    }
+}
+
+/// Resolves a Linux `.desktop` `Icon=` value (absolute path or freedesktop icon theme name)
+/// against caller-provided icon theme roots and pixmap directories.
+pub fn resolve_linux_icon_in_roots(
+    icon_name: &str,
+    icon_roots: &[PathBuf],
+    pixmap_roots: &[PathBuf],
+    preferred_themes: &[&str],
+) -> Option<PathBuf> {
+    let seeds: Vec<String> = preferred_themes.iter().map(|s| (*s).to_string()).collect();
+    let mut resolver = LinuxIconThemeResolver::from_roots(icon_roots, pixmap_roots, &seeds);
+    resolver.resolve(icon_name)
+}
+
+fn extract_desktop_exec_bin(exec_line: &str) -> Option<String> {
+    for raw_token in exec_line.split_whitespace() {
+        let token = raw_token.trim_matches('"').trim_matches('\'');
+        if token.is_empty() || token == "env" || token.contains('=') {
+            continue;
+        }
+        let bin = Path::new(token)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(token)
+            .trim();
+        if !bin.is_empty() {
+            return Some(bin.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn lookup_desktop_icon_for_pkg(
+    lookup: &HashMap<String, PathBuf>,
+    pkg_lower: &str,
+) -> Option<PathBuf> {
+    if let Some(p) = lookup.get(pkg_lower) {
+        return Some(p.clone());
+    }
+    for suffix in ["-bin", "-git", "-appimage", "-nightly", "-beta"] {
+        if let Some(stripped) = pkg_lower.strip_suffix(suffix)
+            && !stripped.is_empty()
+            && let Some(p) = lookup.get(stripped)
+        {
+            return Some(p.clone());
+        }
+    }
+    None
+}
+
+fn collect_linux_desktop_apps(
+    paths: &StandardPaths,
+    resolver: &mut LinuxIconThemeResolver,
+    out: &mut Vec<InstalledApp>,
+) -> HashMap<String, PathBuf> {
+    let data_root = xdg_data_root(paths);
+    let mut dirs = vec![
+        data_root.join("applications"),
+        data_root
+            .join("flatpak")
+            .join("exports")
+            .join("share")
+            .join("applications"),
+    ];
     if is_real_home(&paths.home) {
         dirs.push(PathBuf::from("/usr/share/applications"));
         dirs.push(PathBuf::from("/usr/local/share/applications"));
+        dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
     }
 
+    let mut icon_lookup: HashMap<String, PathBuf> = HashMap::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -113,18 +590,57 @@ fn collect_linux_desktop_apps(paths: &StandardPaths, out: &mut Vec<InstalledApp>
                 continue;
             }
             if let Ok(content) = std::fs::read_to_string(&path)
-                && let Some(app) = parse_desktop_file(&content, &path)
+                && let Some(mut parsed) = parse_desktop_entry(&content, &path)
             {
-                out.push(app);
+                if parsed.app.icon_path.is_none()
+                    && let Some(ref icon_name) = parsed.icon_name
+                {
+                    parsed.app.icon_path = resolver.resolve(icon_name);
+                }
+                if let Some(ref icon_path) = parsed.app.icon_path {
+                    let id_lower = parsed.app.identifier.to_ascii_lowercase();
+                    icon_lookup
+                        .entry(id_lower.clone())
+                        .or_insert_with(|| icon_path.clone());
+                    if let Some(last_seg) = id_lower.rsplit('.').next()
+                        && last_seg.len() >= 3
+                        && last_seg != id_lower
+                    {
+                        icon_lookup
+                            .entry(last_seg.to_string())
+                            .or_insert_with(|| icon_path.clone());
+                    }
+                    if let Some(ref exec_bin) = parsed.exec_bin {
+                        icon_lookup
+                            .entry(exec_bin.clone())
+                            .or_insert_with(|| icon_path.clone());
+                    }
+                    if let Some(ref wm_class) = parsed.startup_wm_class {
+                        icon_lookup
+                            .entry(wm_class.to_ascii_lowercase())
+                            .or_insert_with(|| icon_path.clone());
+                    }
+                }
+                out.push(parsed.app);
             }
         }
     }
+    icon_lookup
 }
 
-/// Parses an XDG `.desktop` file into an [`InstalledApp`].
-pub fn parse_desktop_file(content: &str, path: &Path) -> Option<InstalledApp> {
+struct ParsedDesktopEntry {
+    app: InstalledApp,
+    icon_name: Option<String>,
+    exec_bin: Option<String>,
+    startup_wm_class: Option<String>,
+}
+
+fn parse_desktop_entry(content: &str, path: &Path) -> Option<ParsedDesktopEntry> {
     let mut in_desktop_entry = false;
     let mut name: Option<String> = None;
+    let mut icon_name: Option<String> = None;
+    let mut exec_line: Option<String> = None;
+    let mut startup_wm_class: Option<String> = None;
     let mut entry_type: Option<String> = None;
     let mut no_display = false;
     let mut hidden = false;
@@ -146,6 +662,15 @@ pub fn parse_desktop_file(content: &str, path: &Path) -> Option<InstalledApp> {
             let val = v.trim();
             match key {
                 "Name" if name.is_none() => name = Some(val.to_string()),
+                "Icon" if icon_name.is_none() && !val.is_empty() => {
+                    icon_name = Some(val.to_string());
+                }
+                "Exec" if exec_line.is_none() && !val.is_empty() => {
+                    exec_line = Some(val.to_string());
+                }
+                "StartupWMClass" if startup_wm_class.is_none() && !val.is_empty() => {
+                    startup_wm_class = Some(val.to_string());
+                }
                 "Type" => entry_type = Some(val.to_string()),
                 "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
                 "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
@@ -168,16 +693,29 @@ pub fn parse_desktop_file(content: &str, path: &Path) -> Option<InstalledApp> {
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())?;
     let app_name = name.unwrap_or_else(|| identifier.clone());
+    let icon_path = icon_name.as_deref().and_then(resolve_absolute_icon_path);
+    let exec_bin = exec_line.as_deref().and_then(extract_desktop_exec_bin);
 
-    Some(InstalledApp {
-        name: app_name,
-        identifier,
-        version: None,
-        install_path: Some(path.to_path_buf()),
-        estimated_size_bytes: None,
-        installed_at: path_install_timestamp(path),
-        source: AppSource::Other,
+    Some(ParsedDesktopEntry {
+        app: InstalledApp {
+            name: app_name,
+            identifier,
+            version: None,
+            install_path: Some(path.to_path_buf()),
+            estimated_size_bytes: None,
+            installed_at: path_install_timestamp(path),
+            source: AppSource::Other,
+            icon_path,
+        },
+        icon_name,
+        exec_bin,
+        startup_wm_class,
     })
+}
+
+/// Parses an XDG `.desktop` file into an [`InstalledApp`].
+pub fn parse_desktop_file(content: &str, path: &Path) -> Option<InstalledApp> {
+    parse_desktop_entry(content, path).map(|parsed| parsed.app)
 }
 
 fn parse_pacman_install_date(raw: &str) -> Option<DateTime<Utc>> {
@@ -231,6 +769,7 @@ pub fn parse_pacman_qi(output: &str) -> Vec<InstalledApp> {
                 estimated_size_bytes: size_bytes.take(),
                 installed_at: installed_at.take(),
                 source: AppSource::Pacman,
+                icon_path: None,
             });
         } else {
             *version = None;
@@ -316,6 +855,7 @@ pub fn parse_dpkg_query(output: &str) -> Vec<InstalledApp> {
             estimated_size_bytes: size_bytes,
             installed_at: None,
             source: AppSource::Apt,
+            icon_path: None,
         });
     }
     apps
@@ -351,6 +891,7 @@ pub fn parse_rpm_qa(output: &str) -> Vec<InstalledApp> {
             estimated_size_bytes: size_bytes,
             installed_at,
             source: AppSource::Dnf,
+            icon_path: None,
         });
     }
     apps
@@ -390,6 +931,7 @@ pub fn parse_flatpak_list(output: &str) -> Vec<InstalledApp> {
             estimated_size_bytes: size_bytes,
             installed_at: None,
             source: AppSource::Flatpak,
+            icon_path: None,
         });
     }
     apps

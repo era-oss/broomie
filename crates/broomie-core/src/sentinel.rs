@@ -243,6 +243,7 @@ fn synthesize_installed_app(candidate: &SentinelCandidate) -> InstalledApp {
         estimated_size_bytes: None,
         installed_at: None,
         source,
+        icon_path: None,
     }
 }
 

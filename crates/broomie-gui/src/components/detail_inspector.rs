@@ -3,6 +3,7 @@
 //! Displays rich, wrap-safe details and direct actions for the currently selected item in
 //! Apps Uninstaller, Cleaner, Developer Cleanup, Space Lens, Recovery, Coding Agents, and Optimize.
 
+use broomie_core::analyzer::RemnantConfidence;
 use broomie_core::cleaners::{CleanItem, CleanMethod, ProjectActivityStatus, RiskLevel};
 use broomie_core::monitor::{AgentRole, AgentState, ReapAction};
 use broomie_core::recovery::{DestinationCheck, PreviewKind, Recoverability, ValidationLevel};
@@ -12,16 +13,18 @@ use rune::{El, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar, Switch, glyphs};
 
 use crate::components::inspector::{
-    copyable_command_box_localized, deletion_mode_bar, empty_state, h_divider, kv_row,
-    neutral_badge, risk_badge, status_pill,
+    callout_banner, copyable_command_box_localized, deletion_mode_bar, empty_state, h_divider,
+    kv_row, neutral_badge, risk_badge, status_pill,
 };
 use crate::state::{
-    DevCachesSubView, FolderPickTarget, GuiAction, GuiSection, GuiState, RecoveryInspectorTarget,
-    RecoverySubTab, classify_dev_ecosystem, format_activity, format_agent_role, format_agent_state,
-    format_agent_storage_kind, format_app_source, format_bytes, format_cleaner_category,
-    format_deletion_mode, format_elevation_plan_command, format_optimization_category,
-    format_optimization_risk, format_recoverability, format_remnant_kind, format_snapshot_provider,
-    format_validation_level,
+    AppsSubView, CleanerSubView, DevCachesSubView, FolderPickTarget, GuiAction, GuiSection,
+    GuiState, GuiToastLevel, RecoveryInspectorTarget, RecoverySubTab, classify_dev_ecosystem,
+    format_activity, format_agent_role, format_agent_state, format_agent_storage_kind,
+    format_app_source, format_bytes, format_cleaner_category, format_deletion_mode,
+    format_elevation_plan_command, format_optimization_category, format_optimization_risk,
+    format_recoverability, format_remnant_confidence_localized, format_remnant_kind,
+    format_remnant_kind_detail, format_remnant_kind_localized, format_snapshot_provider,
+    format_validation_level, friendly_orphan_title_localized, orphan_location_root,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -36,6 +39,10 @@ pub fn render_inspector<S: GuiHost>(
     let k = &theme.kit;
 
     let (title, body) = match state.section {
+        GuiSection::AppsStartup if state.apps_subview == AppsSubView::Orphans => (
+            tr(lang, "gui.apps.orphans_inspector_title"),
+            render_orphan_inspector(state, theme, lang, dispatch),
+        ),
         GuiSection::AppsStartup => (
             match lang {
                 Language::En => "App Details",
@@ -305,6 +312,9 @@ fn render_app_inspector<S: GuiHost>(
     let system_reason = app.system_app_reason();
 
     let mut title_col = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .gap(4.0)
         .child(
             text(&app.name)
@@ -331,7 +341,24 @@ fn render_app_inspector<S: GuiHost>(
         );
     }
 
-    let mut content = col().w_full().min_w(0.0).gap(10.0).child(title_col);
+    let app_header = row()
+        .key("inspector-app-header")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .center_y()
+        .child(crate::views::apps_startup::app_icon_or_monogram(
+            state,
+            theme,
+            app,
+            44.0,
+            10.0,
+            "inspector-app-avatar".to_string(),
+            "inspector-app-icon".to_string(),
+        ))
+        .child(title_col);
+
+    let mut content = col().w_full().min_w(0.0).gap(10.0).child(app_header);
 
     if is_system_app {
         let detail = match system_reason {
@@ -454,10 +481,10 @@ fn render_app_inspector<S: GuiHost>(
         ))
         .child(kv_row(
             theme,
-            "Path",
+            tr(lang, "dev.inspector.path"),
             app.install_path
                 .as_ref()
-                .map(|p| p.display().to_string())
+                .map(|p| wrap_breakable_token(&p.display().to_string()))
                 .unwrap_or_else(|| "—".to_string()),
             true,
         ))
@@ -740,6 +767,329 @@ fn render_app_inspector<S: GuiHost>(
     content.key("app-inspector")
 }
 
+fn wrap_breakable_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        out.push(ch);
+        if matches!(ch, '/' | '\\' | '.' | '_' | '-') {
+            out.push('\u{200B}');
+        }
+    }
+    out
+}
+
+fn render_orphan_inspector<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let Some(entry) = state.selected_orphan_entry() else {
+        return empty_state(
+            theme,
+            "inspector-orphan-empty",
+            tr(lang, "gui.apps.orphans_inspector_empty_title"),
+            tr(lang, "gui.apps.orphans_inspector_empty_hint"),
+        );
+    };
+
+    let checked = state.selected_orphan_ids.contains(&entry.id);
+    let display_title = friendly_orphan_title_localized(lang, &entry.app_guess);
+    let conf_label = format_remnant_confidence_localized(lang, entry.confidence);
+    let kind_detail = format_remnant_kind_detail(lang, entry.kind);
+    let location_root = orphan_location_root(&entry.path);
+    let full_path = entry.path.display().to_string();
+    let total_orphan_bytes: u64 = state
+        .orphaned_app_data
+        .iter()
+        .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes));
+    let share_pct = if total_orphan_bytes > 0 {
+        (entry.size_bytes as f64 / total_orphan_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let size_value = if total_orphan_bytes > 0 {
+        format!("{} ({:.1}%)", format_bytes(entry.size_bytes), share_pct)
+    } else {
+        format_bytes(entry.size_bytes)
+    };
+
+    let (conf_role, guidance_key) = match entry.confidence {
+        RemnantConfidence::High => (k.c.success, "gui.apps.orphans_confidence_high_guide"),
+        RemnantConfidence::Medium => (k.c.warning, "gui.apps.orphans_confidence_medium_guide"),
+        RemnantConfidence::Low => (k.c.info, "gui.apps.orphans_confidence_low_guide"),
+    };
+
+    let age_signal = {
+        let lower = entry.reason.to_ascii_lowercase();
+        if lower.contains("> 30 days") || lower.contains(">30 days") {
+            Some(match lang {
+                Language::En => "Stale (> 30 days unmodified)",
+                Language::Vi => "Cũ (> 30 ngày không đổi)",
+            })
+        } else if lower.contains("within 30 days") {
+            Some(match lang {
+                Language::En => "Modified within 30 days",
+                Language::Vi => "Sửa đổi trong 30 ngày qua",
+            })
+        } else {
+            None
+        }
+    };
+
+    let mut header_badges = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
+        .child(status_pill(
+            theme,
+            format!("{}: {conf_label}", tr(lang, "gui.apps.filter_confidence")),
+            conf_role.fg,
+            conf_role.bg,
+            conf_role.border,
+        ))
+        .child(neutral_badge(
+            theme,
+            format_remnant_kind_localized(lang, entry.kind),
+        ));
+    if checked {
+        header_badges = header_badges.child(status_pill(
+            theme,
+            match lang {
+                Language::En => "Staged",
+                Language::Vi => "Đã chọn",
+            },
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        ));
+    }
+
+    let full_path_wrapped = wrap_breakable_token(&full_path);
+    let app_guess_wrapped = wrap_breakable_token(&entry.app_guess);
+    let location_root_wrapped = wrap_breakable_token(&location_root);
+
+    let mut title_block = col().w_full().min_w(0.0).gap(4.0).child(
+        text(&display_title)
+            .font(theme.ty_section)
+            .color(k.c.text_base)
+            .wrap()
+            .w_full(),
+    );
+    if !display_title.eq_ignore_ascii_case(&entry.app_guess) {
+        title_block = title_block.child(
+            text(&app_guess_wrapped)
+                .font(theme.ty_mono_path)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+    title_block = title_block.child(header_badges);
+
+    let full_path_box = col()
+        .key("orphan-inspector-full-path")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            text(tr(lang, "dev.inspector.path"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            el().w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    text(&full_path_wrapped)
+                        .font(theme.ty_mono_path)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
+
+    let localized_reason = crate::views::apps_startup::localize_orphan_reason(lang, &entry.reason);
+    let reason_box = col()
+        .key("orphan-inspector-reason")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            text(match lang {
+                Language::En => "Why Broomie Flagged This",
+                Language::Vi => "Lý do Broomie phát hiện",
+            })
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted),
+        )
+        .child(
+            text(localized_reason.as_ref())
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full(),
+        );
+
+    let guidance_banner = callout_banner(
+        theme,
+        "orphan-inspector-safety-guide",
+        match lang {
+            Language::En => format!("{conf_label} Confidence Guidance"),
+            Language::Vi => format!("Hướng dẫn mức tin cậy {conf_label}"),
+        },
+        tr(lang, guidance_key),
+        conf_role.fg,
+        conf_role.bg,
+        conf_role.border,
+        Vec::new(),
+    );
+
+    let id_toggle = entry.id.clone();
+    let id_trash = entry.id.clone();
+    let reveal_path = entry.path.clone();
+    let copy_path = entry.path.clone();
+
+    let primary_actions = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .child(
+            Button::new(tr(
+                lang,
+                if checked {
+                    "gui.apps.orphans_stage_remove"
+                } else {
+                    "gui.apps.orphans_stage_add"
+                },
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleOrphanEntry(id_toggle.clone()));
+            })
+            .build(k)
+            .key("orphan-inspector-toggle-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "gui.apps.orphans_trash_single"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestCleanSingleOrphan(id_trash.clone()));
+                })
+                .build(k)
+                .key("orphan-inspector-trash-btn"),
+        );
+
+    let secondary_actions = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .child(
+            Button::new(tr(lang, "dev.inspector.reveal"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .icon(&glyphs::FOLDER)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RevealPath(reveal_path.clone()));
+                })
+                .build(k)
+                .key("orphan-inspector-reveal-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "dev.inspector.copy_path"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .icon(&glyphs::COPY)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CopyPathToClipboard(copy_path.clone()));
+                })
+                .build(k)
+                .key("orphan-inspector-copy-btn"),
+        );
+
+    let mut content = col()
+        .key("orphan-inspector")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(title_block)
+        .child(h_divider(theme))
+        .child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Size",
+                Language::Vi => "Dung lượng",
+            },
+            size_value,
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Former App / ID",
+                Language::Vi => "Ứng dụng / Mã gói",
+            },
+            app_guess_wrapped,
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "gui.apps.orphans_filter_kind"),
+            kind_detail,
+            false,
+        ))
+        .child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Location",
+                Language::Vi => "Vị trí",
+            },
+            location_root_wrapped,
+            true,
+        ));
+
+    if let Some(age_label) = age_signal {
+        content = content.child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Activity Age",
+                Language::Vi => "Độ cũ dữ liệu",
+            },
+            age_label,
+            false,
+        ));
+    }
+
+    content
+        .child(kv_row(
+            theme,
+            match lang {
+                Language::En => "Deletion Mode",
+                Language::Vi => "Chế độ dọn",
+            },
+            tr(lang, "gui.apps.orphans_trash_safe_badge"),
+            false,
+        ))
+        .child(h_divider(theme))
+        .child(full_path_box)
+        .child(reason_box)
+        .child(guidance_banner)
+        .child(h_divider(theme))
+        .child(primary_actions)
+        .child(secondary_actions)
+}
+
 fn render_cleaner_inspector<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -751,7 +1101,11 @@ fn render_cleaner_inspector<S: GuiHost>(
         return render_domain_inspector(state, theme, lang, entry, dispatch);
     }
 
-    let items = state.filtered_cleaner_items();
+    let items = match state.cleaner_subview {
+        CleanerSubView::CloudStorage => state.filtered_cloud_clean_items(),
+        CleanerSubView::ExternalVolume => state.sorted_external_items(),
+        _ => state.filtered_cleaner_items(),
+    };
     let focused = state
         .selected_cleaner_item_id
         .as_deref()
@@ -760,12 +1114,13 @@ fn render_cleaner_inspector<S: GuiHost>(
                 .scan_summary
                 .as_ref()
                 .and_then(|s| s.items.iter().find(|i| i.id == sel))
+                .or_else(|| state.external_items.iter().find(|i| i.id == sel))
         })
         .or_else(|| {
-            items
-                .iter()
-                .copied()
-                .find(|i| state.selected_clean_ids.contains(&i.id))
+            items.iter().copied().find(|i| {
+                state.selected_clean_ids.contains(&i.id)
+                    || state.selected_external_ids.contains(&i.id)
+            })
         })
         .or_else(|| items.first().copied());
 
@@ -870,7 +1225,7 @@ fn render_cleaner_inspector<S: GuiHost>(
                 Language::En => "Mode",
                 Language::Vi => "Chế độ",
             },
-            format_deletion_mode(state.deletion_mode),
+            format_deletion_mode(state.dev_deletion_mode),
             false,
         ));
 
@@ -1604,54 +1959,118 @@ fn render_optimize_inspector<S: GuiHost>(
                 },
                 dispatch,
             ));
+            if opt.id == "opt.storage.btrfs_metadata_balance"
+                || opt.id == "opt.system.paccache_keep1"
+                || opt.id == "opt.system.paccache_uninstalled"
+            {
+                let (callout_id, title, explain_key, (fg, bg, border)) =
+                    if opt.id == "opt.storage.btrfs_metadata_balance" {
+                        (
+                            "opt-btrfs-balance-explain",
+                            match lang {
+                                Language::En => "Safe Light Btrfs Metadata Balance (-musage=50)",
+                                Language::Vi => "Cân bằng nhẹ Metadata Btrfs (-musage=50)",
+                            },
+                            "opt.btrfs_metadata_balance.explain",
+                            (k.c.warning.fg, k.c.warning.bg, k.c.warning.border),
+                        )
+                    } else {
+                        (
+                            "opt-paccache-explain",
+                            match lang {
+                                Language::En => "Safe Pacman Cache Pruning",
+                                Language::Vi => "Dọn bộ đệm Pacman an toàn",
+                            },
+                            "opt.paccache.explain",
+                            (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                        )
+                    };
+                content = content.child(crate::components::inspector::callout_banner(
+                    theme,
+                    callout_id,
+                    title,
+                    tr(lang, explain_key),
+                    fg,
+                    bg,
+                    border,
+                    Vec::new(),
+                ));
+            }
 
             if state
                 .pending_opt_confirm
                 .as_ref()
                 .is_some_and(|p| p.id == opt.id)
             {
+                let mut confirm_box = col()
+                    .key("opt-confirm-box")
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(10.0)
+                    .gap(8.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.warning.bg)
+                    .border(1.0, k.c.warning.border)
+                    .child(
+                        text(tr(lang, "gui.opt.confirm_command_hint"))
+                            .font(k.ty.small_medium)
+                            .color(k.c.warning.fg)
+                            .wrap(),
+                    );
+                if let Some((badge_level, badge_text)) =
+                    state.optimization_confirm_elevation_badge(opt)
+                {
+                    let (fg, bg, border) = match badge_level {
+                        GuiToastLevel::Success => {
+                            (k.c.success.fg, k.c.success.bg, k.c.success.border)
+                        }
+                        GuiToastLevel::Info => (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                        _ => (k.c.warning.fg, k.c.warning.bg, k.c.warning.border),
+                    };
+                    let label = if badge_level == GuiToastLevel::Success {
+                        format!("✓ {badge_text}")
+                    } else {
+                        badge_text.to_string()
+                    };
+                    confirm_box = confirm_box.child(
+                        row()
+                            .key("opt-confirm-elevation-badge")
+                            .w_full()
+                            .min_w(0.0)
+                            .padding(6.0)
+                            .radius(k.radius.xs)
+                            .fill(bg)
+                            .border(1.0, border)
+                            .child(text(label).font(k.ty.small).color(fg).wrap().w_full()),
+                    );
+                }
                 content = content.child(
-                    col()
-                        .key("opt-confirm-box")
-                        .w_full()
-                        .min_w(0.0)
-                        .padding(10.0)
-                        .gap(8.0)
-                        .radius(k.radius.sm)
-                        .fill(k.c.warning.bg)
-                        .border(1.0, k.c.warning.border)
-                        .child(
-                            text("Review the command above, then confirm execution:")
-                                .font(k.ty.small_medium)
-                                .color(k.c.warning.fg)
-                                .wrap(),
-                        )
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(6.0)
-                                .flex_wrap()
-                                .child(
-                                    Button::new("Confirm & Apply")
-                                        .variant(ButtonVariant::Submit)
-                                        .control_size(ControlSize::Small)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                            dispatch(s, tx, GuiAction::ConfirmPendingOptimization);
-                                        })
-                                        .build(k)
-                                        .key("opt-confirm-apply"),
-                                )
-                                .child(
-                                    Button::new(tr(lang, "modal.btn_cancel"))
-                                        .variant(ButtonVariant::Ghost)
-                                        .control_size(ControlSize::Small)
-                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                            dispatch(s, tx, GuiAction::CancelPendingOptimization);
-                                        })
-                                        .build(k)
-                                        .key("opt-confirm-cancel"),
-                                ),
-                        ),
+                    confirm_box.child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .flex_wrap()
+                            .child(
+                                Button::new(tr(lang, "gui.opt.confirm_apply"))
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(s, tx, GuiAction::ConfirmPendingOptimization);
+                                    })
+                                    .build(k)
+                                    .key("opt-confirm-apply"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "modal.btn_cancel"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(s, tx, GuiAction::CancelPendingOptimization);
+                                    })
+                                    .build(k)
+                                    .key("opt-confirm-cancel"),
+                            ),
+                    ),
                 );
             } else {
                 content = content.child(
@@ -1660,7 +2079,7 @@ fn render_optimize_inspector<S: GuiHost>(
                         .gap(6.0)
                         .flex_wrap()
                         .child(
-                            Button::new("Dry-Run")
+                            Button::new(tr(lang, "gui.opt.dry_run"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1670,7 +2089,7 @@ fn render_optimize_inspector<S: GuiHost>(
                                 .key("opt-dry-run-btn"),
                         )
                         .child(
-                            Button::new("Apply")
+                            Button::new(tr(lang, "gui.opt.apply_short"))
                                 .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1754,14 +2173,16 @@ fn render_dev_caches_inspector<S: GuiHost>(
         DevCachesSubView::AiModels => {
             if let Some(inv) = &state.ai_models {
                 let target_id = state.selected_dev_item_id.as_deref();
+                let sorted_orphans = state.sorted_ai_orphan_blobs();
+                let sorted_models = state.sorted_ai_models();
                 let model_opt = target_id
                     .and_then(|id| {
                         inv.models.iter().chain(inv.orphan_blobs.iter()).find(|m| {
                             m.id == id || m.path.to_string_lossy() == id || m.model_name == id
                         })
                     })
-                    .or_else(|| inv.orphan_blobs.first())
-                    .or_else(|| inv.models.first());
+                    .or_else(|| sorted_orphans.first().copied())
+                    .or_else(|| sorted_models.first().copied());
                 if let Some(m) = model_opt {
                     let eco_color = theme.ecosystem_color_by_key("ai");
                     let path = m.path.clone();
@@ -1862,14 +2283,16 @@ fn render_dev_caches_inspector<S: GuiHost>(
         DevCachesSubView::AgentStorage => {
             if let Some(rep) = &state.agent_storage {
                 let target_id = state.selected_dev_item_id.as_deref();
+                let sorted_entries = state.sorted_agent_storage_entries();
                 let entry_opt = target_id
                     .and_then(|id| rep.entries.iter().find(|e| e.id == id))
                     .or_else(|| {
-                        rep.entries
+                        sorted_entries
                             .iter()
+                            .copied()
                             .find(|e| state.selected_agent_storage_ids.contains(&e.id))
                     })
-                    .or_else(|| rep.entries.first());
+                    .or_else(|| sorted_entries.first().copied());
                 if let Some(entry) = entry_opt {
                     let eco_color = theme.ecosystem_color_by_key(&entry.agent_name);
                     let path = entry.path.clone();
@@ -2026,14 +2449,16 @@ fn render_dev_caches_inspector<S: GuiHost>(
         DevCachesSubView::GitHygiene => {
             if let Some(rep) = &state.git_hygiene {
                 let target_id = state.selected_dev_item_id.as_deref();
+                let sorted_wts = state.sorted_git_worktrees();
                 let wt_opt = target_id
                     .and_then(|id| rep.worktrees.iter().find(|w| w.clean_item_id() == id))
                     .or_else(|| {
-                        rep.worktrees
+                        sorted_wts
                             .iter()
+                            .copied()
                             .find(|w| state.selected_worktree_ids.contains(&w.clean_item_id()))
                     })
-                    .or_else(|| rep.worktrees.first());
+                    .or_else(|| sorted_wts.first().copied());
                 if let Some(wt) = wt_opt {
                     let eco_color = theme.ecosystem_color_by_key("git");
                     let path = wt.worktree_path.clone();

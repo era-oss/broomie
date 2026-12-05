@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -13,8 +13,11 @@ use crate::error::CleanerError;
 #[cfg(unix)]
 use crate::fs_util::current_unix_uid;
 use crate::fs_util::{
-    MIN_TEMP_ENTRY_AGE, VAR_TMP_MIN_ENTRY_AGE, emit_progress, is_excluded, is_program_in_path,
-    is_protected_cleaner_target, is_real_dir, make_item_id, measure_path, run_blocking_scan,
+    MIN_TEMP_ENTRY_AGE, ProtectedScanContext, VAR_TMP_MIN_ENTRY_AGE,
+    canonicalize_with_existing_prefix, emit_progress, is_ephemeral_cache_git_path, is_excluded,
+    is_program_in_path, is_protected_cleaner_target, is_protected_credential_or_env_component_name,
+    is_real_dir, make_item_id, measure_dir_if_safe_for_clean, measure_path, normalize_lexical_path,
+    run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -34,6 +37,89 @@ pub struct LinuxCandidate {
     pub method: CleanMethod,
     pub requires_elevation: Option<ElevationPlan>,
     pub notes: Option<String>,
+}
+
+/// Builds the systemd-coredump candidate targeting ONLY `core.*` files inside `coredump_dir`.
+pub fn build_linux_coredump_candidate(
+    profile: &PlatformProfile,
+    coredump_dir: &Path,
+) -> Option<LinuxCandidate> {
+    if !matches!(profile.os, OsKind::Linux(_)) || !is_real_dir(coredump_dir) {
+        return None;
+    }
+    let needs_elev = profile.privilege != PrivilegeLevel::Root;
+    let dir_str = coredump_dir.to_string_lossy().into_owned();
+    let args = vec![
+        dir_str.clone(),
+        "-mindepth".to_string(),
+        "1".to_string(),
+        "-maxdepth".to_string(),
+        "1".to_string(),
+        "-type".to_string(),
+        "f".to_string(),
+        "-name".to_string(),
+        "core.*".to_string(),
+        "-delete".to_string(),
+    ];
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let elevation = if needs_elev {
+        ElevationPlan::for_command(profile, "find", &arg_refs, "Clear systemd coredump files")
+    } else {
+        None
+    };
+    Some(LinuxCandidate {
+        id_suffix: "coredump".to_string(),
+        label: "systemd Coredump Files (core.*)".to_string(),
+        path: coredump_dir.to_path_buf(),
+        allowed_root: None,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "find".to_string(),
+            args,
+        },
+        requires_elevation: elevation,
+        notes: Some(
+            "Clears only `core.*` coredump files inside /var/lib/systemd/coredump while preserving the directory"
+                .to_string(),
+        ),
+    })
+}
+
+/// Measures ONLY immediate non-symlink `core.*` regular files inside `coredump_dir`.
+pub fn measure_coredump_files(
+    coredump_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<(u64, u64), CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    if !is_real_dir(coredump_dir) {
+        return Ok((0, 0));
+    }
+    let Ok(entries) = std::fs::read_dir(coredump_dir) else {
+        return Ok((0, 0));
+    };
+    let mut total_bytes = 0u64;
+    let mut file_count = 0u64;
+    for entry in entries.flatten() {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("core.") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(meta.len());
+        file_count = file_count.saturating_add(1);
+    }
+    Ok((total_bytes, file_count))
 }
 
 /// Builds Linux system cleaner candidates from [`PlatformProfile`] and [`StandardPaths`].
@@ -109,37 +195,11 @@ pub fn collect_linux_candidates_with_paccache(
         });
     }
 
-    // systemd-coredump
-    let coredump_path = PathBuf::from("/var/lib/systemd/coredump");
-    if coredump_path.is_dir() {
-        let elevation = if needs_elev {
-            ElevationPlan::for_command(
-                profile,
-                "find",
-                &["/var/lib/systemd/coredump", "-mindepth", "1", "-delete"],
-                "Clear systemd coredump archives",
-            )
-        } else {
-            None
-        };
-        candidates.push(LinuxCandidate {
-            id_suffix: "coredump".to_string(),
-            label: "systemd Coredumps".to_string(),
-            path: coredump_path,
-            allowed_root: None,
-            risk: RiskLevel::Safe,
-            method: CleanMethod::CliCommand {
-                program: "find".to_string(),
-                args: vec![
-                    "/var/lib/systemd/coredump".to_string(),
-                    "-mindepth".to_string(),
-                    "1".to_string(),
-                    "-delete".to_string(),
-                ],
-            },
-            requires_elevation: elevation,
-            notes: Some("Clears archived coredumps while preserving directory".to_string()),
-        });
+    // systemd-coredump (`core.*` files only; preserves /var/lib/systemd/coredump)
+    if let Some(coredump_cand) =
+        build_linux_coredump_candidate(profile, Path::new("/var/lib/systemd/coredump"))
+    {
+        candidates.push(coredump_cand);
     }
 
     // pacman
@@ -413,6 +473,30 @@ pub fn collect_linux_candidates_with_paccache(
         }
     }
 
+    // GNOME Tracker3 / LocalSearch index cache (user-owned; triggers re-indexing if removed)
+    let mut seen_tracker_roots = HashSet::new();
+    for tmpl in ["$XDG_CACHE_HOME/tracker3", "~/.cache/tracker3"] {
+        if let Some(tracker_cache) = paths.expand_template(tmpl)
+            && is_real_dir(&tracker_cache)
+            && let Ok(canon) = std::fs::canonicalize(&tracker_cache)
+            && seen_tracker_roots.insert(canon)
+        {
+            candidates.push(LinuxCandidate {
+                id_suffix: "tracker3".to_string(),
+                label: "Tracker3 Search Index Cache".to_string(),
+                allowed_root: tracker_cache.parent().map(Path::to_path_buf),
+                path: tracker_cache,
+                risk: RiskLevel::Moderate,
+                method: CleanMethod::FileDelete,
+                requires_elevation: None,
+                notes: Some(
+                    "GNOME Tracker3 / LocalSearch index cache; deleting triggers background re-indexing"
+                        .to_string(),
+                ),
+            });
+        }
+    }
+
     candidates
 }
 
@@ -423,7 +507,7 @@ impl CleanerModule for LinuxSystemCleaner {
             id: "system.linux".to_string(),
             name: "Linux System & Package Caches".to_string(),
             description:
-                "systemd journal, coredumps, and pacman/yay/paru/apt/dnf/flatpak/snap/nix caches"
+                "systemd journal, coredumps, tracker3, and pacman/yay/paru/apt/dnf/flatpak/snap/nix caches"
                     .to_string(),
             category: CleanerCategory::System,
             risk: RiskLevel::Moderate,
@@ -454,6 +538,7 @@ impl CleanerModule for LinuxSystemCleaner {
         let cancel_bg = cancel.clone();
 
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
+            let protected_ctx = ProtectedScanContext::for_paths(&paths);
             let candidates = collect_linux_candidates(&profile, &paths);
             let mut items = Vec::new();
             let mut total_files = 0u64;
@@ -473,11 +558,20 @@ impl CleanerModule for LinuxSystemCleaner {
                     {
                         // Avoid walking the entire /nix/store during scan.
                         (0, 1)
+                    } else if cand.id_suffix == "coredump" {
+                        measure_coredump_files(&cand.path, &cancel_bg)?
                     } else if matches!(cand.id_suffix.as_str(), "flatpak" | "flatpak_user")
                         || cand.path.join("repo").join("objects").is_dir()
                     {
                         // Avoid walking 100k+ OSTree objects in `repo/objects`; inspect summary/metadata only.
                         measure_ostree_or_flatpak_summary(&cand.path, &cancel_bg)?
+                    } else if matches!(cand.method, CleanMethod::FileDelete) {
+                        let Some(measured) =
+                            measure_dir_if_safe_for_clean(&cand.path, &protected_ctx, &cancel_bg)?
+                        else {
+                            continue;
+                        };
+                        measured
                     } else {
                         measure_path(&cand.path, &cancel_bg)?
                     };
@@ -1355,25 +1449,16 @@ fn is_metadata_aged_at_least(meta: &std::fs::Metadata, min_age: Duration, now: S
 }
 
 fn is_protected_descendant_component(name: &str, full_path: &Path) -> bool {
-    if name.eq_ignore_ascii_case(".ssh")
-        || name.eq_ignore_ascii_case(".gnupg")
-        || name.eq_ignore_ascii_case(".aws")
-        || name.eq_ignore_ascii_case(".env")
-        || (name.len() >= 5
-            && name
-                .get(..5)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env.")))
-    {
+    let trimmed = if cfg!(windows) {
+        name.trim_end_matches(['.', ' '])
+    } else {
+        name
+    };
+    if is_protected_credential_or_env_component_name(trimmed) {
         return true;
     }
-    if name.eq_ignore_ascii_case(".git") {
-        let norm = full_path.to_string_lossy().replace('\\', "/");
-        let is_cache_git = norm.contains("/node_modules/")
-            || norm.contains("/.cargo/git/checkouts/")
-            || norm.contains("/.cargo/git/db/");
-        if !is_cache_git {
-            return true;
-        }
+    if trimmed.eq_ignore_ascii_case(".git") && !is_ephemeral_cache_git_path(full_path) {
+        return true;
     }
     false
 }
@@ -1471,57 +1556,6 @@ fn conflicts_with_self_paths(
     self_protected_paths
         .iter()
         .any(|sp| sp != current_root_canon && (entry_canon == *sp || sp.starts_with(&entry_canon)))
-}
-
-fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() && !out.has_root() {
-                    out.push("..");
-                }
-            }
-            Component::Normal(seg) => out.push(seg),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
-fn canonicalize_with_existing_prefix(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    let lex = normalize_lexical_path(path);
-    if let Ok(canon) = std::fs::canonicalize(&lex) {
-        return canon;
-    }
-    let mut cur = lex.as_path();
-    let mut tail = Vec::new();
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            let mut out = canon_parent;
-            for seg in tail.into_iter().rev() {
-                out.push(seg);
-            }
-            return normalize_lexical_path(&out);
-        }
-        cur = parent;
-    }
-    lex
 }
 
 #[cfg(test)]

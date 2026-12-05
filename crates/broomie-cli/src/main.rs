@@ -69,8 +69,7 @@ fn try_open_log_file(log_path: &Path) -> Option<std::fs::File> {
         .ok()
 }
 
-#[tokio::main]
-async fn main() -> miette::Result<()> {
+fn main() -> miette::Result<()> {
     init_startup_exe();
     let cli = Cli::parse();
 
@@ -81,6 +80,21 @@ async fn main() -> miette::Result<()> {
         return Ok(());
     }
 
+    let is_tui = matches!(cli.command, None | Some(Commands::Monitor));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .into_diagnostic()?;
+    let res = rt.block_on(async_main(cli));
+    if is_tui {
+        // After the TUI restores the terminal and exits, do not hang process exit on
+        // cancelled background `spawn_blocking` scans or HTTP update checks.
+        rt.shutdown_timeout(std::time::Duration::from_millis(200));
+    }
+    res
+}
+
+async fn async_main(cli: Cli) -> miette::Result<()> {
     let is_mcp = matches!(cli.command, Some(Commands::Mcp));
     let paths = if is_mcp {
         None

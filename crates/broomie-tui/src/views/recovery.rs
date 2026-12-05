@@ -76,14 +76,46 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     let right_badge = match state.recovery_subview {
         RecoverySubView::TrashUndo => {
-            let count = state.recovery_selected_trash_ids.len();
-            if count > 0 {
+            let total_items = state.recovery_trash_items.len();
+            let total_bytes: u64 = state
+                .recovery_trash_items
+                .iter()
+                .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+            let empty_lbl = match state.language {
+                Language::En => "Empty Trash",
+                Language::Vi => "Dọn Thùng rác",
+            };
+            let sel_count = state.recovery_selected_trash_ids.len();
+            let sel_prefix = if sel_count > 0 {
+                format!("{sel_count} sel · ")
+            } else {
+                String::new()
+            };
+            if state.backend_read_only {
+                let ro_lbl = match state.language {
+                    Language::En => "Read-Only",
+                    Language::Vi => "Chỉ đọc",
+                };
                 Some(Span::styled(
-                    format!(" {count} sel "),
-                    palette.pill_accent_style(),
+                    format!(
+                        " {sel_prefix}{total_items} · {} · [E] {empty_lbl} ({ro_lbl}) ",
+                        format_bytes(total_bytes)
+                    ),
+                    palette.pill_secondary_style(),
+                ))
+            } else if total_items == 0 && state.recovery_trash_permission_notices.is_empty() {
+                Some(Span::styled(
+                    format!(" [E] {empty_lbl} (0 · 0 B) "),
+                    palette.pill_secondary_style(),
                 ))
             } else {
-                None
+                Some(Span::styled(
+                    format!(
+                        " {sel_prefix}{total_items} · {} · [E] {empty_lbl} ",
+                        format_bytes(total_bytes)
+                    ),
+                    palette.pill_danger_style(),
+                ))
             }
         }
         RecoverySubView::DeepScan => {
@@ -400,7 +432,48 @@ fn render_trash_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         ])
         .split(inner);
 
-    // Top section: 1-Click Undo clean sessions
+    // Top section: 1-Click Undo clean sessions & Empty Trash control
+    let total_trash_items = state.recovery_trash_items.len();
+    let total_trash_bytes: u64 = state
+        .recovery_trash_items
+        .iter()
+        .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+    let can_empty_trash = !state.backend_read_only
+        && (!state.recovery_trash_items.is_empty()
+            || !state.recovery_trash_permission_notices.is_empty()
+            || !state.recovery_trash_scanned);
+    let empty_pill = match state.language {
+        Language::En => {
+            if state.backend_read_only {
+                "[E] Empty Trash (Read-Only)".to_string()
+            } else if total_trash_items > 0 {
+                format!(
+                    "[E] Empty Trash ({total_trash_items} · {})",
+                    format_bytes(total_trash_bytes)
+                )
+            } else {
+                "[E] Empty Trash (Empty)".to_string()
+            }
+        }
+        Language::Vi => {
+            if state.backend_read_only {
+                "[E] Dọn Thùng rác (Chỉ đọc)".to_string()
+            } else if total_trash_items > 0 {
+                format!(
+                    "[E] Dọn Thùng rác ({total_trash_items} · {})",
+                    format_bytes(total_trash_bytes)
+                )
+            } else {
+                "[E] Dọn Thùng rác (Trống)".to_string()
+            }
+        }
+    };
+    let empty_pill_style = if can_empty_trash && total_trash_items > 0 {
+        palette.pill_danger_style()
+    } else {
+        palette.pill_secondary_style()
+    };
+
     let mut undo_lines = Vec::new();
     undo_lines.push(Line::from(vec![
         Span::styled(
@@ -413,6 +486,8 @@ fn render_trash_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
             format!("[u] {}", tr(state.language, "recovery.undo.one_click")),
             palette.pill_accent_style(),
         ),
+        Span::raw(" "),
+        Span::styled(empty_pill, empty_pill_style),
     ]));
     if state.recovery_undo_sessions.is_empty() {
         undo_lines.push(Line::from(Span::styled(
@@ -594,6 +669,27 @@ fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         lines.push(Line::from(Span::styled(
             tr(state.language, "recovery.trash.empty"),
             palette.muted_style(),
+        )));
+    }
+
+    if let Some(empty_res) = &state.recovery_last_empty_trash {
+        lines.push(Line::from(""));
+        let hdr = match state.language {
+            Language::En => "Last Empty Trash",
+            Language::Vi => "Lần dọn Thùng rác gần nhất",
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{hdr}: {} removed · {} freed · {} failed",
+                empty_res.items_removed,
+                format_bytes(empty_res.bytes_freed),
+                empty_res.failed_count
+            ),
+            Style::default().fg(if empty_res.failed_count > 0 {
+                palette.warning
+            } else {
+                palette.success
+            }),
         )));
     }
 

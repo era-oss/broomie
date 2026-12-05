@@ -455,21 +455,32 @@ async fn smart_care_mock_backend_scan_and_apply() {
 fn hygiene_config_defaults_and_item_selection_contracts() {
     let cfg = BroomieConfig::default();
     assert_eq!(cfg.hygiene_profiles, default_hygiene_profiles());
-    assert_eq!(cfg.hygiene_profiles.len(), 3);
+    assert_eq!(cfg.hygiene_profiles.len(), 4);
     assert!(cfg.hygiene_profiles.iter().all(|p| !p.enabled));
     let names: Vec<&str> = cfg
         .hygiene_profiles
         .iter()
         .map(|p| p.name.as_str())
         .collect();
-    assert_eq!(names, vec!["daily-safe", "weekly-dev", "privacy-safe"]);
+    assert_eq!(
+        names,
+        vec![
+            "daily-safe",
+            "weekly-dev",
+            "privacy-safe",
+            "dev-cache-sweep"
+        ]
+    );
     assert_eq!(cfg.hygiene_profiles[0].interval_hours, 24);
     assert_eq!(cfg.hygiene_profiles[1].interval_hours, 168);
     assert_eq!(cfg.hygiene_profiles[2].interval_hours, 168);
+    assert_eq!(cfg.hygiene_profiles[3].interval_hours, 72);
+    assert!(cfg.hygiene_profiles[3].permanent_delete);
+    assert_eq!(cfg.hygiene_profiles[3].stale_days, Some(7));
 
     // Legacy TOML without hygiene_profiles deserializes with defaults.
     let legacy: BroomieConfig = toml::from_str("idle_days = 7\n").expect("parse legacy");
-    assert_eq!(legacy.hygiene_profiles.len(), 3);
+    assert_eq!(legacy.hygiene_profiles.len(), 4);
     assert!(legacy.hygiene_profiles.iter().all(|p| !p.enabled));
 
     let root = PathBuf::from("/tmp/hygiene-select");
@@ -545,6 +556,8 @@ fn hygiene_config_defaults_and_item_selection_contracts() {
         ],
         max_bytes_per_run: Some(1000),
         dry_run_only: false,
+        permanent_delete: false,
+        stale_days: None,
     };
 
     let selected = select_hygiene_items(
@@ -656,6 +669,401 @@ async fn hygiene_profile_command_runs_on_mock_backend() {
     assert_eq!(summary.mode, DeletionMode::DryRun);
     // Mock has Safe items in System, Browser, and App (3 items); Moderate/Caution excluded.
     assert_eq!(summary.succeeded_count, 3);
+
+    // Mock SetHygieneSchedule enables dev-cache-sweep and runs live in Permanent mode.
+    let sched_evs = dispatch(
+        &mock,
+        CoreCommand::SetHygieneSchedule {
+            profile_name: "dev-cache-sweep".to_string(),
+            enabled: true,
+            interval_hours: 72,
+            stale_days: Some(3),
+        },
+    )
+    .await;
+    assert!(sched_evs.iter().any(|ev| matches!(
+        ev,
+        CoreEvent::ConfigUpdated(cfg)
+            if cfg.hygiene_profiles.iter().any(|p| p.name == "dev-cache-sweep" && p.enabled && p.interval_hours == 72 && p.stale_days == Some(3))
+    )));
+    assert!(sched_evs.iter().any(|ev| matches!(
+        ev,
+        CoreEvent::HygieneTimerUpdated { profile_name, status }
+            if profile_name == "dev-cache-sweep" && status.installed && status.active == Some(true)
+    )));
+
+    let sweep_evs = dispatch(
+        &mock,
+        CoreCommand::RunHygieneProfile {
+            profile_name: "dev-cache-sweep".to_string(),
+            dry_run: false,
+        },
+    )
+    .await;
+    let sweep_summary = sweep_evs
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::HygieneProfileCompleted {
+                profile_name,
+                summary,
+            } if profile_name == "dev-cache-sweep" => Some(summary),
+            _ => None,
+        })
+        .expect("dev-cache-sweep summary");
+    assert_eq!(sweep_summary.mode, DeletionMode::Permanent);
+    assert!(sweep_summary.succeeded_count >= 2);
+}
+
+struct RecordingHygieneCliRunner {
+    available: Vec<&'static str>,
+    calls: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl RecordingHygieneCliRunner {
+    fn new(available: Vec<&'static str>) -> Self {
+        Self {
+            available,
+            calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_calls(&self) -> Vec<(String, Vec<String>)> {
+        match self.calls.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        }
+    }
+}
+
+impl broomie_core::HygieneCliRunner for RecordingHygieneCliRunner {
+    fn is_available(&self, program: &str) -> bool {
+        self.available.contains(&program)
+    }
+
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        _cancel: &CancellationToken,
+    ) -> Result<String, BroomieError> {
+        let mut guard = match self.calls.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.push((
+            program.to_string(),
+            args.iter().map(|s| (*s).to_string()).collect(),
+        ));
+        Ok(String::new())
+    }
+}
+
+fn backdate_path(path: &Path, days_ago: u64) {
+    let ts = std::time::SystemTime::now()
+        - std::time::Duration::from_secs(days_ago.saturating_mul(86_400) + 3600);
+    #[cfg(unix)]
+    if path.is_dir() {
+        let stamp = chrono::DateTime::<chrono::Utc>::from(ts)
+            .format("%Y%m%d%H%M.%S")
+            .to_string();
+        let Ok(status) = std::process::Command::new("touch")
+            .env("TZ", "UTC")
+            .args(["-t", &stamp])
+            .arg(path)
+            .status()
+        else {
+            panic!("invoke touch for {}", path.display());
+        };
+        assert!(status.success(), "touch -t failed for {}", path.display());
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let Ok(file) = std::fs::File::options()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        else {
+            panic!("open path for mtime: {}", path.display());
+        };
+        assert!(
+            file.set_times(std::fs::FileTimes::new().set_modified(ts))
+                .is_ok(),
+            "set_times failed for {}",
+            path.display()
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let Ok(file) = std::fs::File::options().write(true).open(path) else {
+            panic!("open file for mtime: {}", path.display());
+        };
+        assert!(
+            file.set_times(std::fs::FileTimes::new().set_modified(ts))
+                .is_ok(),
+            "set_times failed for {}",
+            path.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn dev_cache_sweep_executes_permanent_delete_never_trash_and_respects_guardrails() {
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let paths = StandardPaths::for_home(home.clone());
+    let profile = linux_user_profile();
+
+    // 1. Stale Zig project cache (10d old) + fresh Zig project cache (now)
+    let stale_zig_proj = home.join("code/zig-old");
+    let stale_zig_cache = stale_zig_proj.join(".zig-cache/o");
+    std::fs::create_dir_all(&stale_zig_cache).expect("mkdir stale zig");
+    let stale_zig_file = stale_zig_cache.join("obj.o");
+    std::fs::write(stale_zig_proj.join("build.zig"), b"// zig").expect("write build.zig");
+    std::fs::write(&stale_zig_file, vec![0xAAu8; 4096]).expect("write zig obj");
+    backdate_path(&stale_zig_file, 10);
+    backdate_path(&stale_zig_cache, 10);
+    backdate_path(&stale_zig_proj.join(".zig-cache"), 10);
+
+    let fresh_zig_proj = home.join("code/zig-fresh");
+    let fresh_zig_cache = fresh_zig_proj.join(".zig-cache/o");
+    std::fs::create_dir_all(&fresh_zig_cache).expect("mkdir fresh zig");
+    std::fs::write(fresh_zig_proj.join("build.zig"), b"// zig").expect("write build.zig");
+    std::fs::write(fresh_zig_cache.join("fresh.o"), vec![0xBBu8; 2048]).expect("write fresh zig");
+
+    // 2. Stale Moonrepo cache (10d old)
+    let moon_proj = home.join("code/moon-repo");
+    let moon_cache = moon_proj.join(".moon/cache/outputs");
+    std::fs::create_dir_all(&moon_cache).expect("mkdir moon");
+    std::fs::write(moon_proj.join("moon.yml"), b"projects: {}\n").expect("write moon.yml");
+    let moon_file = moon_cache.join("hash.tar");
+    std::fs::write(&moon_file, vec![0xCCu8; 4096]).expect("write moon cache");
+    backdate_path(&moon_file, 10);
+    backdate_path(&moon_cache, 10);
+    backdate_path(&moon_proj.join(".moon/cache"), 10);
+
+    // 3. Rust target with stale incremental dir (10d) + fresh incremental dir (now) + Cargo.toml
+    let rust_proj = home.join("code/rust-app");
+    let rust_old_inc = rust_proj.join("target/debug/incremental/old_crate-abc");
+    let rust_fresh_inc = rust_proj.join("target/debug/incremental/new_crate-xyz");
+    std::fs::create_dir_all(&rust_old_inc).expect("mkdir rust old inc");
+    std::fs::create_dir_all(&rust_fresh_inc).expect("mkdir rust fresh inc");
+    std::fs::write(rust_proj.join("Cargo.toml"), b"[package]\nname = \"app\"\n").expect("Cargo");
+    let old_dep = rust_old_inc.join("s-1.dep");
+    std::fs::write(&old_dep, vec![0xDDu8; 4096]).expect("write old inc");
+    std::fs::write(rust_fresh_inc.join("s-2.dep"), vec![0xEEu8; 1024]).expect("write fresh inc");
+    backdate_path(&old_dep, 10);
+    backdate_path(&rust_old_inc, 10);
+
+    // 4. Global dev caches (mise cache + zig global cache)
+    let mise_cache = home.join(".cache/mise");
+    std::fs::create_dir_all(&mise_cache).expect("mkdir mise cache");
+    std::fs::write(mise_cache.join("index.json"), vec![0x11u8; 1024]).expect("write mise cache");
+    let zig_global = home.join(".cache/zig/z");
+    std::fs::create_dir_all(&zig_global).expect("mkdir zig global");
+    std::fs::write(zig_global.join("artifact.bin"), vec![0x22u8; 1024]).expect("write zig global");
+
+    // 5. Antigravity CLI scratch: stale (>48h) cleaned, fresh (<1h) preserved, artifacts/DB untouched!
+    let brain_old = home.join(".gemini/antigravity-cli/brain/conv-old");
+    let brain_old_scratch = brain_old.join("scratch");
+    std::fs::create_dir_all(&brain_old_scratch).expect("mkdir old scratch");
+    let old_scratch_file = brain_old_scratch.join("tmp.txt");
+    std::fs::write(&old_scratch_file, vec![0x33u8; 1024]).expect("write old scratch");
+    backdate_path(&old_scratch_file, 2);
+    backdate_path(&brain_old_scratch, 2);
+    let artifact_md = brain_old.join("plan.md");
+    std::fs::write(&artifact_md, b"# Keep Artifact\n").expect("write plan.md");
+
+    let brain_fresh_scratch = home.join(".gemini/antigravity-cli/brain/conv-active/scratch");
+    std::fs::create_dir_all(&brain_fresh_scratch).expect("mkdir fresh scratch");
+    std::fs::write(brain_fresh_scratch.join("live.txt"), b"active").expect("write fresh scratch");
+
+    let conv_db = home.join(".gemini/antigravity-cli/conversations/main.db");
+    std::fs::create_dir_all(conv_db.parent().expect("parent")).expect("mkdir conv");
+    std::fs::write(&conv_db, b"SQLite format 3\0").expect("write db");
+
+    let cli_runner = Arc::new(RecordingHygieneCliRunner::new(vec!["mise", "go"]));
+    let timer_runner = Arc::new(RecordingTimerRunner::default());
+
+    let backend =
+        RealCoreBackend::with_context(profile, paths.clone(), BroomieConfig::default(), None)
+            .expect("real backend")
+            .with_process_backends(
+                Arc::new(broomie_platform::MockProcessBackend::new(
+                    Vec::new(),
+                    std::process::id(),
+                )),
+                Arc::new(broomie_platform::MockProcessBackend::new(
+                    Vec::new(),
+                    std::process::id(),
+                )),
+            )
+            .with_hygiene_cli_runner(cli_runner.clone())
+            .with_timer_runner(timer_runner);
+
+    // A) Dry-Run works even before enabling schedule and mutates ZERO files/CLI tools!
+    let dry_evs = dispatch(
+        &backend,
+        CoreCommand::RunHygieneProfile {
+            profile_name: "dev-cache-sweep".to_string(),
+            dry_run: true,
+        },
+    )
+    .await;
+    let dry_summary = dry_evs
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::HygieneProfileCompleted {
+                profile_name,
+                summary,
+            } if profile_name == "dev-cache-sweep" => Some(summary),
+            _ => None,
+        })
+        .expect("dry summary");
+    assert_eq!(dry_summary.mode, DeletionMode::DryRun);
+    assert!(dry_summary.succeeded_count >= 5);
+    assert!(
+        cli_runner.take_calls().is_empty(),
+        "dry-run must never invoke CLI tools"
+    );
+    assert!(stale_zig_proj.join(".zig-cache").exists());
+    assert!(rust_old_inc.exists());
+    assert!(brain_old_scratch.exists());
+
+    // B) Enable schedule via SetHygieneSchedule (daily 24h) -> installs timer + persists config
+    let sched_evs = dispatch(
+        &backend,
+        CoreCommand::SetHygieneSchedule {
+            profile_name: "dev-cache-sweep".to_string(),
+            enabled: true,
+            interval_hours: 24,
+            stale_days: Some(7),
+        },
+    )
+    .await;
+    assert!(sched_evs.iter().any(|ev| matches!(
+        ev,
+        CoreEvent::HygieneTimerUpdated { profile_name, status }
+            if profile_name == "dev-cache-sweep" && status.installed && status.interval_minutes == Some(24 * 60)
+    )));
+    let disk_cfg = BroomieConfig::load_or_default(&paths).expect("reload saved cfg");
+    let saved_prof = disk_cfg
+        .hygiene_profiles
+        .iter()
+        .find(|p| p.name == "dev-cache-sweep")
+        .expect("saved profile");
+    assert!(saved_prof.enabled);
+    assert_eq!(saved_prof.interval_hours, 24);
+
+    // C) Live Run -> Permanent Delete (NOT Trash!) + invokes `mise prune -y` & `go clean -cache`
+    let live_evs = dispatch(
+        &backend,
+        CoreCommand::RunHygieneProfile {
+            profile_name: "dev-cache-sweep".to_string(),
+            dry_run: false,
+        },
+    )
+    .await;
+    let live_summary = live_evs
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::HygieneProfileCompleted {
+                profile_name,
+                summary,
+            } if profile_name == "dev-cache-sweep" => Some(summary),
+            _ => None,
+        })
+        .expect("live summary");
+    assert_eq!(live_summary.mode, DeletionMode::Permanent);
+    assert_eq!(live_summary.failed_count, 0);
+
+    let cli_calls = cli_runner.take_calls();
+    assert!(
+        cli_calls
+            .iter()
+            .any(|(p, a)| p == "mise" && a == &vec!["prune", "-y"])
+    );
+    assert!(
+        cli_calls
+            .iter()
+            .any(|(p, a)| p == "go" && a == &vec!["clean", "-cache"])
+    );
+
+    // Stale targets are permanently deleted (and Trash remains untouched)
+    assert!(!stale_zig_proj.join(".zig-cache").exists());
+    assert!(!moon_proj.join(".moon/cache").exists());
+    assert!(!rust_old_inc.exists());
+    assert!(!mise_cache.exists());
+    assert!(!home.join(".cache/zig").exists());
+    assert!(!brain_old_scratch.exists());
+    assert!(
+        stale_zig_proj.join("build.zig").exists(),
+        "source/manifest preserved"
+    );
+    assert!(
+        rust_proj.join("Cargo.toml").exists(),
+        "Cargo.toml preserved"
+    );
+
+    // Recent caches, artifacts, and DBs remain untouched!
+    assert!(
+        fresh_zig_proj.join(".zig-cache").exists(),
+        "recent .zig-cache preserved"
+    );
+    assert!(rust_fresh_inc.exists(), "recent incremental preserved");
+    assert!(
+        brain_fresh_scratch.exists(),
+        "active <24h scratch preserved"
+    );
+    assert!(
+        artifact_md.exists(),
+        "brain/*.md artifact must NEVER be touched"
+    );
+    assert!(conv_db.exists(), "conversations/*.db must NEVER be touched");
+
+    // TimerStatus now reports last_run_at
+    let status_evs = dispatch(
+        &backend,
+        CoreCommand::HygieneTimerStatus {
+            profile_name: "dev-cache-sweep".to_string(),
+        },
+    )
+    .await;
+    assert!(status_evs.iter().any(|ev| matches!(
+        ev,
+        CoreEvent::HygieneTimerUpdated { profile_name, status }
+            if profile_name == "dev-cache-sweep" && status.installed && status.last_run_at.is_some()
+    )));
+
+    // D) Missing `mise` & `go` binaries gracefully skip without errors
+    let backend_no_tools =
+        RealCoreBackend::with_context(linux_user_profile(), paths, disk_cfg, None)
+            .expect("backend no tools")
+            .with_hygiene_cli_runner(Arc::new(RecordingHygieneCliRunner::new(Vec::new())));
+    let no_tool_evs = dispatch(
+        &backend_no_tools,
+        CoreCommand::RunHygieneProfile {
+            profile_name: "dev-cache-sweep".to_string(),
+            dry_run: false,
+        },
+    )
+    .await;
+    let no_tool_sum = no_tool_evs
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::HygieneProfileCompleted { summary, .. } => Some(summary),
+            _ => None,
+        })
+        .expect("no-tool summary");
+    assert_eq!(no_tool_sum.failed_count, 0);
+    assert!(no_tool_sum.skipped_count >= 2);
 }
 
 #[test]

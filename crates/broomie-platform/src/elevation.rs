@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::detect::{ElevationTool, PlatformProfile};
 
@@ -33,11 +33,22 @@ impl ElevationPassword {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Immediately zeroizes the underlying password buffer in place.
+    pub fn clear(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 impl Clone for ElevationPassword {
     fn clone(&self) -> Self {
         Self(Zeroizing::new(self.0.as_str().to_owned()))
+    }
+}
+
+impl Zeroize for ElevationPassword {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -261,6 +272,33 @@ impl ElevationPlan {
         full_args.push(program.to_string());
         full_args.extend(args.iter().cloned());
         Some(("sudo".to_string(), full_args))
+    }
+
+    /// Builds a direct interactive `sudo <target_program> <target_args...>` plan without inserting
+    /// a `--` separator so `SafetyGuard::validate_elevated_plan` and macOS `pam_tid.so` Touch ID
+    /// prompts work cleanly in TTY mode.
+    pub fn to_tty_sudo_plan(&self) -> Option<Self> {
+        if !self.supports_password_stdin && self.tool != ElevationTool::Sudo {
+            return None;
+        }
+        let (program, args) = self.target_command()?;
+        if program.is_empty() || program.contains('\0') || args.iter().any(|arg| arg.contains('\0'))
+        {
+            return None;
+        }
+        let mut full_args = Vec::with_capacity(1 + args.len());
+        full_args.push(program.to_string());
+        full_args.extend(args.iter().cloned());
+        Some(Self {
+            tool: ElevationTool::Sudo,
+            command: "sudo".to_string(),
+            args: full_args,
+            description: self.description.clone(),
+            requires_tty: true,
+            target_program: program.to_string(),
+            target_args: args.to_vec(),
+            supports_password_stdin: true,
+        })
     }
 
     /// Formats the target command as a shell-quoted string, falling back to [`Self::display_command`].
@@ -856,6 +894,13 @@ impl MockElevationRunner {
         if let Some(err) = validate_password_chars(password) {
             return err;
         }
+        if password.is_empty() {
+            return if state.passwordless {
+                ElevationExecOutcome::Succeeded
+            } else {
+                ElevationExecOutcome::AuthFailed("no password was provided".to_string())
+            };
+        }
         match &state.expected_password {
             Some(expected) => {
                 if password.expose() == expected {
@@ -864,13 +909,7 @@ impl MockElevationRunner {
                     ElevationExecOutcome::AuthFailed("Sorry, try again.".to_string())
                 }
             }
-            None => {
-                if !password.is_empty() || state.passwordless {
-                    ElevationExecOutcome::Succeeded
-                } else {
-                    ElevationExecOutcome::AuthFailed("no password was provided".to_string())
-                }
-            }
+            None => ElevationExecOutcome::Succeeded,
         }
     }
 }
@@ -920,7 +959,12 @@ impl ElevationRunner for MockElevationRunner {
                 if auth_res != ElevationExecOutcome::Succeeded {
                     return auth_res;
                 }
-                let Some(cmd) = plan.sudo_stdin_command() else {
+                let cmd = if password.is_empty() {
+                    plan.sudo_noninteractive_command()
+                } else {
+                    plan.sudo_stdin_command()
+                };
+                let Some(cmd) = cmd else {
                     return ElevationExecOutcome::Failed(
                         "elevation plan does not support password-stdin execution".to_string(),
                     );
@@ -1305,6 +1349,12 @@ mod tests {
             ElevationCredential::NativePrompt
         ));
         assert!(ElevationPassword::new(String::new()).is_empty());
+
+        let mut wipeable = ElevationPassword::new(secret.clone());
+        let copy = wipeable.clone();
+        wipeable.zeroize();
+        assert!(wipeable.is_empty());
+        assert_eq!(copy.expose(), secret);
     }
 
     #[test]
@@ -1622,5 +1672,41 @@ mod tests {
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].0, "sudo");
         assert!(!cmds[0].1.iter().any(|arg| arg.contains("correct-horse")));
+
+        // Verify to_tty_sudo_plan preserves target command/args without `--` for pam_tid.so.
+        let mac = fake_profile(
+            OsKind::MacOs {
+                version: "15.1".to_string(),
+            },
+            vec![ElevationTool::Osascript, ElevationTool::Sudo],
+        );
+        let mac_plan =
+            ElevationPlan::for_command(&mac, "tee", &["/etc/pam.d/sudo_local"], "Enable Touch ID")
+                .expect("mac plan");
+        let tty_sudo = mac_plan.to_tty_sudo_plan().expect("tty sudo plan");
+        assert_eq!(tty_sudo.tool, ElevationTool::Sudo);
+        assert_eq!(tty_sudo.command, "sudo");
+        assert_eq!(
+            tty_sudo.args,
+            vec!["tee".to_string(), "/etc/pam.d/sudo_local".to_string()]
+        );
+        assert!(tty_sudo.requires_tty);
+
+        // Verify passwordless + expected_password honors non-interactive empty password and rejects when disabled.
+        let np_mock = MockElevationRunner::new()
+            .with_expected_password("hunter2")
+            .with_passwordless(true);
+        assert_eq!(
+            np_mock.execute(
+                &plan,
+                &ElevationCredential::Password(ElevationPassword::new(String::new())),
+                Duration::from_secs(1),
+                &|| false,
+            ),
+            ElevationExecOutcome::Succeeded
+        );
+        let np_cmds = np_mock.executed_commands();
+        assert_eq!(np_cmds.len(), 1);
+        assert_eq!(np_cmds[0].1.first().map(String::as_str), Some("-n"));
     }
 }

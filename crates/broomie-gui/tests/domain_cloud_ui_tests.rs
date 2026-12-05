@@ -585,9 +585,10 @@ fn domain_storage_inspector_filters_sort_selection_allowlist_and_inspector_work_
     assert!(ff.iter().all(|d| d.browsers.iter().any(|b| b == "Firefox")));
     click_key(&mut rt, "browser-domain-browser-all");
 
-    // 5. Sort by CookiesDesc -> accounts.google.com (110 cookies) is first
+    // 5. Sort by Cookies (Desc) -> accounts.google.com (110 cookies) is first
     click_key(&mut rt, "browser-domain-sort-cookies");
-    assert_eq!(rt.state.domain_sort_by, DomainSortBy::CookiesDesc);
+    assert_eq!(rt.state.domain_sort_by, DomainSortBy::Cookies);
+    assert!(rt.state.domain_sort_desc);
     assert_eq!(
         rt.state.filtered_browser_domains()[0].domain,
         "accounts.google.com"
@@ -908,7 +909,7 @@ fn cleaner_user_cache_tab_filters_user_caches_selects_all_and_wraps_cleanly() {
 }
 
 #[test]
-fn wave_b1_cleaner_inspect_vs_select_sticky_dock_and_plan_verify_json() {
+fn cleaner_inspect_vs_select_sticky_dock_and_plan_verify_json() {
     use broomie_core::{DeletionMode, build_cleanup_plan};
 
     let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
@@ -925,7 +926,7 @@ fn wave_b1_cleaner_inspect_vs_select_sticky_dock_and_plan_verify_json() {
     state.sync_scan_summary(scan);
 
     let mut rt = assert_clean_layout(
-        "cleaner-wave-b1-studio-light",
+        "cleaner-inspect-dock-studio-light",
         state,
         (1280.0, 900.0),
         false,

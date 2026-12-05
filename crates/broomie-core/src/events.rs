@@ -18,10 +18,11 @@ use broomie_monitor::{
 use broomie_platform::{ElevationCredential, PlatformProfile, StandardPaths};
 use broomie_recovery::{
     AuditUndoSession, ConflictPolicy, DdrescueOptions, DdrescueProgress, DdrescueSummary,
-    DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection, Extent,
-    LostPartitionReport, MediaCategory, PreviewPayload, RecoveryCandidate, RecoveryExportSummary,
-    RecoveryScanConfig, RecoveryScanProgress, RecoveryScanSummary, ScanMode, SnapshotEntry,
-    SnapshotInfo, TrashItem, TrashPermissionNotice, VirtualTreeNode,
+    DestinationCheck, DiskImageProgress, DiskImageSummary, DriveEntry, DriveInspection,
+    EmptyTrashSummary, Extent, LostPartitionReport, MediaCategory, PreviewPayload,
+    RecoveryCandidate, RecoveryExportSummary, RecoveryScanConfig, RecoveryScanProgress,
+    RecoveryScanSummary, ScanMode, SnapshotEntry, SnapshotInfo, TrashItem, TrashPermissionNotice,
+    VirtualTreeNode,
 };
 use broomie_storage::{AuditRecord, DiskSnapshotSummary, SentinelEventRecord};
 use chrono::{DateTime, Utc};
@@ -31,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::autostart::{AutoStartMode, AutoStartStatus};
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
+use crate::daemon::DaemonEndpoint;
 use crate::daemon::protocol::{BackgroundJobInfo, DaemonStatusInfo};
 use crate::diagnostics::DiagnosticEntry;
 use crate::error::BroomieError;
@@ -264,6 +266,13 @@ pub enum CoreCommand {
     UninstallHygieneTimer {
         profile_name: String,
     },
+    SetHygieneSchedule {
+        profile_name: String,
+        enabled: bool,
+        interval_hours: u64,
+        #[serde(default)]
+        stale_days: Option<u64>,
+    },
     ScanExternalVolume {
         root: PathBuf,
     },
@@ -280,6 +289,8 @@ pub enum CoreCommand {
     ApplyUpdate {
         repo: String,
         target_package: UpdatePackage,
+        #[serde(default)]
+        force: bool,
     },
     GetTouchIdStatus,
     SetTouchId {
@@ -302,6 +313,9 @@ pub enum CoreCommand {
         item_ids: Vec<String>,
         dest_dir: Option<PathBuf>,
         conflict_policy: ConflictPolicy,
+        dry_run: bool,
+    },
+    EmptyTrash {
         dry_run: bool,
     },
     ListSnapshots,
@@ -704,6 +718,10 @@ impl CoreCommand {
                 "broomie_core::hygiene",
                 "Auto-Hygiene -> UninstallHygieneTimer",
             ),
+            Self::SetHygieneSchedule { .. } => (
+                "broomie_core::hygiene",
+                "Auto-Hygiene -> SetHygieneSchedule",
+            ),
             Self::ScanExternalVolume { .. } => (
                 "broomie_cleaners::system::external",
                 "Cleaner / External Volume -> ScanExternalVolume",
@@ -727,6 +745,10 @@ impl CoreCommand {
             Self::RestoreTrashItems { .. } => (
                 "broomie_recovery::trash_undo",
                 "Recovery / Trash & Undo -> RestoreTrashItems",
+            ),
+            Self::EmptyTrash { .. } => (
+                "broomie_recovery::trash_undo",
+                "Recovery / Trash & Undo -> EmptyTrash",
             ),
             Self::ListSnapshots => (
                 "broomie_recovery::snapshots",
@@ -1099,6 +1121,7 @@ pub enum CoreEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         permission_notices: Vec<TrashPermissionNotice>,
     },
+    TrashEmptied(EmptyTrashSummary),
     SnapshotsReady(Vec<SnapshotInfo>),
     SnapshotEntriesReady {
         snapshot_id: String,
@@ -1265,6 +1288,16 @@ pub trait DaemonControl: Send + Sync {
         graceful: bool,
         force: bool,
     ) -> Result<(bool, String), BroomieError>;
+
+    /// Returns the IPC endpoint of the connected daemon when known.
+    fn daemon_endpoint(&self) -> Option<DaemonEndpoint> {
+        None
+    }
+
+    /// Returns the OS process ID of the connected daemon when known.
+    fn daemon_pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// UI-agnostic async execution contract implemented by [`crate::RealCoreBackend`] and `MockCoreBackend`.

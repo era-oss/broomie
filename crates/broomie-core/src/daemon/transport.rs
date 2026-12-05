@@ -698,7 +698,19 @@ pub fn spawn_detached_daemon(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
+        // Reap the exited daemon process asynchronously so short-lived CLI/GUI/TUI invocations
+        // that outlive a stopped or replaced daemon do not leave `[broomie] <defunct>` zombies.
+        if let Err(err) = std::thread::Builder::new()
+            .name("broomie-daemon-reaper".to_string())
+            .spawn(move || {
+                if let Err(err) = child.wait() {
+                    tracing::debug!(error = %err, "daemon reaper wait failed");
+                }
+            })
+        {
+            tracing::warn!(error = %err, "failed to spawn daemon reaper thread");
+        }
         Ok(())
     }
 }
@@ -1119,5 +1131,72 @@ mod tests {
                 "expected {kind:?} not to be treated as transient accept error"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_detached_daemon_reaps_short_lived_child_without_zombie() {
+        use std::path::PathBuf;
+
+        let Some(true_bin) = ["/usr/bin/true", "/bin/true"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let ep = super::DaemonEndpoint {
+            socket_path: std::env::temp_dir()
+                .join(format!("broomie-reaper-test-{}.sock", std::process::id())),
+            lock_path: std::env::temp_dir()
+                .join(format!("broomie-reaper-test-{}.lock", std::process::id())),
+        };
+        super::spawn_detached_daemon(&true_bin, &ep, Some(5), false)
+            .expect("spawn detached short-lived child");
+
+        let my_ppid = std::process::id().to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_clean = false;
+        while std::time::Instant::now() < deadline {
+            let mut has_zombie_child = false;
+            if let Ok(entries) = std::fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if !name.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
+                        continue;
+                    }
+                    let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+                        continue;
+                    };
+                    let mut ppid_match = false;
+                    let mut is_zombie = false;
+                    for line in status.lines() {
+                        if let Some(rest) = line.strip_prefix("PPid:")
+                            && rest.trim() == my_ppid
+                        {
+                            ppid_match = true;
+                        }
+                        if let Some(rest) = line.strip_prefix("State:")
+                            && rest.trim_start().starts_with('Z')
+                        {
+                            is_zombie = true;
+                        }
+                    }
+                    if ppid_match && is_zombie {
+                        has_zombie_child = true;
+                        break;
+                    }
+                }
+            }
+            if !has_zombie_child {
+                saw_clean = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            saw_clean,
+            "spawn_detached_daemon left an unreaped zombie child process"
+        );
     }
 }

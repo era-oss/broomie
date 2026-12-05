@@ -10,7 +10,9 @@
 //! 6. Updates & About (Self-Updater, Environment & Safety Summary, About/License)
 
 use broomie_core::platform::OsKind;
-use broomie_core::{AutoStartMode, BackendMode, Language, ScanProfile, ThemeKind};
+use broomie_core::{
+    AutoStartMode, BackendMode, ElevationPreference, Language, ScanProfile, ThemeKind,
+};
 use broomie_i18n::tr;
 use rune::{Cx, El, Transition, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl, Switch, TextInput, glyphs};
@@ -2011,6 +2013,128 @@ fn render_permissions_tab<S: GuiHost>(
         optional_rows,
     );
 
+    let active_pref = state.active_elevation_preference();
+    let mut pref_btns = row().w_full().min_w(0.0).gap(6.0).center_y().flex_wrap();
+    for (pref, key_slug) in [
+        (ElevationPreference::Auto, "auto"),
+        (ElevationPreference::InAppPassword, "in-app"),
+        (ElevationPreference::NativePrompt, "native"),
+    ] {
+        pref_btns = pref_btns.child(
+            Button::new(state.elevation_preference_label(pref))
+                .variant(if active_pref == pref {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetElevationPreference(pref));
+                })
+                .build(k)
+                .key(format!("settings-elevation-pref-{key_slug}")),
+        );
+    }
+
+    let sudo_pill = if state.profile.supports_password_elevation() {
+        if state.passwordless_elevation_active {
+            status_pill(
+                theme,
+                format!("✓ {}", tr(lang, "elevation.badge.sudo_active")),
+                k.c.success.fg,
+                k.c.success.bg,
+                k.c.success.border,
+            )
+            .key("settings-elevation-sudo-pill")
+        } else {
+            neutral_badge(
+                theme,
+                tr(lang, "elevation.permissions.pref_status_inactive"),
+            )
+            .key("settings-elevation-sudo-pill")
+        }
+    } else {
+        neutral_badge(theme, tr(lang, "elevation.hint.windows")).key("settings-elevation-sudo-pill")
+    };
+
+    let mut elevation_card_body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(tr(lang, "elevation.pref.label"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                )
+                .child(pref_btns),
+        )
+        .child(
+            text(state.elevation_preference_description(active_pref))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            text(state.elevation_platform_hint())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+
+    if state.profile.supports_password_elevation() && state.has_cached_session_elevation_password()
+    {
+        elevation_card_body = elevation_card_body.child(
+            row()
+                .key("settings-elevation-session-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    status_pill(
+                        theme,
+                        format!("✓ {}", tr(lang, "elevation.badge.session_cached")),
+                        k.c.success.fg,
+                        k.c.success.bg,
+                        k.c.success.border,
+                    )
+                    .key("settings-elevation-session-pill"),
+                )
+                .child(spacer())
+                .child(
+                    Button::new(tr(lang, "elevation.session.lock_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ClearSessionElevationPassword);
+                        })
+                        .build(k)
+                        .key("settings-clear-elevation-cache"),
+                ),
+        );
+    }
+
+    let elevation_card = bento_card(
+        theme,
+        "settings-elevation-preference",
+        tr(lang, "gui.settings.elevation_section"),
+        Some(tr(lang, "elevation.pref.desc").to_string()),
+        None,
+        Some(&glyphs::LOCK),
+        vec![sudo_pill],
+        elevation_card_body,
+    );
+
     col()
         .w_full()
         .min_w(0.0)
@@ -2018,6 +2142,7 @@ fn render_permissions_tab<S: GuiHost>(
         .child(overview_card)
         .child(required_group)
         .child(optional_group)
+        .child(elevation_card)
 }
 
 fn render_permission_row<S: GuiHost>(
@@ -2402,6 +2527,105 @@ mod tests {
             st.settings_dirty = dirty;
             let mut audit_rt = Runtime::new(st, view_gui, vp, env);
             audit_rt.set_system_reduced_motion(rm);
+            audit_rt.frame(0.0);
+            audit_rt.frame(0.05);
+            let report = audit_runtime_layout(&audit_rt, vp);
+            assert_eq!(report.toolbar_count, 1, "[{label}] toolbar_count");
+            assert_eq!(report.empty_toolbars, 0, "[{label}] empty_toolbars");
+            assert!(
+                report.overflow_elements.is_empty(),
+                "[{label}] overflows: {:#?}",
+                report.overflow_elements
+            );
+            assert!(
+                report.debug_leak_texts.is_empty(),
+                "[{label}] debug leaks: {:#?}",
+                report.debug_leak_texts
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_permissions_elevation_preference_controls_and_layout() {
+        use broomie_core::ElevationPreference;
+
+        let mut base = build_settings_mock_state().await;
+        base.settings_tab = SettingsTab::Permissions;
+        base.passwordless_elevation_active = true;
+
+        let mut rt = Runtime::new(
+            base.clone(),
+            view_gui,
+            (1280.0, 1200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.05);
+
+        assert!(rt.find("settings-elevation-preference").is_some());
+        assert!(rt.find("settings-elevation-sudo-pill").is_some());
+        assert!(rt.find("settings-elevation-pref-auto").is_some());
+        assert!(rt.find("settings-elevation-pref-in-app").is_some());
+        assert!(rt.find("settings-elevation-pref-native").is_some());
+
+        let (nx, ny) = rt
+            .find("settings-elevation-pref-native")
+            .expect("native elevation pref button");
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(0.0);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.settings_draft.elevation_preference,
+            ElevationPreference::NativePrompt
+        );
+        assert!(rt.state.settings_dirty);
+        assert!(rt.find("settings-sticky-save-dock").is_some());
+
+        let (in_app_x, in_app_y) = rt
+            .find("settings-elevation-pref-in-app")
+            .expect("in-app elevation pref button");
+        rt.pointer_down(in_app_x, in_app_y);
+        rt.pointer_up(in_app_x, in_app_y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.settings_draft.elevation_preference,
+            ElevationPreference::InAppPassword
+        );
+
+        for (label, theme_kind, lang, vp, env, dirty) in [
+            (
+                "perm-960-adaptive-en",
+                ThemeKind::Adaptive,
+                Language::En,
+                (960.0, 620.0),
+                Env::new(true, 1.0),
+                false,
+            ),
+            (
+                "perm-1280-studiolight-vi-dirty",
+                ThemeKind::StudioLight,
+                Language::Vi,
+                (1280.0, 820.0),
+                Env::new(false, 1.0),
+                true,
+            ),
+            (
+                "perm-1728-hc-2x",
+                ThemeKind::HighContrast,
+                Language::En,
+                (1728.0, 1117.0),
+                Env::new(true, 2.0),
+                false,
+            ),
+        ] {
+            let mut st = base.clone();
+            st.config.theme = theme_kind;
+            st.settings_draft.theme = theme_kind;
+            st.config.lang = lang;
+            st.settings_draft.lang = lang;
+            st.settings_dirty = dirty;
+            let mut audit_rt = Runtime::new(st, view_gui, vp, env);
             audit_rt.frame(0.0);
             audit_rt.frame(0.05);
             let report = audit_runtime_layout(&audit_rt, vp);

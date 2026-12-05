@@ -285,3 +285,35 @@ fn v0_6_0_feature_keys_present_in_both_languages() {
         assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
     }
 }
+
+#[test]
+fn gui_picker_settings_btrfs_hygiene_and_optimize_keys_present_in_both_languages() {
+    let required_keys = [
+        "picker.choose_file",
+        "settings.default_profile",
+        "gui.opt.apply_short",
+        "gui.opt.confirm_command_hint",
+        "gui.opt.confirm_apply",
+        "hygiene.profile_daily_safe_desc",
+        "hygiene.profile_weekly_dev_desc",
+        "hygiene.profile_privacy_safe_desc",
+        "btrfs.sparse",
+        "btrfs.sparse_physical",
+        "btrfs.subvolumes",
+        "btrfs.root_required",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+        assert_ne!(
+            en, vi,
+            "expected distinct Vietnamese translation for key: {key}"
+        );
+    }
+}

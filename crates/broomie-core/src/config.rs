@@ -5,6 +5,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::BroomieError;
 
+/// Built-in profile name for scheduled permanent developer cache hygiene sweeps.
+pub const DEV_CACHE_SWEEP_PROFILE_NAME: &str = "dev-cache-sweep";
+
+/// Default cadence (hours) for the opt-in Dev Cache Sweep schedule (Every 3 days).
+pub const DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS: u64 = 72;
+
+/// Default staleness threshold (days) for project build cache sweeps (`cargo sweep`, `.zig-cache`,
+/// `.moon/cache`).
+pub const DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS: u64 = 7;
+
+/// Standard schedule cadence presets (hours): Daily (`24h`), Every 3 days (`72h`), Weekly (`168h`).
+pub const HYGIENE_CADENCE_HOURS: [u64; 3] = [24, 72, 168];
+
 /// Scheduled opt-in auto-hygiene profile restricting automated runs to safe items within
 /// specific categories and optional byte budgets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +29,69 @@ pub struct HygieneProfile {
     pub categories: Vec<CleanerCategory>,
     pub max_bytes_per_run: Option<u64>,
     pub dry_run_only: bool,
+    /// When true, live execution permanently unlinks regenerable caches instead of moving them
+    /// into the OS Trash (always enforced for `dev-cache-sweep`).
+    #[serde(default)]
+    pub permanent_delete: bool,
+    /// Optional age threshold (in days) for stale project build sweeps (`cargo sweep`,
+    /// `.zig-cache`, `.moon/cache`). Defaults to `7` days for `dev-cache-sweep`.
+    #[serde(default)]
+    pub stale_days: Option<u64>,
+}
+
+impl HygieneProfile {
+    /// Returns `true` when this profile is the built-in Dev Cache Sweep preset.
+    pub fn is_dev_cache_sweep(&self) -> bool {
+        self.name == DEV_CACHE_SWEEP_PROFILE_NAME
+    }
+
+    /// Returns `true` when live runs permanently unlink caches rather than moving them to Trash.
+    pub fn uses_permanent_delete(&self) -> bool {
+        self.permanent_delete || self.is_dev_cache_sweep()
+    }
+
+    /// Resolves the [`DeletionMode`] enforced when executing this profile.
+    pub fn effective_deletion_mode(&self, dry_run: bool) -> DeletionMode {
+        if dry_run || self.dry_run_only {
+            DeletionMode::DryRun
+        } else if self.uses_permanent_delete() {
+            DeletionMode::Permanent
+        } else {
+            DeletionMode::Trash
+        }
+    }
+
+    /// Resolves the stale-project age threshold (days) for this profile.
+    pub fn effective_stale_days(&self, fallback_idle_days: u64) -> u64 {
+        self.stale_days
+            .unwrap_or_else(|| {
+                if self.is_dev_cache_sweep() {
+                    DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS
+                } else {
+                    fallback_idle_days
+                }
+            })
+            .max(1)
+    }
+}
+
+/// Returns the default `dev-cache-sweep` scheduled developer hygiene preset (disabled by default).
+pub fn default_dev_cache_sweep_profile() -> HygieneProfile {
+    HygieneProfile {
+        name: DEV_CACHE_SWEEP_PROFILE_NAME.to_string(),
+        description: "Periodic permanent sweep for mise prune, Go build cache, Rust incremental/cargo sweep, Zig/Moon caches & stale agent scratch (>24h)".to_string(),
+        enabled: false,
+        interval_hours: DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS,
+        categories: vec![
+            CleanerCategory::DevGlobal,
+            CleanerCategory::DevProject,
+            CleanerCategory::AiAgent,
+        ],
+        max_bytes_per_run: None,
+        dry_run_only: false,
+        permanent_delete: true,
+        stale_days: Some(DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS),
+    }
 }
 
 /// Built-in opt-in auto-hygiene presets (all disabled by default until explicitly enabled).
@@ -33,6 +109,8 @@ pub fn default_hygiene_profiles() -> Vec<HygieneProfile> {
             ],
             max_bytes_per_run: None,
             dry_run_only: false,
+            permanent_delete: false,
+            stale_days: None,
         },
         HygieneProfile {
             name: "weekly-dev".to_string(),
@@ -48,6 +126,8 @@ pub fn default_hygiene_profiles() -> Vec<HygieneProfile> {
             ],
             max_bytes_per_run: None,
             dry_run_only: false,
+            permanent_delete: false,
+            stale_days: None,
         },
         HygieneProfile {
             name: "privacy-safe".to_string(),
@@ -57,7 +137,10 @@ pub fn default_hygiene_profiles() -> Vec<HygieneProfile> {
             categories: vec![CleanerCategory::Privacy, CleanerCategory::Browser],
             max_bytes_per_run: None,
             dry_run_only: false,
+            permanent_delete: false,
+            stale_days: None,
         },
+        default_dev_cache_sweep_profile(),
     ]
 }
 
@@ -106,6 +189,49 @@ pub enum IconSet {
     NerdFont,
     UnicodeSafe,
     Ascii,
+}
+
+/// Preferred authentication UX for privileged (elevated) operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ElevationPreference {
+    /// Auto-skip prompts when an active `sudo -n` session exists; otherwise use the in-app masked
+    /// password prompt when password elevation is supported, or native OS authentication.
+    #[default]
+    #[serde(alias = "auto")]
+    Auto,
+    /// Prefer Broomie's in-app masked password prompt (`sudo -S`) on Unix while still honoring an
+    /// active `sudo -n` session; falls back to native OS prompt (UAC) on Windows.
+    #[serde(alias = "in_app_password", alias = "password")]
+    InAppPassword,
+    /// Prefer the OS-native authentication dialog (`osascript` / Touch ID `pam_tid.so` on macOS,
+    /// Polkit `pkexec` on Linux, Windows UAC).
+    #[serde(alias = "native_prompt", alias = "native")]
+    NativePrompt,
+}
+
+impl ElevationPreference {
+    /// Returns `true` when this preference permits auto-skipping the prompt via an active `sudo -n` session.
+    pub const fn allows_passwordless_sudo(self) -> bool {
+        matches!(self, Self::Auto | Self::InAppPassword)
+    }
+
+    /// Cycles to the next preference variant.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::InAppPassword,
+            Self::InAppPassword => Self::NativePrompt,
+            Self::NativePrompt => Self::Auto,
+        }
+    }
+
+    /// Returns the short stable display identifier used in CLI/tests.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::InAppPassword => "in_app_password",
+            Self::NativePrompt => "native_prompt",
+        }
+    }
 }
 
 /// Persistent user configuration loaded from `~/.config/broomie/config.toml`.
@@ -171,6 +297,9 @@ pub struct BroomieConfig {
     /// Whether the user has completed or skipped the GUI first-run onboarding wizard.
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// Preferred authentication flow for elevated operations (`Auto`, `InAppPassword`, `NativePrompt`).
+    #[serde(default)]
+    pub elevation_preference: ElevationPreference,
 }
 
 impl std::fmt::Debug for BroomieConfig {
@@ -208,6 +337,7 @@ impl std::fmt::Debug for BroomieConfig {
             .field("vault_config", &self.vault_config)
             .field("smart_care_schedule", &self.smart_care_schedule)
             .field("onboarding_completed", &self.onboarding_completed)
+            .field("elevation_preference", &self.elevation_preference)
             .finish()
     }
 }
@@ -239,11 +369,44 @@ impl Default for BroomieConfig {
             vault_config: broomie_recovery::VaultConfig::default(),
             smart_care_schedule: broomie_monitor::SmartCareSchedulePolicy::default(),
             onboarding_completed: false,
+            elevation_preference: ElevationPreference::default(),
         }
     }
 }
 
 impl BroomieConfig {
+    /// Ensures newly introduced built-in hygiene presets (such as `dev-cache-sweep`) are present
+    /// in legacy configs loaded from older Broomie versions without altering custom test lists.
+    pub fn ensure_builtin_hygiene_profiles(&mut self) {
+        if self.hygiene_profiles.is_empty() {
+            self.hygiene_profiles = default_hygiene_profiles();
+            return;
+        }
+        let has_legacy_builtin = self.hygiene_profiles.iter().any(|p| {
+            matches!(
+                p.name.as_str(),
+                "daily-safe" | "weekly-dev" | "privacy-safe"
+            )
+        });
+        if has_legacy_builtin
+            && !self
+                .hygiene_profiles
+                .iter()
+                .any(|p| p.name == DEV_CACHE_SWEEP_PROFILE_NAME)
+        {
+            self.hygiene_profiles
+                .push(default_dev_cache_sweep_profile());
+        }
+        for profile in &mut self.hygiene_profiles {
+            if profile.is_dev_cache_sweep() {
+                profile.permanent_delete = true;
+                if profile.stale_days.is_none() {
+                    profile.stale_days = Some(DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS);
+                }
+            }
+        }
+    }
+
     /// Loads configuration from `path`, returning defaults ONLY when `path` does not exist.
     ///
     /// Fails closed if `path` exists on disk (including unreadable files, directories, broken
@@ -256,7 +419,9 @@ impl BroomieConfig {
             Err(err) => return Err(BroomieError::Io(err)),
         }
         let content = std::fs::read_to_string(path)?;
-        Ok(toml::from_str(&content)?)
+        let mut cfg: Self = toml::from_str(&content)?;
+        cfg.ensure_builtin_hygiene_profiles();
+        Ok(cfg)
     }
 
     /// Loads configuration from `paths.broomie_config_path()`, or returns defaults if absent.

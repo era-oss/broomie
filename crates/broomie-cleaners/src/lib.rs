@@ -23,12 +23,12 @@ pub use cloud::{
     scan_cloud_storage_summary, scan_hydratable_cloud_files_in,
 };
 pub use dev::agent_storage::{
-    ANTIGRAVITY_RECORDING_STALE_DAYS, AgentStorageCleaner, AgentStorageEntry, AgentStorageKind,
-    AgentStorageReport, CLAUDE_TRANSCRIPT_STALE_DAYS, CODEX_LOGS_SQLITE_ADVISORY_BYTES,
-    CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES, OPENCODE_GIANT_SNAPSHOT_BYTES,
-    agent_storage_to_clean_items, agent_storage_to_clean_items_with_inspector,
-    is_valid_sqlite_file, scan_agent_storage, scan_agent_storage_with_inspector,
-    scan_agent_storage_with_root,
+    ANTIGRAVITY_CLI_SCRATCH_STALE_HOURS, ANTIGRAVITY_RECORDING_STALE_DAYS, AgentStorageCleaner,
+    AgentStorageEntry, AgentStorageKind, AgentStorageReport, CLAUDE_TRANSCRIPT_STALE_DAYS,
+    CODEX_LOGS_SQLITE_ADVISORY_BYTES, CURSOR_STATE_DB_VACUUM_THRESHOLD_BYTES,
+    OPENCODE_GIANT_SNAPSHOT_BYTES, agent_storage_to_clean_items,
+    agent_storage_to_clean_items_with_inspector, is_valid_sqlite_file, scan_agent_storage,
+    scan_agent_storage_with_inspector, scan_agent_storage_with_root,
 };
 pub use dev::ai_models::{
     AiModelDuplicateCluster, AiModelEntry, AiModelInventory, AiModelRoots, AiModelRuntime,

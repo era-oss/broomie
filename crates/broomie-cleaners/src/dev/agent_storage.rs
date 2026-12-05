@@ -34,8 +34,8 @@ use tokio_util::sync::CancellationToken;
 use crate::error::CleanerError;
 use crate::fs_util::{
     emit_progress, expand_glob_path_with_cancel, is_excluded, is_protected_cleaner_target,
-    is_real_dir, list_processes_blocking_safe, make_item_id, matching_process_pids, measure_path,
-    run_blocking_scan, serial_walk_dir,
+    is_protected_credential_or_env_component_name, is_real_dir, list_processes_blocking_safe,
+    make_item_id, matching_process_pids, measure_path, run_blocking_scan, serial_walk_dir,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -49,6 +49,9 @@ pub const CLAUDE_TRANSCRIPT_STALE_DAYS: u64 = 30;
 
 /// Minimum age (in days) before Antigravity `browser_recordings/*` are surfaced.
 pub const ANTIGRAVITY_RECORDING_STALE_DAYS: u64 = 14;
+
+/// Minimum age (in hours) before Antigravity CLI `brain/*/scratch` directories are surfaced.
+pub const ANTIGRAVITY_CLI_SCRATCH_STALE_HOURS: u64 = 24;
 
 /// Threshold (250 MiB) above which Codex `logs_*.sqlite` emits a TRACE bloat advisory.
 pub const CODEX_LOGS_SQLITE_ADVISORY_BYTES: u64 = 250 * 1024 * 1024;
@@ -247,6 +250,16 @@ fn scan_agent_storage_inner(
     }
 
     scan_antigravity_recordings(paths, processes, cancel, &mut entries, &mut seen_paths);
+    if cancel.is_cancelled() {
+        return AgentStorageReport::default();
+    }
+
+    scan_antigravity_cli_scratch(paths, processes, cancel, &mut entries, &mut seen_paths);
+    if cancel.is_cancelled() {
+        return AgentStorageReport::default();
+    }
+
+    scan_devin_cli_versions(paths, processes, cancel, &mut entries, &mut seen_paths);
     if cancel.is_cancelled() {
         return AgentStorageReport::default();
     }
@@ -1388,6 +1401,282 @@ fn scan_antigravity_recordings(
     }
 }
 
+fn scan_antigravity_cli_scratch(
+    paths: &StandardPaths,
+    processes: Option<&[ProcessInfo]>,
+    cancel: &CancellationToken,
+    entries: &mut Vec<AgentStorageEntry>,
+    seen_paths: &mut HashSet<PathBuf>,
+) {
+    let brain_root = paths.home.join(".gemini/antigravity-cli/brain");
+    if !is_real_dir(&brain_root) {
+        return;
+    }
+
+    let is_running = processes.is_some_and(|procs| {
+        !matching_process_pids(
+            procs,
+            &[
+                "antigravity".to_string(),
+                "Antigravity".to_string(),
+                "Antigravity.exe".to_string(),
+                "antigravity-cli".to_string(),
+                "agy".to_string(),
+            ],
+        )
+        .is_empty()
+    });
+
+    let Ok(read_dir) = std::fs::read_dir(&brain_root) else {
+        return;
+    };
+    let mut conv_dirs: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
+    conv_dirs.sort();
+
+    let now = SystemTime::now();
+    let min_age = Duration::from_secs(ANTIGRAVITY_CLI_SCRATCH_STALE_HOURS * 3_600);
+
+    for conv_dir in conv_dirs {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if !is_real_dir(&conv_dir) {
+            continue;
+        }
+        let scratch_dir = conv_dir.join("scratch");
+        if !is_real_dir(&scratch_dir) {
+            continue;
+        }
+        let Some((size_bytes, item_count, age_secs)) =
+            inspect_stale_scratch_dir(&scratch_dir, now, min_age, cancel)
+        else {
+            continue;
+        };
+        if !seen_paths.insert(scratch_dir.clone()) {
+            continue;
+        }
+        let age_days = age_secs / 86_400;
+        let age_hours = age_secs / 3_600;
+
+        entries.push(AgentStorageEntry {
+            id: make_item_id("agent.storage", &scratch_dir.to_string_lossy()),
+            agent_name: "Antigravity CLI Scratch".to_string(),
+            kind: AgentStorageKind::Other,
+            path: scratch_dir,
+            size_bytes,
+            item_count,
+            age_days,
+            safe_action_hint: format!(
+                "Stale Antigravity CLI scratch directory ({age_hours}h > {ANTIGRAVITY_CLI_SCRATCH_STALE_HOURS}h); preserves brain artifacts and conversation DBs"
+            ),
+            can_vacuum: false,
+            is_selected_by_default: !is_running,
+        });
+    }
+}
+
+fn inspect_stale_scratch_dir(
+    scratch_dir: &Path,
+    now: SystemTime,
+    min_age: Duration,
+    cancel: &CancellationToken,
+) -> Option<(u64, u64, u64)> {
+    let root_meta = std::fs::symlink_metadata(scratch_dir).ok()?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return None;
+    }
+    let root_mtime = root_meta.modified().ok()?;
+    let mut min_entry_age = now.duration_since(root_mtime).ok()?;
+    if min_entry_age <= min_age {
+        return None;
+    }
+
+    let mut total_bytes = 0u64;
+    let mut item_count = 0u64;
+
+    for entry_res in serial_walk_dir(scratch_dir) {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let entry = entry_res.ok()?;
+        if entry.depth() == 0 {
+            continue;
+        }
+        let ft = entry.file_type();
+        // Fail closed on symlinks or protected files/dirs (`.git`, `.env`, `.ssh`, etc.).
+        if ft.is_symlink() {
+            return None;
+        }
+        let name = entry.file_name().to_string_lossy();
+        if name.eq_ignore_ascii_case(".git") || is_protected_credential_or_env_component_name(&name)
+        {
+            return None;
+        }
+        let meta = entry.metadata().ok()?;
+        let mtime = meta.modified().ok()?;
+        let age = now.duration_since(mtime).ok()?;
+        if age <= min_age {
+            return None;
+        }
+        min_entry_age = min_entry_age.min(age);
+        if ft.is_file() {
+            item_count += 1;
+            total_bytes = total_bytes.saturating_add(meta.len());
+        }
+    }
+
+    if total_bytes == 0 && item_count == 0 {
+        return None;
+    }
+    Some((total_bytes, item_count, min_entry_age.as_secs()))
+}
+
+fn scan_devin_cli_versions(
+    paths: &StandardPaths,
+    processes: Option<&[ProcessInfo]>,
+    cancel: &CancellationToken,
+    entries: &mut Vec<AgentStorageEntry>,
+    seen_paths: &mut HashSet<PathBuf>,
+) {
+    let mut versions_dirs = Vec::new();
+    let mut seen_canon = HashSet::new();
+    for tmpl in [
+        "$XDG_DATA_HOME/devin/cli/_versions",
+        "~/.local/share/devin/cli/_versions",
+    ] {
+        if let Some(dir) = paths.expand_template(tmpl)
+            && is_real_dir(&dir)
+            && let Ok(canon) = std::fs::canonicalize(&dir)
+            && seen_canon.insert(canon)
+        {
+            versions_dirs.push(dir);
+        }
+    }
+    if versions_dirs.is_empty() {
+        return;
+    }
+
+    let devin_running = processes
+        .is_some_and(|procs| !matching_process_pids(procs, &["devin".to_string()]).is_empty());
+    let now = SystemTime::now();
+
+    for versions_dir in versions_dirs {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let current_target = resolve_devin_current_target(&versions_dir);
+        let Ok(read_dir) = std::fs::read_dir(&versions_dir) else {
+            continue;
+        };
+
+        struct DevinVersionCandidate {
+            path: PathBuf,
+            name: String,
+            mtime: Option<SystemTime>,
+            is_active: bool,
+        }
+
+        let mut candidates = Vec::new();
+        for entry in read_dir.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.is_empty()
+                || name.starts_with('.')
+                || name.starts_with('_')
+                || name == "current"
+            {
+                continue;
+            }
+            let matches_current = current_target.as_ref().is_some_and(|act| {
+                act == &p
+                    || std::fs::canonicalize(&p)
+                        .ok()
+                        .zip(std::fs::canonicalize(act).ok())
+                        .is_some_and(|(a, b)| a == b)
+                    || act.file_name().is_some_and(|an| an == name.as_str())
+            });
+            let matches_proc = processes.is_some_and(|procs| {
+                procs.iter().any(|proc_info| {
+                    proc_info
+                        .exe
+                        .as_deref()
+                        .is_some_and(|exe| exe.starts_with(&p))
+                        || proc_info
+                            .cmd
+                            .first()
+                            .is_some_and(|cmd0| Path::new(cmd0).starts_with(&p))
+                })
+            });
+            candidates.push(DevinVersionCandidate {
+                path: p,
+                name,
+                mtime: meta.modified().ok(),
+                is_active: matches_current || matches_proc,
+            });
+        }
+
+        if candidates.len() <= 1 {
+            continue;
+        }
+
+        candidates.sort_by(|a, b| {
+            compare_version_names(&b.name, &a.name).then_with(|| b.mtime.cmp(&a.mtime))
+        });
+
+        // Always keep any active (`current` or running process) version AND the newest version.
+        for (idx, cand) in candidates.into_iter().enumerate() {
+            if cancel.is_cancelled() {
+                return;
+            }
+            if idx == 0 || cand.is_active {
+                continue;
+            }
+            if !seen_paths.insert(cand.path.clone()) {
+                continue;
+            }
+            let Ok((size_bytes, item_count)) = measure_path(&cand.path, cancel) else {
+                continue;
+            };
+            if size_bytes == 0 && item_count == 0 {
+                continue;
+            }
+            let age_days = latest_dir_age_days(&cand.path, now);
+
+            entries.push(AgentStorageEntry {
+                id: make_item_id("agent.storage", &cand.path.to_string_lossy()),
+                agent_name: "Devin CLI Old Version".to_string(),
+                kind: AgentStorageKind::Other,
+                path: cand.path,
+                size_bytes,
+                item_count,
+                age_days,
+                safe_action_hint: format!(
+                    "Superseded Devin CLI version '{}' in _versions (preserves current/latest version and sessions.db)",
+                    cand.name
+                ),
+                can_vacuum: false,
+                is_selected_by_default: !devin_running,
+            });
+        }
+    }
+}
+
+fn resolve_devin_current_target(versions_dir: &Path) -> Option<PathBuf> {
+    let current_link = versions_dir.join("current");
+    let target = std::fs::read_link(&current_link).ok()?;
+    Some(if target.is_absolute() {
+        target
+    } else {
+        versions_dir.join(target)
+    })
+}
+
 fn scan_shadow_checkpoints_and_snapshots(
     paths: &StandardPaths,
     processes: Option<&[ProcessInfo]>,
@@ -1832,6 +2121,48 @@ fn is_targeted_claude_plugin_cache_entry(entry: &AgentStorageEntry) -> bool {
         .any(|w| w[0] == ".claude" && w[1] == "plugins" && w[2] == "cache" && !w[3].is_empty())
 }
 
+fn is_targeted_antigravity_cli_scratch_entry(entry: &AgentStorageEntry) -> bool {
+    if entry.agent_name != "Antigravity CLI Scratch" || entry.can_vacuum {
+        return false;
+    }
+    let norm = entry
+        .path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    // Must strictly end with `.gemini/antigravity-cli/brain/<conv_id>/scratch`.
+    let len = segs.len();
+    len >= 5
+        && segs[len - 5] == ".gemini"
+        && segs[len - 4] == "antigravity-cli"
+        && segs[len - 3] == "brain"
+        && !segs[len - 2].is_empty()
+        && segs[len - 1] == "scratch"
+}
+
+fn is_targeted_devin_cli_old_version_entry(entry: &AgentStorageEntry) -> bool {
+    if entry.agent_name != "Devin CLI Old Version" || entry.can_vacuum {
+        return false;
+    }
+    let norm = entry
+        .path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    // Must strictly end with `devin/cli/_versions/<version_dir>` (never `sessions.db`).
+    let len = segs.len();
+    len >= 4
+        && segs[len - 4] == "devin"
+        && segs[len - 3] == "cli"
+        && segs[len - 2] == "_versions"
+        && !segs[len - 1].is_empty()
+        && segs[len - 1] != "current"
+        && !segs[len - 1].starts_with('_')
+        && !segs[len - 1].starts_with('.')
+}
+
 fn convert_entries_to_clean_items(
     report: &AgentStorageReport,
     processes: Option<&[ProcessInfo]>,
@@ -1840,10 +2171,13 @@ fn convert_entries_to_clean_items(
 
     for entry in &report.entries {
         // `SqliteVacuum` never deletes files; FileDelete must obey `is_protected_cleaner_target`
-        // except for explicitly verified stale transcripts (>30d) and unreferenced plugin cache.
+        // except for explicitly verified stale transcripts (>30d), unreferenced plugin cache,
+        // stale Antigravity CLI `brain/*/scratch` (>24h), and old Devin CLI `_versions/*`.
         if !entry.can_vacuum
             && entry.kind != AgentStorageKind::ClaudeTranscripts
             && !is_targeted_claude_plugin_cache_entry(entry)
+            && !is_targeted_antigravity_cli_scratch_entry(entry)
+            && !is_targeted_devin_cli_old_version_entry(entry)
             && is_protected_cleaner_target(&entry.path)
         {
             continue;
@@ -1974,10 +2308,17 @@ fn process_names_for_entry(entry: &AgentStorageEntry) -> &'static [&'static str]
             "Copilot Session Store" => &["copilot", "copilot-agent", "github-copilot-cli"],
             "Amazon Q DB" | "Amazon Q" => &["q", "qchat", "kiro-cli"],
             "Kiro CLI DB" | "Kiro" => &["kiro", "Kiro", "Kiro.exe", "kiro-cli"],
-            "Devin Sessions DB" => &["devin"],
+            "Devin Sessions DB" | "Devin CLI Old Version" => &["devin"],
             "Warp SQLite DB" => &["warp", "warp-terminal", "Warp"],
             "Continue Index DB" => &["continue", "continue-cli"],
             "Antigravity Browser Recordings" => &["antigravity", "Antigravity"],
+            "Antigravity CLI Scratch" => &[
+                "antigravity",
+                "Antigravity",
+                "Antigravity.exe",
+                "antigravity-cli",
+                "agy",
+            ],
             "Kilo Code" => &["kilocode", "kilo-cli", "code", "Code", "cursor", "Cursor"],
             "Playwright Superseded Browser" => &["chrome-headless", "headless_shell", "playwright"],
             _ => &[],

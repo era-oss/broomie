@@ -964,3 +964,240 @@ fn universal_dev_managers_parsers_argv_and_policy_filtering() {
     assert!(filtered.checked_managers.is_empty());
     assert!(filtered.packages.is_empty());
 }
+
+#[test]
+fn btrfs_and_snapper_audit_cross_platform_fixtures() {
+    use broomie_analyzer::btrfs::{
+        BtrfsBalanceStatus, collect_btrfs_hidden_space_insights_from_audit,
+        parse_btrfs_balance_status, parse_btrfs_subvolume_list_output,
+        parse_mountinfo_btrfs_mounts, parse_snapper_config, parse_snapper_list_output,
+        probe_btrfs_volume_audit_from_roots, read_btrfs_metadata_allocation_at,
+        read_snapper_configs_in, resolve_btrfs_sysfs_uuid_in,
+    };
+    use std::path::{Path, PathBuf};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let gib = 1024_u64 * 1024 * 1024;
+
+    // 1. Mountinfo parsing (Arch/Omarchy subvol=@ layout + escaped spaces + nested non-btrfs mounts)
+    let mountinfo = "\
+24 1 0:22 / /proc rw,nosuid,nodev,noexec - proc proc rw\n\
+31 2 0:28 /@ / rw,relatime - btrfs /dev/mapper/root rw,compress=zstd:3,ssd,subvol=/@\n\
+32 31 0:28 /@home /home rw,relatime - btrfs /dev/mapper/root rw,subvol=/@home\n\
+33 31 0:28 /@\\040snaps /mnt/my\\040pool rw,relatime - btrfs /dev/sda2 rw,subvol=/@\\040snaps\n\
+40 31 0:34 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n\
+41 31 259:1 / /boot rw,relatime - vfat /dev/nvme0n1p1 rw\n";
+
+    let mounts = parse_mountinfo_btrfs_mounts(mountinfo);
+    assert_eq!(mounts.len(), 3);
+    assert_eq!(mounts[0].mount_point, PathBuf::from("/"));
+    assert_eq!(mounts[0].subvol.as_deref(), Some("/@"));
+    assert_eq!(mounts[1].mount_point, PathBuf::from("/home"));
+    assert_eq!(mounts[2].mount_point, PathBuf::from("/mnt/my pool"));
+    assert_eq!(mounts[2].subvol.as_deref(), Some("/@ snaps"));
+
+    // Nested tmpfs & vfat mounts must NEVER falsely inherit parent Btrfs root audit!
+    let sysfs = tmp.path().join("sys_fs_btrfs");
+    let snapper_dir = tmp.path().join("etc_snapper_configs");
+    assert!(
+        probe_btrfs_volume_audit_from_roots(
+            mountinfo,
+            &sysfs,
+            &snapper_dir,
+            &[],
+            Some(Path::new("/tmp/build")),
+            &|_| None,
+        )
+        .is_none()
+    );
+    assert!(
+        probe_btrfs_volume_audit_from_roots(
+            mountinfo,
+            &sysfs,
+            &snapper_dir,
+            &[],
+            Some(Path::new("/boot/efi")),
+            &|_| None,
+        )
+        .is_none()
+    );
+
+    // 2. Sysfs UUID resolution via canonicalized /dev/mapper/root -> dm-0 + metadata DUP bloat
+    let uuid = "11111111-2222-3333-4444-555555555555";
+    let uuid_dir = sysfs.join(uuid);
+    std::fs::create_dir_all(uuid_dir.join("devices/dm-0")).expect("create device dir");
+    std::fs::create_dir_all(uuid_dir.join("allocation/metadata/dup"))
+        .expect("create metadata dup dir");
+    std::fs::create_dir_all(uuid_dir.join("allocation/data")).expect("create data dir");
+
+    let resolved =
+        resolve_btrfs_sysfs_uuid_in(&sysfs, "/dev/mapper/root", Some(Path::new("/dev/dm-0")));
+    assert_eq!(resolved.as_deref(), Some(uuid));
+
+    let bytes_used = 18 * gib;
+    let total_bytes = 28 * gib + 512 * 1024 * 1024;
+    std::fs::write(
+        uuid_dir.join("allocation/metadata/bytes_used"),
+        format!("{bytes_used}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        uuid_dir.join("allocation/metadata/total_bytes"),
+        format!("{total_bytes}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        uuid_dir.join("allocation/metadata/disk_used"),
+        format!("{}\n", bytes_used * 2),
+    )
+    .unwrap();
+    std::fs::write(
+        uuid_dir.join("allocation/metadata/disk_total"),
+        format!("{}\n", total_bytes * 2),
+    )
+    .unwrap();
+    std::fs::write(
+        uuid_dir.join("allocation/data/bytes_used"),
+        format!("{}\n", 120 * gib),
+    )
+    .unwrap();
+    std::fs::write(
+        uuid_dir.join("allocation/data/total_bytes"),
+        format!("{}\n", 140 * gib),
+    )
+    .unwrap();
+    std::fs::write(uuid_dir.join("exclusive_operation"), "none\n").unwrap();
+
+    let meta = read_btrfs_metadata_allocation_at(&uuid_dir, Path::new("/"), uuid)
+        .expect("read metadata allocation");
+    assert_eq!(meta.profile_label, "DUP");
+    assert!(meta.is_dup);
+    assert_eq!(meta.dup_multiplier, 2);
+    assert_eq!(meta.sparse_bytes, total_bytes - bytes_used);
+    assert_eq!(meta.physical_sparse_bytes, (total_bytes - bytes_used) * 2);
+    assert!(meta.is_bloated());
+    assert!(!meta.has_active_exclusive_operation());
+
+    // Healthy allocation check (< 2 GiB slack / high occupancy)
+    let healthy_uuid_dir = tmp.path().join("healthy_uuid");
+    std::fs::create_dir_all(healthy_uuid_dir.join("allocation/metadata")).unwrap();
+    std::fs::write(
+        healthy_uuid_dir.join("allocation/metadata/bytes_used"),
+        format!("{}\n", 9 * gib),
+    )
+    .unwrap();
+    std::fs::write(
+        healthy_uuid_dir.join("allocation/metadata/total_bytes"),
+        format!("{}\n", 10 * gib),
+    )
+    .unwrap();
+    std::fs::write(healthy_uuid_dir.join("exclusive_operation"), "balance\n").unwrap();
+    let healthy = read_btrfs_metadata_allocation_at(&healthy_uuid_dir, Path::new("/"), "healthy")
+        .expect("read healthy meta");
+    assert_eq!(healthy.profile_label, "single");
+    assert!(!healthy.is_dup);
+    assert!(!healthy.is_bloated());
+    assert!(healthy.has_active_exclusive_operation());
+
+    // 3. Snapper configs + accessible snapshot dirs + full probe_btrfs_volume_audit_from_roots
+    std::fs::create_dir_all(&snapper_dir).unwrap();
+    std::fs::write(
+        snapper_dir.join("root"),
+        "SUBVOLUME=\"/\"\nFSTYPE=\"btrfs\"\nNUMBER_LIMIT=\"5\"\nTIMELINE_CREATE=\"yes\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        snapper_dir.join("home"),
+        "SUBVOLUME=\"/home\"\nFSTYPE=\"btrfs\"\nTIMELINE_CREATE=\"no\"\n",
+    )
+    .unwrap();
+
+    let cfgs = read_snapper_configs_in(&snapper_dir);
+    assert_eq!(cfgs.len(), 2);
+    assert!(cfgs.iter().any(|c| c.name == "root" && c.timeline_create));
+    assert!(parse_snapper_config("root", "SUBVOLUME=\"/\"\n").is_some());
+
+    let extra_snaps = tmp.path().join("mock_snapshots");
+    std::fs::create_dir_all(extra_snaps.join("1")).unwrap();
+    std::fs::create_dir_all(extra_snaps.join("2")).unwrap();
+    std::fs::create_dir_all(extra_snaps.join("info.dir")).unwrap(); // non-numeric ignored
+
+    let audit = probe_btrfs_volume_audit_from_roots(
+        mountinfo,
+        &sysfs,
+        &snapper_dir,
+        std::slice::from_ref(&extra_snaps),
+        Some(Path::new("/home/user/workspace")),
+        &|dev| {
+            if dev == Path::new("/dev/mapper/root") {
+                Some(PathBuf::from("/dev/dm-0"))
+            } else {
+                None
+            }
+        },
+    )
+    .expect("btrfs audit for /home");
+    assert_eq!(audit.mounts.len(), 3);
+    assert_eq!(audit.accessible_snapshot_count, Some(2));
+    assert!(!audit.cli_hints.is_empty());
+    let audit_meta = audit.metadata.as_ref().expect("metadata populated");
+    assert_eq!(audit_meta.mount_point, PathBuf::from("/home"));
+
+    let insights = collect_btrfs_hidden_space_insights_from_audit(&audit);
+    assert_eq!(insights.len(), 1);
+    assert_eq!(insights[0].id, "btrfs_metadata_bloat");
+    assert_eq!(insights[0].size_bytes, audit_meta.physical_sparse_bytes);
+    assert!(
+        insights[0]
+            .hint
+            .contains("btrfs balance start -musage=50 /home")
+    );
+    assert!(insights[0].hint.contains("DUP"));
+
+    // 4. Snapper list, btrfs subvolume list, and balance status parsers
+    let snapper_out = "\
+ # | Type   | Pre # | Date                     | User | Cleanup | Description   | Userdata\n\
+---+--------+-------+--------------------------+------+---------+---------------+---------\n\
+0  | single |       |                          | root |         | current       |\n\
+42*| pre    |       | Mon 01 Dec 2026 10:00:00 | root | number  | pacman -Syu   |\n\
+43 | post   |    42 | Mon 01 Dec 2026 10:01:00 | root | number  |               |\n";
+    let parsed_snaps = parse_snapper_list_output(snapper_out);
+    assert_eq!(parsed_snaps.len(), 2);
+    assert_eq!(parsed_snaps[0].id, 42);
+    assert_eq!(parsed_snaps[0].snap_type, "pre");
+    assert_eq!(parsed_snaps[0].description.as_deref(), Some("pacman -Syu"));
+
+    let subvol_out = "\
+ID 256 gen 10 top level 5 path @\n\
+ID 257 gen 4500 cgen 400 top level 256 path @/.snapshots/42/snapshot\n";
+    let parsed_subvols = parse_btrfs_subvolume_list_output(subvol_out);
+    assert_eq!(parsed_subvols.len(), 2);
+    assert_eq!(parsed_subvols[1].id, 257);
+    assert_eq!(parsed_subvols[1].top_level, 256);
+    assert_eq!(parsed_subvols[1].path, "@/.snapshots/42/snapshot");
+
+    assert_eq!(
+        parse_btrfs_balance_status("No balance found on '/'\n", "", Some(0)),
+        BtrfsBalanceStatus::Idle
+    );
+    assert!(matches!(
+        parse_btrfs_balance_status(
+            "Balance on '/' is running\n1 out of about 28 chunks\n",
+            "",
+            Some(1)
+        ),
+        BtrfsBalanceStatus::Running { .. }
+    ));
+    assert!(matches!(
+        parse_btrfs_balance_status("Balance on '/' is paused\n", "", Some(1)),
+        BtrfsBalanceStatus::Paused { .. }
+    ));
+    assert_eq!(
+        parse_btrfs_balance_status(
+            "",
+            "ERROR: balance status on '/' failed: Operation not permitted\n",
+            Some(2)
+        ),
+        BtrfsBalanceStatus::PermissionDenied
+    );
+}

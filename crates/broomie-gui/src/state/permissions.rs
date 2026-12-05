@@ -810,7 +810,7 @@ fn elevation_detail(profile: &PlatformProfile, has_passwordless: bool) -> String
         return format!("Running elevated ({:?})", profile.privilege);
     }
     if has_passwordless {
-        return "Passwordless sudo/elevation ready".to_string();
+        return "Active sudo session detected (no password prompt needed)".to_string();
     }
     if profile.elevation_tools.is_empty() {
         return "No elevation tool detected (pkexec/sudo/osascript)".to_string();

@@ -288,6 +288,7 @@ impl GuiState {
         msg: impl Into<String>,
     ) {
         let msg = msg.into();
+        self.clear_pending_elevation_auth();
         if let Some(prompt) = &mut self.elevation_prompt
             && prompt.submitting
         {
@@ -298,6 +299,7 @@ impl GuiState {
         self.update_applying = false;
         self.update_progress = None;
         self.update_prompt_after_check = false;
+        self.update_force_after_check = false;
         self.recovery.scanning = false;
         self.recovery.imaging = false;
         self.recovery.exporting = false;
@@ -306,6 +308,28 @@ impl GuiState {
             "module={cmd_module}\nfeature={cmd_feature}\nsection={:?}\ntask_slot={slot:?}\nbackend={:?}",
             self.section, self.runtime_info.mode
         );
+        if broomie_core::is_daemon_busy_error_message(&msg) {
+            let lang = self.active_lang();
+            let redirect_msg = broomie_i18n::tr(lang, "update.daemon_busy_redirect").to_string();
+            let entry = self.make_diagnostic(
+                DiagnosticLevel::Warn,
+                "broomie_gui::core",
+                formatted_msg,
+                Some(detail),
+            );
+            self.push_diagnostic(entry, true);
+            let bg_items = self.active_background_work_for_update();
+            self.confirm_modal = Some(super::modals::build_daemon_busy_force_update_modal(
+                lang,
+                self.update_check.as_ref(),
+                self.update_method,
+                &bg_items,
+                &msg,
+            ));
+            self.status_message = redirect_msg;
+            self.busy = false;
+            return;
+        }
         let entry = self.make_diagnostic(
             DiagnosticLevel::Error,
             "broomie_gui::core",
@@ -653,5 +677,83 @@ mod tests {
             origin: DiagnosticOrigin::Live,
         }]);
         assert_eq!(state.diagnostic_session_counts(), (2, 0));
+    }
+
+    #[test]
+    fn record_command_error_daemon_busy_opens_force_update_modal_and_clears_update_flags() {
+        let mut state = test_state();
+        state.update_checking = true;
+        state.update_applying = true;
+        state.update_prompt_after_check = true;
+        state.update_force_after_check = true;
+        state.update_progress = Some(broomie_core::UpdateProgress::stage(
+            broomie_core::UpdateStage::Checking,
+            "Checking",
+        ));
+        state.update_check = Some(broomie_core::UpdateCheckResult {
+            current_version: "0.8.0".to_string(),
+            latest_version: "0.9.0".to_string(),
+            update_available: true,
+            ..Default::default()
+        });
+        state.busy = true;
+
+        let daemon_busy_msg = broomie_core::BroomieError::DaemonBusy {
+            active_jobs: 2,
+            active_mutating_tasks: 1,
+        }
+        .to_string();
+        state.record_command_error(
+            "broomie_core::update",
+            "Update -> ApplyUpdate",
+            "Update",
+            daemon_busy_msg,
+        );
+
+        assert!(!state.update_checking);
+        assert!(!state.update_applying);
+        assert!(!state.update_prompt_after_check);
+        assert!(!state.update_force_after_check);
+        assert!(state.update_progress.is_none());
+        assert!(!state.busy);
+
+        let modal = state
+            .confirm_modal
+            .as_ref()
+            .expect("DaemonBusy must open Force Update confirm modal");
+        assert!(matches!(
+            modal.action,
+            crate::state::GuiConfirmAction::ApplyUpdate { force: true }
+        ));
+        assert!(modal.is_danger);
+        assert_eq!(
+            state.status_message,
+            broomie_i18n::tr(broomie_core::Language::En, "update.daemon_busy_redirect")
+        );
+        assert_eq!(state.unread_error_count, 0);
+        assert_eq!(
+            state.diagnostic_logs.first().map(|e| e.level),
+            Some(DiagnosticLevel::Warn)
+        );
+        assert_eq!(
+            state.toasts.last().map(|t| t.level),
+            Some(GuiToastLevel::Warn)
+        );
+
+        // Non-DaemonBusy command errors also clear update_force_after_check and log as Error.
+        state.confirm_modal = None;
+        state.update_force_after_check = true;
+        state.record_command_error(
+            "broomie_core::update",
+            "Update -> CheckUpdate",
+            "Update",
+            "network timeout",
+        );
+        assert!(!state.update_force_after_check);
+        assert!(state.confirm_modal.is_none());
+        assert_eq!(
+            state.diagnostic_logs.first().map(|e| e.level),
+            Some(DiagnosticLevel::Error)
+        );
     }
 }

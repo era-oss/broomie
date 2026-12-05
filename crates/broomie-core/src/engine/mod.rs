@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use broomie_cleaners::CleanerRegistry;
-use broomie_monitor::{BandwidthSampler, IoTracker, ResourceSnapshot};
+use broomie_monitor::{
+    BandwidthSampler, IoTracker, OsTimerCommandRunner, ResourceSnapshot, TimerCommandRunner,
+};
 use broomie_platform::{
     ElevationRunner, PlatformProfile, ProcessInspector, ProcessSignaler, StandardPaths,
     SysProcessBackend, SystemElevationRunner,
@@ -14,8 +16,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::BroomieConfig;
+use crate::daemon::{BROOMIE_NO_DAEMON_ENV, DaemonEndpoint};
 use crate::error::BroomieError;
 use crate::events::{CoreBackend, CoreCommand, CoreEvent};
+use crate::hygiene::{HygieneCliRunner, OsHygieneCliRunner};
 use crate::recovery_bridge::execute_real_recovery_command;
 use crate::safety::SafetyGuard;
 
@@ -57,7 +61,12 @@ pub struct RealCoreBackend {
     pub(super) inspector: Arc<dyn ProcessInspector>,
     pub(super) signaler: Arc<dyn ProcessSignaler>,
     pub(super) elevation_runner: Arc<dyn ElevationRunner>,
+    pub(super) hygiene_cli_runner: Arc<dyn HygieneCliRunner>,
+    pub(super) timer_runner: Arc<dyn TimerCommandRunner>,
+    pub(super) allow_live_host_hygiene_cli: bool,
     pub(super) guard: SafetyGuard,
+    pub(super) daemon_endpoint_override: Option<DaemonEndpoint>,
+    pub(super) probe_daemon_on_update: bool,
 }
 
 pub(super) fn open_storage_rw_graceful(db_path: &Path) -> Result<Option<StorageDb>, BroomieError> {
@@ -119,7 +128,13 @@ impl RealCoreBackend {
         let profile = PlatformProfile::detect();
         let config = BroomieConfig::load_or_default(&paths)?;
         let storage = open_storage_rw_graceful(&paths.broomie_telemetry_db())?;
-        Self::with_context(profile, paths, config, storage)
+        let no_daemon = std::env::var(BROOMIE_NO_DAEMON_ENV).is_ok_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        });
+        let mut backend = Self::with_context(profile, paths, config, storage)?;
+        backend.probe_daemon_on_update = !no_daemon;
+        Ok(backend)
     }
 
     /// Initializes a strict read-only [`RealCoreBackend`] (for `broomie mcp`) that never creates
@@ -148,6 +163,7 @@ impl RealCoreBackend {
         let registry = Arc::new(CleanerRegistry::with_builtins(&paths)?);
         let guard = SafetyGuard::new(&paths, profile.privilege);
         let sys = Arc::new(SysProcessBackend::new());
+        let allow_live_host_hygiene_cli = paths.is_real_home();
         Ok(Self {
             profile,
             paths,
@@ -163,8 +179,20 @@ impl RealCoreBackend {
             inspector: sys.clone(),
             signaler: sys,
             elevation_runner: Arc::new(SystemElevationRunner),
+            hygiene_cli_runner: Arc::new(OsHygieneCliRunner),
+            timer_runner: Arc::new(OsTimerCommandRunner),
+            allow_live_host_hygiene_cli,
             guard,
+            daemon_endpoint_override: None,
+            probe_daemon_on_update: false,
         })
+    }
+
+    /// Overrides the daemon IPC endpoint inspected during self-update pre-flight (primarily for tests).
+    pub fn with_daemon_endpoint(mut self, endpoint: DaemonEndpoint) -> Self {
+        self.daemon_endpoint_override = Some(endpoint);
+        self.probe_daemon_on_update = true;
+        self
     }
 
     /// Marks this backend as read-only, disabling telemetry writes on `SampleResources`.
@@ -187,6 +215,19 @@ impl RealCoreBackend {
     ) -> Self {
         self.inspector = inspector;
         self.signaler = signaler;
+        self
+    }
+
+    /// Overrides the CLI tool runner used by scheduled Dev Cache Sweep (primarily for isolated tests).
+    pub fn with_hygiene_cli_runner(mut self, runner: Arc<dyn HygieneCliRunner>) -> Self {
+        self.hygiene_cli_runner = runner;
+        self.allow_live_host_hygiene_cli = true;
+        self
+    }
+
+    /// Overrides the OS timer command runner used by Auto-Hygiene schedule commands (primarily for tests).
+    pub fn with_timer_runner(mut self, runner: Arc<dyn TimerCommandRunner>) -> Self {
+        self.timer_runner = runner;
         self
     }
 
@@ -450,6 +491,21 @@ impl CoreBackend for RealCoreBackend {
             CoreCommand::UninstallHygieneTimer { profile_name } => {
                 self.cmd_uninstall_hygiene_timer(profile_name, events).await
             }
+            CoreCommand::SetHygieneSchedule {
+                profile_name,
+                enabled,
+                interval_hours,
+                stale_days,
+            } => {
+                self.cmd_set_hygiene_schedule(
+                    profile_name,
+                    enabled,
+                    interval_hours,
+                    stale_days,
+                    events,
+                )
+                .await
+            }
             CoreCommand::ScanExternalVolume { root } => {
                 self.cmd_scan_external_volume(root, events, cancel).await
             }
@@ -465,8 +521,9 @@ impl CoreBackend for RealCoreBackend {
             CoreCommand::ApplyUpdate {
                 repo,
                 target_package,
+                force,
             } => {
-                self.cmd_apply_update(repo, target_package, events, cancel)
+                self.cmd_apply_update(repo, target_package, force, events, cancel)
                     .await
             }
             CoreCommand::GetTouchIdStatus => self.cmd_get_touchid_status(events).await,
@@ -731,6 +788,7 @@ impl CoreBackend for RealCoreBackend {
 
             cmd @ (CoreCommand::ScanTrashAndAuditUndo
             | CoreCommand::RestoreTrashItems { .. }
+            | CoreCommand::EmptyTrash { .. }
             | CoreCommand::ListSnapshots
             | CoreCommand::BrowseSnapshotDir { .. }
             | CoreCommand::RestoreSnapshotItems { .. }
@@ -748,15 +806,21 @@ impl CoreBackend for RealCoreBackend {
             | CoreCommand::ListRecoverySessions { .. }
             | CoreCommand::LoadRecoverySession { .. }
             | CoreCommand::DeleteRecoverySession { .. }) => {
-                execute_real_recovery_command(
+                let is_live_empty_trash = matches!(cmd, CoreCommand::EmptyTrash { dry_run: false });
+                let res = execute_real_recovery_command(
                     cmd,
+                    &self.paths,
                     self.storage.clone(),
                     self.read_only,
                     &self.guard,
                     &events,
                     &cancel,
                 )
-                .await
+                .await;
+                if res.is_ok() && is_live_empty_trash {
+                    self.invalidate_disk_scan_metrics();
+                }
+                res
             }
         }
     }

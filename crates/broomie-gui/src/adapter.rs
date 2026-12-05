@@ -306,9 +306,9 @@ impl GuiAdapter {
                     CoreCommand::AuditSecretHygiene { max_files: 64 },
                     CoreCommand::AuditPrivacyPermissions,
                 ];
-                for profile in &state.config.hygiene_profiles {
+                for profile in state.ensured_hygiene_profiles() {
                     cmds.push(CoreCommand::HygieneTimerStatus {
-                        profile_name: profile.name.clone(),
+                        profile_name: profile.name,
                     });
                 }
                 self.dispatch_section_commands(state, "Optimize", cmds, cancel)
@@ -805,17 +805,28 @@ impl GuiAdapter {
         .await
     }
 
-    /// Applies a verified `UpdatePackage::Gui` update.
+    /// Applies a verified `UpdatePackage::Gui` update without forcing daemon shutdown.
     pub async fn apply_gui_update(
         &self,
         state: &mut GuiState,
         repo: String,
+    ) -> Result<(), GuiError> {
+        self.apply_gui_update_with_force(state, repo, false).await
+    }
+
+    /// Applies a verified `UpdatePackage::Gui` update, optionally force-stopping any busy daemon.
+    pub async fn apply_gui_update_with_force(
+        &self,
+        state: &mut GuiState,
+        repo: String,
+        force: bool,
     ) -> Result<(), GuiError> {
         self.dispatch_command_cancellable(
             state,
             CoreCommand::ApplyUpdate {
                 repo,
                 target_package: UpdatePackage::Gui,
+                force,
             },
             CancellationToken::new(),
         )

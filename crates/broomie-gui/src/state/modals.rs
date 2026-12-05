@@ -3,11 +3,12 @@ use std::path::PathBuf;
 use broomie_core::analyzer::{AppRemnant, BasketItem, DedupeAction, InstalledApp, UpgradePlan};
 use broomie_core::cleaners::CleanItem;
 use broomie_core::monitor::ReapAction;
-use broomie_core::platform::ElevationPlan;
+use broomie_core::platform::{ElevationPlan, OsKind, PlatformProfile, PrivilegeLevel};
 use broomie_core::recovery::ConflictPolicy;
 use broomie_core::{
-    DeletionMode, HiddenSpaceInsightAction, Language, OptimizationRecommendation,
-    UpdateCheckResult, UpdateMethod,
+    DeletionMode, HiddenSpaceInsightAction, Language, OptimizationAction,
+    OptimizationRecommendation, SlimCandidate, UpdateCheckResult, UpdateMethod,
+    build_slim_execution_plan, build_touchid_elevation_plan, render_sudo_local_with_tid,
 };
 use broomie_i18n::tr;
 use serde::{Deserialize, Serialize};
@@ -99,6 +100,10 @@ pub enum GuiConfirmAction {
         profile_name: String,
         dry_run: bool,
     },
+    SetTouchId {
+        enabled: bool,
+        dry_run: bool,
+    },
     SlimUniversalApps {
         paths: Vec<PathBuf>,
         dry_run: bool,
@@ -109,6 +114,7 @@ pub enum GuiConfirmAction {
         conflict_policy: ConflictPolicy,
         dry_run: bool,
     },
+    EmptyTrash,
     RestoreSnapshotItems {
         snapshot_id: String,
         rel_paths: Vec<PathBuf>,
@@ -167,7 +173,9 @@ pub enum GuiConfirmAction {
         raw_toml: String,
         dry_run: bool,
     },
-    ApplyUpdate,
+    ApplyUpdate {
+        force: bool,
+    },
     StopDaemon,
     RunHiddenSpaceInsightCleanup {
         insight_id: String,
@@ -192,6 +200,57 @@ pub struct GuiConfirmModal {
     pub total_bytes: u64,
     pub mode: Option<DeletionMode>,
     pub action: GuiConfirmAction,
+}
+
+impl GuiConfirmAction {
+    /// Returns `true` when executing this confirmed action requires administrator elevation.
+    pub fn requires_elevation(
+        &self,
+        profile: &PlatformProfile,
+        slim_candidates: &[SlimCandidate],
+    ) -> bool {
+        if profile.privilege != PrivilegeLevel::User {
+            return false;
+        }
+        match self {
+            Self::CleanItems { items, mode, .. }
+            | Self::CleanGitWorktrees { items, mode, .. }
+            | Self::CleanMediaDuplicates { items, mode }
+            | Self::CleanExactDuplicates { items, mode }
+            | Self::CleanHygiene { items, mode }
+            | Self::CleanBrokenFiles { items, mode }
+            | Self::CleanOrphans { items, mode }
+            | Self::CleanExternalVolume { items, mode } => {
+                *mode != DeletionMode::DryRun
+                    && items.iter().any(|item| item.requires_elevation.is_some())
+            }
+            Self::ApplyOptimization {
+                recommendation,
+                dry_run: false,
+            } => matches!(
+                recommendation.action,
+                OptimizationAction::Command {
+                    requires_elevation: Some(_),
+                    ..
+                }
+            ),
+            Self::SetTouchId { dry_run: false, .. } => {
+                matches!(profile.os, OsKind::MacOs { .. })
+            }
+            Self::SlimUniversalApps {
+                paths,
+                dry_run: false,
+            } => paths.iter().any(|p| {
+                slim_candidates
+                    .iter()
+                    .find(|c| &c.bundle_path == p)
+                    .is_none_or(|cand| {
+                        build_slim_execution_plan(cand, profile, false).requires_elevation
+                    })
+            }),
+            _ => false,
+        }
+    }
 }
 
 /// A single discovered leftover/remnant item inside the Uninstall Review modal.
@@ -243,6 +302,18 @@ pub fn build_apply_update_confirm_modal(
     upd: &UpdateCheckResult,
     method: UpdateMethod,
 ) -> GuiConfirmModal {
+    build_apply_update_confirm_modal_with_background(lang, upd, method, &[], false)
+}
+
+/// Builds the self-update confirmation dialog while surfacing any active background tasks/jobs
+/// and optional `force` override styling.
+pub fn build_apply_update_confirm_modal_with_background(
+    lang: Language,
+    upd: &UpdateCheckResult,
+    method: UpdateMethod,
+    _bg_items: &[String],
+    force: bool,
+) -> GuiConfirmModal {
     let mut message = format!(
         "{} v{} -> v{}\n{}: {}",
         tr(lang, "update.confirm_transition"),
@@ -260,15 +331,55 @@ pub fn build_apply_update_confirm_modal(
     message.push_str("\n\n");
     message.push_str(tr(lang, "update.confirm_steps"));
     GuiConfirmModal {
-        title: tr(lang, "update.apply_confirm_title").to_string(),
+        title: tr(
+            lang,
+            if force {
+                "update.force_confirm_title"
+            } else {
+                "update.apply_confirm_title"
+            },
+        )
+        .to_string(),
         message,
-        is_danger: false,
+        is_danger: force,
         requires_checkbox: false,
         danger_acknowledged: false,
         item_count: 1,
         total_bytes: 0,
         mode: None,
-        action: GuiConfirmAction::ApplyUpdate,
+        action: GuiConfirmAction::ApplyUpdate { force },
+    }
+}
+
+/// Builds a Force Update confirmation dialog after a non-forced update hits `DaemonBusy`.
+pub fn build_daemon_busy_force_update_modal(
+    lang: Language,
+    upd: Option<&UpdateCheckResult>,
+    method: UpdateMethod,
+    bg_items: &[String],
+    error_msg: &str,
+) -> GuiConfirmModal {
+    if let Some(upd) = upd {
+        let mut modal =
+            build_apply_update_confirm_modal_with_background(lang, upd, method, bg_items, true);
+        modal.message = format!(
+            "{}\n\n{}",
+            tr(lang, "update.daemon_busy_redirect"),
+            modal.message
+        );
+        modal
+    } else {
+        GuiConfirmModal {
+            title: tr(lang, "update.force_confirm_title").to_string(),
+            message: format!("{}\n\n{error_msg}", tr(lang, "update.daemon_busy_redirect"),),
+            is_danger: true,
+            requires_checkbox: false,
+            danger_acknowledged: false,
+            item_count: 1,
+            total_bytes: 0,
+            mode: None,
+            action: GuiConfirmAction::ApplyUpdate { force: true },
+        }
     }
 }
 
@@ -293,7 +404,7 @@ pub enum ElevationTarget {
 
 /// State for the per-action administrator elevation prompt modal.
 ///
-/// Plaintext passwords are never stored in this struct or anywhere in [`super::GuiState`].
+/// Plaintext passwords are never stored in this struct.
 #[derive(Debug, Clone)]
 pub struct GuiElevationPrompt {
     pub target: ElevationTarget,
@@ -305,6 +416,34 @@ pub struct GuiElevationPrompt {
     pub error: Option<String>,
     pub attempts: u8,
     pub submitting: bool,
+}
+
+impl GuiElevationPrompt {
+    /// Returns `true` when executing `NativePrompt` for this target requires an attached TTY
+    /// (for example headless Linux with `sudo` only and no `pkexec` GUI helper).
+    pub fn native_prompt_requires_tty(&self, profile: &PlatformProfile) -> bool {
+        match &self.target {
+            ElevationTarget::CleanBatch { elevated_items, .. } => {
+                elevated_items.iter().any(|(_, plan)| plan.requires_tty)
+            }
+            ElevationTarget::Optimize(rec) => match &rec.action {
+                OptimizationAction::Command {
+                    requires_elevation: Some(plan),
+                    ..
+                } => plan.requires_tty,
+                _ => false,
+            },
+            ElevationTarget::TouchId { enabled, .. } => {
+                let content = render_sudo_local_with_tid(None, *enabled);
+                build_touchid_elevation_plan(profile, *enabled, &content)
+                    .is_some_and(|p| p.requires_tty)
+            }
+            ElevationTarget::Slim { .. } => {
+                ElevationPlan::for_command(profile, "lipo", &["-thin", "arm64"], "Slim")
+                    .is_some_and(|p| p.requires_tty)
+            }
+        }
+    }
 }
 
 /// Decision returned by [`super::GuiState::begin_clean_section`].
@@ -351,6 +490,11 @@ pub enum CommandPaletteAction {
     OpenOnboarding,
     ToggleDryRunMode,
     CleanSafeItems,
+    EmptyTrash,
+    ToggleDevCacheSweepSchedule,
+    RunDevCacheSweepNow,
+    DryRunDevCacheSweep,
+    ClearSessionElevationPassword,
 }
 
 /// Display entry in the Command Palette.
@@ -381,23 +525,52 @@ pub fn build_clean_items_confirm_modal(
     let total_bytes: u64 = items
         .iter()
         .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-    let is_danger = matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
-    let message = match lang {
-        Language::En => format!(
-            "Execute {} on {} selected item(s) ({})?",
-            format_deletion_mode(mode),
-            items.len(),
-            format_bytes(total_bytes)
-        ),
-        Language::Vi => format!(
-            "Thực thi {} trên {} mục đã chọn ({})?",
-            format_deletion_mode(mode),
-            items.len(),
-            format_bytes(total_bytes)
-        ),
+    let is_dev_caches_permanent = matches!(
+        &action,
+        GuiConfirmAction::CleanItems {
+            section: GuiSection::DevCaches,
+            ..
+        }
+    ) && mode == DeletionMode::Permanent;
+    let is_danger =
+        !is_dev_caches_permanent && matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
+    let (title, message) = if is_dev_caches_permanent {
+        (
+            tr(lang, "delete_mode.dev_permanent_title").to_string(),
+            match lang {
+                Language::En => format!(
+                    "Delete {} regenerable developer cache item(s) permanently to reclaim {} immediately?",
+                    items.len(),
+                    format_bytes(total_bytes)
+                ),
+                Language::Vi => format!(
+                    "Xóa vĩnh viễn {} mục cache developer có thể tái tạo để giải phóng ngay {}?",
+                    items.len(),
+                    format_bytes(total_bytes)
+                ),
+            },
+        )
+    } else {
+        (
+            tr(lang, "gui.modal.confirm_clean_title").to_string(),
+            match lang {
+                Language::En => format!(
+                    "Execute {} on {} selected item(s) ({})?",
+                    format_deletion_mode(mode),
+                    items.len(),
+                    format_bytes(total_bytes)
+                ),
+                Language::Vi => format!(
+                    "Thực thi {} trên {} mục đã chọn ({})?",
+                    format_deletion_mode(mode),
+                    items.len(),
+                    format_bytes(total_bytes)
+                ),
+            },
+        )
     };
     GuiConfirmModal {
-        title: tr(lang, "gui.modal.confirm_clean_title").to_string(),
+        title,
         message,
         is_danger,
         requires_checkbox: is_danger,
@@ -406,6 +579,82 @@ pub fn build_clean_items_confirm_modal(
         total_bytes,
         mode: Some(mode),
         action,
+    }
+}
+
+/// Builds a confirmation modal for executing a scheduled Auto-Hygiene profile live.
+pub fn build_run_hygiene_confirm_modal(
+    lang: Language,
+    profile_name: String,
+    permanent_delete: bool,
+) -> GuiConfirmModal {
+    if permanent_delete {
+        GuiConfirmModal {
+            title: format!(
+                "{} • {}",
+                tr(lang, "hygiene.profile_dev_cache_sweep"),
+                tr(lang, "hygiene.permanent_delete_badge")
+            ),
+            message: tr(lang, "hygiene.confirm_live_permanent").to_string(),
+            is_danger: false,
+            requires_checkbox: false,
+            danger_acknowledged: false,
+            item_count: 1,
+            total_bytes: 0,
+            mode: Some(DeletionMode::Permanent),
+            action: GuiConfirmAction::RunHygieneProfile {
+                profile_name,
+                dry_run: false,
+            },
+        }
+    } else {
+        GuiConfirmModal {
+            title: tr(lang, "gui.modal.confirm_clean_title").to_string(),
+            message: tr(lang, "hygiene.confirm_live_trash").to_string(),
+            is_danger: false,
+            requires_checkbox: false,
+            danger_acknowledged: false,
+            item_count: 1,
+            total_bytes: 0,
+            mode: Some(DeletionMode::Trash),
+            action: GuiConfirmAction::RunHygieneProfile {
+                profile_name,
+                dry_run: false,
+            },
+        }
+    }
+}
+
+/// Builds the mandatory Danger confirmation modal for emptying the OS Trash.
+pub fn build_empty_trash_confirm_modal(
+    lang: Language,
+    item_count: usize,
+    total_bytes: u64,
+) -> GuiConfirmModal {
+    let message = if item_count > 0 {
+        tr(lang, "recovery.trash.empty_confirm_msg")
+            .replace("{count}", &item_count.to_string())
+            .replace("{size}", &format_bytes(total_bytes))
+    } else {
+        match lang {
+            Language::En => {
+                "Permanently delete all items currently in the operating system Trash?".to_string()
+            }
+            Language::Vi => {
+                "Xóa vĩnh viễn toàn bộ các mục hiện có trong Thùng rác hệ thống?".to_string()
+            }
+        }
+    };
+    GuiConfirmModal {
+        title: tr(lang, "recovery.trash.empty_confirm_title").to_string(),
+        message,
+        is_danger: true,
+        requires_checkbox: true,
+        danger_acknowledged: false,
+        item_count,
+        total_bytes,
+        mode: None,
+        action: GuiConfirmAction::EmptyTrash,
     }
 }
 
@@ -443,5 +692,31 @@ pub fn build_smart_care_confirm_modal(
         total_bytes,
         mode: Some(mode),
         action: GuiConfirmAction::SmartCareApply { items, dry_run },
+    }
+}
+
+/// Builds a confirmation modal before toggling Touch ID (`pam_tid.so`) for `sudo`.
+pub fn build_touchid_confirm_modal(lang: Language, enabled: bool) -> GuiConfirmModal {
+    GuiConfirmModal {
+        title: tr(lang, "elevation.confirm.touchid_title").to_string(),
+        message: tr(
+            lang,
+            if enabled {
+                "elevation.confirm.touchid_enable"
+            } else {
+                "elevation.confirm.touchid_disable"
+            },
+        )
+        .to_string(),
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::SetTouchId {
+            enabled,
+            dry_run: false,
+        },
     }
 }

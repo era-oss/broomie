@@ -10,12 +10,14 @@ use broomie_core::monitor::{
     SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SystemHealthScore,
     compute_health_score_with_hardware,
 };
-use broomie_core::platform::{PlatformProfile, StandardPaths};
+use broomie_core::platform::{PlatformProfile, StandardPaths, SysProcessBackend};
 use broomie_core::{
-    BROOMIE_NO_UPDATE_CHECK_ENV, BroomieError, CoreBackend, CoreCommand, CoreEvent,
-    DEFAULT_UPDATE_REPO, SelfUpdateRequest, UpdateApplyResult, UpdateCheckInfo, UpdateCheckResult,
-    UpdatePackage, UpdateProgress, UpdateStage, check_github_release_cached,
-    detect_update_install_target, host_dist_target_triple, run_self_update,
+    BROOMIE_NO_DAEMON_ENV, BROOMIE_NO_UPDATE_CHECK_ENV, BackendMode, BroomieError, CoreBackend,
+    CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, SelfUpdateRequest, UpdateApplyResult,
+    UpdateCheckInfo, UpdateCheckResult, UpdatePackage, UpdateProgress, UpdateStage,
+    check_github_release_cached, detect_update_install_target, ensure_daemon_pid_stopped,
+    host_dist_target_triple, prepare_daemon_for_self_update, resolve_daemon_endpoint,
+    run_self_update,
 };
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
@@ -643,10 +645,14 @@ pub async fn run_update(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let paths = backend.paths();
+    let daemon_paths = paths.clone();
+    let apply_standalone_daemon_force = args.apply && backend.daemon_control().is_none();
+    let apply_force_flag = args.force;
+    let rt_handle = tokio::runtime::Handle::current();
     let staging_root = paths.cache_dir.join("updates");
     let apply_profile = backend.profile();
     // Explicit `--apply` must never be blocked by a stale 12h "up to date" cache.
-    let force = args.force || args.apply;
+    let force_check = args.force || args.apply;
     run_update_with_handlers(
         args,
         backend,
@@ -659,10 +665,31 @@ pub async fn run_update(
                 current_version,
                 profile,
                 UpdatePackage::Cli,
-                force,
+                force_check,
             )
         },
-        move |info, exe| cli_self_update(info, exe, &apply_profile, &staging_root),
+        move |info, exe| {
+            if apply_standalone_daemon_force
+                && std::env::var_os(BROOMIE_NO_DAEMON_ENV).is_none()
+                && let Ok(ep) = resolve_daemon_endpoint(&daemon_paths)
+            {
+                let proc_backend = SysProcessBackend::new();
+                rt_handle
+                    .block_on(prepare_daemon_for_self_update(
+                        &ep,
+                        apply_force_flag,
+                        Some(&proc_backend),
+                        Some(&proc_backend),
+                    ))
+                    .map_err(|err| match err {
+                        BroomieError::DaemonBusy { .. } => BroomieError::Other(format!(
+                            "{err} (re-run `broomie update --apply --force` to stop background daemon work)"
+                        )),
+                        other => other,
+                    })?;
+            }
+            cli_self_update(info, exe, &apply_profile, &staging_root)
+        },
         out,
     )
     .await
@@ -760,6 +787,64 @@ where
         );
         if !confirm.confirm_action(&prompt, "self-update")? {
             return Err(miette!("update aborted by user"));
+        }
+    }
+
+    if let Some(ctrl) = backend.daemon_control() {
+        let proc_backend = SysProcessBackend::new();
+        let ep_opt = ctrl.daemon_endpoint();
+        let pid_opt = ctrl
+            .daemon_pid()
+            .or_else(|| match backend.runtime_info().mode {
+                BackendMode::Daemon { pid, .. } => Some(pid),
+                BackendMode::Standalone => None,
+            });
+        if let Some(ep) = ep_opt {
+            prepare_daemon_for_self_update(
+                &ep,
+                args.force,
+                Some(&proc_backend),
+                Some(&proc_backend),
+            )
+            .await
+            .map_err(|err| match err {
+                BroomieError::DaemonBusy { .. } => miette!(
+                    "{err} (re-run `broomie update --apply --force` to stop background daemon jobs and apply update)"
+                ),
+                other => miette::Report::new(other),
+            })?;
+            if let Some(pid) = pid_opt {
+                ensure_daemon_pid_stopped(
+                    Some(&ep),
+                    pid,
+                    args.force,
+                    Some(&proc_backend),
+                    Some(&proc_backend),
+                )
+                .await
+                .map_err(miette::Report::new)?;
+            }
+        } else {
+            let (accepted, reason) = ctrl
+                .request_shutdown(true, args.force)
+                .await
+                .map_err(miette::Report::new)?;
+            if !accepted {
+                return Err(miette!(
+                    "{reason} (re-run `broomie update --apply --force` to stop background daemon jobs and apply update)"
+                ));
+            }
+            if let Some(pid) = pid_opt {
+                ensure_daemon_pid_stopped(
+                    None,
+                    pid,
+                    args.force,
+                    Some(&proc_backend),
+                    Some(&proc_backend),
+                )
+                .await
+                .map_err(miette::Report::new)?;
+            }
         }
     }
 

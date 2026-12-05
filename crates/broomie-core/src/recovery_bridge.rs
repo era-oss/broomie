@@ -5,17 +5,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use broomie_platform::StandardPaths;
 use broomie_recovery::drives::{detect_encryption_from_header, detect_partition_scheme};
 use broomie_recovery::fs_meta::dir_tree::build_virtual_tree;
 use broomie_recovery::{
     AuditDeletionRef, AuditUndoSession, DdrescuePhase, DdrescueSummary, DiskImageSummary,
-    DriveEntry, DriveInspection, EncryptionStatus, Extent, LostPartitionReport, MediaCategory,
-    PreviewPayload, ReadAt, Recoverability, RecoveryCandidate, RecoveryError,
+    DriveEntry, DriveInspection, EmptyTrashSummary, EncryptionStatus, Extent, LostPartitionReport,
+    MediaCategory, PreviewPayload, ReadAt, Recoverability, RecoveryCandidate, RecoveryError,
     RecoveryExportSummary, RecoveryScanConfig, RecoveryScanSummary, RecoverySourceKind,
     RecoveryTier, RecoveryTimestamps, ScanCategories, ScanMode, SnapshotEntry, SnapshotInfo,
     SourceFile, TrashItem, TrashPermissionNotice, TrashScanReport, ValidationLevel,
     VirtualTreeNode, browse_snapshot_dir, check_destination, correlate_audit_undo_sessions,
-    create_ddrescue_image, create_disk_image, enforce_smart_recovery_gate,
+    create_ddrescue_image, create_disk_image, empty_linux_trash_roots, empty_macos_trash_roots,
+    empty_trash, empty_windows_trash_roots, enforce_smart_recovery_gate,
     export_candidates_from_path, inspect_source, is_raw_block_device_path, list_drives,
     list_snapshots, portable_name, preview_candidate_from_path, probe_source_smart_status,
     restore_snapshot_items, restore_trash_items, scan_partition_slice,
@@ -29,7 +31,7 @@ use broomie_recovery::{
     RecoveryScanProgress, SnapshotProvider, build_bad_sector_heatmap,
 };
 use broomie_storage::{
-    RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord, StorageDb,
+    AuditRecord, RecoveryCandidateFilter, RecoveryCandidateRecord, RecoverySessionRecord, StorageDb,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -203,6 +205,91 @@ fn inspect_for_recovery_scan(path: &Path) -> Result<DriveInspection, BroomieErro
     inspect_source_and_cache(path)
 }
 
+fn empty_isolated_test_trash_dirs(
+    trash_dirs: &[PathBuf],
+    dry_run: bool,
+) -> Result<EmptyTrashSummary, RecoveryError> {
+    let mut linux_dirs = Vec::new();
+    let mut windows_sid_dirs = Vec::new();
+    let mut macos_dirs = Vec::new();
+
+    for dir in trash_dirs {
+        let has_linux_layout = dir.join("files").is_dir()
+            || dir.join("info").is_dir()
+            || dir.join("expunged").is_dir();
+        let is_win_recycle = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("$Recycle.Bin"))
+            || dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("$Recycle.Bin"));
+        let is_macos_trash = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == ".Trash");
+
+        if has_linux_layout {
+            linux_dirs.push(dir.clone());
+        } else if is_win_recycle {
+            if dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("$Recycle.Bin"))
+                && let Ok(entries) = std::fs::read_dir(dir)
+            {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        windows_sid_dirs.push(p);
+                    }
+                }
+            } else {
+                windows_sid_dirs.push(dir.clone());
+            }
+        } else if is_macos_trash {
+            macos_dirs.push(dir.clone());
+        } else {
+            linux_dirs.push(dir.clone());
+        }
+    }
+
+    let mut combined = EmptyTrashSummary {
+        dry_run,
+        ..Default::default()
+    };
+
+    if !linux_dirs.is_empty() {
+        let sub = empty_linux_trash_roots(&linux_dirs, dry_run)?;
+        merge_empty_trash_summary(&mut combined, sub);
+    }
+    if !windows_sid_dirs.is_empty() {
+        let sub = empty_windows_trash_roots(&windows_sid_dirs, dry_run)?;
+        merge_empty_trash_summary(&mut combined, sub);
+    }
+    for dir in &macos_dirs {
+        let sub = empty_macos_trash_roots(Some(dir), &[], dry_run)?;
+        merge_empty_trash_summary(&mut combined, sub);
+    }
+
+    Ok(combined)
+}
+
+fn merge_empty_trash_summary(dst: &mut EmptyTrashSummary, src: EmptyTrashSummary) {
+    dst.items_removed = dst.items_removed.saturating_add(src.items_removed);
+    dst.bytes_freed = dst.bytes_freed.saturating_add(src.bytes_freed);
+    dst.failed_count = dst.failed_count.saturating_add(src.failed_count);
+    dst.errors.extend(src.errors);
+    dst.permission_notices.extend(src.permission_notices);
+    for root in src.trash_roots {
+        if !dst.trash_roots.contains(&root) {
+            dst.trash_roots.push(root);
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredExtentsPayload {
     extents: Vec<Extent>,
@@ -216,6 +303,7 @@ struct StoredExtentsPayload {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn execute_real_recovery_command(
     cmd: CoreCommand,
+    paths: &StandardPaths,
     storage: Option<Arc<StorageDb>>,
     read_only: bool,
     guard: &SafetyGuard,
@@ -243,6 +331,94 @@ pub(crate) async fn execute_real_recovery_command(
                 },
             )
             .await;
+            Ok(())
+        }
+
+        CoreCommand::EmptyTrash { dry_run } => {
+            if !dry_run && read_only {
+                return Err(BroomieError::Other("backend is read-only".to_string()));
+            }
+            let is_real_home = paths.is_real_home();
+            let trash_dirs = paths.trash_dirs.clone();
+            let storage_for_audit = storage.clone();
+
+            let summary =
+                tokio::task::spawn_blocking(move || -> Result<EmptyTrashSummary, BroomieError> {
+                    let mut summary = if is_real_home {
+                        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+                        let mut direct = empty_trash(dry_run)?;
+                        #[cfg(target_os = "windows")]
+                        if !dry_run {
+                            // Fall back to `trash::os_limited::purge_all` if shell Recycle Bin entries remain.
+                            if let Ok(remaining) = trash::os_limited::list()
+                                && !remaining.is_empty()
+                            {
+                                let extra_count = remaining.len();
+                                match trash::os_limited::purge_all(remaining) {
+                                    Ok(()) => {
+                                        direct.items_removed =
+                                            direct.items_removed.saturating_add(extra_count);
+                                        direct.failed_count = 0;
+                                        direct.errors.clear();
+                                    }
+                                    Err(err) => {
+                                        direct.failed_count =
+                                            direct.failed_count.saturating_add(extra_count);
+                                        direct.errors.push(broomie_recovery::TrashEmptyError {
+                                            path: PathBuf::from("$Recycle.Bin"),
+                                            error: err.to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        direct
+                    } else {
+                        empty_isolated_test_trash_dirs(&trash_dirs, dry_run)?
+                    };
+
+                    if !dry_run && let Some(db) = storage_for_audit.as_deref() {
+                        let target_path = summary
+                            .trash_roots
+                            .first()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "os_trash".to_string());
+                        let outcome = if summary.failed_count == 0 {
+                            "Emptied"
+                        } else if summary.items_removed > 0 {
+                            "PartialFailure"
+                        } else {
+                            "Failed"
+                        };
+                        let error_msg = summary
+                            .errors
+                            .first()
+                            .map(|e| format!("{}: {}", e.path.display(), e.error));
+                        let record = AuditRecord {
+                            id: None,
+                            session_id: format!("empty-trash-{}", Utc::now().timestamp_millis()),
+                            timestamp: Utc::now(),
+                            cleaner_id: "recovery.empty_trash".to_string(),
+                            path: target_path,
+                            size_bytes: summary.bytes_freed,
+                            deletion_mode: "Permanent".to_string(),
+                            risk_level: "Danger".to_string(),
+                            outcome: outcome.to_string(),
+                            error_msg,
+                        };
+                        if let Err(err) = db.record_audit(&record) {
+                            tracing::warn!(%err, "failed to record empty trash audit entry");
+                        }
+                    }
+
+                    // Keep response compact yet deterministic.
+                    summary.errors.shrink_to_fit();
+                    Ok(summary)
+                })
+                .await
+                .map_err(|e| BroomieError::Other(format!("empty trash join error: {e}")))??;
+
+            emit_event(events, CoreEvent::TrashEmptied(summary)).await;
             Ok(())
         }
 
@@ -1764,6 +1940,23 @@ pub(crate) async fn execute_mock_recovery_command(
                     bytes_written,
                     dry_run,
                     items,
+                }),
+            )
+            .await;
+            Ok(())
+        }
+
+        CoreCommand::EmptyTrash { dry_run } => {
+            emit_event(
+                events,
+                CoreEvent::TrashEmptied(EmptyTrashSummary {
+                    dry_run,
+                    items_removed: 1,
+                    bytes_freed: 48_120,
+                    failed_count: 0,
+                    errors: Vec::new(),
+                    permission_notices: Vec::new(),
+                    trash_roots: vec![home.join(".local/share/Trash")],
                 }),
             )
             .await;
