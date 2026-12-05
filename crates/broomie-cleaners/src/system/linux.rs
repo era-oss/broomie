@@ -1216,11 +1216,16 @@ fn is_top_level_entry_type_safe(
     #[cfg(unix)] uid_filter: Option<u32>,
 ) -> bool {
     let ft = meta.file_type();
-    if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
-        return false;
+    let basic_ok = !ft.is_symlink() && (ft.is_file() || ft.is_dir());
+    #[cfg(not(unix))]
+    {
+        basic_ok
     }
     #[cfg(unix)]
     {
+        if !basic_ok {
+            return false;
+        }
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         if ft.is_socket() || ft.is_fifo() || ft.is_block_device() || ft.is_char_device() {
             return false;
@@ -1233,8 +1238,8 @@ fn is_top_level_entry_type_safe(
         {
             return false;
         }
+        true
     }
-    true
 }
 
 #[allow(clippy::too_many_arguments)]

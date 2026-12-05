@@ -1867,9 +1867,19 @@ mod macos_bulk {
 
         if ok {
             if saw_supported {
-                apfs_state.compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed);
+                let _ = apfs_state.compare_exchange(
+                    0,
+                    1,
+                    AtomicOrdering::Relaxed,
+                    AtomicOrdering::Relaxed,
+                );
             } else if saw_reg_without_fork {
-                apfs_state.compare_exchange(0, 2, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed);
+                let _ = apfs_state.compare_exchange(
+                    0,
+                    2,
+                    AtomicOrdering::Relaxed,
+                    AtomicOrdering::Relaxed,
+                );
             }
             Some(clones)
         } else {
@@ -1919,7 +1929,7 @@ mod macos_bulk {
             }
             match macos_apfs::query_apfs_clone_info_at(dirfd, &item.name) {
                 macos_apfs::CloneProbeOutcome::Clone(info) => {
-                    apfs_state.compare_exchange(
+                    let _ = apfs_state.compare_exchange(
                         0,
                         1,
                         AtomicOrdering::Relaxed,
@@ -1930,7 +1940,7 @@ mod macos_bulk {
                     }
                 }
                 macos_apfs::CloneProbeOutcome::NotClone => {
-                    apfs_state.compare_exchange(
+                    let _ = apfs_state.compare_exchange(
                         0,
                         1,
                         AtomicOrdering::Relaxed,
@@ -3593,7 +3603,7 @@ fn scan_dir_rollup_parallel(
                 && apfs_state.load(AtomicOrdering::Relaxed) != 2
             {
                 if let Some(info) = query_apfs_clone_info(&child_path) {
-                    apfs_state.compare_exchange(
+                    let _ = apfs_state.compare_exchange(
                         0,
                         1,
                         AtomicOrdering::Relaxed,
@@ -3804,7 +3814,12 @@ fn scan_dir_kept_parallel(
             && apfs_state.load(AtomicOrdering::Relaxed) != 2
         {
             if let Some(info) = query_apfs_clone_info(&child_path) {
-                apfs_state.compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed);
+                let _ = apfs_state.compare_exchange(
+                    0,
+                    1,
+                    AtomicOrdering::Relaxed,
+                    AtomicOrdering::Relaxed,
+                );
                 if info.shares_all_blocks && info.clone_id != 0 {
                     Some(info.clone_id)
                 } else {

@@ -263,25 +263,29 @@ pub fn find_duplicates(
         root.to_path_buf()
     };
 
-    let mut phase1 = collect_dup_candidates_parallel(walk_root, root_dev, min_size_bytes, cancel)?;
+    let phase1 = collect_dup_candidates_parallel(walk_root, root_dev, min_size_bytes, cancel)?;
     if cancel.is_cancelled() {
         return Err(AnalyzerError::Cancelled);
     }
 
     #[cfg(unix)]
-    if !phase1.hardlinks.is_empty() {
-        phase1.hardlinks.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
-        for (path, size, dev, ino) in phase1.hardlinks {
-            if !seen_hardlinks.insert((dev, ino)) {
-                continue;
-            }
-            phase1.scanned_files = phase1.scanned_files.saturating_add(1);
-            if size >= min_size_bytes {
-                phase1.by_size.entry(size).or_default().push(path);
+    let phase1 = {
+        let mut phase1 = phase1;
+        if !phase1.hardlinks.is_empty() {
+            phase1.hardlinks.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+            for (path, size, dev, ino) in std::mem::take(&mut phase1.hardlinks) {
+                if !seen_hardlinks.insert((dev, ino)) {
+                    continue;
+                }
+                phase1.scanned_files = phase1.scanned_files.saturating_add(1);
+                if size >= min_size_bytes {
+                    phase1.by_size.entry(size).or_default().push(path);
+                }
             }
         }
-    }
+        phase1
+    };
 
     let scanned_files = phase1.scanned_files;
     let by_size = phase1.by_size;
