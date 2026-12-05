@@ -13,10 +13,9 @@ use broomie_core::platform::{
     PrivilegeLevel, ProcessInfo, ProcessStatus, StandardPaths,
 };
 use broomie_core::storage::StorageDb;
-#[cfg(unix)]
-use broomie_core::{BroomieConfig, CoreBackend, CoreCommand, CoreEvent, RealCoreBackend};
 use broomie_core::{
-    BroomieError, DeletionMode, SafetyError, SafetyGuard, clean_item_from_duplicate_path,
+    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
+    RealCoreBackend, SafetyError, SafetyGuard, clean_item_from_duplicate_path,
     clean_item_from_hygiene_path, clean_item_from_large_file, clean_item_from_remnant,
 };
 use chrono::Utc;
