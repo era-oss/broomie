@@ -1867,19 +1867,13 @@ mod macos_bulk {
 
         if ok {
             if saw_supported {
-                let _ = apfs_state.compare_exchange(
-                    0,
-                    1,
-                    AtomicOrdering::Relaxed,
-                    AtomicOrdering::Relaxed,
-                );
+                apfs_state
+                    .compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+                    .ok();
             } else if saw_reg_without_fork {
-                let _ = apfs_state.compare_exchange(
-                    0,
-                    2,
-                    AtomicOrdering::Relaxed,
-                    AtomicOrdering::Relaxed,
-                );
+                apfs_state
+                    .compare_exchange(0, 2, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+                    .ok();
             }
             Some(clones)
         } else {
@@ -1929,23 +1923,17 @@ mod macos_bulk {
             }
             match macos_apfs::query_apfs_clone_info_at(dirfd, &item.name) {
                 macos_apfs::CloneProbeOutcome::Clone(info) => {
-                    let _ = apfs_state.compare_exchange(
-                        0,
-                        1,
-                        AtomicOrdering::Relaxed,
-                        AtomicOrdering::Relaxed,
-                    );
+                    apfs_state
+                        .compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+                        .ok();
                     if info.shares_all_blocks && info.clone_id != 0 {
                         clones.insert(item.file_id, info.clone_id);
                     }
                 }
                 macos_apfs::CloneProbeOutcome::NotClone => {
-                    let _ = apfs_state.compare_exchange(
-                        0,
-                        1,
-                        AtomicOrdering::Relaxed,
-                        AtomicOrdering::Relaxed,
-                    );
+                    apfs_state
+                        .compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+                        .ok();
                 }
                 macos_apfs::CloneProbeOutcome::UnsupportedFs => {
                     apfs_state.store(2, AtomicOrdering::Relaxed);
@@ -3603,12 +3591,9 @@ fn scan_dir_rollup_parallel(
                 && apfs_state.load(AtomicOrdering::Relaxed) != 2
             {
                 if let Some(info) = query_apfs_clone_info(&child_path) {
-                    let _ = apfs_state.compare_exchange(
-                        0,
-                        1,
-                        AtomicOrdering::Relaxed,
-                        AtomicOrdering::Relaxed,
-                    );
+                    apfs_state
+                        .compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+                        .ok();
                     if info.shares_all_blocks && info.clone_id != 0 {
                         Some(info.clone_id)
                     } else {
@@ -3814,12 +3799,9 @@ fn scan_dir_kept_parallel(
             && apfs_state.load(AtomicOrdering::Relaxed) != 2
         {
             if let Some(info) = query_apfs_clone_info(&child_path) {
-                let _ = apfs_state.compare_exchange(
-                    0,
-                    1,
-                    AtomicOrdering::Relaxed,
-                    AtomicOrdering::Relaxed,
-                );
+                apfs_state
+                    .compare_exchange(0, 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+                    .ok();
                 if info.shares_all_blocks && info.clone_id != 0 {
                     Some(info.clone_id)
                 } else {

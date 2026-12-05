@@ -555,7 +555,7 @@ fn multi_root_dedup_prevents_duplicates_when_temp_dir_aliases_tmp_or_var_tmp() {
     write_bytes(&item, b"dedup");
     age_tree_days(&sys_tmp, 3);
 
-    let mut roots = vec![
+    let roots = vec![
         LinuxTempRootSpec {
             path: sys_tmp.clone(),
             kind: LinuxTempRootKind::UserTempDir,
@@ -566,14 +566,16 @@ fn multi_root_dedup_prevents_duplicates_when_temp_dir_aliases_tmp_or_var_tmp() {
         },
     ];
     #[cfg(unix)]
-    {
+    let roots = {
+        let mut roots = roots;
         let alias_tmp = td.path().join("alias_tmp");
         std::os::unix::fs::symlink(&sys_tmp, &alias_tmp).expect("symlink alias_tmp");
         roots.push(LinuxTempRootSpec {
             path: alias_tmp,
             kind: LinuxTempRootKind::SystemTmp,
         });
-    }
+        roots
+    };
 
     let cands = collect_linux_tmp_candidates_with_roots(&paths, &roots, Some(&HashSet::new()));
     assert_eq!(cands.len(), 1, "duplicate roots must emit entry only once");
