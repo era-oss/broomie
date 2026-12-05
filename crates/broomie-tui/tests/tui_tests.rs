@@ -8570,7 +8570,9 @@ async fn logs_copy_single_and_all_filtered_with_mock_clipboard_en_and_vi() {
 async fn logs_action_bar_footer_and_help_overlay_render_cleanly_without_overflow() {
     use broomie_core::{DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin};
 
+    let tmp = tempfile::tempdir().expect("tempdir");
     let (_backend, mut state) = populated_mock_state().await;
+    state.paths = broomie_core::platform::StandardPaths::for_home(tmp.path().join("home"));
     state.dismiss_toasts();
     state.apply_action(Action::SelectTab(TabId::Logs));
     state.diagnostic_logs = vec![DiagnosticEntry {
@@ -8583,13 +8585,13 @@ async fn logs_action_bar_footer_and_help_overlay_render_cleanly_without_overflow
         origin: DiagnosticOrigin::Live,
     }];
 
-    state.last_saved_diagnostic_report_path = Some(std::path::PathBuf::from(
-        "/tmp/broomie-logs/reports/diagnostic-report-20261206-000000.md",
-    ));
+    let synthetic_saved =
+        PathBuf::from("/tmp/broomie-logs/reports/diagnostic-report-20261206-000000.md");
 
     for lang in [Language::En, Language::Vi] {
         state.language = lang;
         for (w, h) in [(80, 24), (100, 30), (145, 36)] {
+            state.last_saved_diagnostic_report_path = Some(synthetic_saved.clone());
             state.show_help = false;
             state.focus_pane = broomie_tui::FocusPane::Master;
             let (_buf, txt) = draw_to_string(&mut state, w, h);

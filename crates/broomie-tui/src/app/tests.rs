@@ -2509,8 +2509,20 @@ async fn prepare_force_update_backend_stops_daemon_before_detaching_to_local() {
     let paths = StandardPaths::for_home(home);
     let sock_dir = tmp.path().join("sock");
     broomie_core::ensure_secure_socket_dir(&sock_dir).expect("mkdir secure sock");
+    #[cfg(unix)]
+    let socket_path = sock_dir.join("daemon.sock");
+    #[cfg(target_os = "windows")]
+    let socket_path = {
+        use std::sync::atomic::AtomicU64;
+        static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        PathBuf::from(format!(
+            r"\\.\pipe\broomie-tui-test-{}-{seq}",
+            std::process::id()
+        ))
+    };
     let ep = DaemonEndpoint {
-        socket_path: sock_dir.join("daemon.sock"),
+        socket_path,
         lock_path: sock_dir.join("daemon.lock"),
     };
 
@@ -2561,6 +2573,14 @@ async fn prepare_force_update_backend_stops_daemon_before_detaching_to_local() {
     assert_eq!(state.runtime_info.mode, BackendMode::Standalone);
     assert!(state.daemon_status_info.is_none());
     assert!(state.daemon_background_jobs.is_empty());
+    assert!(
+        connect_existing(&ep, ClientKind::Tui)
+            .await
+            .expect("probe endpoint")
+            .is_none(),
+        "daemon endpoint must refuse connections after shutdown"
+    );
+    #[cfg(unix)]
     assert!(
         !ep.socket_path.exists(),
         "daemon socket must be closed before local ApplyUpdate starts"
