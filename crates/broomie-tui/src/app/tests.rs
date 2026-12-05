@@ -2789,9 +2789,7 @@ fn dev_cache_sweep_profile_schedule_cadence_and_palette_actions() {
 
 #[test]
 fn clipboard_wl_copy_uses_plain_text_mime_and_probed_wayland_socket() {
-    use super::clipboard::{
-        ClipboardEnv, ClipboardTool, build_clipboard_tool_command, probe_wayland_socket_in_dir,
-    };
+    use super::clipboard::{ClipboardEnv, ClipboardTool, build_clipboard_tool_command};
 
     let env = ClipboardEnv {
         wayland_display: Some("wayland-1".to_string()),
@@ -2814,6 +2812,8 @@ fn clipboard_wl_copy_uses_plain_text_mime_and_probed_wayland_socket() {
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixListener;
+
+        use super::clipboard::probe_wayland_socket_in_dir;
 
         let tmp = tempfile::tempdir().expect("tempdir");
         assert_eq!(probe_wayland_socket_in_dir(tmp.path()), None);
