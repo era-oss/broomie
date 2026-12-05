@@ -5848,6 +5848,9 @@ async fn v0_3_0_disk_snapshots_temporal_diff_and_ncdu_export() {
     }
     assert!(state.last_disk_snapshot_export.is_some());
 
+    // Dismiss the 3 floating toasts pushed by Save/Diff/Export so they do not occlude
+    // the bottom-right rows of the inspector pane (especially on Windows with longer temp paths).
+    state.dismiss_toasts();
     state.focus_pane = broomie_tui::FocusPane::Inspector;
     for lang in [Language::En, Language::Vi] {
         state.language = lang;
