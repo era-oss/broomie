@@ -988,6 +988,7 @@ fn has_zig_cache_signature(dir: &Path) -> bool {
         || is_valid_cachedir_tag(&dir.join("CACHEDIR.TAG"))
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn is_same_device_dir(
     meta_res: std::result::Result<std::fs::Metadata, jwalk::Error>,
     root_dev: Option<u64>,
@@ -998,8 +999,6 @@ fn is_same_device_dir(
         return meta_res
             .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.dev() == expected_dev);
     }
-    #[cfg(not(unix))]
-    let _ = (meta_res, root_dev);
     true
 }
 
