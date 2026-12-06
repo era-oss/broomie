@@ -443,6 +443,8 @@ async fn state_selection_toggle_docker_mutual_exclusion_and_needs_elevation() {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
@@ -633,6 +635,8 @@ async fn native_prompt_succeeds_on_windows_profile_without_password_support() {
             requires_elevation: Some(win_plan),
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }],
         total_bytes: 256 * 1024 * 1024,
@@ -1239,6 +1243,8 @@ async fn adapter_runs_smart_care_scan_and_apply_safe_with_toast() {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     });
 
@@ -2738,6 +2744,8 @@ mod rune_headless_tests {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             }],
             total_bytes: 1024,
@@ -2809,6 +2817,8 @@ mod rune_headless_tests {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             });
         }
@@ -2920,6 +2930,8 @@ mod rune_headless_tests {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             });
         }
@@ -3193,6 +3205,8 @@ mod rune_headless_tests {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             });
         }
@@ -3867,6 +3881,8 @@ fn state_handles_phase0_events_confirm_modal_reset_toast_ttl_and_log_clear_fence
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }],
         total_bytes: 4096,
@@ -5561,6 +5577,8 @@ async fn v0_3_0_adapter_commands_and_events_headless_integration() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }],
         total_bytes: 1024,
@@ -5853,6 +5871,7 @@ async fn gui_v0_5_0_commands_uninstall_ux_and_error_traceability() {
             CoreCommand::CleanCollectorBasket {
                 items: basket_items,
                 mode: DeletionMode::DryRun,
+                allow_nested_project_markers: false,
             },
         )
         .await
@@ -6327,6 +6346,8 @@ fn cleanup_select_all_deselect_all_respects_filters_mutual_exclusion_and_sizes()
         requires_elevation: elev,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -6553,6 +6574,8 @@ fn cleanup_select_all_deselect_all_respects_filters_mutual_exclusion_and_sizes()
                 can_vacuum: false,
                 is_selected_by_default: true,
                 safe_action_hint: "Archive".to_string(),
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
             },
             AgentStorageEntry {
                 id: "ag:2".to_string(),
@@ -6565,6 +6588,8 @@ fn cleanup_select_all_deselect_all_respects_filters_mutual_exclusion_and_sizes()
                 can_vacuum: false,
                 is_selected_by_default: false,
                 safe_action_hint: "Trash".to_string(),
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
             },
         ],
         total_bytes: 1536,
@@ -6620,6 +6645,8 @@ async fn headless_cleanup_select_all_button_visible_above_table_and_toggles_acro
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             });
         }
@@ -6747,6 +6774,8 @@ async fn headless_cleanup_select_all_button_visible_above_table_and_toggles_acro
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }];
         GuiHost::dispatch_action(
@@ -8235,6 +8264,91 @@ async fn headless_space_lens_staging_basket_and_collector_basket_tab_end_to_end(
     rt.pointer_up(glx, gly);
     rt.frame(0.0);
     assert_eq!(rt.state.disk_subview, DiskSubView::SpaceLens);
+
+    // 8. Collector Basket confirmation modal renders nested `.git`/`.env` warnings + mandatory
+    //    checkbox even in Trash mode, plus hard-blocked callout disabling Execute when all blocked.
+    rt.update(|s, _tx| {
+        s.deletion_mode = DeletionMode::Trash;
+        s.add_to_collector_basket(PathBuf::from("/home/user/ArchivedRepo"), 1024, true);
+    });
+    rt.frame(0.0);
+    let (bx, by) = rt
+        .find("disk-basket-open-tab-btn")
+        .expect("disk-basket-open-tab-btn");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    let (ex3, ey3) = rt
+        .find("disk-basket-tab-execute-btn")
+        .expect("disk-basket-tab-execute-btn 3");
+    rt.pointer_down(ex3, ey3);
+    rt.pointer_up(ex3, ey3);
+    rt.frame(0.0);
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::CollectorBasketRisksReady(vec![
+            broomie_core::BasketItemRiskReport {
+                path: PathBuf::from("/home/user/ArchivedRepo"),
+                hard_blocked_reason: None,
+                nested_git_samples: vec![PathBuf::from("/home/user/ArchivedRepo/.git")],
+                nested_git_count: 1,
+                nested_env_samples: vec![PathBuf::from("/home/user/ArchivedRepo/.env")],
+                nested_env_count: 1,
+                scan_truncated: false,
+            },
+        ]));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("confirm-basket-marker-warning").is_some());
+    assert!(rt.find("confirm-danger-ack").is_some());
+    assert!(
+        rt.state
+            .confirm_modal
+            .as_ref()
+            .is_some_and(|m| m.requires_checkbox && m.is_danger && !m.danger_acknowledged)
+    );
+    let (ex_btn_x, ex_btn_y) = rt.find("confirm-execute-btn").expect("confirm-execute-btn");
+    rt.pointer_down(ex_btn_x, ex_btn_y);
+    rt.pointer_up(ex_btn_x, ex_btn_y);
+    rt.frame(0.0);
+    assert!(
+        rt.state.confirm_modal.is_some(),
+        "execute must stay disabled before danger checkbox is checked"
+    );
+
+    let (ack_x, ack_y) = rt.find("confirm-danger-ack").expect("confirm-danger-ack");
+    rt.pointer_down(ack_x, ack_y);
+    rt.pointer_up(ack_x, ack_y);
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .confirm_modal
+            .as_ref()
+            .is_some_and(|m| m.danger_acknowledged)
+    );
+
+    rt.update(|s, _tx| {
+        s.apply_event(CoreEvent::CollectorBasketRisksReady(vec![
+            broomie_core::BasketItemRiskReport {
+                path: PathBuf::from("/home/user/ArchivedRepo"),
+                hard_blocked_reason: Some("protected OS/credential path".to_string()),
+                nested_git_samples: Vec::new(),
+                nested_git_count: 0,
+                nested_env_samples: Vec::new(),
+                nested_env_count: 0,
+                scan_truncated: false,
+            },
+        ]));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("confirm-basket-hard-blocked-warning").is_some());
+    let (ex_btn_x2, ex_btn_y2) = rt.find("confirm-execute-btn").expect("confirm-execute-btn");
+    rt.pointer_down(ex_btn_x2, ex_btn_y2);
+    rt.pointer_up(ex_btn_x2, ex_btn_y2);
+    rt.frame(0.0);
+    assert!(
+        rt.state.confirm_modal.is_some(),
+        "execute button must stay disabled when all basket items are hard-blocked"
+    );
 }
 
 #[cfg(feature = "rune-ui")]
@@ -8292,6 +8406,8 @@ async fn headless_dashboard_and_cleaner_safe_fix_buttons_open_confirm_and_audit_
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     rt.update({
@@ -8460,6 +8576,8 @@ fn dev_caches_and_recovery_right_inspectors_render_real_details_without_empty_pa
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: Some(ProjectActivityStatus::Stale { idle_days: 30 }),
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             }],
             total_bytes: 512 * 1024 * 1024,
@@ -8985,6 +9103,8 @@ async fn headless_empty_trash_recovery_cleaner_cta_and_screenshot_audit() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }],
         total_bytes: 120_000_000,
@@ -9064,6 +9184,8 @@ async fn headless_empty_trash_recovery_cleaner_cta_and_screenshot_audit() {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             }],
             total_bytes: 950_000_000,
@@ -9208,6 +9330,8 @@ async fn headless_dev_cache_sweep_schedule_cadence_permanent_confirm_and_screens
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }],
         total_bytes: 1_250_000_000,
@@ -9732,6 +9856,8 @@ fn gui_state_session_elevation_password_redacts_debug_and_handles_invalidation()
         requires_elevation: Some(plan),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     let action = GuiConfirmAction::CleanItems {
@@ -9783,4 +9909,173 @@ fn gui_state_session_elevation_password_redacts_debug_and_handles_invalidation()
     assert!(!state.has_cached_session_elevation_password());
     let _unused: Option<OptimizationRecommendation> = None;
     let _unused_act = GuiAction::ClearSessionElevationPassword;
+}
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn headless_update_available_popup_lifecycle_external_pkg_and_settings_controls() {
+    use broomie_core::{InstallPackaging, UpdateCheckResult, UpdateInstallTarget, UpdateMethod};
+    use broomie_gui::state::{GuiAction, SettingsTab};
+    use broomie_gui::{GuiHost, new_headless_runtime};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+    state.update_method = UpdateMethod::BinarySwap;
+    state.update_install_target = UpdateInstallTarget::StandaloneBinary {
+        exe: PathBuf::from("/usr/local/bin/broomie-gui"),
+    };
+    state.update_packaging = InstallPackaging::StandaloneBinary;
+
+    let mk_release = |ver: &str, notes: &str| {
+        Box::new(UpdateCheckResult {
+            current_version: "0.1.1".to_string(),
+            latest_version: ver.to_string(),
+            update_available: true,
+            release_url: format!("https://github.com/era-oss/broomie/releases/tag/v{ver}"),
+            asset_name: Some("broomie-gui-x86_64-unknown-linux-gnu.tar.xz".to_string()),
+            asset_url: Some("https://example.test/broomie-gui.tar.xz".to_string()),
+            sha256_url: Some("https://example.test/SHA256SUMS".to_string()),
+            notes_excerpt: Some(notes.to_string()),
+            ..UpdateCheckResult::default()
+        })
+    };
+
+    // 1. UpdateCheckReady on Dashboard opens the queued popup with changelog & all action buttons.
+    state.apply_event(CoreEvent::UpdateCheckReady(mk_release(
+        "0.2.5",
+        "### Highlights\n- Faster Btrfs scan\n- Lower daemon RSS",
+    )));
+    assert_eq!(
+        state
+            .update_available_modal
+            .as_ref()
+            .map(|r| r.latest_version.as_str()),
+        Some("0.2.5")
+    );
+
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+    rt.frame(0.0);
+    assert!(rt.find("update-available-modal").is_some());
+    assert!(rt.find("update-popup-changelog-md").is_some());
+    assert!(rt.find("update-popup-skip-btn").is_some());
+    assert!(rt.find("update-popup-later-btn").is_some());
+    assert!(rt.find("update-popup-open-release-btn").is_some());
+    assert!(rt.find("update-popup-update-btn").is_some());
+
+    // 2. Clicking Update Now closes update-available-modal and opens ApplyUpdate confirm modal.
+    let (ux, uy) = rt.find("update-popup-update-btn").expect("update btn");
+    rt.pointer_down(ux, uy);
+    rt.pointer_up(ux, uy);
+    rt.frame(0.0);
+    assert!(rt.state.update_available_modal.is_none());
+    assert!(rt.find("confirm-modal").is_some());
+    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::ConfirmModalCancel));
+    rt.frame(0.0);
+
+    // 3. Re-delivering the same 0.2.5 does NOT reopen after Remind Later; newer 0.2.6 DOES reopen.
+    rt.update(|s, _| {
+        s.apply_event(CoreEvent::UpdateCheckReady(mk_release(
+            "0.2.5",
+            "Repeat notes",
+        )));
+    });
+    assert!(rt.state.update_available_modal.is_none());
+
+    rt.update(|s, _| {
+        s.apply_event(CoreEvent::UpdateCheckReady(mk_release(
+            "0.2.6",
+            "Bugfix release",
+        )));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("update-available-modal").is_some());
+
+    // 4. Clicking Remind Me Later suppresses 0.2.6 for this session.
+    let (lx, ly) = rt.find("update-popup-later-btn").expect("later btn");
+    rt.pointer_down(lx, ly);
+    rt.pointer_up(lx, ly);
+    rt.frame(0.0);
+    assert!(rt.find("update-available-modal").is_none());
+    assert_eq!(rt.state.dismissed_update_version.as_deref(), Some("0.2.6"));
+
+    // 5. Newer 0.2.7 opens, Skip This Version records skip and suppresses 0.2.7; 0.3.0 breaks skip.
+    rt.update(|s, _| {
+        s.apply_event(CoreEvent::UpdateCheckReady(mk_release(
+            "0.2.7",
+            "0.2.7 notes",
+        )));
+    });
+    rt.frame(0.0);
+    let (sx, sy) = rt.find("update-popup-skip-btn").expect("skip btn");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.0);
+    assert!(rt.state.update_available_modal.is_none());
+    assert_eq!(
+        rt.state.config.skipped_update_version.as_deref(),
+        Some("0.2.7")
+    );
+
+    rt.update(|s, _| {
+        s.apply_event(CoreEvent::UpdateCheckReady(mk_release(
+            "0.2.7",
+            "0.2.7 again",
+        )));
+    });
+    assert!(rt.state.update_available_modal.is_none());
+
+    rt.update(|s, _| {
+        s.apply_event(CoreEvent::UpdateCheckReady(mk_release(
+            "0.3.0",
+            "Major release",
+        )));
+    });
+    assert_eq!(
+        rt.state
+            .update_available_modal
+            .as_ref()
+            .map(|r| r.latest_version.as_str()),
+        Some("0.3.0")
+    );
+
+    // 6. ExternalPackageManager replaces Update Now with copyable command + Open Release Page
+    //    across popup, top banner, and Update view.
+    rt.update(|s, _| {
+        s.update_method = UpdateMethod::ExternalPackageManager;
+        s.update_install_target = UpdateInstallTarget::ExternalPackageManager {
+            manager: "pacman".to_string(),
+            package: "broomie".to_string(),
+            upgrade_command: "sudo pacman -Syu broomie".to_string(),
+        };
+    });
+    rt.frame(0.0);
+    assert!(rt.find("update-popup-external-banner").is_some());
+    assert!(rt.find("update-popup-external-cmd").is_some());
+    assert!(rt.find("update-popup-open-release-btn").is_some());
+    assert!(rt.find("update-popup-update-btn").is_none());
+
+    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::RemindLaterUpdatePopup));
+    rt.frame(0.0);
+    assert!(rt.find("update-available-banner").is_some());
+    assert!(rt.find("update-banner-open-release-btn").is_some());
+
+    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Update)));
+    rt.frame(0.0);
+    assert!(rt.find("update-external-pkg-banner").is_some());
+    assert!(rt.find("update-external-copy-cmd-btn").is_some());
+    assert!(rt.find("update-external-open-release-btn").is_some());
+    assert!(rt.find("update-apply-btn").is_none());
+
+    // 7. Settings -> UpdatesAbout renders auto-check switch and Reset Skipped Version control.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Settings));
+        GuiHost::dispatch_action(s, tx, GuiAction::SetSettingsTab(SettingsTab::UpdatesAbout));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("settings-auto-check-updates-switch").is_some());
+    assert!(rt.find("settings-clear-skipped-version-btn").is_some());
+    rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::ResetSkippedUpdateVersion));
+    rt.frame(0.0);
+    assert!(rt.state.config.skipped_update_version.is_none());
+    assert!(rt.find("settings-clear-skipped-version-btn").is_none());
 }

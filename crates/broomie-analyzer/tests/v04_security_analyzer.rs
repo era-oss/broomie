@@ -586,6 +586,32 @@ fn f15b_redact_secret_and_audit_never_leaks_raw_secrets_in_json() {
     );
 }
 
+#[test]
+fn secret_hygiene_skips_container_overlayfs_and_vm_storage_roots() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let paths = StandardPaths::for_home(home.to_path_buf());
+
+    // Note `MAX_ENV_WALK_DEPTH` is 3, so test shallow container/VM paths within depth <= 3
+    // as well as deeper paths.
+    let buildx_env = home.join("Kiri/buildx_buildkit_kiri-build0/.env.bak");
+    let orbstack_env = home.join("OrbStack/ubuntu/.env.bak");
+    let valid_kiri_app = home.join("Kiri/my-app/.env.bak");
+    let valid_buildkit_repo = home.join("Projects/buildkit/.env.bak");
+
+    write_bytes(&buildx_env, b"SECRET=1\n");
+    write_bytes(&orbstack_env, b"SECRET=2\n");
+    write_bytes(&valid_kiri_app, b"SECRET=3\n");
+    write_bytes(&valid_buildkit_repo, b"SECRET=4\n");
+
+    let report = audit_secret_hygiene(&paths, 500);
+    let found_paths: Vec<&Path> = report.findings.iter().map(|f| f.path.as_path()).collect();
+    assert!(!found_paths.contains(&buildx_env.as_path()));
+    assert!(!found_paths.contains(&orbstack_env.as_path()));
+    assert!(found_paths.contains(&valid_kiri_app.as_path()));
+    assert!(found_paths.contains(&valid_buildkit_repo.as_path()));
+}
+
 // ---------------------------------------------------------------------------
 // F15c — Cross-Platform Privacy Permissions Auditor
 // ---------------------------------------------------------------------------

@@ -372,6 +372,8 @@ pub fn xcode_inventory_to_clean_items(inventory: &XcodeInventory) -> Vec<CleanIt
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: Some(e.note.clone()),
         })
         .collect()

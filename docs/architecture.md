@@ -7,7 +7,7 @@
 ```mermaid
 flowchart BT
     PLAT["broomie-platform (Layer 0: Paths, Elevation, Process)"]
-    STOR["broomie-storage (Layer 0: telemetry.db, SCHEMA_V4)"]
+    STOR["broomie-storage (Layer 0: telemetry.db, SCHEMA_V8)"]
     CLN["broomie-cleaners (Layer 1: Hybrid Cleaners)"]
     MON["broomie-monitor (Layer 1: Telemetry, Agents, Radar, Sentinel)"]
     ANZ["broomie-analyzer (Layer 1: Space Lens, Dupes, Integrity)"]
@@ -31,7 +31,7 @@ flowchart BT
 
 - **Layer 0** (`broomie-platform`, `broomie-storage`): Zero domain dependencies.
   - `broomie-platform` detects OS, distro, arch, WSL/container flags, privilege level, package managers, dev toolchains, and elevation tools; resolves `StandardPaths`; and exposes cross-platform `ProcessInspector` and `ProcessSignaler` traits (plus `MockProcessBackend` for deterministic tests).
-  - `broomie-storage` wraps bundled SQLite (`rusqlite`) with `SCHEMA_V4` migrations (`PRAGMA foreign_keys = ON`, WAL mode + passive checkpointing, and `open_read_only` with `query_only = ON`) for clean audit logs, directory growth snapshots, process write telemetry, `media_hashes` perceptual caches (incl. `is_lossless` & `idx_media_hashes_updated_at`), Sentinel event history, and `recovery_sessions` (incl. `last_scanned_offset` resume tracking) / `recovery_candidates` (with `ON DELETE CASCADE` and 30-day retention pruning of finished sessions while preserving `Running` and `Paused` sessions).
+  - `broomie-storage` wraps bundled SQLite (`rusqlite`) with monotonic `LATEST_SCHEMA_VERSION = 8` migrations (`BASELINE_SCHEMA_V8`, `PRAGMA user_version = 8`, `PRAGMA foreign_keys = ON`, WAL mode + passive checkpointing, and `open_read_only` with `query_only = ON`) for clean audit logs, directory growth snapshots, process write telemetry, `media_hashes` perceptual caches (incl. `is_lossless` & `idx_media_hashes_updated_at`), Sentinel event history, `recovery_sessions` (incl. `last_scanned_offset` resume tracking) / `recovery_candidates` (with `ON DELETE CASCADE` and 30-day retention pruning of finished sessions while preserving `Running` and `Paused` sessions), `disk_snapshots`, `smart_samples`, `privacy_rollback_entries`, `install_traces`, and `vault_entries`.
 - **Layer 1** (`broomie-cleaners`, `broomie-monitor`, `broomie-analyzer`, `broomie-recovery`): Domain crates must never depend on each other or on `broomie-core`.
   - `broomie-recovery` depends **only** on `broomie-platform` (never on sibling Layer 1 crates, `broomie-storage`, or `broomie-core`). It provides Tier 1 (`trash_undo`), Tier 2 (`snapshots`), Tier 3 (`fs_meta` for NTFS/FAT/exFAT/ext2-4/HFS+ + `dir_tree` + `Recoverability`), Tier 4 (`carver`, `io_engine` `.img`/`.map` imaging, `preview`), native `drives` / MBR+GPT inspection, and `safety` guards. Algorithms adapted from `sudo-py-dev/reclaim` (MIT) are attributed in `crates/broomie-recovery/NOTICE`.
 - **Layer 2** (`broomie-core`): 100% UI-agnostic orchestrator (`CoreCommand`, `CoreEvent`, `CoreBackend`, `DaemonControl`, `CancellationToken`), `SafetyGuard`, configuration (`BroomieConfig`), optimization engine, and scan profiles. Contains zero `ratatui`, `crossterm`, `clap`, `rune`, or `rune-kit` dependencies and no localized UI copy.

@@ -26,7 +26,7 @@ use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, O
 use broomie_core::cleaners::{
     AgentStorageKind, AgentStorageReport, AiModelInventory, CleanItem, CleanerCategory,
     CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry, GitHygieneReport,
-    ProjectActivityStatus, RiskLevel,
+    GitOptimizeSummary, GitRepoOptimizePreset, ProjectActivityStatus, RiskLevel,
 };
 use broomie_core::monitor::{
     AgentRole, AgentState, AgentTreeSnapshot, BootPhaseKind, BootProfileReport,
@@ -55,8 +55,8 @@ use broomie_core::{
     OptimizationOutcome, OptimizationRecommendation, OptimizationReport, OptimizationRisk,
     OptimizationSeverity, ScanProfile, ScanSummary, SlimCandidate, SlimExecutionOutcome,
     SmartCareApplyResult, SmartCareReport, ThemeKind, TouchIdStatus, UniversalUpgradeApplyResult,
-    UpdateApplyResult, UpdateCheckResult, UpdateMethod, UpdateProgress, UpdateStage,
-    VirusTotalHashVerdict, detect_install_packaging, detect_update_install_target,
+    UpdateApplyResult, UpdateCheckResult, UpdateInstallTarget, UpdateMethod, UpdateProgress,
+    UpdateStage, VirusTotalHashVerdict, detect_install_packaging, detect_update_install_target,
     load_logs_cleared_after,
 };
 use broomie_i18n::tr;
@@ -67,8 +67,8 @@ pub use actions::{FilePickTarget, FolderPickTarget, GuiAction};
 pub use agents::FlatAgentRow;
 pub use cleaner::{
     AgentStorageSortBy, AiModelSortBy, CargoSweepOption, CleanerCategoryFilter, CleanerSortBy,
-    CleanerSubView, CloudSortBy, DevCachesSubView, DevCleanItemMeta, DevEcosystem,
-    DevEcosystemStat, DevSortBy, DomainFilterMode, DomainSortBy, DomainStorageStats,
+    CleanerSubView, CloudSortBy, DevCacheGroup, DevCachesSubView, DevCleanItemMeta, DevEcosystem,
+    DevEcosystemStat, DevGroupBy, DevSortBy, DomainFilterMode, DomainSortBy, DomainStorageStats,
     ExternalSortBy, GitHygieneSortBy, RiskFilter, classify_dev_ecosystem,
 };
 pub use disk::{
@@ -76,10 +76,10 @@ pub use disk::{
 };
 pub use logs::{GuiLogFilter, GuiLogSessionFilter};
 pub use modals::{
-    CommandPaletteAction, CommandPaletteEntry, CommandPaletteState, ElevationTarget,
-    GuiCleanAction, GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiOptimizeAction,
-    GuiOptimizeConfirmOutcome, GuiToast, GuiToastLevel, UninstallLeftoverChoice,
-    UninstallReviewState, build_apply_update_confirm_modal,
+    BasketRiskReviewState, CommandPaletteAction, CommandPaletteEntry, CommandPaletteState,
+    ElevationTarget, GuiCleanAction, GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt,
+    GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiRunningAppsModal, GuiToast, GuiToastLevel,
+    UninstallLeftoverChoice, UninstallReviewState, build_apply_update_confirm_modal,
     build_apply_update_confirm_modal_with_background, build_clean_items_confirm_modal,
     build_daemon_busy_force_update_modal, build_empty_trash_confirm_modal,
     build_run_hygiene_confirm_modal, build_smart_care_confirm_modal, build_touchid_confirm_modal,
@@ -516,6 +516,9 @@ pub struct GuiState {
     /// Triggers auto-reload of Recovery Trash & metrics after emptying Trash.
     pub recovery_trash_reload_needed: bool,
     pub confirm_modal: Option<GuiConfirmModal>,
+    pub running_apps_modal: Option<GuiRunningAppsModal>,
+    pub pending_blocker_check: Option<(GuiConfirmAction, bool)>,
+    pub ready_action_after_blocker_check: Option<(GuiConfirmAction, bool)>,
     pub elevation_prompt: Option<GuiElevationPrompt>,
     pub passwordless_elevation_active: bool,
     pub elevation_probe_gen: u64,
@@ -566,6 +569,8 @@ pub struct GuiState {
     // v0.4.0 Dev, Persistence, Privacy & Plan State
     pub dev_caches_subview: DevCachesSubView,
     pub dev_ecosystem_filter: DevEcosystem,
+    pub dev_group_by: DevGroupBy,
+    pub collapsed_dev_groups: BTreeSet<String>,
     pub dev_sort_by: DevSortBy,
     pub dev_sort_desc: bool,
     pub ai_model_sort_by: AiModelSortBy,
@@ -581,6 +586,10 @@ pub struct GuiState {
     pub selected_agent_storage_ids: BTreeSet<String>,
     pub git_hygiene: Option<GitHygieneReport>,
     pub selected_worktree_ids: BTreeSet<String>,
+    pub selected_git_repo_paths: BTreeSet<PathBuf>,
+    pub git_repo_optimize_presets: BTreeMap<PathBuf, GitRepoOptimizePreset>,
+    pub selected_git_repo_inspect: Option<PathBuf>,
+    pub last_git_optimize_summary: Option<GitOptimizeSummary>,
     pub dev_infra: Option<DevInfraInventory>,
     pub dev_clean_report: Option<CleanSummary>,
     pub dev_clean_report_meta: BTreeMap<String, DevCleanItemMeta>,
@@ -687,6 +696,7 @@ pub struct GuiState {
     pub basket_panel_expanded: bool,
     pub basket_clean_summary: Option<CleanSummary>,
     pub basket_item_outcomes: BTreeMap<PathBuf, CleanItemOutcome>,
+    pub basket_risk_review: Option<BasketRiskReviewState>,
     pub preserve_disk_breadcrumb_on_next_scan: bool,
 
     // Junk Radar & Sentinel & Audit
@@ -767,12 +777,22 @@ pub struct GuiState {
     pub update_banner_dismissed: bool,
     /// Install strategy detected for the running executable (DMG `.app` swap, AppImage, ...).
     pub update_method: UpdateMethod,
+    /// Full install target detected for the running executable (incl. external pkg manager details).
+    pub update_install_target: UpdateInstallTarget,
     /// Live self-update progress (download bytes / verify / install stage).
     pub update_progress: Option<UpdateProgress>,
     /// When `true`, the next `UpdateCheckReady` with an update opens the confirm dialog.
     pub update_prompt_after_check: bool,
     /// When `true`, the next `UpdateCheckReady` with an update opens Force Update confirmation.
     pub update_force_after_check: bool,
+    /// Dedicated non-destructive "New Version Available" announcement popup payload.
+    pub update_available_modal: Option<UpdateCheckResult>,
+    /// Queued flag set when an update arrives while another overlay/wizard/modal is open.
+    pub update_modal_pending: bool,
+    /// Normalized release version dismissed for the current GUI session via "Remind Me Later".
+    pub dismissed_update_version: Option<String>,
+    /// True while an automatic background startup `CheckUpdate` is in flight so failures stay quiet.
+    pub update_silent_auto_check: bool,
 
     // Data Recovery & Disk Imaging
     pub recovery: RecoveryState,
@@ -828,7 +848,8 @@ impl GuiState {
     pub fn new(profile: PlatformProfile, config: BroomieConfig) -> Self {
         let exe_path = std::env::current_exe().unwrap_or_default();
         let update_packaging = detect_install_packaging(&exe_path, &profile);
-        let update_method = detect_update_install_target(&exe_path, &profile).method();
+        let update_install_target = detect_update_install_target(&exe_path, &profile);
+        let update_method = update_install_target.method();
         let dev_idle_days = config.idle_days;
         let settings_draft = config.clone();
         let permissions_snapshot = SystemPermissionsSnapshot::baseline_for_profile(&profile, None);
@@ -859,6 +880,9 @@ impl GuiState {
             post_clean_trash_pending_bytes: 0,
             recovery_trash_reload_needed: false,
             confirm_modal: None,
+            running_apps_modal: None,
+            pending_blocker_check: None,
+            ready_action_after_blocker_check: None,
             elevation_prompt: None,
             passwordless_elevation_active: false,
             elevation_probe_gen: 0,
@@ -905,6 +929,8 @@ impl GuiState {
             selected_browser_domain: None,
             dev_caches_subview: DevCachesSubView::DevCaches,
             dev_ecosystem_filter: DevEcosystem::All,
+            dev_group_by: DevGroupBy::default(),
+            collapsed_dev_groups: BTreeSet::new(),
             dev_sort_by: DevSortBy::default(),
             dev_sort_desc: DevSortBy::default().default_desc(),
             ai_model_sort_by: AiModelSortBy::default(),
@@ -920,6 +946,10 @@ impl GuiState {
             selected_agent_storage_ids: BTreeSet::new(),
             git_hygiene: None,
             selected_worktree_ids: BTreeSet::new(),
+            selected_git_repo_paths: BTreeSet::new(),
+            git_repo_optimize_presets: BTreeMap::new(),
+            selected_git_repo_inspect: None,
+            last_git_optimize_summary: None,
             dev_infra: None,
             dev_clean_report: None,
             dev_clean_report_meta: BTreeMap::new(),
@@ -1018,6 +1048,7 @@ impl GuiState {
             basket_panel_expanded: true,
             basket_clean_summary: None,
             basket_item_outcomes: BTreeMap::new(),
+            basket_risk_review: None,
             preserve_disk_breadcrumb_on_next_scan: false,
             radar_subview: RadarSubView::WritersGrowth,
             radar_window: RadarWindow::Days7,
@@ -1089,9 +1120,14 @@ impl GuiState {
             update_applying: false,
             update_banner_dismissed: false,
             update_method,
+            update_install_target,
             update_progress: None,
             update_prompt_after_check: false,
             update_force_after_check: false,
+            update_available_modal: None,
+            update_modal_pending: false,
+            dismissed_update_version: None,
+            update_silent_auto_check: false,
             recovery: RecoveryState::default(),
             install_baseline: None,
             install_diff_report: None,
@@ -1673,6 +1709,8 @@ impl GuiState {
                     self.settings_draft.pinned_packages = config.pinned_packages.clone();
                     self.settings_draft.whitelist_domains = config.whitelist_domains.clone();
                     self.settings_draft.onboarding_completed = config.onboarding_completed;
+                    self.settings_draft.skipped_update_version =
+                        config.skipped_update_version.clone();
                     for builtin in &config.hygiene_profiles {
                         if let Some(existing) = self
                             .settings_draft
@@ -2432,12 +2470,17 @@ impl GuiState {
             }
             CoreEvent::UpdateCheckReady(res) => {
                 self.update_checking = false;
+                self.update_silent_auto_check = false;
                 let prev_latest = self
                     .update_check
                     .as_ref()
                     .filter(|u| u.update_available)
                     .map(|u| u.latest_version.as_str());
-                if res.update_available && prev_latest != Some(res.latest_version.as_str()) {
+                let skipped = res.update_available
+                    && self.config.is_update_version_skipped(&res.latest_version);
+                if res.update_available && skipped {
+                    self.update_banner_dismissed = true;
+                } else if res.update_available && prev_latest != Some(res.latest_version.as_str()) {
                     self.update_banner_dismissed = false;
                 }
                 self.status_message = if res.update_available {
@@ -2448,9 +2491,12 @@ impl GuiState {
                 let lang = self.active_lang();
                 let force_after = std::mem::take(&mut self.update_force_after_check);
                 let prompt_after = std::mem::take(&mut self.update_prompt_after_check);
+                let latest_snapshot = (*res).clone();
                 if force_after || prompt_after {
                     if res.update_available {
                         if !self.update_applying && self.confirm_modal.is_none() {
+                            self.update_available_modal = None;
+                            self.update_modal_pending = false;
                             let bg_items = self.active_background_work_for_update();
                             self.confirm_modal =
                                 Some(build_apply_update_confirm_modal_with_background(
@@ -2475,6 +2521,18 @@ impl GuiState {
                     }
                 }
                 self.update_check = Some(*res);
+                if !(force_after || prompt_after) && self.should_open_update_popup(&latest_snapshot)
+                {
+                    if self.has_active_modal_for_update_popup() {
+                        self.update_modal_pending = true;
+                    } else {
+                        self.update_available_modal = Some(latest_snapshot);
+                        self.update_modal_pending = false;
+                    }
+                } else if !latest_snapshot.update_available || skipped {
+                    self.update_available_modal = None;
+                    self.update_modal_pending = false;
+                }
                 self.busy = false;
             }
             CoreEvent::UpdateProgress(progress) => {
@@ -2490,6 +2548,8 @@ impl GuiState {
                 let lang = self.active_lang();
                 self.update_applying = false;
                 self.update_banner_dismissed = true;
+                self.update_available_modal = None;
+                self.update_modal_pending = false;
                 self.update_progress = Some(UpdateProgress::stage(
                     UpdateStage::Completed,
                     format!("v{} -> v{}", res.previous_version, res.new_version),
@@ -3173,6 +3233,19 @@ impl GuiState {
                         self.selected_worktree_ids.insert(wt.clean_item_id());
                     }
                 }
+                let optimizable_repos: BTreeSet<PathBuf> = report
+                    .repos
+                    .iter()
+                    .filter(|r| r.is_safe_to_optimize())
+                    .map(|r| r.repo_root.clone())
+                    .collect();
+                self.selected_git_repo_paths
+                    .retain(|p| optimizable_repos.contains(p));
+                if let Some(insp) = &self.selected_git_repo_inspect
+                    && !report.repos.iter().any(|r| &r.repo_root == insp)
+                {
+                    self.selected_git_repo_inspect = None;
+                }
                 let orphaned = report.worktrees.iter().filter(|w| w.is_orphaned).count();
                 self.status_message = format!(
                     "Git hygiene: {} repo(s), {orphaned} orphaned worktree(s) ({})",
@@ -3180,6 +3253,44 @@ impl GuiState {
                     format_bytes(report.total_orphaned_worktree_bytes)
                 );
                 self.git_hygiene = Some(*report);
+                self.busy = false;
+            }
+            CoreEvent::GitReposOptimized(summary) => {
+                let msg = if summary.dry_run {
+                    format!(
+                        "Git optimize dry-run: {} repo(s) previewed (~{} est. reclaimable)",
+                        summary.succeeded,
+                        format_bytes(summary.total_reclaimed_bytes)
+                    )
+                } else {
+                    format!(
+                        "Git optimize: {} succeeded, {} skipped, {} failed ({} -> {}, reclaimed {})",
+                        summary.succeeded,
+                        summary.skipped,
+                        summary.failed,
+                        format_bytes(summary.total_before_bytes),
+                        format_bytes(summary.total_after_bytes),
+                        format_bytes(summary.total_reclaimed_bytes),
+                    )
+                };
+                self.status_message = msg.clone();
+                let toast_level = if summary.failed > 0 {
+                    GuiToastLevel::Error
+                } else if summary.skipped > 0 {
+                    GuiToastLevel::Warn
+                } else {
+                    GuiToastLevel::Success
+                };
+                self.push_toast(
+                    toast_level,
+                    tr(self.active_lang(), "git_hygiene.repo.summary_title"),
+                    msg,
+                    None,
+                );
+                if !summary.dry_run && summary.succeeded > 0 {
+                    self.dev_clean_rescan_needed = Some(DevCachesSubView::GitHygiene);
+                }
+                self.last_git_optimize_summary = Some(summary);
                 self.busy = false;
             }
             CoreEvent::DevInfraReady(inventory) => {
@@ -3707,9 +3818,75 @@ impl GuiState {
                 self.package_ownership = Some(*report);
                 self.busy = false;
             }
+            CoreEvent::CollectorBasketRisksReady(reports) => {
+                let matches_modal = matches!(
+                    &self.confirm_modal,
+                    Some(modal) if matches!(
+                        &modal.action,
+                        GuiConfirmAction::CleanCollectorBasket { items, .. }
+                            if items.len() == reports.len()
+                                && items.iter().all(|i| reports.iter().any(|r| r.path == i.path))
+                    )
+                );
+                if !matches_modal {
+                    return;
+                }
+                let review = BasketRiskReviewState {
+                    scanning: false,
+                    reports,
+                    error: None,
+                };
+                let has_markers = review.has_nested_project_markers_or_truncated();
+                let any_blocked = review.any_hard_blocked();
+                if let Some(modal) = &mut self.confirm_modal
+                    && matches!(modal.action, GuiConfirmAction::CleanCollectorBasket { .. })
+                {
+                    if has_markers {
+                        modal.is_danger = true;
+                        modal.requires_checkbox = true;
+                        modal.danger_acknowledged = false;
+                    } else if any_blocked {
+                        modal.is_danger = true;
+                    }
+                }
+                self.basket_risk_review = Some(review);
+            }
+            CoreEvent::ActiveCleanBlockers(report) => {
+                if let Some((action, allow_markers)) = self.pending_blocker_check.take() {
+                    self.busy = false;
+                    if report.groups.is_empty() && report.probe_error.is_none() {
+                        self.running_apps_modal = None;
+                        self.ready_action_after_blocker_check = Some((action, allow_markers));
+                    } else {
+                        self.running_apps_modal = Some(GuiRunningAppsModal::from_report(
+                            action,
+                            allow_markers,
+                            report,
+                        ));
+                    }
+                } else if let Some(modal) = &mut self.running_apps_modal {
+                    self.busy = false;
+                    if report.groups.is_empty() && report.probe_error.is_none() {
+                        if let Some(m) = self.running_apps_modal.take() {
+                            self.ready_action_after_blocker_check =
+                                Some((m.pending_action, m.allow_nested_project_markers));
+                        }
+                    } else {
+                        modal.refresh_report(report);
+                    }
+                }
+            }
+            CoreEvent::QuitBlockingProcessesCompleted(quit_report) => {
+                if let Some(modal) = &mut self.running_apps_modal {
+                    modal.apply_quit_report(quit_report);
+                }
+            }
             CoreEvent::Error(msg) => {
                 self.clear_pending_passwordless_fallback();
                 self.clear_pending_elevation_auth();
+                if is_blocker_task_error_message(&msg) {
+                    self.fail_blocker_inspect(msg.clone());
+                }
                 if let Some(prompt) = &mut self.elevation_prompt
                     && prompt.submitting
                 {
@@ -3727,6 +3904,7 @@ impl GuiState {
                 self.update_progress = None;
                 self.update_prompt_after_check = false;
                 self.update_force_after_check = false;
+                self.update_silent_auto_check = false;
                 self.smart_care_scanning = false;
                 self.smart_care_applying = false;
                 self.smart_care_auto_prompt_after_scan = false;
@@ -3752,20 +3930,11 @@ impl GuiState {
                 );
                 self.push_diagnostic(entry, true);
                 if is_daemon_busy {
-                    let lang = self.active_lang();
-                    let bg_items = self.active_background_work_for_update();
-                    self.confirm_modal = Some(build_daemon_busy_force_update_modal(
-                        lang,
-                        self.update_check.as_ref(),
-                        self.update_method,
-                        &bg_items,
-                        &msg,
-                    ));
-                    self.status_message = tr(lang, "update.daemon_busy_redirect").to_string();
+                    self.open_daemon_busy_force_update_modal(&msg);
                 } else {
                     self.status_message = format!("Error: {msg}");
+                    self.busy = false;
                 }
-                self.busy = false;
             }
             CoreEvent::TrashEmptied(summary) => {
                 self.busy = false;
@@ -3834,6 +4003,177 @@ impl GuiState {
                 );
             }
         }
+        self.maybe_flush_pending_update_popup();
+    }
+
+    /// Returns `true` while another modal, drawer, wizard overlay, or preflight blocker check
+    /// is active so the "New Version Available" popup queues until it completes or closes.
+    #[must_use]
+    pub fn has_active_modal_for_update_popup(&self) -> bool {
+        self.onboarding_open
+            || self.confirm_modal.is_some()
+            || self.running_apps_modal.is_some()
+            || self.pending_blocker_check.is_some()
+            || self.ready_action_after_blocker_check.is_some()
+            || self.elevation_prompt.is_some()
+            || self.command_palette.open
+            || self.shortcuts_modal_open
+            || self.jobs_drawer_open
+            || self.log_detail_modal_open
+    }
+
+    /// Clears transient confirm-modal and preflight review state cleanly when cancelled or closed.
+    pub fn clear_confirm_modal_state(&mut self) {
+        self.confirm_modal = None;
+        self.uninstall_review = None;
+        self.basket_risk_review = None;
+        self.pending_blocker_check = None;
+        self.ready_action_after_blocker_check = None;
+    }
+
+    /// Defers any visible "New Version Available" modal and opens the DaemonBusy force-update modal.
+    pub fn open_daemon_busy_force_update_modal(&mut self, msg: &str) {
+        if self.update_available_modal.take().is_some() {
+            self.update_modal_pending = true;
+        }
+        let lang = self.active_lang();
+        let bg_items = self.active_background_work_for_update();
+        self.confirm_modal = Some(build_daemon_busy_force_update_modal(
+            lang,
+            self.update_check.as_ref(),
+            self.update_method,
+            &bg_items,
+            msg,
+        ));
+        self.status_message = tr(lang, "update.daemon_busy_redirect").to_string();
+        self.busy = false;
+    }
+
+    /// Fail-closes an in-flight collector basket preflight risk inspection with `msg`.
+    pub fn fail_basket_risk_review(&mut self, msg: impl Into<String>) {
+        if let Some(review) = &mut self.basket_risk_review {
+            review.scanning = false;
+            review.error = Some(msg.into());
+        }
+    }
+
+    /// Clears pending active-blocker inspection state and surfaces `msg` if the blockers modal is open.
+    pub fn fail_blocker_inspect(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.pending_blocker_check = None;
+        self.ready_action_after_blocker_check = None;
+        self.busy = false;
+        if let Some(modal) = &mut self.running_apps_modal {
+            modal.busy = false;
+            modal.status_error = Some(msg);
+        }
+    }
+
+    /// Clears active blocker-quit busy state and surfaces `msg` in the running-apps modal.
+    pub fn fail_blocker_quit(&mut self, msg: impl Into<String>) {
+        if let Some(modal) = &mut self.running_apps_modal {
+            modal.busy = false;
+            modal.status_error = Some(msg.into());
+        }
+    }
+
+    /// Applies a `CoreEvent::Error` scoped to a specific active [`TaskSlot`].
+    pub fn apply_task_slot_error(&mut self, slot: TaskSlot, msg: impl Into<String>) {
+        match slot {
+            TaskSlot::BasketRisk => self.fail_basket_risk_review(msg),
+            TaskSlot::BlockerInspect => self.fail_blocker_inspect(msg),
+            TaskSlot::BlockerQuit => self.fail_blocker_quit(msg),
+            _ => {}
+        }
+    }
+
+    /// Returns `true` when `res` should open the automatic "New Version Available" popup.
+    #[must_use]
+    pub fn should_open_update_popup(&self, res: &UpdateCheckResult) -> bool {
+        if !res.update_available
+            || self.update_applying
+            || self.last_update_apply.is_some()
+            || self.section == GuiSection::Update
+            || (self.section == GuiSection::Settings
+                && self.settings_tab == SettingsTab::UpdatesAbout)
+        {
+            return false;
+        }
+        let latest_norm = broomie_core::strip_v_prefix(&res.latest_version);
+        if latest_norm.is_empty() || self.config.is_update_version_skipped(latest_norm) {
+            return false;
+        }
+        if self
+            .dismissed_update_version
+            .as_deref()
+            .is_some_and(|d| broomie_core::strip_v_prefix(d).eq_ignore_ascii_case(latest_norm))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Opens the queued "New Version Available" popup once no other blocking overlay remains open.
+    pub fn maybe_flush_pending_update_popup(&mut self) {
+        if !self.update_modal_pending || self.has_active_modal_for_update_popup() {
+            return;
+        }
+        self.update_modal_pending = false;
+        if self.update_available_modal.is_none()
+            && let Some(upd) = self.update_check.clone()
+            && self.should_open_update_popup(&upd)
+        {
+            self.update_available_modal = Some(upd);
+        }
+    }
+
+    /// Dismisses the "New Version Available" popup for the current session ("Remind Me Later").
+    pub fn remind_later_update_popup(&mut self) {
+        let ver = self
+            .update_available_modal
+            .as_ref()
+            .or(self.update_check.as_ref())
+            .map(|u| broomie_core::strip_v_prefix(&u.latest_version).to_string())
+            .filter(|v| !v.is_empty());
+        if let Some(ver) = ver {
+            self.dismissed_update_version = Some(ver);
+        }
+        self.update_available_modal = None;
+        self.update_modal_pending = false;
+    }
+
+    /// Marks the currently announced update version as permanently skipped in [`Self::config`].
+    pub fn skip_current_update_version(&mut self) {
+        let ver = self
+            .update_available_modal
+            .as_ref()
+            .or(self.update_check.as_ref())
+            .map(|u| broomie_core::strip_v_prefix(&u.latest_version).to_string())
+            .filter(|v| !v.is_empty());
+        if let Some(ver) = ver {
+            self.config.skipped_update_version = Some(ver.clone());
+            self.settings_draft.skipped_update_version = Some(ver);
+        }
+        self.update_available_modal = None;
+        self.update_modal_pending = false;
+        self.update_banner_dismissed = true;
+    }
+
+    /// Returns `(manager, package, upgrade_command)` when [`Self::update_method`] is
+    /// [`UpdateMethod::ExternalPackageManager`].
+    #[must_use]
+    pub fn external_update_manager_details(&self) -> Option<(String, String, String)> {
+        if self.update_method != UpdateMethod::ExternalPackageManager {
+            return None;
+        }
+        if let Some((mgr, pkg, cmd)) = self.update_install_target.external_manager_info() {
+            return Some((mgr.to_string(), pkg.to_string(), cmd.to_string()));
+        }
+        Some((
+            "package manager".to_string(),
+            "broomie".to_string(),
+            "Upgrade via your package manager or download from GitHub Releases.".to_string(),
+        ))
     }
 
     /// Returns `(page, total_pages, start_idx, end_idx)` clamped to `total_items`.
@@ -3874,6 +4214,7 @@ impl GuiState {
     pub fn cancel_elevation_prompt(&mut self) {
         self.clear_pending_elevation_auth();
         self.elevation_prompt = None;
+        self.maybe_flush_pending_update_popup();
     }
 
     /// Rebuilds the zero-I/O permissions baseline when platform profile changes before live probe.
@@ -5046,6 +5387,9 @@ pub enum TaskSlot {
     DevInfra,
     DiskTree,
     DiskMeta,
+    BasketRisk,
+    BlockerInspect,
+    BlockerQuit,
     DiskInsightCleanup,
     LargeFiles,
     Dupes,
@@ -5088,6 +5432,9 @@ impl TaskSlot {
             Self::DevInfra => "dev-infra",
             Self::DiskTree => "disk-tree",
             Self::DiskMeta => "disk-meta",
+            Self::BasketRisk => "basket-risk",
+            Self::BlockerInspect => "blocker-inspect",
+            Self::BlockerQuit => "blocker-quit",
             Self::DiskInsightCleanup => "disk-insight-cleanup",
             Self::LargeFiles => "large-files",
             Self::Dupes => "dupes",
@@ -5141,6 +5488,12 @@ impl TaskSlot {
             (Self::DiskTree, Language::Vi) => "Quét ổ đĩa & Không gian",
             (Self::DiskMeta, Language::En) => "Disk Metadata & Insights",
             (Self::DiskMeta, Language::Vi) => "Thông tin ổ đĩa & Dung lượng ẩn",
+            (Self::BasketRisk, Language::En) => "Collector Basket Risk Check",
+            (Self::BasketRisk, Language::Vi) => "Kiểm tra rủi ro Giỏ thu gom",
+            (Self::BlockerInspect, Language::En) => "Running Apps Check",
+            (Self::BlockerInspect, Language::Vi) => "Kiểm tra ứng dụng đang chạy",
+            (Self::BlockerQuit, Language::En) => "Close Running Apps",
+            (Self::BlockerQuit, Language::Vi) => "Đóng ứng dụng đang chạy",
             (Self::DiskInsightCleanup, Language::En) => "Hidden Space Insight Cleanup",
             (Self::DiskInsightCleanup, Language::Vi) => "Dọn dẹp mục dung lượng ẩn",
             (Self::LargeFiles, Language::En) => "Large & Old Files Scan",
@@ -5400,6 +5753,16 @@ pub fn next_autostart_toggle_target(state: &GuiState) -> (bool, AutoStartMode) {
     (next_enabled, mode)
 }
 
+fn is_blocker_task_error_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("inspect_active_clean_blockers")
+        || lower.contains("inspectactivecleanblockers")
+        || lower.contains("quit_blocking_processes")
+        || lower.contains("quitblockingprocesses")
+        || lower.contains("active clean blocker")
+        || lower.contains("blocking process")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5447,6 +5810,8 @@ mod tests {
             requires_elevation: Some(plan),
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }
     }

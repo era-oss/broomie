@@ -360,6 +360,8 @@ impl CleanerModule for RuleCleaner {
                             requires_elevation: None,
                             active_pids: item_active_pids,
                             activity: None,
+                            guard_process_names: rule.process_names.clone(),
+                            guard_app_label: Some(rule.name.clone()),
                             notes,
                         });
                     }

@@ -13,6 +13,7 @@ pub mod hygiene;
 pub mod media_cache;
 pub mod optimizer;
 pub mod plan;
+pub mod process_quit;
 mod recovery_bridge;
 pub mod safety;
 pub mod sentinel;
@@ -54,11 +55,11 @@ pub use daemon::{
     BackgroundJobState, CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
     DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig, DaemonCoreBackend, DaemonEndpoint,
     DaemonLock, DaemonServer, DaemonServerConfig, DaemonStatusInfo, DaemonUpdatePrepOutcome,
-    MAX_DAEMON_FRAME_BYTES, ServerFrame, build_id, connect_existing, connect_or_fallback,
-    connect_or_spawn, daemon_protocol_schema, ensure_daemon_pid_stopped, ensure_secure_socket_dir,
-    force_stop_running_daemon, init_startup_exe, prepare_daemon_for_self_update,
-    resolve_daemon_endpoint, resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with,
-    spawn_detached_daemon, startup_exe,
+    MAX_DAEMON_FRAME_BYTES, RecoveryTimings, ServerFrame, build_id, connect_existing,
+    connect_or_fallback, connect_or_spawn, daemon_protocol_schema, ensure_daemon_pid_stopped,
+    ensure_secure_socket_dir, force_stop_running_daemon, init_startup_exe,
+    is_idempotent_retryable_command, prepare_daemon_for_self_update, resolve_daemon_endpoint,
+    resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with, spawn_detached_daemon, startup_exe,
 };
 pub use diagnostics::{
     DEFAULT_DIAGNOSTIC_CAPACITY, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
@@ -92,19 +93,25 @@ pub use hygiene::{
 };
 pub use media_cache::StorageMediaHashCache;
 pub use optimizer::{
-    BtrfsMountInfo, BtrfsUsageMetrics, LuksDiscardFinding, OptimizationAction,
-    OptimizationApplyResult, OptimizationCategory, OptimizationOutcome, OptimizationRecommendation,
-    OptimizationRegistry, OptimizationReport, OptimizationRisk, OptimizationRule,
-    OptimizationSeverity, OptimizationSummary, OptimizeContext, OversizedMacosDb,
+    BTRFS_RESIZE_SLACK_THRESHOLD_BYTES, BtrfsMountInfo, BtrfsUsageMetrics, LuksDiscardFinding,
+    OptimizationAction, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
+    OptimizationRecommendation, OptimizationRegistry, OptimizationReport, OptimizationRisk,
+    OptimizationRule, OptimizationSeverity, OptimizationSummary, OptimizeContext, OversizedMacosDb,
     PaccacheDryRunSummary, build_paccache_recommendations, build_vm_disk_compaction_recommendation,
-    build_wsl_vhdx_recommendation, evaluate_btrfs_metadata_balance,
-    evaluate_btrfs_snapshot_advisory, evaluate_btrfs_snapshot_advisory_with_audit,
-    evaluate_hardware_health_recommendation, parse_btrfs_usage_metadata,
-    parse_paccache_dry_run_output, parse_wslconfig_sparse_vhd, probe_paccache_dry_run_preview,
+    build_wsl_vhdx_recommendation, evaluate_btrfs_health_balance, evaluate_btrfs_metadata_balance,
+    evaluate_btrfs_resize_max, evaluate_btrfs_snapshot_advisory,
+    evaluate_btrfs_snapshot_advisory_with_audit, evaluate_hardware_health_recommendation,
+    parse_btrfs_usage_metadata, parse_fstrim_verbose_summary, parse_paccache_dry_run_output,
+    parse_wslconfig_sparse_vhd, probe_paccache_dry_run_preview,
 };
 pub use plan::{CLEANUP_PLAN_VERSION, CleanupPlan, build_cleanup_plan, verify_cleanup_plan};
+pub use process_quit::{
+    ActiveCleanBlockersReport, BlockingProcessGroup, BlockingProcessInstance, BlockingProcessKind,
+    DEFAULT_QUIT_GRACE_TIMEOUT, QuitBlockingReport, QuitProcessTarget,
+    inspect_active_clean_blockers, quit_blocking_processes,
+};
 pub use safety::{
-    SafetyGuard, clean_item_from_basket_item, clean_item_from_duplicate_path,
+    BasketItemRiskReport, SafetyGuard, clean_item_from_basket_item, clean_item_from_duplicate_path,
     clean_item_from_hygiene_path, clean_item_from_large_file, clean_item_from_remnant,
     write_clean_report_ledger,
 };
@@ -131,13 +138,14 @@ pub use update::{
     detect_install_packaging_with, extract_binary_from_archive_bytes, host_dist_target_triple,
     is_newer_version, load_cached_update_check, parse_github_release_json,
     parse_github_release_json_for_package, parse_semver_triple, parse_sha256_checksum,
-    save_cached_update_check, sha256_hex, sha256_hex_matches, update_check_cache_path,
-    verify_sha256_bytes,
+    save_cached_update_check, sha256_hex, sha256_hex_matches, strip_v_prefix,
+    update_check_cache_path, verify_sha256_bytes,
 };
 pub use update_install::{
     SelfUpdateRequest, UpdateInstallPlan, UpdateInstallTarget, UpdateMethod, UpdateProgress,
     UpdateStage, detect_update_install_target, detect_update_install_target_with,
-    plan_update_install, run_self_update, spawn_relaunch_after_exit,
+    detect_update_install_target_with_probe, plan_update_install, run_self_update,
+    spawn_relaunch_after_exit,
 };
 pub use upgrade::{
     PreUpgradeSnapshotOutcome, UniversalUpgradeApplyResult, UpgradeItemExecOutcome,

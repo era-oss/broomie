@@ -1207,6 +1207,23 @@ pub fn risk_badge(theme: &BroomieTheme, risk: RiskLevel) -> El {
     )
 }
 
+/// Renders an active-process count warning pill (`Active (N PID)` / `Đang chạy (N PID)`).
+pub fn active_pids_badge(theme: &BroomieTheme, lang: Language, count: usize, key: String) -> El {
+    let k = &theme.kit;
+    let label = match lang {
+        Language::En => format!("{} ({count} PID)", tr(lang, "cleaner.badge.active_pids")),
+        Language::Vi => format!("{} ({count} PID)", tr(lang, "cleaner.badge.active_pids")),
+    };
+    status_pill(
+        theme,
+        label,
+        k.c.warning.fg,
+        k.c.warning.bg,
+        k.c.warning.border,
+    )
+    .key(key)
+}
+
 /// Renders a standard `rune_kit::Badge`.
 pub fn neutral_badge(theme: &BroomieTheme, label: impl Into<String>) -> El {
     Badge::new(label)

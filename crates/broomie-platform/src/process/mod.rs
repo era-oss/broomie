@@ -11,7 +11,7 @@ pub mod mock;
 pub mod windows;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +116,14 @@ pub trait ProcessSignaler: Send + Sync {
 
     /// Terminates `root_pid` and all of its descendants (children first or group kill).
     fn terminate_tree(&self, root_pid: u32, force: bool) -> Result<Vec<u32>, PlatformError>;
+
+    /// Requests a graceful application-level quit where supported by the OS (macOS AppleScript
+    /// `tell application ... to quit`, Windows `taskkill /PID` without `/F`). Returns `Ok(true)`
+    /// if handled at the application layer, or `Ok(false)` when callers should fall back to
+    /// [`Self::send_signal`] with [`SignalKind::SigTerm`].
+    fn request_graceful_app_quit(&self, _proc_info: &ProcessInfo) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
 }
 
 /// Live OS-backed process inspector and signaler.
@@ -389,6 +397,35 @@ impl ProcessSignaler for SysProcessBackend {
         }
         Ok(signaled)
     }
+
+    fn request_graceful_app_quit(&self, proc_info: &ProcessInfo) -> Result<bool, PlatformError> {
+        let protected = self.try_protected_ancestor_pids()?;
+        ensure_not_protected(proc_info.pid, &protected)?;
+        if is_critical_session_process(proc_info) {
+            return Err(PlatformError::ProtectedProcess {
+                pid: proc_info.pid,
+                reason: "critical OS or desktop session process cannot be quit".to_string(),
+            });
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(app_name) =
+                extract_macos_app_bundle_name(proc_info.exe.as_deref(), &proc_info.cmd)
+            {
+                return macos::request_graceful_app_quit(&app_name);
+            }
+            Ok(false)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            windows::request_graceful_close(proc_info.pid)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Ok(false)
+        }
+    }
 }
 
 pub(crate) fn ensure_not_protected(pid: u32, protected: &[u32]) -> Result<(), PlatformError> {
@@ -464,6 +501,86 @@ pub fn collect_descendants_postorder(root_pid: u32, procs: &[ProcessInfo]) -> Ve
 
     bfs_order.reverse();
     bfs_order
+}
+
+/// Extracts the enclosing macOS `.app` bundle name (without `.app`) from `exe` or `cmd[0]`,
+/// preferring the outermost `.app` directory for nested helper binaries.
+pub fn extract_macos_app_bundle_name(exe: Option<&Path>, cmd: &[String]) -> Option<String> {
+    let candidate = exe.or_else(|| cmd.first().map(Path::new))?;
+    for component in candidate.components() {
+        let std::path::Component::Normal(seg) = component else {
+            continue;
+        };
+        let text = seg.to_string_lossy();
+        let seg_path = Path::new(text.as_ref());
+        if seg_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            && let Some(stem) = seg_path.file_stem()
+        {
+            let name = stem.to_string_lossy();
+            if !name.is_empty() {
+                return Some(name.into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` if `proc` is a critical OS, init, compositor, session daemon, shell, or
+/// interactive terminal emulator process that must never be killed automatically.
+pub fn is_critical_session_process(proc_info: &ProcessInfo) -> bool {
+    let lower = proc_info.name.to_ascii_lowercase();
+    let base = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        base,
+        "systemd"
+            | "init"
+            | "launchd"
+            | "dbus-daemon"
+            | "dbus-broker"
+            | "hyprland"
+            | "sway"
+            | "gnome-shell"
+            | "gnome-session"
+            | "gnome-session-binary"
+            | "kwin_wayland"
+            | "kwin_x11"
+            | "plasmashell"
+            | "wayfire"
+            | "river"
+            | "niri"
+            | "i3"
+            | "xfwm4"
+            | "tmux"
+            | "tmux: server"
+            | "screen"
+            | "sshd"
+            | "login"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "sh"
+            | "dash"
+            | "nu"
+            | "pwsh"
+            | "powershell"
+            | "cmd"
+            | "kitty"
+            | "alacritty"
+            | "foot"
+            | "ghostty"
+            | "wezterm-gui"
+            | "konsole"
+            | "gnome-terminal-server"
+            | "explorer"
+            | "winlogon"
+            | "csrss"
+            | "services"
+            | "svchost"
+            | "windowserver"
+            | "loginwindow"
+    )
 }
 
 pub(crate) fn map_sysinfo_status(status: sysinfo::ProcessStatus) -> ProcessStatus {

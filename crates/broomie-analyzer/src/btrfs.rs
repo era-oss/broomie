@@ -6,7 +6,7 @@
 //! and `/etc/snapper/configs/*`. Privileged subvolume enumeration gracefully degrades when running as
 //! an unprivileged user without failing or spamming errors.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,53 @@ pub struct BtrfsMountEntry {
     pub mount_point: PathBuf,
     pub subvol: Option<String>,
     pub options: String,
+}
+
+impl BtrfsMountEntry {
+    /// Returns `true` when mount or superblock options include read-only (`ro`).
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.options.split(',').any(|opt| opt.trim() == "ro")
+    }
+}
+
+/// Byte-level allocation metrics parsed from `btrfs filesystem usage -b <mount>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtrfsUsageMetrics {
+    pub device_size_bytes: u64,
+    pub allocated_bytes: u64,
+    pub unallocated_bytes: u64,
+    pub used_bytes: u64,
+}
+
+/// Deduplicated primary writable mount point and metadata allocation per mounted Btrfs UUID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtrfsUuidMount {
+    pub uuid: Option<String>,
+    pub primary_mount: BtrfsMountEntry,
+    pub mount_points: Vec<PathBuf>,
+    pub metadata: Option<BtrfsMetadataAllocation>,
+}
+
+/// Zero-sudo per-UUID backing block device capacity vs mounted Btrfs device size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BtrfsResizeSlack {
+    pub uuid: String,
+    pub mount_point: PathBuf,
+    pub device_names: Vec<String>,
+    pub device_count: usize,
+    pub block_device_bytes: u64,
+    pub fs_device_bytes: Option<u64>,
+}
+
+impl BtrfsResizeSlack {
+    /// Returns unallocated backing block device slack in bytes (`block_device_bytes - fs_device_bytes`),
+    /// or `0` when `fs_device_bytes` is unavailable or already matches the backing device(s).
+    #[must_use]
+    pub fn slack_bytes(&self) -> u64 {
+        self.fs_device_bytes
+            .map_or(0, |fs| self.block_device_bytes.saturating_sub(fs))
+    }
 }
 
 /// Zero-sudo Btrfs chunk allocation metrics read from `/sys/fs/btrfs/<uuid>/allocation/`.
@@ -223,7 +270,19 @@ pub fn parse_mountinfo_btrfs_mounts(raw: &str) -> Vec<BtrfsMountEntry> {
             }
             let mount_point = PathBuf::from(unescape_octal_mount_field(left_fields[4]));
             let device = unescape_octal_mount_field(right_fields[1]);
-            let options = right_fields.get(2).copied().unwrap_or_default().to_string();
+            let vfs_ro = left_fields
+                .get(5)
+                .is_some_and(|opts| opts.split(',').any(|o| o.trim() == "ro"));
+            let super_options = right_fields.get(2).copied().unwrap_or_default();
+            let options = if vfs_ro && !super_options.split(',').any(|o| o.trim() == "ro") {
+                if super_options.is_empty() {
+                    "ro".to_string()
+                } else {
+                    format!("ro,{super_options}")
+                }
+            } else {
+                super_options.to_string()
+            };
             let subvol = extract_subvol_from_options(&options).or_else(|| {
                 let root_sub = unescape_octal_mount_field(left_fields[3]);
                 (!root_sub.is_empty()).then_some(root_sub)
@@ -278,7 +337,10 @@ pub fn resolve_btrfs_sysfs_uuid_in(
                 return None;
             }
             let path = entry.path();
-            if !path.is_dir() || !path.join("allocation").join("metadata").is_dir() {
+            if !path.is_dir()
+                || (!path.join("allocation").join("metadata").is_dir()
+                    && !path.join("devices").is_dir())
+            {
                 return None;
             }
             Some((name, path))
@@ -783,6 +845,192 @@ pub fn probe_btrfs_volume_audit_from_roots(
     })
 }
 
+fn parse_leading_u64(raw: &str) -> Option<u64> {
+    let token = raw.split_whitespace().next()?;
+    let digits = token.trim_end_matches(['B', 'b']);
+    digits.parse::<u64>().ok()
+}
+
+/// Parses byte counts from the `Overall:` section of `btrfs filesystem usage -b <mount>`.
+#[must_use]
+pub fn parse_btrfs_usage_bytes(output: &str) -> Option<BtrfsUsageMetrics> {
+    let mut in_overall = false;
+    let mut device_size_bytes = None;
+    let mut allocated_bytes = None;
+    let mut unallocated_bytes = None;
+    let mut used_bytes = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if in_overall && device_size_bytes.is_some() {
+                break;
+            }
+            continue;
+        }
+        if trimmed == "Overall:" {
+            in_overall = true;
+            continue;
+        }
+        if !in_overall {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            break;
+        }
+        if let Some((key, val)) = trimmed.split_once(':') {
+            let parsed = parse_leading_u64(val);
+            match key.trim() {
+                "Device size" => device_size_bytes = parsed,
+                "Device allocated" => allocated_bytes = parsed,
+                "Device unallocated" => unallocated_bytes = parsed,
+                "Used" => used_bytes = parsed,
+                _ => {}
+            }
+        }
+    }
+
+    let device_size_bytes = device_size_bytes?;
+    let allocated_bytes = allocated_bytes?;
+    let used_bytes = used_bytes?;
+    let unallocated_bytes =
+        unallocated_bytes.unwrap_or_else(|| device_size_bytes.saturating_sub(allocated_bytes));
+
+    Some(BtrfsUsageMetrics {
+        device_size_bytes,
+        allocated_bytes,
+        unallocated_bytes,
+        used_bytes,
+    })
+}
+
+fn btrfs_mount_sort_key(path: &Path) -> (usize, usize, String) {
+    let root_rank = usize::from(path != Path::new("/"));
+    (
+        root_rank,
+        path.as_os_str().len(),
+        path.to_string_lossy().into_owned(),
+    )
+}
+
+/// Deduplicates writable Btrfs mounts from `mountinfo_raw` by resolved `/sys/fs/btrfs/<uuid>`,
+/// choosing `/` first or else the shortest mount path per UUID.
+#[must_use]
+pub fn collect_writable_btrfs_uuid_mounts_from_roots(
+    mountinfo_raw: &str,
+    sys_fs_btrfs: &Path,
+    canonical_resolver: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> Vec<BtrfsUuidMount> {
+    let writable_mounts: Vec<BtrfsMountEntry> = parse_mountinfo_btrfs_mounts(mountinfo_raw)
+        .into_iter()
+        .filter(|m| !m.is_read_only())
+        .collect();
+    if writable_mounts.is_empty() {
+        return Vec::new();
+    }
+
+    let mut groups: BTreeMap<String, (Option<String>, Vec<BtrfsMountEntry>)> = BTreeMap::new();
+    for mount in writable_mounts {
+        let canonical_dev = canonical_resolver(Path::new(&mount.device));
+        let uuid =
+            resolve_btrfs_sysfs_uuid_in(sys_fs_btrfs, &mount.device, canonical_dev.as_deref());
+        let key = match &uuid {
+            Some(u) => format!("uuid:{u}"),
+            None => canonical_dev
+                .as_ref()
+                .map(|p| format!("dev:{}", p.to_string_lossy()))
+                .unwrap_or_else(|| format!("dev:{}", mount.device)),
+        };
+        groups
+            .entry(key)
+            .or_insert_with(|| (uuid.clone(), Vec::new()))
+            .1
+            .push(mount);
+    }
+
+    let mut results = Vec::with_capacity(groups.len());
+    for (_, (uuid, mut group_mounts)) in groups {
+        group_mounts.sort_by(|a, b| {
+            btrfs_mount_sort_key(&a.mount_point).cmp(&btrfs_mount_sort_key(&b.mount_point))
+        });
+        let primary_mount = group_mounts[0].clone();
+        let mut seen_mps = HashSet::new();
+        let mut mount_points = Vec::with_capacity(group_mounts.len());
+        for m in group_mounts {
+            if seen_mps.insert(m.mount_point.clone()) {
+                mount_points.push(m.mount_point);
+            }
+        }
+        let metadata = uuid.as_deref().and_then(|u| {
+            let uuid_dir = sys_fs_btrfs.join(u);
+            if uuid_dir.join("allocation").join("metadata").is_dir() {
+                read_btrfs_metadata_allocation_at(&uuid_dir, &primary_mount.mount_point, u)
+            } else {
+                None
+            }
+        });
+        results.push(BtrfsUuidMount {
+            uuid,
+            primary_mount,
+            mount_points,
+            metadata,
+        });
+    }
+
+    results.sort_by(|a, b| {
+        btrfs_mount_sort_key(&a.primary_mount.mount_point)
+            .cmp(&btrfs_mount_sort_key(&b.primary_mount.mount_point))
+    });
+    results
+}
+
+/// Enumerates `/sys/fs/btrfs/<uuid>/devices/*` and reads `/sys/class/block/<dev>/size * 512` to
+/// compute physical block-device capacity vs mounted Btrfs device size.
+#[must_use]
+pub fn probe_btrfs_resize_slack_from_roots(
+    sys_fs_btrfs: &Path,
+    sys_class_block: &Path,
+    uuid: &str,
+    mount_point: &Path,
+    fs_device_bytes: Option<u64>,
+) -> Option<BtrfsResizeSlack> {
+    let devices_dir = sys_fs_btrfs.join(uuid).join("devices");
+    let entries = std::fs::read_dir(&devices_dir).ok()?;
+
+    let mut device_names = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.is_empty() {
+            continue;
+        }
+        device_names.push(name);
+    }
+    device_names.sort();
+    device_names.dedup();
+    if device_names.is_empty() {
+        return None;
+    }
+
+    let mut block_device_bytes = 0_u64;
+    for dev in &device_names {
+        let sectors = read_u64_sysfs(&sys_class_block.join(dev).join("size"))
+            .or_else(|| read_u64_sysfs(&devices_dir.join(dev).join("size")))?;
+        block_device_bytes = block_device_bytes.saturating_add(sectors.saturating_mul(512));
+    }
+    if block_device_bytes == 0 {
+        return None;
+    }
+
+    Some(BtrfsResizeSlack {
+        uuid: uuid.to_string(),
+        mount_point: mount_point.to_path_buf(),
+        device_count: device_names.len(),
+        device_names,
+        block_device_bytes,
+        fs_device_bytes,
+    })
+}
+
 /// Formats a byte value in binary GiB/MiB units cleanly for Btrfs diagnostics.
 #[must_use]
 pub fn format_btrfs_binary_bytes(bytes: u64) -> String {
@@ -966,6 +1214,62 @@ pub fn probe_btrfs_volume_audit(mount_filter: Option<&Path>) -> Option<BtrfsVolu
     #[cfg(not(target_os = "linux"))]
     {
         let _ = mount_filter;
+        None
+    }
+}
+
+/// Live Linux helper returning deduplicated writable Btrfs mounts grouped by UUID.
+#[must_use]
+pub fn collect_writable_btrfs_uuid_mounts() -> Vec<BtrfsUuidMount> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(mountinfo_raw) = std::fs::read_to_string("/proc/self/mountinfo")
+            .or_else(|_| std::fs::read_to_string("/proc/mounts"))
+        else {
+            return Vec::new();
+        };
+        collect_writable_btrfs_uuid_mounts_from_roots(
+            &mountinfo_raw,
+            Path::new("/sys/fs/btrfs"),
+            &|dev| std::fs::canonicalize(dev).ok(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Live Linux wrapper probing `/sys/fs/btrfs/<uuid>/devices/*` and `/sys/class/block/<dev>/size * 512`,
+/// resolving `fs_device_bytes` from `btrfs filesystem usage -b <mount>` when `None`.
+#[must_use]
+pub fn probe_btrfs_resize_slack(
+    uuid: &str,
+    mount_point: &Path,
+    fs_device_bytes: Option<u64>,
+) -> Option<BtrfsResizeSlack> {
+    #[cfg(target_os = "linux")]
+    {
+        let resolved_fs_bytes = fs_device_bytes.or_else(|| {
+            let mp_str = mount_point.to_str()?;
+            let (code, stdout, _) =
+                run_bounded_linux_probe("btrfs", &["filesystem", "usage", "-b", mp_str])?;
+            if code != Some(0) {
+                return None;
+            }
+            parse_btrfs_usage_bytes(&stdout).map(|m| m.device_size_bytes)
+        });
+        probe_btrfs_resize_slack_from_roots(
+            Path::new("/sys/fs/btrfs"),
+            Path::new("/sys/class/block"),
+            uuid,
+            mount_point,
+            resolved_fs_bytes,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (uuid, mount_point, fs_device_bytes);
         None
     }
 }

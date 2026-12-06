@@ -198,7 +198,8 @@ pub struct UpdateApplyResult {
     pub pending_installer: Option<PathBuf>,
 }
 
-pub(crate) fn strip_v_prefix(raw: &str) -> &str {
+/// Strips a single leading `v` or `V` prefix and outer whitespace from a version string.
+pub fn strip_v_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
     trimmed
         .strip_prefix('v')

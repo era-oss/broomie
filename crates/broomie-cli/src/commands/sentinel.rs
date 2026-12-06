@@ -223,7 +223,20 @@ pub(crate) async fn run_sentinel_daemon_with_paths(
         });
     }
 
-    let db = StorageDb::open(&paths.broomie_telemetry_db()).into_diagnostic()?;
+    let db_path = paths.broomie_telemetry_db();
+    let db = match StorageDb::open(&db_path) {
+        Ok(db) => Some(db),
+        Err(err) if err.is_newer_schema_version() => {
+            tracing::warn!(
+                %err,
+                path = %db_path.display(),
+                supported_schema = broomie_core::storage::LATEST_SCHEMA_VERSION,
+                "telemetry database uses a newer schema version than supported by this build; continuing sentinel watcher with local event persistence disabled"
+            );
+            None
+        }
+        Err(err) => return Err(err).into_diagnostic(),
+    };
 
     if json {
         let mut err = std::io::stderr();
@@ -241,7 +254,7 @@ pub(crate) async fn run_sentinel_daemon_with_paths(
 
     let watcher_handle = tokio::task::spawn_blocking(move || {
         run_sentinel_watcher(&watcher_paths, &watcher_cancel, move |candidate| {
-            let res = handle_sentinel_candidate(&core_paths, Some(&db), &candidate, !no_notify)
+            let res = handle_sentinel_candidate(&core_paths, db.as_ref(), &candidate, !no_notify)
                 .map_err(|e| e.to_string());
             if tx.send(res).is_err() {
                 // Receiver closed during shutdown.

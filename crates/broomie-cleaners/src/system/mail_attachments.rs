@@ -159,6 +159,8 @@ impl CleanerModule for MailAttachmentsCleaner {
 
                         item.selected_by_default = false;
                         item.active_pids = active_pids.clone();
+                        item.guard_process_names = proc_names.clone();
+                        item.guard_app_label = Some("Mail Client".to_string());
                         if !active_pids.is_empty() {
                             let guard_note = format!(
                                 "Active process guard: {} running mail client(s) detected",
@@ -272,6 +274,8 @@ pub fn scan_heavy_attachments_in(
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: Some(format!(
                 "Cached mail attachment ({size_mib:.1} MiB, >= {min_age_days}d old); mail databases preserved"
             )),

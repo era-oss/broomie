@@ -11,10 +11,10 @@ use broomie_core::recovery::{
 };
 use broomie_core::{
     BackendMode, CoreBackend, CoreCommand, DEFAULT_UPDATE_REPO, DaemonEndpoint, DeletionMode,
-    ElevationPreference, Language, OptimizationAction, ScanProfile, ThemeKind, UpdatePackage,
-    UpdateProgress, UpdateStage, clear_persisted_logs, format_bug_report, load_logs_cleared_after,
-    prepare_daemon_for_self_update, read_recent_log_file_after, resolve_daemon_endpoint,
-    verify_cleanup_plan,
+    ElevationPreference, Language, OptimizationAction, ScanProfile, ThemeKind, UpdateMethod,
+    UpdatePackage, UpdateProgress, UpdateStage, clear_persisted_logs, format_bug_report,
+    load_logs_cleared_after, prepare_daemon_for_self_update, read_recent_log_file_after,
+    resolve_daemon_endpoint, verify_cleanup_plan,
 };
 use broomie_i18n::{next_language, tr};
 use rune::{FileDialogOptions, Tx};
@@ -31,11 +31,12 @@ use super::tray_poll::{
 };
 use crate::components::modals::filtered_palette_entries;
 use crate::state::{
-    ALL_MEDIA_CATEGORIES, AppsSubView, CleanerCategoryFilter, CleanerSubView, CommandPaletteAction,
-    DevCachesSubView, DiskSubView, ElevationTarget, GuiAction, GuiConfirmAction, GuiConfirmModal,
-    GuiElevationPrompt, GuiListKind, GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection,
-    GuiState, GuiToastLevel, MonitorChartKind, OptimizeSubView, PermissionId, PermissionStatus,
-    RecoveryInspectorTarget, RecoverySubTab, SystemPermissionProbe, SystemPermissionsSnapshot,
+    ALL_MEDIA_CATEGORIES, AppsSubView, BasketRiskReviewState, CleanerCategoryFilter,
+    CleanerSubView, CommandPaletteAction, DevCachesSubView, DiskSubView, ElevationTarget,
+    GuiAction, GuiConfirmAction, GuiConfirmModal, GuiElevationPrompt, GuiListKind,
+    GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToastLevel,
+    MonitorChartKind, OptimizeSubView, PermissionId, PermissionStatus, RecoveryInspectorTarget,
+    RecoverySubTab, SystemPermissionProbe, SystemPermissionsSnapshot,
     build_apply_update_confirm_modal_with_background, build_clean_items_confirm_modal,
     build_empty_trash_confirm_modal, build_run_hygiene_confirm_modal, build_touchid_confirm_modal,
     format_bytes, format_deletion_mode, grant_all_missing_permissions_with,
@@ -58,6 +59,7 @@ fn build_clean_git_worktrees_modal(
     items: Vec<CleanItem>,
     dirty_names: Vec<String>,
     unmerged_names: Vec<String>,
+    untracked_names: Vec<String>,
     mode: DeletionMode,
 ) -> GuiConfirmModal {
     let lang = gui.active_lang();
@@ -65,7 +67,9 @@ fn build_clean_git_worktrees_modal(
         .iter()
         .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
     let has_dirty = !dirty_names.is_empty();
-    let is_danger = has_dirty || matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
+    let has_untracked = !untracked_names.is_empty();
+    let is_danger =
+        has_dirty || has_untracked || matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
     GuiConfirmModal {
         title: tr(lang, "git_hygiene.confirm_title").to_string(),
         message: match lang {
@@ -90,7 +94,58 @@ fn build_clean_git_worktrees_modal(
             items,
             dirty_names,
             unmerged_names,
+            untracked_names,
             mode,
+        },
+    }
+}
+
+fn build_optimize_git_repos_modal(
+    gui: &GuiState,
+    targets: Vec<broomie_core::cleaners::GitRepoOptimizeRequest>,
+    estimated_git_bytes: u64,
+    dry_run: bool,
+) -> GuiConfirmModal {
+    let lang = gui.active_lang();
+    let mode = if dry_run {
+        DeletionMode::DryRun
+    } else {
+        DeletionMode::Trash
+    };
+    GuiConfirmModal {
+        title: tr(lang, "git_hygiene.repo.confirm_title").to_string(),
+        message: match (lang, dry_run) {
+            (Language::En, true) => format!(
+                "Preview non-destructive Git optimization (`git gc` / `repack` / `commit-graph`) on {} repository(s) ({})?",
+                targets.len(),
+                format_bytes(estimated_git_bytes)
+            ),
+            (Language::En, false) => format!(
+                "Optimize {} Git repository(s) ({}) using safe `git gc` / `repack` / `commit-graph` maintenance (14-day object grace window)?",
+                targets.len(),
+                format_bytes(estimated_git_bytes)
+            ),
+            (Language::Vi, true) => format!(
+                "Xem trước tối ưu không mất dữ liệu (`git gc` / `repack` / `commit-graph`) cho {} kho Git ({})?",
+                targets.len(),
+                format_bytes(estimated_git_bytes)
+            ),
+            (Language::Vi, false) => format!(
+                "Tối ưu {} kho Git ({}) bằng lệnh bảo trì an toàn `git gc` / `repack` / `commit-graph` (giữ ân hạn 14 ngày)?",
+                targets.len(),
+                format_bytes(estimated_git_bytes)
+            ),
+        },
+        is_danger: false,
+        requires_checkbox: false,
+        danger_acknowledged: false,
+        item_count: targets.len(),
+        total_bytes: estimated_git_bytes,
+        mode: Some(mode),
+        action: GuiConfirmAction::OptimizeGitRepos {
+            targets,
+            dry_run,
+            estimated_git_bytes,
         },
     }
 }
@@ -315,6 +370,8 @@ fn build_clean_install_trace_modal(gui: &GuiState, trace_id: &str) -> Option<Gui
             selected_by_default: false,
             active_pids: Vec::new(),
             notes: Some(format!("Captured by Install Trace '{}'", trace.app_name)),
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             activity: None,
         })
         .collect();
@@ -1173,6 +1230,8 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.close_log_detail_modal();
             if *section == GuiSection::Update {
                 gui.settings_tab = crate::state::SettingsTab::UpdatesAbout;
+                gui.update_available_modal = None;
+                gui.update_modal_pending = false;
             }
             if *section == GuiSection::Logs {
                 gui.mark_logs_read();
@@ -1244,8 +1303,19 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             }
         }
         GuiAction::ConfirmModalCancel => {
-            gui.confirm_modal = None;
-            gui.uninstall_review = None;
+            gui.clear_confirm_modal_state();
+            gui.status_message = "Action cancelled".to_string();
+        }
+        GuiAction::ToggleRunningAppGroup(group_key) => {
+            if let Some(modal) = &mut gui.running_apps_modal {
+                modal.toggle_group(group_key);
+            }
+        }
+        GuiAction::RunningAppsCancel => {
+            gui.running_apps_modal = None;
+            gui.pending_blocker_check = None;
+            gui.ready_action_after_blocker_check = None;
+            gui.busy = false;
             gui.status_message = "Action cancelled".to_string();
         }
         GuiAction::RequestUninstallApp => {
@@ -1311,6 +1381,21 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::DismissUpdateBanner => {
             gui.update_banner_dismissed = true;
+        }
+        GuiAction::RemindLaterUpdatePopup => {
+            gui.remind_later_update_popup();
+        }
+        GuiAction::SkipUpdateVersion => {
+            gui.skip_current_update_version();
+            gui.status_message = tr(gui.active_lang(), "update.version_skipped_notice").to_string();
+        }
+        GuiAction::ResetSkippedUpdateVersion => {
+            gui.config.skipped_update_version = None;
+            gui.settings_draft.skipped_update_version = None;
+        }
+        GuiAction::ToggleAutoCheckUpdates => {
+            gui.settings_draft.auto_check_updates = !gui.settings_draft.auto_check_updates;
+            gui.settings_dirty = true;
         }
         GuiAction::SetCleanerCategoryFilter(cat) => {
             gui.cleaner_category_filter = *cat;
@@ -1401,11 +1486,35 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         GuiAction::ToggleDevCleanReportDetails => {
             gui.dev_clean_report_expanded = !gui.dev_clean_report_expanded;
         }
+        GuiAction::SetGitHygieneDryRun(dry_run) => {
+            gui.git_worktree_deletion_mode = if *dry_run {
+                DeletionMode::DryRun
+            } else {
+                DeletionMode::Trash
+            };
+        }
         GuiAction::ToggleWorktreeSelection(id) => {
             gui.toggle_worktree_selection(id);
         }
         GuiAction::ToggleSelectAllWorktrees => {
             gui.toggle_select_all_worktrees();
+        }
+        GuiAction::ToggleGitRepoSelection(repo_root) => {
+            gui.toggle_git_repo_selection(repo_root);
+        }
+        GuiAction::ToggleSelectBloatedGitRepos => {
+            gui.toggle_select_bloated_git_repos();
+        }
+        GuiAction::SetGitRepoOptimizePreset { repo_root, preset } => {
+            gui.set_git_repo_preset(repo_root.clone(), *preset);
+        }
+        GuiAction::InspectGitRepo(repo_root) => {
+            gui.selected_git_repo_inspect = Some(repo_root.clone());
+            gui.selected_dev_item_id = None;
+            gui.widgets.inspector_pane.set_open(true);
+        }
+        GuiAction::DismissGitOptimizeSummary => {
+            gui.last_git_optimize_summary = None;
         }
         GuiAction::SetDevEcosystemFilter(eco) => {
             gui.dev_ecosystem_filter = *eco;
@@ -1426,6 +1535,23 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
             gui.dev_sort_desc = !gui.dev_sort_desc;
             gui.keyboard_list_cursor = None;
             gui.reset_list_page(GuiListKind::DevCaches);
+        }
+        GuiAction::SetDevGroupBy(group_by) => {
+            gui.dev_group_by = *group_by;
+            gui.keyboard_list_cursor = None;
+            gui.reset_list_page(GuiListKind::DevCaches);
+        }
+        GuiAction::ToggleDevGroupCollapsed(group_key) => {
+            gui.toggle_dev_group_collapsed(group_key);
+            gui.keyboard_list_cursor = None;
+        }
+        GuiAction::SetAllDevGroupsExpanded(expanded) => {
+            gui.set_all_dev_groups_expanded(*expanded);
+            gui.keyboard_list_cursor = None;
+            gui.reset_list_page(GuiListKind::DevCaches);
+        }
+        GuiAction::ToggleSelectDevGroup(group_key) => {
+            gui.toggle_select_dev_group(group_key);
         }
         GuiAction::SetAiModelSortBy(sort) => {
             if gui.ai_model_sort_by == *sort {
@@ -2425,6 +2551,10 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::SetSettingsTab(tab) => {
             gui.settings_tab = *tab;
+            if *tab == crate::state::SettingsTab::UpdatesAbout {
+                gui.update_available_modal = None;
+                gui.update_modal_pending = false;
+            }
         }
         GuiAction::SetMonitorSubView(sub) => {
             gui.monitor_subview = *sub;
@@ -2549,6 +2679,7 @@ fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiAction) {
         }
         GuiAction::InspectDevItem(item_id) => {
             gui.selected_dev_item_id = Some(item_id.clone());
+            gui.selected_git_repo_inspect = None;
             gui.widgets.inspector_pane.set_open(true);
         }
         GuiAction::InspectRecoveryItem(target) => {
@@ -2826,6 +2957,8 @@ fn clean_item_from_orphan(o: &broomie_core::analyzer::OrphanedAppEntry) -> Clean
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: Some(o.reason.clone()),
     }
 }
@@ -3018,8 +3151,20 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
             }
         }
         GuiAction::CheckForUpdates => {
-            gui.update_checking = true;
-            gui.status_message = tr(gui.active_lang(), "update.checking").to_string();
+            prepare_manual_update_check(gui, false, false);
+        }
+        GuiAction::OpenUpdateReleaseUrl => {
+            let url = resolve_safe_update_release_url(gui);
+            tx.copy(url.clone());
+            gui.status_message = url;
+        }
+        GuiAction::CopyExternalUpgradeCommand => {
+            if let Some((_, _, cmd)) = gui.external_update_manager_details() {
+                tx.copy(cmd);
+                let msg = tr(gui.active_lang(), "update.external_pkg_copied").to_string();
+                gui.status_message = msg.clone();
+                gui.push_toast(GuiToastLevel::Info, "Update", msg, None);
+            }
         }
         GuiAction::RefreshPermissions => {
             let mut snap = SystemPermissionsSnapshot::baseline_for_profile(
@@ -3111,12 +3256,7 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
             open_update_confirm_if_available(gui, false);
         }
         GuiAction::ForceApplyUpdate => {
-            if !open_update_confirm_if_available(gui, true) && !gui.update_applying {
-                gui.update_force_after_check = true;
-                gui.update_prompt_after_check = false;
-                gui.update_checking = true;
-                gui.status_message = tr(gui.active_lang(), "update.checking").to_string();
-            }
+            let _ = handle_update_check_or_prompt(gui, true, false);
         }
         GuiAction::ConfirmForceUpdate => {
             let lang = gui.active_lang();
@@ -3138,12 +3278,7 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
             }
         }
         GuiAction::CheckAndUpdate => {
-            if !open_update_confirm_if_available(gui, false) && !gui.update_applying {
-                gui.update_force_after_check = false;
-                gui.update_prompt_after_check = true;
-                gui.update_checking = true;
-                gui.status_message = tr(gui.active_lang(), "update.checking").to_string();
-            }
+            let _ = handle_update_check_or_prompt(gui, false, true);
         }
         GuiAction::RestartAfterUpdate => {
             gui.status_message = tr(gui.active_lang(), "update.restarting").to_string();
@@ -3162,6 +3297,7 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
                     return;
                 }
                 let selected_leftovers = gui.uninstall_review.take().map(|r| r.selected_paths());
+                gui.basket_risk_review = None;
                 match modal.action {
                     GuiConfirmAction::UninstallApp { app_identifier, .. } => {
                         let count = selected_leftovers.as_ref().map_or(0, Vec::len);
@@ -3337,6 +3473,23 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
                 }
             }
         }
+        GuiAction::RunningAppsQuitSelected { .. } | GuiAction::RunningAppsRecheck => {
+            if let Some(modal) = &mut gui.running_apps_modal {
+                modal.busy = true;
+            }
+        }
+        GuiAction::RunningAppsSkipRunningAndClean => {
+            if let Some(modal) = gui.running_apps_modal.take()
+                && modal
+                    .pending_action
+                    .filter_excluding_item_ids(&modal.report.affected_item_ids)
+                    .is_none()
+            {
+                let msg = tr(gui.active_lang(), "running_apps.all_skipped_notice").to_string();
+                gui.status_message = msg.clone();
+                gui.push_toast(GuiToastLevel::Warn, "Cleaner", msg, None);
+            }
+        }
         GuiAction::RequestDedupeZeroLoss { action } => {
             let groups = gui.selected_zero_loss_dedupe_groups();
             if groups.is_empty() {
@@ -3356,6 +3509,7 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
         }
         GuiAction::RequestCleanCollectorBasket => {
             if let Some(modal) = build_clean_collector_basket_modal(gui) {
+                gui.basket_risk_review = None;
                 gui.confirm_modal = Some(modal);
             } else {
                 gui.status_message = tr(gui.active_lang(), "space_lens.basket_empty").to_string();
@@ -3544,6 +3698,7 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
         }
         GuiAction::RequestCleanSelectedWorktrees => {
             let (items, dirty_names, unmerged_names) = gui.selected_worktrees_for_clean();
+            let untracked_names = gui.selected_worktrees_untracked_names();
             let mode = gui.git_worktree_deletion_mode;
             if items.is_empty() {
                 gui.status_message = tr(gui.active_lang(), "git_hygiene.none_selected").to_string();
@@ -3553,7 +3708,37 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
                     items,
                     dirty_names,
                     unmerged_names,
+                    untracked_names,
                     mode,
+                ));
+            }
+        }
+        GuiAction::RequestCleanSingleWorktree(wt_id) => {
+            let mode = gui.git_worktree_deletion_mode;
+            if let Some(payload) = gui.single_worktree_for_clean(&wt_id) {
+                gui.confirm_modal = Some(build_clean_git_worktrees_modal(
+                    gui,
+                    payload.items,
+                    payload.dirty_names,
+                    payload.unmerged_names,
+                    payload.untracked_names,
+                    mode,
+                ));
+            } else {
+                gui.status_message = tr(gui.active_lang(), "git_hygiene.none_selected").to_string();
+            }
+        }
+        GuiAction::RequestOptimizeGitRepos {
+            repo_roots,
+            dry_run,
+        } => {
+            let (targets, est_bytes) = gui.git_repo_optimize_requests_for(repo_roots.as_deref());
+            if targets.is_empty() {
+                gui.status_message =
+                    tr(gui.active_lang(), "git_hygiene.repo.none_selected").to_string();
+            } else {
+                gui.confirm_modal = Some(build_optimize_git_repos_modal(
+                    gui, targets, est_bytes, dry_run,
                 ));
             }
         }
@@ -3851,7 +4036,23 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
         }
         _ => {}
     }
+    gui.maybe_flush_pending_update_popup();
     schedule_toast_prune(gui, tx);
+}
+
+fn resolve_safe_update_release_url(gui: &GuiState) -> String {
+    let url = gui
+        .update_available_modal
+        .as_ref()
+        .or(gui.update_check.as_ref())
+        .map(|u| u.release_url.trim())
+        .filter(|u| !u.is_empty())
+        .unwrap_or("https://github.com/era-oss/broomie/releases");
+    if url.starts_with("https://") && !url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        url.to_string()
+    } else {
+        "https://github.com/era-oss/broomie/releases".to_string()
+    }
 }
 
 fn spawn_large_old_scan(
@@ -3942,6 +4143,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             | GuiAction::RequestCleanAiOrphans
             | GuiAction::RequestCleanAgentStorage
             | GuiAction::RequestCleanSelectedWorktrees
+            | GuiAction::RequestCleanSingleWorktree(_)
             | GuiAction::RequestCleanOsTraces
             | GuiAction::RequestCleanBrokenFiles
             | GuiAction::RequestCleanExactDuplicates
@@ -4019,7 +4221,9 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             if tab == crate::state::SettingsTab::UpdatesAbout
                 && s.gui.update_check.is_none()
                 && !s.gui.update_checking
+                && s.gui.config.auto_check_updates
             {
+                s.gui.update_silent_auto_check = true;
                 s.spawn_command(
                     TaskSlot::Update,
                     CoreCommand::CheckUpdate {
@@ -4039,6 +4243,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 || (section == GuiSection::Settings
                     && s.gui.settings_tab == crate::state::SettingsTab::UpdatesAbout)
             {
+                s.gui.update_silent_auto_check = false;
                 s.spawn_command(
                     TaskSlot::Update,
                     CoreCommand::CheckUpdate {
@@ -4275,19 +4480,156 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 );
             }
         }
+        GuiAction::ConfirmModalCancel => {
+            s.tasks.cancel_slot(TaskSlot::BasketRisk);
+        }
         GuiAction::ConfirmModalExecute => {
             let Some(modal) = s.gui.confirm_modal.take() else {
                 return;
             };
+            if let GuiConfirmAction::CleanCollectorBasket { items, .. } = &modal.action {
+                if s.gui
+                    .basket_risk_review
+                    .as_ref()
+                    .is_some_and(|r| r.scanning)
+                {
+                    s.gui.confirm_modal = Some(modal);
+                    s.gui.status_message =
+                        tr(s.gui.active_lang(), "space_lens.basket_risk_error_wait").to_string();
+                    return;
+                }
+                if let Some(review) = &s.gui.basket_risk_review
+                    && !review.is_ready_for(items)
+                {
+                    let err_msg = review.error.clone().unwrap_or_else(|| {
+                        tr(s.gui.active_lang(), "space_lens.basket_risk_error_wait").to_string()
+                    });
+                    s.gui.confirm_modal = Some(modal);
+                    s.gui.status_message = err_msg;
+                    return;
+                }
+                if s.gui
+                    .basket_risk_review
+                    .as_ref()
+                    .is_some_and(|r| r.all_hard_blocked(items))
+                {
+                    s.gui.confirm_modal = Some(modal);
+                    s.gui.status_message = tr(
+                        s.gui.active_lang(),
+                        "space_lens.basket_risk_error_all_blocked",
+                    )
+                    .to_string();
+                    return;
+                }
+            }
             if modal.requires_checkbox && !modal.danger_acknowledged {
                 s.gui.confirm_modal = Some(modal);
                 return;
             }
-            if let Some(prompt) = s.gui.build_elevation_prompt_for_confirm(&modal.action) {
-                dispatch_or_resolve_elevated_prompt(s, prompt);
+            let allow_nested_project_markers = s
+                .gui
+                .basket_risk_review
+                .as_ref()
+                .is_some_and(|r| r.has_nested_project_markers_or_truncated())
+                && modal.danger_acknowledged;
+            s.gui.basket_risk_review = None;
+            if modal.action.items_might_have_blockers()
+                && let Some(items) = modal
+                    .action
+                    .clean_items_for_blocker_check()
+                    .map(|slice| slice.to_vec())
+            {
+                s.gui.pending_blocker_check = Some((modal.action, allow_nested_project_markers));
+                s.gui.status_message =
+                    tr(s.gui.active_lang(), "running_apps.checking_status").to_string();
+                s.spawn_command(
+                    TaskSlot::BlockerInspect,
+                    CoreCommand::InspectActiveCleanBlockers { items },
+                );
             } else {
-                execute_confirmed_action(s, modal.action);
+                proceed_confirmed_action_after_blocker_check(
+                    s,
+                    modal.action,
+                    allow_nested_project_markers,
+                );
             }
+        }
+        GuiAction::ToggleRunningAppGroup(_) => {
+            // Already applied once in `apply_shared_sync_action`.
+        }
+        GuiAction::RunningAppsQuitSelected { force } => {
+            let Some(modal) = &mut s.gui.running_apps_modal else {
+                return;
+            };
+            if modal.busy {
+                return;
+            }
+            let targets = modal.selected_quit_targets();
+            if targets.is_empty() {
+                return;
+            }
+            modal.busy = true;
+            modal.status_error = None;
+            s.gui.status_message =
+                tr(s.gui.active_lang(), "running_apps.quitting_status").to_string();
+            s.spawn_command(
+                TaskSlot::BlockerQuit,
+                CoreCommand::QuitBlockingProcesses { targets, force },
+            );
+        }
+        GuiAction::RunningAppsRecheck => {
+            let Some(modal) = &mut s.gui.running_apps_modal else {
+                return;
+            };
+            if modal.busy {
+                return;
+            }
+            let Some(items) = modal
+                .pending_action
+                .clean_items_for_blocker_check()
+                .map(|slice| slice.to_vec())
+            else {
+                return;
+            };
+            modal.busy = true;
+            modal.status_error = None;
+            s.gui.status_message =
+                tr(s.gui.active_lang(), "running_apps.checking_status").to_string();
+            s.spawn_command(
+                TaskSlot::BlockerInspect,
+                CoreCommand::InspectActiveCleanBlockers { items },
+            );
+        }
+        GuiAction::RunningAppsSkipRunningAndClean => {
+            let Some(modal) = s.gui.running_apps_modal.take() else {
+                return;
+            };
+            s.tasks.cancel_slot(TaskSlot::BlockerInspect);
+            s.tasks.cancel_slot(TaskSlot::BlockerQuit);
+            if let Some(filtered_action) = modal
+                .pending_action
+                .filter_excluding_item_ids(&modal.report.affected_item_ids)
+            {
+                proceed_confirmed_action_after_blocker_check(
+                    s,
+                    filtered_action,
+                    modal.allow_nested_project_markers,
+                );
+            } else {
+                let msg = tr(s.gui.active_lang(), "running_apps.all_skipped_notice").to_string();
+                s.gui.busy = false;
+                s.gui.status_message = msg.clone();
+                s.gui.push_toast(GuiToastLevel::Warn, "Cleaner", msg, None);
+            }
+        }
+        GuiAction::RunningAppsCancel => {
+            s.gui.running_apps_modal = None;
+            s.gui.pending_blocker_check = None;
+            s.gui.ready_action_after_blocker_check = None;
+            s.tasks.cancel_slot(TaskSlot::BlockerInspect);
+            s.tasks.cancel_slot(TaskSlot::BlockerQuit);
+            s.gui.busy = false;
+            s.gui.status_message = "Action cancelled".to_string();
         }
         GuiAction::SubmitPasswordElevation => {
             submit_password_elevation(s);
@@ -4565,7 +4907,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 format!("Disk scan: {}", root.display()),
                 CoreCommand::ScanDisk {
                     root,
-                    max_depth: Some(4),
+                    max_depth: Some(3),
                 },
             );
         }
@@ -4793,7 +5135,17 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::RequestCleanCollectorBasket => {
             if let Some(modal) = build_clean_collector_basket_modal(&s.gui) {
+                let items = s.gui.collector_basket.items().to_vec();
                 s.gui.confirm_modal = Some(modal);
+                s.gui.basket_risk_review = Some(BasketRiskReviewState {
+                    scanning: true,
+                    reports: Vec::new(),
+                    error: None,
+                });
+                s.spawn_command(
+                    TaskSlot::BasketRisk,
+                    CoreCommand::InspectCollectorBasketRisks { items },
+                );
             } else {
                 s.gui.status_message =
                     tr(s.gui.active_lang(), "space_lens.basket_empty").to_string();
@@ -5318,6 +5670,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         }
         GuiAction::RequestCleanSelectedWorktrees => {
             let (items, dirty_names, unmerged_names) = s.gui.selected_worktrees_for_clean();
+            let untracked_names = s.gui.selected_worktrees_untracked_names();
             let mode = s.gui.git_worktree_deletion_mode;
             if items.is_empty() {
                 let msg = tr(s.gui.active_lang(), "git_hygiene.none_selected").to_string();
@@ -5334,7 +5687,50 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                     items,
                     dirty_names,
                     unmerged_names,
+                    untracked_names,
                     mode,
+                ));
+            }
+        }
+        GuiAction::RequestCleanSingleWorktree(wt_id) => {
+            let mode = s.gui.git_worktree_deletion_mode;
+            if let Some(payload) = s.gui.single_worktree_for_clean(&wt_id) {
+                s.gui.confirm_modal = Some(build_clean_git_worktrees_modal(
+                    &s.gui,
+                    payload.items,
+                    payload.dirty_names,
+                    payload.unmerged_names,
+                    payload.untracked_names,
+                    mode,
+                ));
+            } else {
+                let msg = tr(s.gui.active_lang(), "git_hygiene.none_selected").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(s.gui.active_lang(), "git_hygiene.title"),
+                    msg,
+                    None,
+                );
+            }
+        }
+        GuiAction::RequestOptimizeGitRepos {
+            repo_roots,
+            dry_run,
+        } => {
+            let (targets, est_bytes) = s.gui.git_repo_optimize_requests_for(repo_roots.as_deref());
+            if targets.is_empty() {
+                let msg = tr(s.gui.active_lang(), "git_hygiene.repo.none_selected").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(s.gui.active_lang(), "git_hygiene.title"),
+                    msg,
+                    None,
+                );
+            } else {
+                s.gui.confirm_modal = Some(build_optimize_git_repos_modal(
+                    &s.gui, targets, est_bytes, dry_run,
                 ));
             }
         }
@@ -5482,18 +5878,27 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                 s.gui.confirm_modal = Some(build_scrub_metadata_modal(s.gui.active_lang(), paths));
             }
         }
+        GuiAction::SkipUpdateVersion | GuiAction::ResetSkippedUpdateVersion => {
+            let cfg = s.gui.config.clone();
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
+        }
+        GuiAction::OpenUpdateReleaseUrl => {
+            let url = resolve_safe_update_release_url(&s.gui);
+            tx.copy(url.clone());
+            s.gui.status_message = url.clone();
+            spawn_open_external_url(url);
+        }
+        GuiAction::CopyExternalUpgradeCommand => {
+            if let Some((_, _, cmd)) = s.gui.external_update_manager_details() {
+                tx.copy(cmd);
+                let msg = tr(s.gui.active_lang(), "update.external_pkg_copied").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui.push_toast(GuiToastLevel::Info, "Update", msg, None);
+            }
+        }
         GuiAction::CheckForUpdates => {
-            s.spawn_command(
-                TaskSlot::Update,
-                CoreCommand::CheckUpdate {
-                    repo: DEFAULT_UPDATE_REPO.to_string(),
-                    target_package: UpdatePackage::Gui,
-                    force: true,
-                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                },
-            );
-            s.gui.update_checking = true;
-            s.gui.status_message = tr(s.gui.active_lang(), "update.checking").to_string();
+            prepare_manual_update_check(&mut s.gui, false, false);
+            s.spawn_command(TaskSlot::Update, build_manual_update_check_cmd());
         }
         GuiAction::RefreshPermissions => {
             s.tasks
@@ -5535,20 +5940,8 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             open_update_confirm_if_available(&mut s.gui, false);
         }
         GuiAction::ForceApplyUpdate => {
-            if !open_update_confirm_if_available(&mut s.gui, true) && !s.gui.update_applying {
-                s.spawn_command(
-                    TaskSlot::Update,
-                    CoreCommand::CheckUpdate {
-                        repo: DEFAULT_UPDATE_REPO.to_string(),
-                        target_package: UpdatePackage::Gui,
-                        force: true,
-                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                    },
-                );
-                s.gui.update_force_after_check = true;
-                s.gui.update_prompt_after_check = false;
-                s.gui.update_checking = true;
-                s.gui.status_message = tr(s.gui.active_lang(), "update.checking").to_string();
+            if let Some(cmd) = handle_update_check_or_prompt(&mut s.gui, true, false) {
+                s.spawn_command(TaskSlot::Update, cmd);
             }
         }
         GuiAction::ConfirmForceUpdate => {
@@ -5562,20 +5955,8 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             }
         }
         GuiAction::CheckAndUpdate => {
-            if !open_update_confirm_if_available(&mut s.gui, false) && !s.gui.update_applying {
-                s.spawn_command(
-                    TaskSlot::Update,
-                    CoreCommand::CheckUpdate {
-                        repo: DEFAULT_UPDATE_REPO.to_string(),
-                        target_package: UpdatePackage::Gui,
-                        force: true,
-                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                    },
-                );
-                s.gui.update_force_after_check = false;
-                s.gui.update_prompt_after_check = true;
-                s.gui.update_checking = true;
-                s.gui.status_message = tr(s.gui.active_lang(), "update.checking").to_string();
+            if let Some(cmd) = handle_update_check_or_prompt(&mut s.gui, false, true) {
+                s.spawn_command(TaskSlot::Update, cmd);
             }
         }
         GuiAction::RestartAfterUpdate => {
@@ -5623,7 +6004,12 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                     let is_disconnect = is_daemon_ipc_disconnect_error(&err);
                     let msg = err.to_string();
                     handle.update(move |app: &mut RuneAppState, tx: &mut Tx| {
-                        if is_disconnect {
+                        if is_disconnect
+                            && !matches!(
+                                app.backend.runtime_info().mode,
+                                broomie_core::BackendMode::Daemon { .. }
+                            )
+                        {
                             app.fallback_to_standalone(
                                 Some(format!(
                                     "Disconnected from daemon ({msg}); switched to standalone mode."
@@ -5632,6 +6018,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
                                 tx,
                             );
                         } else {
+                            app.gui.runtime_info = app.backend.runtime_info();
                             app.gui.record_command_error(
                                 "broomie_core::daemon",
                                 "Daemon -> AttachBackgroundJob",
@@ -6464,9 +6851,39 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         spawn_elevation_status_probe(s);
     }
 
+    s.gui.maybe_flush_pending_update_popup();
     s.sync_task_state();
     s.sync_tray_menu();
     schedule_toast_prune(&s.gui, tx);
+}
+
+fn spawn_open_external_url(url: String) {
+    if !url.starts_with("https://") || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return;
+    }
+    if let Err(err) = std::thread::Builder::new()
+        .name("broomie-open-url".to_string())
+        .spawn(move || {
+            #[cfg(target_os = "macos")]
+            let res = std::process::Command::new("open").arg(&url).status();
+            #[cfg(target_os = "linux")]
+            let res = std::process::Command::new("xdg-open").arg(&url).status();
+            #[cfg(target_os = "windows")]
+            let res = std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", url.as_str()])
+                .status();
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            let res: std::io::Result<std::process::ExitStatus> = Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unsupported OS",
+            ));
+            if let Err(err) = res {
+                tracing::debug!(%err, "failed to launch external browser for URL");
+            }
+        })
+    {
+        tracing::debug!(%err, "failed to spawn broomie-open-url thread");
+    }
 }
 
 fn spawn_reveal_in_file_manager(path: PathBuf) {
@@ -6546,7 +6963,12 @@ fn submit_daemon_job_helper(s: &mut RuneAppState, label: String, cmd: CoreComman
                 let is_disconnect = is_daemon_ipc_disconnect_error(&err);
                 let msg = err.to_string();
                 handle.update(move |app: &mut RuneAppState, tx: &mut Tx| {
-                    if is_disconnect {
+                    if is_disconnect
+                        && !matches!(
+                            app.backend.runtime_info().mode,
+                            broomie_core::BackendMode::Daemon { .. }
+                        )
+                    {
                         app.fallback_to_standalone(
                             Some(format!(
                                 "Disconnected from daemon ({msg}); switched to standalone mode."
@@ -6555,6 +6977,7 @@ fn submit_daemon_job_helper(s: &mut RuneAppState, label: String, cmd: CoreComman
                             tx,
                         );
                     } else {
+                        app.gui.runtime_info = app.backend.runtime_info();
                         app.gui.record_command_error(
                             cmd_module,
                             cmd_feature,
@@ -6569,7 +6992,27 @@ fn submit_daemon_job_helper(s: &mut RuneAppState, label: String, cmd: CoreComman
     });
 }
 
+pub(super) fn proceed_confirmed_action_after_blocker_check(
+    s: &mut RuneAppState,
+    action: GuiConfirmAction,
+    allow_nested_project_markers: bool,
+) {
+    if let Some(prompt) = s.gui.build_elevation_prompt_for_confirm(&action) {
+        dispatch_or_resolve_elevated_prompt(s, prompt);
+    } else {
+        execute_confirmed_action_with_basket_flag(s, action, allow_nested_project_markers);
+    }
+}
+
 fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
+    execute_confirmed_action_with_basket_flag(s, action, false);
+}
+
+fn execute_confirmed_action_with_basket_flag(
+    s: &mut RuneAppState,
+    action: GuiConfirmAction,
+    allow_nested_project_markers: bool,
+) {
     let lang = s.gui.active_lang();
     match action {
         GuiConfirmAction::CleanItems {
@@ -6611,6 +7054,16 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
             );
             s.gui.busy = true;
             s.gui.status_message = tr(lang, "gui.cleaner.cleaning_in_progress").to_string();
+        }
+        GuiConfirmAction::OptimizeGitRepos {
+            targets, dry_run, ..
+        } => {
+            s.spawn_command(
+                TaskSlot::Mutation,
+                CoreCommand::OptimizeGitRepos { targets, dry_run },
+            );
+            s.gui.busy = true;
+            s.gui.status_message = tr(lang, "git_hygiene.repo.confirm_title").to_string();
         }
         GuiConfirmAction::CleanMediaDuplicates { items, mode }
         | GuiConfirmAction::CleanExactDuplicates { items, mode }
@@ -6863,7 +7316,11 @@ fn execute_confirmed_action(s: &mut RuneAppState, action: GuiConfirmAction) {
         GuiConfirmAction::CleanCollectorBasket { items, mode } => {
             s.spawn_command(
                 TaskSlot::Mutation,
-                CoreCommand::CleanCollectorBasket { items, mode },
+                CoreCommand::CleanCollectorBasket {
+                    items,
+                    mode,
+                    allow_nested_project_markers,
+                },
             );
         }
         GuiConfirmAction::ApplyUniversalUpgrade { plan, dry_run } => {
@@ -7298,17 +7755,70 @@ enum PermissionsTaskOp {
 
 /// Opens the self-update confirmation dialog when a newer release is already known and no
 /// self-update is running. Returns `true` if the dialog was opened.
+fn build_manual_update_check_cmd() -> CoreCommand {
+    CoreCommand::CheckUpdate {
+        repo: DEFAULT_UPDATE_REPO.to_string(),
+        target_package: UpdatePackage::Gui,
+        force: true,
+        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    }
+}
+
+fn prepare_manual_update_check(gui: &mut GuiState, prompt_after: bool, force_after: bool) {
+    gui.update_silent_auto_check = false;
+    gui.update_force_after_check = force_after;
+    gui.update_prompt_after_check = prompt_after;
+    gui.update_checking = true;
+    gui.status_message = tr(gui.active_lang(), "update.checking").to_string();
+}
+
+fn handle_update_check_or_prompt(
+    gui: &mut GuiState,
+    force: bool,
+    prompt_after_check: bool,
+) -> Option<CoreCommand> {
+    if open_update_confirm_if_available(gui, force) || gui.update_applying {
+        return None;
+    }
+    if gui.update_method == UpdateMethod::ExternalPackageManager {
+        if gui
+            .update_check
+            .as_ref()
+            .is_some_and(|u| u.update_available)
+        {
+            return None;
+        }
+        gui.section = GuiSection::Update;
+        gui.settings_tab = crate::state::SettingsTab::UpdatesAbout;
+        prepare_manual_update_check(gui, false, false);
+        return Some(build_manual_update_check_cmd());
+    }
+    prepare_manual_update_check(gui, prompt_after_check, force);
+    Some(build_manual_update_check_cmd())
+}
+
 pub(crate) fn open_update_confirm_if_available(gui: &mut GuiState, force: bool) -> bool {
     if gui.update_applying {
         return false;
     }
-    let Some(upd) = gui.update_check.as_ref().filter(|u| u.update_available) else {
+    let Some(upd) = gui
+        .update_check
+        .as_ref()
+        .filter(|u| u.update_available)
+        .cloned()
+    else {
         return false;
     };
+    if gui.update_method == UpdateMethod::ExternalPackageManager {
+        gui.update_available_modal = Some(upd);
+        gui.update_modal_pending = false;
+        return false;
+    }
+    gui.remind_later_update_popup();
     let bg_items = gui.active_background_work_for_update();
     gui.confirm_modal = Some(build_apply_update_confirm_modal_with_background(
         gui.active_lang(),
-        upd,
+        &upd,
         gui.update_method,
         &bg_items,
         force,

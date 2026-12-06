@@ -198,9 +198,11 @@ impl RealCoreBackend {
     ) -> Result<(), BroomieError> {
         let existing_storage = self.storage.clone();
         let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
         let records = tokio::task::spawn_blocking(
             move || -> Result<Vec<InstallTraceRecord>, BroomieError> {
-                let Some(db) = open_storage_or_read_only(existing_storage, &db_path)? else {
+                let Some(db) = open_storage_or_read_only(existing_storage, &db_path, &blocked)?
+                else {
                     return Ok(Vec::new());
                 };
                 Ok(db.list_install_traces(limit)?)
@@ -245,34 +247,31 @@ impl RealCoreBackend {
         if self.read_only {
             return Err(BroomieError::Other("backend is read-only".to_string()));
         }
+        let db = self.storage.clone().ok_or_else(|| {
+            BroomieError::Other("storage database is unavailable for recovery vault".to_string())
+        })?;
         let vault_cfg = self.effective_vault_config();
         let resolved_root = resolve_watched_root(&path, watched_root, &vault_cfg.watched_dirs);
-        let storage = self.storage.clone();
 
         let outcome =
             tokio::task::spawn_blocking(move || -> Result<VaultProtectOutcome, BroomieError> {
-                let mut existing_items: Vec<VaultSnapshotItem> = if let Some(ref db) = storage {
-                    db.list_vault_entries(usize::MAX)?
-                        .iter()
-                        .map(vault_record_to_item)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let mut existing_items: Vec<VaultSnapshotItem> = db
+                    .list_vault_entries(usize::MAX)?
+                    .iter()
+                    .map(vault_record_to_item)
+                    .collect();
 
                 let outcome =
                     vault_protect_file(&path, &resolved_root, &vault_cfg, &existing_items)?;
 
-                if let Some(ref db) = storage {
-                    if outcome.evicted_count > 0 {
-                        existing_items
-                            .sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-                        for evicted in existing_items.iter().take(outcome.evicted_count) {
-                            db.delete_vault_entry(&evicted.id)?;
-                        }
+                if outcome.evicted_count > 0 {
+                    existing_items
+                        .sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+                    for evicted in existing_items.iter().take(outcome.evicted_count) {
+                        db.delete_vault_entry(&evicted.id)?;
                     }
-                    db.insert_vault_entry(&vault_item_to_record(&outcome.entry))?;
                 }
+                db.insert_vault_entry(&vault_item_to_record(&outcome.entry))?;
 
                 Ok(outcome)
             })
@@ -290,9 +289,11 @@ impl RealCoreBackend {
     ) -> Result<(), BroomieError> {
         let existing_storage = self.storage.clone();
         let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
         let entries =
             tokio::task::spawn_blocking(move || -> Result<Vec<VaultEntryRecord>, BroomieError> {
-                let Some(db) = open_storage_or_read_only(existing_storage, &db_path)? else {
+                let Some(db) = open_storage_or_read_only(existing_storage, &db_path, &blocked)?
+                else {
                     return Ok(Vec::new());
                 };
                 Ok(db.list_vault_entries(limit)?)
@@ -317,12 +318,13 @@ impl RealCoreBackend {
         }
         let existing_storage = self.storage.clone();
         let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
         let guard = self.guard.clone();
 
         let outcome =
             tokio::task::spawn_blocking(move || -> Result<VaultRestoreOutcome, BroomieError> {
-                let db =
-                    open_storage_or_read_only(existing_storage, &db_path)?.ok_or_else(|| {
+                let db = open_storage_or_read_only(existing_storage, &db_path, &blocked)?
+                    .ok_or_else(|| {
                         BroomieError::NotFound(format!("vault entry `{entry_id}` not found"))
                     })?;
                 let rec = db.get_vault_entry(&entry_id)?.ok_or_else(|| {
@@ -437,9 +439,11 @@ impl RealCoreBackend {
     ) -> Result<(), BroomieError> {
         let existing_storage = self.storage.clone();
         let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
         let analytics = tokio::task::spawn_blocking(
             move || -> Result<SpaceReclaimedAnalytics, BroomieError> {
-                let Some(db) = open_storage_or_read_only(existing_storage, &db_path)? else {
+                let Some(db) = open_storage_or_read_only(existing_storage, &db_path, &blocked)?
+                else {
                     return Ok(SpaceReclaimedAnalytics {
                         days,
                         ..SpaceReclaimedAnalytics::default()

@@ -18,7 +18,7 @@ use crate::error::TuiError;
 
 use super::runtime::{
     GUARD_PANIC_ACTIVE, TaskKind, TaskTracker, apply_tagged_core_msg,
-    claim_panic_restore_for_thread, prepare_force_update_backend,
+    claim_panic_restore_for_thread, handle_shutdown_daemon_effect, prepare_force_update_backend,
 };
 use super::state::BusyOp;
 use broomie_core::MockCoreBackend;
@@ -342,6 +342,7 @@ async fn task_kind_does_not_alias_distinct_commands_or_cancel_siblings() {
         CoreCommand::CleanCollectorBasket {
             items: Vec::new(),
             mode: DeletionMode::DryRun,
+            allow_nested_project_markers: false,
         },
         CoreCommand::PlanUniversalUpgrade {
             policy_override: None,
@@ -1201,6 +1202,8 @@ fn part2_cleaner_external_deletion_mode_plan_and_dev_options() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
             selected_by_default: true,
         }],
@@ -1477,8 +1480,8 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
         assert!(macos_eff.is_empty());
     }
 
-    // Expanded Settings (35) + Permissions subview
-    assert_eq!(SETTINGS_COUNT, 35);
+    // Expanded Settings (37) + Permissions subview
+    assert_eq!(SETTINGS_COUNT, 37);
     state.tools_subview = ToolsSubView::Settings;
     state.settings_selected = 32;
     let d_eff = state.apply_action(Action::EnterItem);
@@ -1739,6 +1742,8 @@ fn pass1_confirm_modal_copy_matches_deletion_mode_across_tabs_and_languages() {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
             CleanItem {
@@ -1756,6 +1761,8 @@ fn pass1_confirm_modal_copy_matches_deletion_mode_across_tabs_and_languages() {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
         ],
@@ -2615,6 +2622,8 @@ fn cleanup_sort_tie_breakers_cloud_provider_and_empty_browser_domains() {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             }
         };
@@ -3088,4 +3097,365 @@ fn clean_completed_trash_mode_does_not_promote_pending_elevation_password() {
     }));
     assert!(state.has_cached_session_elevation_password());
     assert!(state.pending_elevation_password.is_none());
+}
+
+#[test]
+fn disk_tab_emits_depth_3_and_enter_item_lazily_scans_pruned_dirs() {
+    use broomie_core::analyzer::DiskTreeNode;
+
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(
+        mock.profile(),
+        mock.config(),
+        mock.paths(),
+        Some(TabId::Dashboard),
+    );
+    let home = state.paths.home.clone();
+
+    // 1. Entering Disk tab emits ScanDisk with max_depth: Some(3).
+    let enter_eff = state.apply_action(Action::SelectTab(TabId::Disk));
+    assert!(enter_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanDisk {
+            root,
+            max_depth: Some(3),
+        }) if *root == home
+    )));
+
+    // 2. Populate DiskTree with a pruned child (`children` empty, `file_count > 0 || dir_count > 0`)
+    //    and an empty directory (`file_count == 0 && dir_count == 0`).
+    let deep_dir = home.join("deep_pruned");
+    let empty_dir = home.join("empty_dir");
+    state.apply_event(CoreEvent::DiskTreeReady(DiskTreeNode {
+        name: "home".to_string(),
+        path: home.clone(),
+        size_bytes: 8_192,
+        apparent_bytes: 8_192,
+        file_count: 5,
+        dir_count: 3,
+        is_dir: true,
+        modified_at: None,
+        children: vec![
+            DiskTreeNode {
+                name: "deep_pruned".to_string(),
+                path: deep_dir.clone(),
+                size_bytes: 8_192,
+                apparent_bytes: 8_192,
+                file_count: 5,
+                dir_count: 1,
+                is_dir: true,
+                modified_at: None,
+                children: Vec::new(),
+            },
+            DiskTreeNode {
+                name: "empty_dir".to_string(),
+                path: empty_dir,
+                size_bytes: 0,
+                apparent_bytes: 0,
+                file_count: 0,
+                dir_count: 0,
+                is_dir: true,
+                modified_at: None,
+                children: Vec::new(),
+            },
+        ],
+    }));
+
+    // 3. Pressing Enter on `deep_pruned` pushes breadcrumb and triggers lazy `ScanDisk` (max_depth: 3).
+    state.disk_subview = DiskSubView::Tree;
+    state.disk_selected = 0;
+    let drill_eff = state.apply_action(Action::EnterItem);
+    assert_eq!(state.disk_breadcrumb, vec!["deep_pruned".to_string()]);
+    assert!(drill_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanDisk {
+            root,
+            max_depth: Some(3),
+        }) if *root == deep_dir
+    )));
+
+    // 4. Delivering `DiskTreeReady` for `deep_dir` splices children in-place while preserving breadcrumb.
+    state.apply_event(CoreEvent::DiskTreeReady(DiskTreeNode {
+        name: "deep_pruned".to_string(),
+        path: deep_dir.clone(),
+        size_bytes: 8_192,
+        apparent_bytes: 8_192,
+        file_count: 5,
+        dir_count: 1,
+        is_dir: true,
+        modified_at: None,
+        children: vec![DiskTreeNode {
+            name: "grandchild".to_string(),
+            path: deep_dir.join("grandchild"),
+            size_bytes: 8_192,
+            apparent_bytes: 8_192,
+            file_count: 5,
+            dir_count: 0,
+            is_dir: true,
+            modified_at: None,
+            children: Vec::new(),
+        }],
+    }));
+    assert_eq!(state.disk_breadcrumb, vec!["deep_pruned".to_string()]);
+    let cur = state.current_disk_node().expect("current drilled node");
+    assert_eq!(cur.children.len(), 1);
+    assert_eq!(cur.children[0].name, "grandchild");
+
+    // 5. Going back and entering `empty_dir` must NOT trigger lazy ScanDisk.
+    state.apply_action(Action::GoBack);
+    assert!(state.disk_breadcrumb.is_empty());
+    state.disk_selected = 1; // empty_dir (smaller than deep_pruned)
+    let empty_eff = state.apply_action(Action::EnterItem);
+    assert_eq!(state.disk_breadcrumb, vec!["empty_dir".to_string()]);
+    assert!(empty_eff.is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_daemon_effect_updates_runtime_info_to_standalone_cleanly() {
+    use std::sync::atomic::AtomicBool;
+
+    use broomie_core::daemon::{DaemonEndpoint, DaemonStatusInfo};
+    use broomie_core::events::{BackendMode, BackendRuntimeInfo, DaemonControl};
+
+    struct ToggleShutdownControl(Arc<AtomicBool>);
+
+    impl DaemonControl for ToggleShutdownControl {
+        fn daemon_status<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<DaemonStatusInfo, BroomieError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(BroomieError::Other("stopped".to_string())) })
+        }
+        fn list_background_jobs<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<broomie_core::daemon::BackgroundJobInfo>, BroomieError>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+        fn submit_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _label: String,
+            _cmd: CoreCommand,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<broomie_core::daemon::BackgroundJobInfo, BroomieError>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(BroomieError::Other("unsupported".to_string())) })
+        }
+        fn attach_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _job_id: String,
+            _events: mpsc::Sender<CoreEvent>,
+            _cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<broomie_core::daemon::BackgroundJobInfo, BroomieError>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(BroomieError::Other("unsupported".to_string())) })
+        }
+        fn cancel_background_job<'life0, 'async_trait>(
+            &'life0 self,
+            _job_id: String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<bool, BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(false) })
+        }
+        fn request_shutdown<'life0, 'async_trait>(
+            &'life0 self,
+            _graceful: bool,
+            _force: bool,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(bool, String), BroomieError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.0.store(true, Ordering::SeqCst);
+                Ok((true, "daemon shutting down".to_string()))
+            })
+        }
+        fn daemon_endpoint(&self) -> Option<DaemonEndpoint> {
+            None
+        }
+        fn daemon_pid(&self) -> Option<u32> {
+            (!self.0.load(Ordering::SeqCst)).then_some(4242)
+        }
+    }
+
+    struct ToggleDaemonBackend {
+        inner: MockCoreBackend,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl CoreBackend for ToggleDaemonBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.execute(cmd, events, cancel)
+        }
+        fn profile(&self) -> PlatformProfile {
+            self.inner.profile()
+        }
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+        fn paths(&self) -> StandardPaths {
+            self.inner.paths()
+        }
+        fn runtime_info(&self) -> BackendRuntimeInfo {
+            if self.stopped.load(Ordering::SeqCst) {
+                BackendRuntimeInfo {
+                    mode: BackendMode::Standalone,
+                    build_id: "test-build".to_string(),
+                }
+            } else {
+                BackendRuntimeInfo {
+                    mode: BackendMode::Daemon {
+                        pid: 4242,
+                        uptime_secs: 5,
+                        active_jobs: 1,
+                        persistent: false,
+                        socket_path: "/tmp/test.sock".to_string(),
+                    },
+                    build_id: "test-build".to_string(),
+                }
+            }
+        }
+        fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
+            Some(Arc::new(ToggleShutdownControl(Arc::clone(&self.stopped))))
+        }
+    }
+
+    let backend = ToggleDaemonBackend {
+        inner: MockCoreBackend::new(),
+        stopped: Arc::new(AtomicBool::new(false)),
+    };
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Dashboard),
+    );
+    state.runtime_info = backend.runtime_info();
+    assert!(matches!(
+        state.runtime_info.mode,
+        BackendMode::Daemon { .. }
+    ));
+
+    let redraw = handle_shutdown_daemon_effect(&mut state, &backend, true).await;
+    assert!(redraw);
+    assert_eq!(state.runtime_info.mode, BackendMode::Standalone);
+    assert!(state.daemon_status_info.is_none());
+    assert!(state.daemon_background_jobs.is_empty());
+
+    // Subsequent commands still succeed cleanly without poisoning.
+    let (tx, mut rx) = mpsc::channel(4);
+    backend
+        .execute(CoreCommand::DetectPlatform, tx, CancellationToken::new())
+        .await
+        .expect("subsequent command after shutdown must succeed");
+    assert!(matches!(
+        rx.recv().await,
+        Some(CoreEvent::PlatformDetected(_))
+    ));
+}
+
+#[tokio::test]
+async fn tui_settings_auto_check_updates_and_skipped_version_controls() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Tools),
+    );
+    state.tools_subview = ToolsSubView::Settings;
+    assert_eq!(SETTINGS_COUNT, 37);
+    assert!(state.config.auto_check_updates);
+    assert_eq!(state.config.skipped_update_version, None);
+
+    // Row 35 toggles auto_check_updates and marks config_dirty.
+    state.settings_selected = 35;
+    let eff = state.apply_action(Action::EnterItem);
+    assert!(eff.is_empty());
+    assert!(!state.config.auto_check_updates);
+    assert!(state.config_dirty);
+
+    // Row 36 clears skipped_update_version when set.
+    state.config_dirty = false;
+    state.config.skipped_update_version = Some("0.9.5".to_string());
+    state.settings_selected = 36;
+    let eff_clear = state.apply_action(Action::EnterItem);
+    assert!(eff_clear.is_empty());
+    assert_eq!(state.config.skipped_update_version, None);
+    assert!(state.config_dirty);
+
+    // Re-running clear when None leaves config_dirty untouched.
+    state.config_dirty = false;
+    let _ = state.apply_action(Action::EnterItem);
+    assert!(!state.config_dirty);
+
+    // Render Settings view across TestBackend to confirm both rows display cleanly.
+    let mut terminal = Terminal::new(TestBackend::new(110, 48)).expect("test terminal");
+    terminal
+        .draw(|frame| crate::render_app(frame, &mut state))
+        .expect("render settings with Wave 5 rows");
 }

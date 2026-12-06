@@ -7,16 +7,19 @@ use std::time::{Duration, Instant};
 
 use broomie_analyzer::{AppRemnant, BasketItem, LargeFileEntry};
 use broomie_cleaners::fs_util::{
-    collect_ephemeral_cache_roots, is_ephemeral_cache_git_at, is_ephemeral_cache_git_under_roots,
-    is_protected_credential_or_env_component_name,
+    collect_ephemeral_cache_roots, is_ephemeral_build_cache_env_at,
+    is_ephemeral_build_cache_env_under_roots, is_ephemeral_cache_git_at,
+    is_ephemeral_cache_git_under_roots, is_ephemeral_env_build_cache_root,
+    is_ephemeral_git_cache_root, is_protected_credential_component_name,
+    is_protected_env_component_name,
 };
 use broomie_cleaners::{
     CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
-    execute_sqlite_domain_prune, execute_sqlite_vacuum,
+    execute_sqlite_domain_prune, execute_sqlite_vacuum, matching_process_pids,
 };
 use broomie_platform::{
     ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner, ElevationTool,
-    PrivilegeLevel, ProcessInspector, StandardPaths,
+    PrivilegeLevel, ProcessInfo, ProcessInspector, StandardPaths,
 };
 use broomie_storage::{AuditRecord, StorageDb};
 use chrono::Utc;
@@ -31,6 +34,44 @@ static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub(crate) const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const ELEVATION_VALIDATE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const ELEVATION_TIMEOUT: Duration = Duration::from_secs(300);
+
+const MAX_BASKET_INSPECT_ENTRIES: usize = 200_000;
+const MAX_BASKET_RISK_SAMPLES: usize = 10;
+
+/// Root-scoped descendant exemption policy applied *only* when inspecting or deleting inside a
+/// validated directory root. Never affects top-level target checks.
+#[derive(Debug, Clone, Copy, Default)]
+struct DescendantExemptionPolicy {
+    allow_ephemeral_git: bool,
+    allow_ephemeral_env: bool,
+    allow_user_confirmed_project_markers: bool,
+}
+
+/// Risk classification produced by [`SafetyGuard::inspect_basket_item_risks`] for a staged
+/// Space Lens Collector Basket item before confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BasketItemRiskReport {
+    pub path: PathBuf,
+    /// Non-overridable SafetyGuard block reason (OS/home/ancestor/credential/mount/swap/escape).
+    pub hard_blocked_reason: Option<String>,
+    /// Bounded sample of nested `.git` marker paths discovered under this directory.
+    pub nested_git_samples: Vec<PathBuf>,
+    /// Total nested `.git` marker count discovered under this directory.
+    pub nested_git_count: usize,
+    /// Bounded sample of nested `.env*` secret paths discovered under this directory.
+    pub nested_env_samples: Vec<PathBuf>,
+    /// Total nested `.env*` secret path count discovered under this directory.
+    pub nested_env_count: usize,
+    /// `true` when directory inspection hit the entry cap before exhausting the subtree.
+    pub scan_truncated: bool,
+}
+
+impl BasketItemRiskReport {
+    /// Returns `true` when any nested `.git` or `.env*` markers were discovered inside the item.
+    pub fn has_nested_project_markers(&self) -> bool {
+        self.nested_git_count > 0 || self.nested_env_count > 0
+    }
+}
 
 const UNIX_PROTECTED_PREFIXES: &[&str] = &[
     "/bin", "/sbin", "/usr", "/etc", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/System",
@@ -162,20 +203,25 @@ impl SafetyGuard {
 
     /// Returns `true` if `path` is unconditionally protected from automated or manual cleaning.
     pub fn is_protected_path(&self, path: &Path) -> bool {
-        self.is_protected_path_inner(path, false)
+        self.is_protected_path_with_policy(path, DescendantExemptionPolicy::default())
     }
 
-    /// Variant of [`Self::is_protected_path`] used exclusively when inspecting or removing
-    /// descendants *inside* an already-validated directory target. Allows ephemeral `.git`
-    /// checkouts nested strictly inside recognized build/dependency caches (e.g.
-    /// `.build/checkouts/<dep>/.git`, `DerivedData/.../SourcePackages/checkouts/<dep>/.git`,
-    /// `.cargo/git/checkouts/.../.git`, `Pods/.../.git`, `node_modules/.../.git`) while still
-    /// strictly rejecting user repository `.git` directories and all `.env`/credential/OS paths.
-    fn is_protected_descendant_path(&self, path: &Path) -> bool {
-        self.is_protected_path_inner(path, true)
+    fn descendant_policy_for_automated_root(&self, root: &Path) -> DescendantExemptionPolicy {
+        DescendantExemptionPolicy {
+            allow_ephemeral_git: is_ephemeral_git_cache_root(root, &self.ephemeral_cache_roots),
+            allow_ephemeral_env: is_ephemeral_env_build_cache_root(
+                root,
+                &self.ephemeral_cache_roots,
+            ),
+            allow_user_confirmed_project_markers: false,
+        }
     }
 
-    fn is_protected_path_inner(&self, path: &Path, allow_ephemeral_cache_git: bool) -> bool {
+    fn is_protected_path_with_policy(
+        &self,
+        path: &Path,
+        policy: DescendantExemptionPolicy,
+    ) -> bool {
         if path.as_os_str().is_empty() {
             return true;
         }
@@ -188,9 +234,7 @@ impl SafetyGuard {
         }
 
         let lex = lexical_normalize(path);
-        if self.matches_protected_components(&lex, allow_ephemeral_cache_git)
-            || self.matches_protected_roots(&lex)
-        {
+        if self.matches_protected_components(&lex, policy) || self.matches_protected_roots(&lex) {
             return true;
         }
 
@@ -199,7 +243,7 @@ impl SafetyGuard {
         if let Ok(canon) = std::fs::canonicalize(path) {
             let canon_slash = normalize_slashes_lower(&canon);
             if self.matches_windows_or_case_insensitive_roots(&canon_slash)
-                || self.matches_protected_components(&canon, allow_ephemeral_cache_git)
+                || self.matches_protected_components(&canon, policy)
                 || self.matches_protected_roots(&canon)
             {
                 return true;
@@ -257,7 +301,7 @@ impl SafetyGuard {
         false
     }
 
-    fn matches_protected_components(&self, path: &Path, allow_ephemeral_cache_git: bool) -> bool {
+    fn matches_protected_components(&self, path: &Path, policy: DescendantExemptionPolicy) -> bool {
         let segments: Vec<String> = path
             .components()
             .filter_map(|comp| match comp {
@@ -275,8 +319,14 @@ impl SafetyGuard {
             .collect();
 
         for (idx, seg) in segments.iter().enumerate() {
+            if is_protected_credential_component_name(seg) {
+                return true;
+            }
             if seg.eq_ignore_ascii_case(".git") {
-                if !allow_ephemeral_cache_git
+                if policy.allow_user_confirmed_project_markers {
+                    continue;
+                }
+                if !policy.allow_ephemeral_git
                     || (!is_ephemeral_cache_git_at(&segments, idx)
                         && !is_ephemeral_cache_git_under_roots(
                             &segments,
@@ -286,8 +336,20 @@ impl SafetyGuard {
                 {
                     return true;
                 }
-            } else if is_protected_credential_or_env_component_name(seg) {
-                return true;
+            } else if is_protected_env_component_name(seg) {
+                if policy.allow_user_confirmed_project_markers {
+                    continue;
+                }
+                if !policy.allow_ephemeral_env
+                    || (!is_ephemeral_build_cache_env_at(&segments, idx)
+                        && !is_ephemeral_build_cache_env_under_roots(
+                            &segments,
+                            idx,
+                            &self.ephemeral_cache_roots,
+                        ))
+                {
+                    return true;
+                }
             }
         }
         false
@@ -324,17 +386,35 @@ impl SafetyGuard {
             .any(|prefix| path == prefix || path.starts_with(prefix))
     }
 
-    /// Validates `target` using `symlink_metadata()`, rejecting protected paths and symlink escapes
-    /// outside `allowed_root`.
+    /// Validates `target` using `symlink_metadata()`, rejecting protected paths, active swapfiles,
+    /// and symlink escapes outside `allowed_root`.
     pub fn validate_path(
         &self,
         target: &Path,
         allowed_root: Option<&Path>,
     ) -> Result<(), SafetyError> {
+        let active_swaps = load_active_linux_swapfiles();
+        self.validate_path_with_swaps(target, allowed_root, &active_swaps)
+    }
+
+    fn validate_path_with_swaps(
+        &self,
+        target: &Path,
+        allowed_root: Option<&Path>,
+        active_swaps: &HashSet<PathBuf>,
+    ) -> Result<(), SafetyError> {
         if self.is_protected_path(target) {
             return Err(SafetyError::ProtectedPath {
                 path: target.to_path_buf(),
                 reason: "matches protected OS, home, credential, .git, or .env path".to_string(),
+            });
+        }
+        if is_active_swapfile(target, active_swaps)
+            || contains_active_swapfile(target, active_swaps)
+        {
+            return Err(SafetyError::ProtectedPath {
+                path: target.to_path_buf(),
+                reason: "target is or contains an active swapfile".to_string(),
             });
         }
 
@@ -376,6 +456,14 @@ impl SafetyGuard {
                 return Err(SafetyError::ProtectedPath {
                     path: resolved,
                     reason: "symlink resolves into a protected path".to_string(),
+                });
+            }
+            if is_active_swapfile(&resolved, active_swaps)
+                || contains_active_swapfile(&resolved, active_swaps)
+            {
+                return Err(SafetyError::ProtectedPath {
+                    path: resolved,
+                    reason: "symlink resolves into an active swapfile".to_string(),
                 });
             }
             if let Some(ref root) = norm_root
@@ -537,8 +625,8 @@ impl SafetyGuard {
             return Ok(());
         }
 
-        let live_pids = match proc_snapshot.get_or_probe(inspector) {
-            Ok(pids) => pids,
+        let (live_procs, live_pids) = match proc_snapshot.get_or_probe_procs(inspector) {
+            Ok(data) => data,
             Err(reason) => {
                 return Err(SafetyError::ProcessProbeInconclusive {
                     path: item.path.clone(),
@@ -560,6 +648,14 @@ impl SafetyGuard {
         if let Some(ProjectActivityStatus::Active { pids }) = &item.activity {
             for &pid in pids {
                 if is_pid_active(pid) && !active.contains(&pid) {
+                    active.push(pid);
+                }
+            }
+        }
+
+        if !item.guard_process_names.is_empty() {
+            for pid in matching_process_pids(live_procs, &item.guard_process_names) {
+                if !active.contains(&pid) {
                     active.push(pid);
                 }
             }
@@ -689,6 +785,7 @@ impl SafetyGuard {
 
         let mut batch = CleanBatchAcc::new(items.len(), mode);
         let mut proc_snapshot = BatchProcessSnapshot::new();
+        let active_swaps = load_active_linux_swapfiles();
         let mut first_safety_violation: Option<SafetyError> = None;
         let total = items.len();
 
@@ -708,13 +805,17 @@ impl SafetyGuard {
                 continue;
             }
 
-            if let Err(err) = self.execute_normal_item(
+            let policy = self.descendant_policy_for_automated_root(&item.path);
+            if let Err(err) = self.execute_normal_item_with_policy(
                 item,
                 mode,
                 allow_active,
                 inspector,
                 &mut proc_snapshot,
                 cancel,
+                policy,
+                false,
+                &active_swaps,
                 &mut batch,
                 &mut first_safety_violation,
             ) {
@@ -728,6 +829,533 @@ impl SafetyGuard {
         }
 
         finalize_clean_batch(batch, first_safety_violation, storage)
+    }
+
+    /// Inspects staged Collector Basket items for both non-overridable hard-floor blocks
+    /// (OS/home/ancestors/credentials/mountpoints/swapfiles/read-only filesystems/escaping symlinks)
+    /// and overridable nested `.git` / `.env*` project markers prior to confirmation.
+    pub fn inspect_basket_item_risks(
+        &self,
+        items: &[BasketItem],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<BasketItemRiskReport>, BroomieError> {
+        let active_swaps = load_active_linux_swapfiles();
+        let mut reports = Vec::with_capacity(items.len());
+        for item in items {
+            if cancel.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            reports.push(self.inspect_single_basket_item(item, &active_swaps, cancel)?);
+        }
+        Ok(reports)
+    }
+
+    /// Executes cleanup across staged Collector Basket items, always enforcing the hard safety
+    /// floor while optionally allowing nested `.git` / `.env*` markers inside explicitly
+    /// user-confirmed basket directories (`allow_nested_project_markers = true`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_user_basket_clean_with_progress(
+        &self,
+        items: &[BasketItem],
+        mode: DeletionMode,
+        allow_nested_project_markers: bool,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+    ) -> Result<CleanSummary, BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let policy = if allow_nested_project_markers {
+            DescendantExemptionPolicy {
+                allow_ephemeral_git: true,
+                allow_ephemeral_env: true,
+                allow_user_confirmed_project_markers: true,
+            }
+        } else {
+            DescendantExemptionPolicy::default()
+        };
+
+        let clean_items: Vec<CleanItem> = items.iter().map(clean_item_from_basket_item).collect();
+        let mut batch = CleanBatchAcc::new(clean_items.len(), mode);
+        let mut proc_snapshot = BatchProcessSnapshot::new();
+        let active_swaps = load_active_linux_swapfiles();
+        let mut first_safety_violation: Option<SafetyError> = None;
+        let total = clean_items.len();
+
+        for (idx, item) in clean_items.iter().enumerate() {
+            if cancel.is_cancelled() {
+                drop(batch.flush_audits(storage));
+                return Err(BroomieError::Cancelled);
+            }
+
+            if let Err(err) = self.execute_normal_item_with_policy(
+                item,
+                mode,
+                false,
+                inspector,
+                &mut proc_snapshot,
+                cancel,
+                policy,
+                true,
+                &active_swaps,
+                &mut batch,
+                &mut first_safety_violation,
+            ) {
+                drop(batch.flush_audits(storage));
+                return Err(err);
+            }
+
+            if let Some(cb) = progress_cb {
+                cb(idx + 1, total, batch.freed_bytes);
+            }
+        }
+
+        finalize_clean_batch(batch, first_safety_violation, storage)
+    }
+
+    fn inspect_single_basket_item(
+        &self,
+        item: &BasketItem,
+        active_swaps: &HashSet<PathBuf>,
+        cancel: &CancellationToken,
+    ) -> Result<BasketItemRiskReport, BroomieError> {
+        let mut report = BasketItemRiskReport {
+            path: item.path.clone(),
+            hard_blocked_reason: None,
+            nested_git_samples: Vec::new(),
+            nested_git_count: 0,
+            nested_env_samples: Vec::new(),
+            nested_env_count: 0,
+            scan_truncated: false,
+        };
+
+        if let Err(err) = self.validate_basket_hard_floor_with_swaps(&item.path, active_swaps) {
+            report.hard_blocked_reason = Some(err.to_string());
+            return Ok(report);
+        }
+
+        let clean_target = normalize_leaf_target(&item.path);
+        let meta = match std::fs::symlink_metadata(&clean_target) {
+            Ok(m) => m,
+            Err(err) if is_not_found_io_err(&err) => return Ok(report),
+            Err(_) => return Ok(report),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Ok(report);
+        }
+
+        let marker_policy = DescendantExemptionPolicy {
+            allow_ephemeral_git: true,
+            allow_ephemeral_env: true,
+            allow_user_confirmed_project_markers: true,
+        };
+
+        #[cfg(unix)]
+        {
+            self.inspect_basket_dir_unix(
+                &clean_target,
+                marker_policy,
+                active_swaps,
+                cancel,
+                &mut report,
+            )?;
+        }
+        #[cfg(not(unix))]
+        {
+            self.inspect_basket_dir_fallback(
+                &clean_target,
+                marker_policy,
+                active_swaps,
+                cancel,
+                &mut report,
+            )?;
+        }
+
+        Ok(report)
+    }
+
+    #[cfg(unix)]
+    fn inspect_basket_dir_unix(
+        &self,
+        clean_root: &Path,
+        marker_policy: DescendantExemptionPolicy,
+        active_swaps: &HashSet<PathBuf>,
+        cancel: &CancellationToken,
+        report: &mut BasketItemRiskReport,
+    ) -> Result<(), BroomieError> {
+        use std::ffi::OsStr;
+        use std::os::fd::AsFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        use nix::dir::Dir;
+        use nix::errno::Errno;
+        use nix::fcntl::{AtFlags, OFlag, readlinkat};
+        use nix::sys::stat::{Mode, SFlag, fstat, fstatat};
+
+        let root_dir = match Dir::open(
+            clean_root,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(d) => d,
+            Err(Errno::ENOENT) => return Ok(()),
+            Err(err) => {
+                report.hard_blocked_reason = Some(
+                    SafetyError::Io {
+                        path: clean_root.to_path_buf(),
+                        source: std::io::Error::from(err),
+                    }
+                    .to_string(),
+                );
+                return Ok(());
+            }
+        };
+
+        let mut stack: Vec<(Dir, PathBuf)> = vec![(root_dir, clean_root.to_path_buf())];
+        let mut seen: usize = 0;
+
+        while let Some((mut dir, dir_path)) = stack.pop() {
+            if cancel.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            if broomie_platform::is_fd_read_only_filesystem(dir.as_fd()) {
+                report.hard_blocked_reason = Some(
+                    SafetyError::ProtectedPath {
+                        path: dir_path,
+                        reason: "target resides on a read-only filesystem".to_string(),
+                    }
+                    .to_string(),
+                );
+                return Ok(());
+            }
+            let dir_stat = match fstat(dir.as_fd()) {
+                Ok(s) => s,
+                Err(err) => {
+                    report.hard_blocked_reason = Some(
+                        SafetyError::Io {
+                            path: dir_path,
+                            source: std::io::Error::from(err),
+                        }
+                        .to_string(),
+                    );
+                    return Ok(());
+                }
+            };
+            let names = match collect_dir_entry_names(&mut dir, &dir_path) {
+                Ok(n) => n,
+                Err(err) => {
+                    report.hard_blocked_reason = Some(err.to_string());
+                    return Ok(());
+                }
+            };
+
+            for name in names {
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                seen += 1;
+                if seen > MAX_BASKET_INSPECT_ENTRIES {
+                    report.scan_truncated = true;
+                    return Ok(());
+                }
+
+                let child_name_os = OsStr::from_bytes(name.to_bytes());
+                let child_path = dir_path.join(child_name_os);
+                let child_name_raw = child_name_os.to_string_lossy();
+                let child_name = child_name_raw.as_ref();
+
+                if is_protected_credential_component_name(child_name)
+                    || is_active_swapfile(&child_path, active_swaps)
+                    || self.is_protected_path_with_policy(&child_path, marker_policy)
+                {
+                    let reason = if is_active_swapfile(&child_path, active_swaps) {
+                        "target is or contains an active swapfile"
+                    } else {
+                        "hard-protected credential or system path encountered inside staged folder"
+                    };
+                    report.hard_blocked_reason = Some(
+                        SafetyError::ProtectedPath {
+                            path: child_path,
+                            reason: reason.to_string(),
+                        }
+                        .to_string(),
+                    );
+                    return Ok(());
+                }
+
+                let st = match fstatat(dir.as_fd(), name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+                    Ok(st) => st,
+                    Err(Errno::ENOENT) => continue,
+                    Err(_) => continue,
+                };
+                let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+
+                if kind == SFlag::S_IFLNK {
+                    let raw_target = match readlinkat(dir.as_fd(), name.as_c_str()) {
+                        Ok(t) => t,
+                        Err(Errno::ENOENT) => continue,
+                        Err(err) => {
+                            report.hard_blocked_reason = Some(
+                                SafetyError::Io {
+                                    path: child_path,
+                                    source: std::io::Error::from(err),
+                                }
+                                .to_string(),
+                            );
+                            return Ok(());
+                        }
+                    };
+                    if let Err(err) = self.validate_nested_symlink_with_raw(
+                        &child_path,
+                        Some(PathBuf::from(raw_target)),
+                        marker_policy,
+                        Some(clean_root),
+                        active_swaps,
+                    ) {
+                        report.hard_blocked_reason = Some(err.to_string());
+                        return Ok(());
+                    }
+                    record_basket_marker(child_name, &child_path, report);
+                } else if kind == SFlag::S_IFDIR {
+                    if st.st_dev != dir_stat.st_dev {
+                        report.hard_blocked_reason = Some(
+                            SafetyError::ProtectedPath {
+                                path: child_path,
+                                reason: "cross-mount filesystem boundary encountered inside staged folder"
+                                    .to_string(),
+                            }
+                            .to_string(),
+                        );
+                        return Ok(());
+                    }
+                    record_basket_marker(child_name, &child_path, report);
+                    if let Ok(sub_dir) = Dir::openat(
+                        dir.as_fd(),
+                        name.as_c_str(),
+                        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        if fstat(sub_dir.as_fd()).is_ok_and(|s| s.st_dev == dir_stat.st_dev) {
+                            stack.push((sub_dir, child_path));
+                        } else {
+                            report.hard_blocked_reason = Some(
+                                SafetyError::ProtectedPath {
+                                    path: child_path,
+                                    reason:
+                                        "cross-mount filesystem boundary encountered inside staged folder"
+                                            .to_string(),
+                                }
+                                .to_string(),
+                            );
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    record_basket_marker(child_name, &child_path, report);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn inspect_basket_dir_fallback(
+        &self,
+        clean_root: &Path,
+        marker_policy: DescendantExemptionPolicy,
+        active_swaps: &HashSet<PathBuf>,
+        cancel: &CancellationToken,
+        report: &mut BasketItemRiskReport,
+    ) -> Result<(), BroomieError> {
+        let mut stack: Vec<PathBuf> = vec![clean_root.to_path_buf()];
+        let mut seen: usize = 0;
+
+        while let Some(dir_path) = stack.pop() {
+            if cancel.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            if broomie_platform::is_read_only_filesystem(&dir_path) {
+                report.hard_blocked_reason = Some(
+                    SafetyError::ProtectedPath {
+                        path: dir_path,
+                        reason: "target resides on a read-only filesystem".to_string(),
+                    }
+                    .to_string(),
+                );
+                return Ok(());
+            }
+            let Ok(entries) = std::fs::read_dir(&dir_path) else {
+                continue;
+            };
+            for entry_res in entries {
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                seen += 1;
+                if seen > MAX_BASKET_INSPECT_ENTRIES {
+                    report.scan_truncated = true;
+                    return Ok(());
+                }
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let child_path = entry.path();
+                let raw_name = entry.file_name().to_string_lossy().into_owned();
+                let child_name = if cfg!(windows) {
+                    raw_name.trim_end_matches(['.', ' '])
+                } else {
+                    raw_name.as_str()
+                };
+                if is_protected_credential_component_name(child_name)
+                    || is_active_swapfile(&child_path, active_swaps)
+                    || self.is_protected_path_with_policy(&child_path, marker_policy)
+                {
+                    report.hard_blocked_reason = Some(
+                        SafetyError::ProtectedPath {
+                            path: child_path,
+                            reason:
+                                "hard-protected credential or system path encountered inside staged folder"
+                                    .to_string(),
+                        }
+                        .to_string(),
+                    );
+                    return Ok(());
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    if let Err(err) = self.validate_nested_symlink_with_raw(
+                        &child_path,
+                        None,
+                        marker_policy,
+                        Some(clean_root),
+                        active_swaps,
+                    ) {
+                        report.hard_blocked_reason = Some(err.to_string());
+                        return Ok(());
+                    }
+                    record_basket_marker(child_name, &child_path, report);
+                } else if meta.file_type().is_dir() {
+                    record_basket_marker(child_name, &child_path, report);
+                    stack.push(child_path);
+                } else {
+                    record_basket_marker(child_name, &child_path, report);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_basket_hard_floor_with_swaps(
+        &self,
+        target: &Path,
+        active_swaps: &HashSet<PathBuf>,
+    ) -> Result<(), SafetyError> {
+        if self.is_protected_path(target) {
+            return Err(SafetyError::ProtectedPath {
+                path: target.to_path_buf(),
+                reason: "matches protected OS, home, credential, .git, or .env path".to_string(),
+            });
+        }
+        if self.is_protected_root_ancestor(target) {
+            return Err(SafetyError::ProtectedPath {
+                path: target.to_path_buf(),
+                reason: "target is an ancestor of a protected OS or user home directory"
+                    .to_string(),
+            });
+        }
+        if is_active_swapfile(target, active_swaps)
+            || contains_active_swapfile(target, active_swaps)
+        {
+            return Err(SafetyError::ProtectedPath {
+                path: target.to_path_buf(),
+                reason: "target is or contains an active swapfile".to_string(),
+            });
+        }
+
+        let clean_target = normalize_leaf_target(target);
+        let meta = match std::fs::symlink_metadata(&clean_target) {
+            Ok(m) => m,
+            Err(err) if is_not_found_io_err(&err) => return Ok(()),
+            Err(source) => {
+                return Err(SafetyError::Io {
+                    path: target.to_path_buf(),
+                    source,
+                });
+            }
+        };
+
+        if meta.file_type().is_symlink() {
+            let resolved = resolve_symlink_target(&clean_target)?;
+            if self.is_protected_path(&resolved) || self.is_protected_root_ancestor(&resolved) {
+                return Err(SafetyError::ProtectedPath {
+                    path: resolved,
+                    reason: "symlink resolves into a protected path or ancestor".to_string(),
+                });
+            }
+            if is_active_swapfile(&resolved, active_swaps)
+                || contains_active_swapfile(&resolved, active_swaps)
+            {
+                return Err(SafetyError::ProtectedPath {
+                    path: resolved,
+                    reason: "symlink resolves into an active swapfile".to_string(),
+                });
+            }
+        } else if meta.file_type().is_dir() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Some(parent) = clean_target.parent().filter(|p| !p.as_os_str().is_empty())
+                    && let Ok(parent_meta) = std::fs::symlink_metadata(parent)
+                    && meta.dev() != parent_meta.dev()
+                {
+                    return Err(SafetyError::ProtectedPath {
+                        path: target.to_path_buf(),
+                        reason: "target is an active filesystem mountpoint".to_string(),
+                    });
+                }
+            }
+        }
+
+        if broomie_platform::is_read_only_filesystem(&clean_target) {
+            return Err(SafetyError::ProtectedPath {
+                path: target.to_path_buf(),
+                reason: "target resides on a read-only filesystem".to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
+    fn is_protected_root_ancestor(&self, target: &Path) -> bool {
+        let lex = lexical_normalize(target);
+        let canon = std::fs::canonicalize(target).ok();
+        let case_insensitive = cfg!(any(target_os = "macos", target_os = "windows"));
+
+        for cand in [Some(&lex), canon.as_ref()].into_iter().flatten() {
+            let cand_slash = normalize_slashes_lower(cand);
+            if cand_is_ancestor_of(cand, &cand_slash, &self.home_dir, case_insensitive) {
+                return true;
+            }
+            if let Some(ref canon_home) = self.canon_home_norm_lower
+                && cand_is_ancestor_of(cand, &cand_slash, Path::new(canon_home), true)
+            {
+                return true;
+            }
+            if self
+                .prefix_protected
+                .iter()
+                .chain(self.exact_protected.iter())
+                .any(|p| cand_is_ancestor_of(cand, &cand_slash, p, case_insensitive))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Executes cleanup across a mixed batch of unprivileged and elevation-required items.
@@ -1021,6 +1649,38 @@ impl SafetyGuard {
         batch: &mut CleanBatchAcc,
         first_safety_violation: &mut Option<SafetyError>,
     ) -> Result<(), BroomieError> {
+        let active_swaps = load_active_linux_swapfiles();
+        let policy = self.descendant_policy_for_automated_root(&item.path);
+        self.execute_normal_item_with_policy(
+            item,
+            mode,
+            allow_active,
+            inspector,
+            proc_snapshot,
+            cancel,
+            policy,
+            false,
+            &active_swaps,
+            batch,
+            first_safety_violation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_normal_item_with_policy(
+        &self,
+        item: &CleanItem,
+        mode: DeletionMode,
+        allow_active: bool,
+        inspector: &dyn ProcessInspector,
+        proc_snapshot: &mut BatchProcessSnapshot,
+        cancel: &CancellationToken,
+        policy: DescendantExemptionPolicy,
+        enforce_basket_hard_floor: bool,
+        active_swaps: &HashSet<PathBuf>,
+        batch: &mut CleanBatchAcc,
+        first_safety_violation: &mut Option<SafetyError>,
+    ) -> Result<(), BroomieError> {
         if let Some(err_msg) = self.active_skip_reason(item, inspector, allow_active, proc_snapshot)
         {
             batch.push_audit(item, mode, "Skipped", Some(err_msg.clone()));
@@ -1035,8 +1695,44 @@ impl SafetyGuard {
                 | CleanMethod::SqliteVacuum
                 | CleanMethod::SqliteDomainPrune { .. }
         );
+        if enforce_basket_hard_floor
+            && needs_path_validation
+            && let Err(err) = self.validate_basket_hard_floor_with_swaps(&item.path, active_swaps)
+        {
+            if is_not_found_safety_error(&err) {
+                batch.push_audit(
+                    item,
+                    mode,
+                    "Skipped",
+                    Some(VANISHED_SKIP_REASON.to_string()),
+                );
+                batch.push_skipped(item, VANISHED_SKIP_REASON.to_string());
+                return Ok(());
+            }
+            if matches!(
+                err,
+                SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
+            ) {
+                record_safety_violation(
+                    item,
+                    deletion_mode_str(mode),
+                    err,
+                    batch,
+                    first_safety_violation,
+                );
+                return Ok(());
+            }
+            let err_msg = err.to_string();
+            batch.push_audit(item, mode, "Failed", Some(err_msg.clone()));
+            batch.push_failed(item, err_msg);
+            return Ok(());
+        }
         if needs_path_validation
-            && let Err(err) = self.validate_path(&item.path, item.allowed_root.as_deref())
+            && let Err(err) = self.validate_path_with_swaps(
+                &item.path,
+                item.allowed_root.as_deref(),
+                active_swaps,
+            )
         {
             if is_not_found_safety_error(&err) {
                 batch.push_audit(
@@ -1120,13 +1816,30 @@ impl SafetyGuard {
             CleanMethod::FileDelete => {
                 let file_res = match mode {
                     DeletionMode::Trash => self
-                        .safe_trash_target(&item.path, item.allowed_root.as_deref())
+                        .safe_trash_target_with_policy(
+                            &item.path,
+                            item.allowed_root.as_deref(),
+                            policy,
+                            active_swaps,
+                        )
                         .map(|()| ("Trashed".to_string(), item.size_bytes)),
                     DeletionMode::Permanent => self
-                        .safe_remove_target(&item.path, item.allowed_root.as_deref(), false)
+                        .safe_remove_target_with_policy(
+                            &item.path,
+                            item.allowed_root.as_deref(),
+                            false,
+                            policy,
+                            active_swaps,
+                        )
                         .map(|()| ("Deleted".to_string(), item.size_bytes)),
                     DeletionMode::Shred => self
-                        .safe_remove_target(&item.path, item.allowed_root.as_deref(), true)
+                        .safe_remove_target_with_policy(
+                            &item.path,
+                            item.allowed_root.as_deref(),
+                            true,
+                            policy,
+                            active_swaps,
+                        )
                         .map(|()| ("Deleted".to_string(), item.size_bytes)),
                     DeletionMode::DryRun => unreachable!("handled above"),
                 };
@@ -1260,19 +1973,53 @@ impl SafetyGuard {
         Ok(())
     }
 
-    fn safe_trash_target(
+    fn safe_trash_target_with_policy(
         &self,
         target: &Path,
         allowed_root: Option<&Path>,
+        policy: DescendantExemptionPolicy,
+        active_swaps: &HashSet<PathBuf>,
     ) -> Result<(), SafetyError> {
-        self.validate_path(target, allowed_root)?;
+        self.validate_path_with_swaps(target, allowed_root, active_swaps)?;
         let clean_target = normalize_leaf_target(target);
         let meta = std::fs::symlink_metadata(&clean_target).map_err(|source| SafetyError::Io {
             path: target.to_path_buf(),
             source,
         })?;
+        if is_active_swapfile(&clean_target, active_swaps)
+            || (meta.file_type().is_dir() && contains_active_swapfile(&clean_target, active_swaps))
+        {
+            return Err(SafetyError::ProtectedPath {
+                path: target.to_path_buf(),
+                reason: "target is or contains an active swapfile".to_string(),
+            });
+        }
+        if broomie_platform::is_read_only_filesystem(&clean_target) {
+            return Err(SafetyError::ProtectedPath {
+                path: target.to_path_buf(),
+                reason: "target resides on a read-only filesystem".to_string(),
+            });
+        }
         if meta.file_type().is_dir() {
-            self.validate_dir_descendants_safe(&clean_target)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Some(parent) = clean_target.parent().filter(|p| !p.as_os_str().is_empty())
+                    && let Ok(parent_meta) = std::fs::symlink_metadata(parent)
+                    && meta.dev() != parent_meta.dev()
+                {
+                    return Err(SafetyError::ProtectedPath {
+                        path: target.to_path_buf(),
+                        reason: "target is an active filesystem mountpoint".to_string(),
+                    });
+                }
+            }
+            self.validate_dir_descendants_safe(
+                &clean_target,
+                policy,
+                Some(&clean_target),
+                active_swaps,
+            )?;
         }
         trash_path_platform_safe(target).map_err(|e| {
             if let Err(io_err) = std::fs::symlink_metadata(&clean_target)
@@ -1290,7 +2037,13 @@ impl SafetyGuard {
         })
     }
 
-    fn validate_dir_descendants_safe(&self, dir: &Path) -> Result<(), SafetyError> {
+    fn validate_dir_descendants_safe(
+        &self,
+        dir: &Path,
+        policy: DescendantExemptionPolicy,
+        cleanup_root: Option<&Path>,
+        active_swaps: &HashSet<PathBuf>,
+    ) -> Result<(), SafetyError> {
         #[cfg(unix)]
         {
             use nix::dir::Dir;
@@ -1307,10 +2060,23 @@ impl SafetyGuard {
                 source: std::io::Error::from(err),
             })?;
             let dir_display = canonicalize_with_existing_prefix(dir);
-            self.validate_dir_descendants_safe_unix(opened, &dir_display)
+            let root_canon = cleanup_root.map(canonicalize_or_lexical);
+            self.validate_dir_descendants_safe_unix(
+                opened,
+                &dir_display,
+                policy,
+                root_canon.as_deref(),
+                active_swaps,
+            )
         }
         #[cfg(not(unix))]
         {
+            if broomie_platform::is_read_only_filesystem(dir) {
+                return Err(SafetyError::ProtectedPath {
+                    path: dir.to_path_buf(),
+                    reason: "target resides on a read-only filesystem".to_string(),
+                });
+            }
             let dir_meta = std::fs::symlink_metadata(dir).map_err(|source| SafetyError::Io {
                 path: dir.to_path_buf(),
                 source,
@@ -1338,7 +2104,13 @@ impl SafetyGuard {
                     }
                 };
                 let child = entry.path();
-                if self.is_protected_descendant_path(&child) {
+                if is_active_swapfile(&child, active_swaps) {
+                    return Err(SafetyError::ProtectedPath {
+                        path: child,
+                        reason: "active swapfile encountered inside cleanup target".to_string(),
+                    });
+                }
+                if self.is_protected_path_with_policy(&child, policy) {
                     return Err(SafetyError::ProtectedPath {
                         path: child,
                         reason: "protected entry encountered inside trash target".to_string(),
@@ -1355,13 +2127,23 @@ impl SafetyGuard {
                     }
                 };
                 if meta.file_type().is_symlink() {
-                    if let Err(err) = self.validate_nested_symlink(&child)
-                        && !is_not_found_safety_error(&err)
+                    if let Err(err) = self.validate_nested_symlink_with_raw(
+                        &child,
+                        None,
+                        policy,
+                        cleanup_root,
+                        active_swaps,
+                    ) && !is_not_found_safety_error(&err)
                     {
                         return Err(err);
                     }
                 } else if meta.file_type().is_dir()
-                    && let Err(err) = self.validate_dir_descendants_safe(&child)
+                    && let Err(err) = self.validate_dir_descendants_safe(
+                        &child,
+                        policy,
+                        cleanup_root,
+                        active_swaps,
+                    )
                     && !is_not_found_safety_error(&err)
                 {
                     return Err(err);
@@ -1376,6 +2158,9 @@ impl SafetyGuard {
         &self,
         mut dir: nix::dir::Dir,
         dir_path: &Path,
+        policy: DescendantExemptionPolicy,
+        cleanup_root: Option<&Path>,
+        active_swaps: &HashSet<PathBuf>,
     ) -> Result<(), SafetyError> {
         use std::ffi::OsStr;
         use std::os::fd::AsFd;
@@ -1384,12 +2169,29 @@ impl SafetyGuard {
         use nix::dir::Dir;
         use nix::errno::Errno;
         use nix::fcntl::{AtFlags, OFlag, readlinkat};
-        use nix::sys::stat::{Mode, SFlag, fstatat};
+        use nix::sys::stat::{Mode, SFlag, fstat, fstatat};
+
+        if broomie_platform::is_fd_read_only_filesystem(dir.as_fd()) {
+            return Err(SafetyError::ProtectedPath {
+                path: dir_path.to_path_buf(),
+                reason: "target resides on a read-only filesystem".to_string(),
+            });
+        }
+        let dir_stat = fstat(dir.as_fd()).map_err(|err| SafetyError::Io {
+            path: dir_path.to_path_buf(),
+            source: std::io::Error::from(err),
+        })?;
 
         for name in collect_dir_entry_names(&mut dir, dir_path)? {
             let child_name = OsStr::from_bytes(name.to_bytes());
             let child = dir_path.join(child_name);
-            if self.is_protected_descendant_path(&child) {
+            if is_active_swapfile(&child, active_swaps) {
+                return Err(SafetyError::ProtectedPath {
+                    path: child,
+                    reason: "active swapfile encountered inside cleanup target".to_string(),
+                });
+            }
+            if self.is_protected_path_with_policy(&child, policy) {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "protected entry encountered inside trash target".to_string(),
@@ -1419,8 +2221,22 @@ impl SafetyGuard {
                         });
                     }
                 };
-                self.validate_nested_symlink_with_raw(&child, Some(PathBuf::from(raw_target)))?;
+                self.validate_nested_symlink_with_raw(
+                    &child,
+                    Some(PathBuf::from(raw_target)),
+                    policy,
+                    cleanup_root,
+                    active_swaps,
+                )?;
             } else if kind == SFlag::S_IFDIR {
+                #[allow(clippy::unnecessary_cast)]
+                if (st.st_dev as u64) != (dir_stat.st_dev as u64) {
+                    return Err(SafetyError::ProtectedPath {
+                        path: child,
+                        reason: "cross-mount filesystem boundary encountered during validation"
+                            .to_string(),
+                    });
+                }
                 let sub_dir = match Dir::openat(
                     dir.as_fd(),
                     name.as_c_str(),
@@ -1436,15 +2252,28 @@ impl SafetyGuard {
                         });
                     }
                 };
-                self.validate_dir_descendants_safe_unix(sub_dir, &child)?;
+                let sub_stat = fstat(sub_dir.as_fd()).map_err(|err| SafetyError::Io {
+                    path: child.clone(),
+                    source: std::io::Error::from(err),
+                })?;
+                #[allow(clippy::unnecessary_cast)]
+                if (sub_stat.st_dev as u64) != (dir_stat.st_dev as u64) {
+                    return Err(SafetyError::ProtectedPath {
+                        path: child,
+                        reason: "cross-mount filesystem boundary encountered during validation"
+                            .to_string(),
+                    });
+                }
+                self.validate_dir_descendants_safe_unix(
+                    sub_dir,
+                    &child,
+                    policy,
+                    cleanup_root,
+                    active_swaps,
+                )?;
             }
         }
         Ok(())
-    }
-
-    #[cfg(not(unix))]
-    fn validate_nested_symlink(&self, symlink_path: &Path) -> Result<(), SafetyError> {
-        self.validate_nested_symlink_with_raw(symlink_path, None)
     }
 
     /// Validates a nested symlink encountered inside a directory being cleaned.
@@ -1457,8 +2286,11 @@ impl SafetyGuard {
         &self,
         symlink_path: &Path,
         first_raw_target: Option<PathBuf>,
+        policy: DescendantExemptionPolicy,
+        cleanup_root: Option<&Path>,
+        active_swaps: &HashSet<PathBuf>,
     ) -> Result<(), SafetyError> {
-        let is_git_leaf = symlink_path
+        let is_project_marker_leaf = symlink_path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| {
@@ -1467,22 +2299,42 @@ impl SafetyGuard {
                 } else {
                     n
                 };
-                s.eq_ignore_ascii_case(".git")
+                s.eq_ignore_ascii_case(".git") || is_protected_env_component_name(s)
             });
-        let leaf_protected = if is_git_leaf {
-            self.is_protected_path(symlink_path)
-        } else {
-            self.is_protected_descendant_path(symlink_path)
-        };
-        if leaf_protected {
+        let leaf_protected =
+            if is_project_marker_leaf && !policy.allow_user_confirmed_project_markers {
+                true
+            } else {
+                self.is_protected_path_with_policy(symlink_path, policy)
+            };
+        if leaf_protected || is_active_swapfile(symlink_path, active_swaps) {
             return Err(SafetyError::ProtectedPath {
                 path: symlink_path.to_path_buf(),
                 reason: "protected entry encountered during cleanup".to_string(),
             });
         }
-        match resolve_symlink_chain(symlink_path, first_raw_target, Some(self))? {
+        match resolve_symlink_chain(
+            symlink_path,
+            first_raw_target,
+            Some(self),
+            policy,
+            cleanup_root,
+        )? {
             SymlinkChainOutcome::Resolved(resolved) => {
-                if self.is_protected_path(&resolved) {
+                if is_active_swapfile(&resolved, active_swaps) {
+                    return Err(SafetyError::ProtectedPath {
+                        path: resolved,
+                        reason: "symlink resolves into an active swapfile".to_string(),
+                    });
+                }
+                let resolved_policy = if policy.allow_user_confirmed_project_markers
+                    && cleanup_root.is_some_and(|root| path_stays_inside_root(&resolved, root))
+                {
+                    policy
+                } else {
+                    DescendantExemptionPolicy::default()
+                };
+                if self.is_protected_path_with_policy(&resolved, resolved_policy) {
                     return Err(SafetyError::ProtectedPath {
                         path: resolved,
                         reason: "symlink resolves into a protected path".to_string(),
@@ -1494,30 +2346,46 @@ impl SafetyGuard {
         }
     }
 
-    fn safe_remove_target(
+    fn safe_remove_target_with_policy(
         &self,
         target: &Path,
         allowed_root: Option<&Path>,
         shred: bool,
+        policy: DescendantExemptionPolicy,
+        active_swaps: &HashSet<PathBuf>,
     ) -> Result<(), SafetyError> {
-        self.validate_path(target, allowed_root)?;
+        self.validate_path_with_swaps(target, allowed_root, active_swaps)?;
 
         #[cfg(unix)]
         {
-            self.safe_remove_target_unix(target, allowed_root, shred)
+            self.safe_remove_target_unix_with_policy(
+                target,
+                allowed_root,
+                shred,
+                policy,
+                active_swaps,
+            )
         }
         #[cfg(not(unix))]
         {
-            self.safe_remove_target_fallback(target, allowed_root, shred)
+            self.safe_remove_target_fallback_with_policy(
+                target,
+                allowed_root,
+                shred,
+                policy,
+                active_swaps,
+            )
         }
     }
 
     #[cfg(unix)]
-    fn safe_remove_target_unix(
+    fn safe_remove_target_unix_with_policy(
         &self,
         target: &Path,
         allowed_root: Option<&Path>,
         shred: bool,
+        policy: DescendantExemptionPolicy,
+        active_swaps: &HashSet<PathBuf>,
     ) -> Result<(), SafetyError> {
         use std::os::fd::AsFd;
         use std::os::unix::fs::MetadataExt;
@@ -1559,6 +2427,12 @@ impl SafetyGuard {
                 reason: "target resolves into a protected path".to_string(),
             });
         }
+        if is_active_swapfile(&resolved_leaf, active_swaps) {
+            return Err(SafetyError::ProtectedPath {
+                path: resolved_leaf,
+                reason: "target resolves into an active swapfile".to_string(),
+            });
+        }
         let parent_meta =
             std::fs::symlink_metadata(&canon_parent).map_err(|source| SafetyError::Io {
                 path: canon_parent.clone(),
@@ -1594,6 +2468,12 @@ impl SafetyGuard {
                     .to_string(),
             });
         }
+        if broomie_platform::is_fd_read_only_filesystem(parent_dir.as_fd()) {
+            return Err(SafetyError::ProtectedPath {
+                path: target.to_path_buf(),
+                reason: "target resides on a read-only filesystem".to_string(),
+            });
+        }
 
         let st = fstatat(parent_dir.as_fd(), file_name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(
             |err| SafetyError::Io {
@@ -1604,7 +2484,7 @@ impl SafetyGuard {
         let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
 
         if kind == SFlag::S_IFLNK {
-            self.validate_path(&resolved_leaf, allowed_root)?;
+            self.validate_path_with_swaps(&resolved_leaf, allowed_root, active_swaps)?;
             return unlinkat(parent_dir.as_fd(), file_name, UnlinkatFlags::NoRemoveDir).map_err(
                 |err| SafetyError::Io {
                     path: target.to_path_buf(),
@@ -1614,17 +2494,67 @@ impl SafetyGuard {
         }
 
         if kind == SFlag::S_IFDIR {
-            let sub_dir = Dir::openat(
-                parent_dir.as_fd(),
-                file_name,
-                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|err| SafetyError::Io {
+            #[allow(clippy::unnecessary_cast)]
+            if (st.st_dev as u64) != (fd_stat.st_dev as u64) {
+                return Err(SafetyError::ProtectedPath {
+                    path: target.to_path_buf(),
+                    reason: "target is an active filesystem mountpoint".to_string(),
+                });
+            }
+            let open_flags =
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+            let validate_dir =
+                Dir::openat(parent_dir.as_fd(), file_name, open_flags, Mode::empty()).map_err(
+                    |err| SafetyError::Io {
+                        path: target.to_path_buf(),
+                        source: std::io::Error::from(err),
+                    },
+                )?;
+            let validate_stat = fstat(validate_dir.as_fd()).map_err(|err| SafetyError::Io {
                 path: target.to_path_buf(),
                 source: std::io::Error::from(err),
             })?;
-            self.safe_remove_dir_recursive_unix(sub_dir, &resolved_leaf, shred)?;
+            #[allow(clippy::unnecessary_cast)]
+            if (validate_stat.st_dev as u64) != (fd_stat.st_dev as u64) {
+                return Err(SafetyError::ProtectedPath {
+                    path: target.to_path_buf(),
+                    reason: "target is an active filesystem mountpoint".to_string(),
+                });
+            }
+            // Pre-validate every descendant before unlinking any child entry so Permanent/Shred
+            // cleanups fail atomically before partial deletion just like Trash mode.
+            self.validate_dir_descendants_safe_unix(
+                validate_dir,
+                &resolved_leaf,
+                policy,
+                Some(&resolved_leaf),
+                active_swaps,
+            )?;
+
+            let sub_dir = Dir::openat(parent_dir.as_fd(), file_name, open_flags, Mode::empty())
+                .map_err(|err| SafetyError::Io {
+                    path: target.to_path_buf(),
+                    source: std::io::Error::from(err),
+                })?;
+            let sub_stat = fstat(sub_dir.as_fd()).map_err(|err| SafetyError::Io {
+                path: target.to_path_buf(),
+                source: std::io::Error::from(err),
+            })?;
+            if sub_stat.st_dev != validate_stat.st_dev || sub_stat.st_ino != validate_stat.st_ino {
+                return Err(SafetyError::InvalidPath {
+                    path: target.to_path_buf(),
+                    reason: "target directory changed between pre-validation and removal"
+                        .to_string(),
+                });
+            }
+            self.safe_remove_dir_recursive_unix(
+                sub_dir,
+                &resolved_leaf,
+                shred,
+                policy,
+                Some(&resolved_leaf),
+                active_swaps,
+            )?;
             return unlinkat(parent_dir.as_fd(), file_name, UnlinkatFlags::RemoveDir).map_err(
                 |err| SafetyError::Io {
                     path: target.to_path_buf(),
@@ -1661,6 +2591,9 @@ impl SafetyGuard {
         mut dir: nix::dir::Dir,
         dir_path: &Path,
         shred: bool,
+        policy: DescendantExemptionPolicy,
+        cleanup_root: Option<&Path>,
+        active_swaps: &HashSet<PathBuf>,
     ) -> Result<(), SafetyError> {
         use std::ffi::OsStr;
         use std::os::fd::AsFd;
@@ -1669,13 +2602,30 @@ impl SafetyGuard {
         use nix::dir::Dir;
         use nix::errno::Errno;
         use nix::fcntl::{AtFlags, OFlag, openat, readlinkat};
-        use nix::sys::stat::{Mode, SFlag, fstatat};
+        use nix::sys::stat::{Mode, SFlag, fstat, fstatat};
         use nix::unistd::{UnlinkatFlags, unlinkat};
+
+        if broomie_platform::is_fd_read_only_filesystem(dir.as_fd()) {
+            return Err(SafetyError::ProtectedPath {
+                path: dir_path.to_path_buf(),
+                reason: "target resides on a read-only filesystem".to_string(),
+            });
+        }
+        let dir_stat = fstat(dir.as_fd()).map_err(|err| SafetyError::Io {
+            path: dir_path.to_path_buf(),
+            source: std::io::Error::from(err),
+        })?;
 
         for name in collect_dir_entry_names(&mut dir, dir_path)? {
             let child_name = OsStr::from_bytes(name.to_bytes());
             let child = dir_path.join(child_name);
-            if self.is_protected_descendant_path(&child) {
+            if is_active_swapfile(&child, active_swaps) {
+                return Err(SafetyError::ProtectedPath {
+                    path: child,
+                    reason: "active swapfile encountered during recursive removal".to_string(),
+                });
+            }
+            if self.is_protected_path_with_policy(&child, policy) {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "protected entry encountered during recursive removal".to_string(),
@@ -1707,7 +2657,13 @@ impl SafetyGuard {
                         });
                     }
                 };
-                self.validate_nested_symlink_with_raw(&child, Some(PathBuf::from(raw_target)))?;
+                self.validate_nested_symlink_with_raw(
+                    &child,
+                    Some(PathBuf::from(raw_target)),
+                    policy,
+                    cleanup_root,
+                    active_swaps,
+                )?;
                 match unlinkat(dir.as_fd(), name.as_c_str(), UnlinkatFlags::NoRemoveDir) {
                     Ok(()) | Err(Errno::ENOENT) => {}
                     Err(err) => {
@@ -1718,6 +2674,15 @@ impl SafetyGuard {
                     }
                 }
             } else if kind == SFlag::S_IFDIR {
+                #[allow(clippy::unnecessary_cast)]
+                if (st.st_dev as u64) != (dir_stat.st_dev as u64) {
+                    return Err(SafetyError::ProtectedPath {
+                        path: child,
+                        reason:
+                            "cross-mount filesystem boundary encountered during recursive removal"
+                                .to_string(),
+                    });
+                }
                 let sub_dir = match Dir::openat(
                     dir.as_fd(),
                     name.as_c_str(),
@@ -1733,7 +2698,27 @@ impl SafetyGuard {
                         });
                     }
                 };
-                self.safe_remove_dir_recursive_unix(sub_dir, &child, shred)?;
+                let sub_stat = fstat(sub_dir.as_fd()).map_err(|err| SafetyError::Io {
+                    path: child.clone(),
+                    source: std::io::Error::from(err),
+                })?;
+                #[allow(clippy::unnecessary_cast)]
+                if (sub_stat.st_dev as u64) != (dir_stat.st_dev as u64) {
+                    return Err(SafetyError::ProtectedPath {
+                        path: child,
+                        reason:
+                            "cross-mount filesystem boundary encountered during recursive removal"
+                                .to_string(),
+                    });
+                }
+                self.safe_remove_dir_recursive_unix(
+                    sub_dir,
+                    &child,
+                    shred,
+                    policy,
+                    cleanup_root,
+                    active_swaps,
+                )?;
                 match unlinkat(dir.as_fd(), name.as_c_str(), UnlinkatFlags::RemoveDir) {
                     Ok(()) | Err(Errno::ENOENT) => {}
                     Err(err) => {
@@ -1778,13 +2763,21 @@ impl SafetyGuard {
     }
 
     #[cfg(not(unix))]
-    fn safe_remove_target_fallback(
+    fn safe_remove_target_fallback_with_policy(
         &self,
         target: &Path,
         _allowed_root: Option<&Path>,
         shred: bool,
+        policy: DescendantExemptionPolicy,
+        active_swaps: &HashSet<PathBuf>,
     ) -> Result<(), SafetyError> {
         let clean_target = normalize_leaf_target(target);
+        if broomie_platform::is_read_only_filesystem(&clean_target) {
+            return Err(SafetyError::ProtectedPath {
+                path: target.to_path_buf(),
+                reason: "target resides on a read-only filesystem".to_string(),
+            });
+        }
         let meta = std::fs::symlink_metadata(&clean_target).map_err(|source| SafetyError::Io {
             path: target.to_path_buf(),
             source,
@@ -1798,7 +2791,19 @@ impl SafetyGuard {
         }
 
         if meta.file_type().is_dir() {
-            self.safe_remove_dir_recursive_fallback(&clean_target, shred)?;
+            self.validate_dir_descendants_safe(
+                &clean_target,
+                policy,
+                Some(&clean_target),
+                active_swaps,
+            )?;
+            self.safe_remove_dir_recursive_fallback(
+                &clean_target,
+                shred,
+                policy,
+                Some(&clean_target),
+                active_swaps,
+            )?;
             return Ok(());
         }
 
@@ -1816,7 +2821,16 @@ impl SafetyGuard {
         &self,
         dir: &Path,
         shred: bool,
+        policy: DescendantExemptionPolicy,
+        cleanup_root: Option<&Path>,
+        active_swaps: &HashSet<PathBuf>,
     ) -> Result<(), SafetyError> {
+        if broomie_platform::is_read_only_filesystem(dir) {
+            return Err(SafetyError::ProtectedPath {
+                path: dir.to_path_buf(),
+                reason: "target resides on a read-only filesystem".to_string(),
+            });
+        }
         let dir_meta = std::fs::symlink_metadata(dir).map_err(|source| SafetyError::Io {
             path: dir.to_path_buf(),
             source,
@@ -1846,7 +2860,13 @@ impl SafetyGuard {
                 }
             };
             let child = entry.path();
-            if self.is_protected_descendant_path(&child) {
+            if is_active_swapfile(&child, active_swaps) {
+                return Err(SafetyError::ProtectedPath {
+                    path: child,
+                    reason: "active swapfile encountered during recursive removal".to_string(),
+                });
+            }
+            if self.is_protected_path_with_policy(&child, policy) {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "protected entry encountered during recursive removal".to_string(),
@@ -1865,7 +2885,13 @@ impl SafetyGuard {
             };
 
             if meta.file_type().is_symlink() {
-                if let Err(err) = self.validate_nested_symlink(&child) {
+                if let Err(err) = self.validate_nested_symlink_with_raw(
+                    &child,
+                    None,
+                    policy,
+                    cleanup_root,
+                    active_swaps,
+                ) {
                     if is_not_found_safety_error(&err) {
                         continue;
                     }
@@ -1880,8 +2906,13 @@ impl SafetyGuard {
                     });
                 }
             } else if meta.file_type().is_dir() {
-                if let Err(err) = self.safe_remove_dir_recursive_fallback(&child, shred)
-                    && !is_not_found_safety_error(&err)
+                if let Err(err) = self.safe_remove_dir_recursive_fallback(
+                    &child,
+                    shred,
+                    policy,
+                    cleanup_root,
+                    active_swaps,
+                ) && !is_not_found_safety_error(&err)
                 {
                     return Err(err);
                 }
@@ -2072,6 +3103,8 @@ pub fn clean_item_from_remnant(remnant: &AppRemnant) -> CleanItem {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: Some(format!(
             "Leftover {:?} data for {}",
             remnant.kind, remnant.app_name
@@ -2102,6 +3135,8 @@ pub fn clean_item_from_duplicate_path(path: &Path, size_bytes: u64, group_hash: 
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: Some(format!("BLAKE3 group {group_hash}")),
     }
 }
@@ -2132,6 +3167,8 @@ pub fn clean_item_from_hygiene_path(path: &Path, is_broken_symlink: bool) -> Cle
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: Some(kind.to_string()),
     }
 }
@@ -2161,6 +3198,8 @@ pub fn clean_item_from_large_file(entry: &LargeFileEntry) -> CleanItem {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: Some(format!("Modified at {}", entry.modified_at.to_rfc3339())),
     }
 }
@@ -2189,6 +3228,8 @@ pub fn clean_item_from_basket_item(item: &BasketItem) -> CleanItem {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: Some(format!(
             "Space-lens collector basket ({}, {:?})",
             if item.is_dir { "directory" } else { "file" },
@@ -2252,8 +3293,15 @@ fn validate_cli_command(
         return Ok(());
     }
 
+    if args.iter().any(|a| has_forbidden_git_override_flag(a)) {
+        return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: item.path.clone(),
+            reason: "forbidden git override flag in CLI command".to_string(),
+        }));
+    }
+
     let Some(wt_idx) = args.iter().position(|a| a == "worktree") else {
-        return Ok(());
+        return validate_git_optimize_args(guard, None, args);
     };
 
     let mut repo_arg: Option<&str> = None;
@@ -2327,6 +3375,106 @@ fn validate_cli_command(
             reason: "unsupported git worktree subcommand".to_string(),
         })),
     }
+}
+
+fn has_forbidden_git_override_flag(arg: &str) -> bool {
+    arg.contains('\0')
+        || arg.contains('\r')
+        || arg.contains('\n')
+        || arg == "-c"
+        || arg.starts_with("-c=")
+        || (arg.starts_with("-c") && arg.len() > 2 && arg != "-commit")
+        || arg == "--config-env"
+        || arg.starts_with("--config-env=")
+        || arg == "--exec-path"
+        || arg.starts_with("--exec-path=")
+        || arg == "--git-dir"
+        || arg.starts_with("--git-dir=")
+        || arg == "--work-tree"
+        || arg.starts_with("--work-tree=")
+        || arg == "--upload-pack"
+        || arg.starts_with("--upload-pack=")
+        || arg == "--receive-pack"
+        || arg.starts_with("--receive-pack=")
+        || arg == "--no-replace-objects"
+        || arg == "-P"
+        || arg == "--paginate"
+        || (arg.starts_with("--prune=") && arg != "--prune=14.days.ago")
+}
+
+/// Strictly validates an allowlisted non-destructive Git maintenance / optimization argument vector
+/// (`-C <repo_root>` followed by `worktree prune`, `gc`, `repack`, `commit-graph write`, `lfs prune`,
+/// or `count-objects -v`).
+pub fn validate_git_optimize_args(
+    guard: &SafetyGuard,
+    expected_repo_root: Option<&Path>,
+    args: &[String],
+) -> Result<(), BroomieError> {
+    if args.iter().any(|a| has_forbidden_git_override_flag(a)) {
+        return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: expected_repo_root
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+            reason: "forbidden git override or unsafe prune flag".to_string(),
+        }));
+    }
+    if args.len() < 3 || args[0] != "-C" {
+        return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: expected_repo_root
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+            reason: "git maintenance command must begin with `-C <repo_root>`".to_string(),
+        }));
+    }
+    let repo_path = Path::new(&args[1]);
+    if !repo_path.is_absolute()
+        || repo_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        || guard.is_protected_path(repo_path)
+    {
+        return Err(BroomieError::SafetyViolation(SafetyError::ProtectedPath {
+            path: repo_path.to_path_buf(),
+            reason: "invalid or protected repository root for git optimization".to_string(),
+        }));
+    }
+    if let Some(expected) = expected_repo_root
+        && canonicalize_or_lexical(repo_path) != canonicalize_or_lexical(expected)
+    {
+        return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: repo_path.to_path_buf(),
+            reason: "git `-C` path does not match requested repository root".to_string(),
+        }));
+    }
+    if !repo_path.join(".git").is_dir() {
+        return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: repo_path.to_path_buf(),
+            reason: "target directory does not contain a `.git` repository directory".to_string(),
+        }));
+    }
+
+    let rest: Vec<&str> = args[2..].iter().map(String::as_str).collect();
+    let allowed = matches!(
+        rest.as_slice(),
+        ["worktree", "prune"]
+            | ["worktree", "prune", "--dry-run"]
+            | ["gc", "--auto"]
+            | ["gc", "--prune=14.days.ago"]
+            | ["gc", "--aggressive", "--prune=14.days.ago"]
+            | ["repack", "-a", "-d", "-f", "--depth=50", "--window=250"]
+            | ["repack", "-a", "-d", "--depth=50", "--window=250"]
+            | ["commit-graph", "write", "--reachable", "--changed-paths"]
+            | ["lfs", "prune"]
+            | ["lfs", "prune", "--dry-run"]
+            | ["count-objects", "-v"]
+    );
+    if !allowed {
+        return Err(BroomieError::SafetyViolation(SafetyError::InvalidPath {
+            path: repo_path.to_path_buf(),
+            reason: format!("unsupported git optimization command: {}", rest.join(" ")),
+        }));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -2793,7 +3941,8 @@ fn is_protected_component_name(name: &str, strip_win_trailing: bool) -> bool {
     } else {
         name
     };
-    s.eq_ignore_ascii_case(".git") || is_protected_credential_or_env_component_name(s)
+    s.eq_ignore_ascii_case(".git")
+        || broomie_cleaners::fs_util::is_protected_credential_or_env_component_name(s)
 }
 
 #[cfg(unix)]
@@ -2834,7 +3983,13 @@ fn resolve_symlink_target(symlink_path: &Path) -> Result<PathBuf, SafetyError> {
     if let Ok(canon) = std::fs::canonicalize(symlink_path) {
         return Ok(canon);
     }
-    match resolve_symlink_chain(symlink_path, None, None)? {
+    match resolve_symlink_chain(
+        symlink_path,
+        None,
+        None,
+        DescendantExemptionPolicy::default(),
+        None,
+    )? {
         SymlinkChainOutcome::Resolved(path) => Ok(path),
         SymlinkChainOutcome::Cycle => Err(SafetyError::InvalidPath {
             path: symlink_path.to_path_buf(),
@@ -2847,6 +4002,8 @@ fn resolve_symlink_chain(
     symlink_path: &Path,
     first_raw_target: Option<PathBuf>,
     guard: Option<&SafetyGuard>,
+    policy: DescendantExemptionPolicy,
+    cleanup_root: Option<&Path>,
 ) -> Result<SymlinkChainOutcome, SafetyError> {
     const MAX_SYMLINK_HOPS: usize = 40;
     let mut visited = std::collections::HashSet::new();
@@ -2855,12 +4012,15 @@ fn resolve_symlink_chain(
 
     for hop in 0..MAX_SYMLINK_HOPS {
         if let Some(g) = guard {
-            let protected = if hop == 0 {
-                g.is_protected_descendant_path(&current)
+            let hop_policy = if hop == 0
+                || (policy.allow_user_confirmed_project_markers
+                    && cleanup_root.is_some_and(|root| path_stays_inside_root(&current, root)))
+            {
+                policy
             } else {
-                g.is_protected_path(&current)
+                DescendantExemptionPolicy::default()
             };
-            if protected {
+            if g.is_protected_path_with_policy(&current, hop_policy) {
                 return Err(SafetyError::ProtectedPath {
                     path: current,
                     reason: "symlink resolves into a protected path".to_string(),
@@ -2874,12 +4034,15 @@ fn resolve_symlink_chain(
         }
         let visit_key = canonicalize_with_existing_prefix(&current);
         if let Some(g) = guard {
-            let protected = if hop == 0 {
-                g.is_protected_descendant_path(&visit_key)
+            let hop_policy = if hop == 0
+                || (policy.allow_user_confirmed_project_markers
+                    && cleanup_root.is_some_and(|root| path_stays_inside_root(&visit_key, root)))
+            {
+                policy
             } else {
-                g.is_protected_path(&visit_key)
+                DescendantExemptionPolicy::default()
             };
-            if protected {
+            if g.is_protected_path_with_policy(&visit_key, hop_policy) {
                 return Err(SafetyError::ProtectedPath {
                     path: visit_key,
                     reason: "symlink resolves into a protected path".to_string(),
@@ -3036,6 +4199,116 @@ fn path_starts_with_ci(path_norm: &str, prefix: &Path) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn cand_is_ancestor_of(
+    cand: &Path,
+    cand_slash: &str,
+    protected: &Path,
+    case_insensitive: bool,
+) -> bool {
+    if case_insensitive {
+        let prot_slash = normalize_slashes_lower(protected);
+        prot_slash == cand_slash
+            || (cand_slash == "/" && prot_slash.starts_with('/'))
+            || prot_slash
+                .strip_prefix(cand_slash)
+                .is_some_and(|rest| rest.starts_with('/'))
+    } else {
+        protected.starts_with(cand)
+    }
+}
+
+fn path_stays_inside_root(candidate: &Path, root: &Path) -> bool {
+    let norm_root = canonicalize_or_lexical(root);
+    let norm_cand = canonicalize_or_lexical(candidate);
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        let cand_slash = normalize_slashes_lower(&norm_cand);
+        path_starts_with_ci(&cand_slash, &norm_root)
+    } else {
+        norm_cand.starts_with(&norm_root)
+    }
+}
+
+fn record_basket_marker(name: &str, path: &Path, report: &mut BasketItemRiskReport) {
+    let clean_name = if cfg!(windows) {
+        name.trim_end_matches(['.', ' '])
+    } else {
+        name
+    };
+    if clean_name.eq_ignore_ascii_case(".git") {
+        report.nested_git_count += 1;
+        if report.nested_git_samples.len() < MAX_BASKET_RISK_SAMPLES {
+            report.nested_git_samples.push(path.to_path_buf());
+        }
+    } else if is_protected_env_component_name(clean_name) {
+        report.nested_env_count += 1;
+        if report.nested_env_samples.len() < MAX_BASKET_RISK_SAMPLES {
+            report.nested_env_samples.push(path.to_path_buf());
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_active_swapfiles_from_proc_swaps(contents: &str) -> HashSet<PathBuf> {
+    let mut out = HashSet::new();
+    for line in contents.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let Some(path_col) = cols.next() else {
+            continue;
+        };
+        let Some(kind_col) = cols.next() else {
+            continue;
+        };
+        if kind_col == "file" {
+            let unescaped = path_col.replace("\\040", " ");
+            let p = PathBuf::from(&unescaped);
+            out.insert(lexical_normalize(&p));
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                out.insert(canon);
+            }
+        }
+    }
+    out
+}
+
+fn load_active_linux_swapfiles() -> HashSet<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/swaps")
+            .map(|raw| parse_active_swapfiles_from_proc_swaps(&raw))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        HashSet::new()
+    }
+}
+
+fn is_active_swapfile(path: &Path, active_swaps: &HashSet<PathBuf>) -> bool {
+    if active_swaps.is_empty() {
+        return false;
+    }
+    if active_swaps.contains(&lexical_normalize(path)) {
+        return true;
+    }
+    std::fs::canonicalize(path)
+        .ok()
+        .is_some_and(|canon| active_swaps.contains(&canon))
+}
+
+fn contains_active_swapfile(dir: &Path, active_swaps: &HashSet<PathBuf>) -> bool {
+    if active_swaps.is_empty() {
+        return false;
+    }
+    let lex_dir = lexical_normalize(dir);
+    let canon_dir = std::fs::canonicalize(dir).ok();
+    active_swaps.iter().any(|swap| {
+        swap.starts_with(&lex_dir)
+            || canon_dir
+                .as_ref()
+                .is_some_and(|canon| swap.starts_with(canon))
+    })
+}
+
 fn normalize_slashes_lower(path: &Path) -> String {
     let raw_owned = path.to_string_lossy().replace('\\', "/");
     let raw = if let Some(rest) = raw_owned
@@ -3095,6 +4368,7 @@ fn risk_level_str(risk: RiskLevel) -> &'static str {
 
 fn item_has_process_guard(item: &CleanItem) -> bool {
     !item.active_pids.is_empty()
+        || !item.guard_process_names.is_empty()
         || item.activity.is_some()
         || matches!(
             item.method,
@@ -3109,8 +4383,10 @@ fn item_has_process_guard(item: &CleanItem) -> bool {
         )
 }
 
+type CachedProcessSnapshot = (Vec<ProcessInfo>, HashSet<u32>);
+
 struct BatchProcessSnapshot {
-    snapshot: Option<Result<HashSet<u32>, String>>,
+    snapshot: Option<Result<CachedProcessSnapshot, String>>,
 }
 
 impl BatchProcessSnapshot {
@@ -3118,16 +4394,22 @@ impl BatchProcessSnapshot {
         Self { snapshot: None }
     }
 
-    fn get_or_probe(&mut self, inspector: &dyn ProcessInspector) -> Result<&HashSet<u32>, &str> {
+    fn get_or_probe_procs(
+        &mut self,
+        inspector: &dyn ProcessInspector,
+    ) -> Result<(&[ProcessInfo], &HashSet<u32>), &str> {
         if self.snapshot.is_none() {
             let probed = inspector
                 .list_processes_light()
-                .map(|procs| procs.into_iter().map(|p| p.pid).collect::<HashSet<u32>>())
+                .map(|procs| {
+                    let pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+                    (procs, pids)
+                })
                 .map_err(|err| err.to_string());
             self.snapshot = Some(probed);
         }
         match self.snapshot.as_ref() {
-            Some(Ok(pids)) => Ok(pids),
+            Some(Ok((procs, pids))) => Ok((procs.as_slice(), pids)),
             Some(Err(reason)) => Err(reason.as_str()),
             None => unreachable!("initialized above"),
         }
@@ -3449,6 +4731,8 @@ mod tests {
             ),
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         };
 
@@ -3502,6 +4786,8 @@ mod tests {
                 ),
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             };
             let res_escape = guard.execute_clean_elevated_with_progress(
@@ -3657,6 +4943,8 @@ mod tests {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         };
 
@@ -3713,6 +5001,8 @@ mod tests {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         };
 
@@ -3769,6 +5059,8 @@ mod tests {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         };
 
@@ -3787,5 +5079,55 @@ mod tests {
             ))
         ));
         assert!(repo.exists());
+    }
+
+    #[test]
+    fn proc_swaps_parser_and_root_ancestor_hard_floor_work() {
+        let swaps_raw = "\
+Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
+/dev/nvme0n1p2                          partition\t8388604\t\t0\t\t-2
+/@swap/swapfile                         file\t\t4194300\t\t0\t\t-3
+/var/swap\\040dir/my\\040swap            file\t\t1048572\t\t0\t\t-4
+";
+        let parsed = parse_active_swapfiles_from_proc_swaps(swaps_raw);
+        assert!(!parsed.contains(Path::new("/dev/nvme0n1p2")));
+        assert!(parsed.contains(Path::new("/@swap/swapfile")));
+        assert!(parsed.contains(Path::new("/var/swap dir/my swap")));
+        assert!(is_active_swapfile(Path::new("/@swap/swapfile"), &parsed));
+        assert!(contains_active_swapfile(Path::new("/@swap"), &parsed));
+        assert!(!contains_active_swapfile(Path::new("/home/user"), &parsed));
+
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("Users/alice");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home.clone());
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+        // Parent of home_dir (`/Users` equivalent) must fail the basket hard floor!
+        let users_dir = home.parent().expect("Users parent");
+        assert!(guard.is_protected_root_ancestor(users_dir));
+        assert!(
+            guard
+                .validate_basket_hard_floor_with_swaps(users_dir, &parsed)
+                .is_err()
+        );
+        // Active swapfile / containing dir must also fail the basket hard floor!
+        assert!(
+            guard
+                .validate_basket_hard_floor_with_swaps(Path::new("/@swap"), &parsed)
+                .is_err()
+        );
+        assert!(
+            guard
+                .validate_basket_hard_floor_with_swaps(Path::new("/@swap/swapfile"), &parsed)
+                .is_err()
+        );
+        // Normal subdirectory inside home passes hard floor.
+        let downloads_repo = home.join("Downloads/old-repo");
+        assert!(
+            guard
+                .validate_basket_hard_floor_with_swaps(&downloads_repo, &parsed)
+                .is_ok()
+        );
     }
 }

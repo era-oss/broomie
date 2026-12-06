@@ -509,6 +509,7 @@ pub(super) enum TaskKind {
     ScanAiModels,
     ScanAgentStorage,
     ScanGitHygiene,
+    OptimizeGitRepos,
     ScanDevInfra,
     AuditPersistence,
     LookupVirusTotalHash,
@@ -520,6 +521,7 @@ pub(super) enum TaskKind {
     AuditPrivacyPermissions,
     ProbeVolumeSanitization,
     InspectVolumeSpaceBreakdown,
+    InspectCollectorBasketRisks,
     CleanCollectorBasket,
     PlanUniversalUpgrade,
     ApplyUniversalUpgrade,
@@ -545,6 +547,8 @@ pub(super) enum TaskKind {
     ImportCleanerMlXml,
     InstallCommunityRulePack,
     InspectPackageDiskOwnership,
+    InspectActiveCleanBlockers,
+    QuitBlockingProcesses,
 }
 
 impl TaskKind {
@@ -644,6 +648,7 @@ impl TaskKind {
             CoreCommand::ScanAiModels => Self::ScanAiModels,
             CoreCommand::ScanAgentStorage => Self::ScanAgentStorage,
             CoreCommand::ScanGitHygiene { .. } => Self::ScanGitHygiene,
+            CoreCommand::OptimizeGitRepos { .. } => Self::OptimizeGitRepos,
             CoreCommand::ScanDevInfra => Self::ScanDevInfra,
             CoreCommand::AuditPersistence { .. } => Self::AuditPersistence,
             CoreCommand::LookupVirusTotalHash { .. } => Self::LookupVirusTotalHash,
@@ -655,6 +660,7 @@ impl TaskKind {
             CoreCommand::AuditPrivacyPermissions => Self::AuditPrivacyPermissions,
             CoreCommand::ProbeVolumeSanitization { .. } => Self::ProbeVolumeSanitization,
             CoreCommand::InspectVolumeSpaceBreakdown { .. } => Self::InspectVolumeSpaceBreakdown,
+            CoreCommand::InspectCollectorBasketRisks { .. } => Self::InspectCollectorBasketRisks,
             CoreCommand::CleanCollectorBasket { .. } => Self::CleanCollectorBasket,
             CoreCommand::PlanUniversalUpgrade { .. } => Self::PlanUniversalUpgrade,
             CoreCommand::ApplyUniversalUpgrade { .. } => Self::ApplyUniversalUpgrade,
@@ -680,6 +686,8 @@ impl TaskKind {
             CoreCommand::ImportCleanerMlXml { .. } => Self::ImportCleanerMlXml,
             CoreCommand::InstallCommunityRulePack { .. } => Self::InstallCommunityRulePack,
             CoreCommand::InspectPackageDiskOwnership { .. } => Self::InspectPackageDiskOwnership,
+            CoreCommand::InspectActiveCleanBlockers { .. } => Self::InspectActiveCleanBlockers,
+            CoreCommand::QuitBlockingProcesses { .. } => Self::QuitBlockingProcesses,
         }
     }
 
@@ -748,6 +756,7 @@ impl TaskKind {
                 | Self::AuditPrivacyPermissions
                 | Self::ProbeVolumeSanitization
                 | Self::InspectVolumeSpaceBreakdown
+                | Self::InspectCollectorBasketRisks
                 | Self::PlanUniversalUpgrade
                 | Self::ExportMachineBundle
                 | Self::DiffMachineBundles
@@ -762,6 +771,7 @@ impl TaskKind {
                 | Self::GetSpaceReclaimedAnalytics
                 | Self::EvaluateSmartCareContext
                 | Self::InspectPackageDiskOwnership
+                | Self::InspectActiveCleanBlockers
         )
     }
 
@@ -826,7 +836,7 @@ impl TaskKind {
             Self::GenerateCleanupPlan => Some(BusyOp::CleanupPlan),
             Self::ScanAiModels => Some(BusyOp::AiModels),
             Self::ScanAgentStorage => Some(BusyOp::AgentStorage),
-            Self::ScanGitHygiene => Some(BusyOp::GitHygiene),
+            Self::ScanGitHygiene | Self::OptimizeGitRepos => Some(BusyOp::GitHygiene),
             Self::ScanDevInfra => Some(BusyOp::DevInfra),
             Self::AuditPersistence => Some(BusyOp::PersistenceAudit),
             Self::LookupVirusTotalHash => Some(BusyOp::VirusTotalLookup),
@@ -837,6 +847,7 @@ impl TaskKind {
             Self::FixSshKeyPermissions => Some(BusyOp::FixSshPermissions),
             Self::AuditPrivacyPermissions => Some(BusyOp::PrivacyPermissions),
             Self::InspectVolumeSpaceBreakdown => Some(BusyOp::VolumeSpaceBreakdown),
+            Self::InspectCollectorBasketRisks => None,
             Self::CleanCollectorBasket => Some(BusyOp::Clean),
             Self::PlanUniversalUpgrade => Some(BusyOp::UniversalUpgradePlan),
             Self::ApplyUniversalUpgrade => Some(BusyOp::UniversalUpgradeApply),
@@ -859,6 +870,7 @@ impl TaskKind {
             Self::ImportCleanerMlXml => Some(BusyOp::CleanerMlImport),
             Self::InstallCommunityRulePack => Some(BusyOp::CommunityRuleInstall),
             Self::InspectPackageDiskOwnership => Some(BusyOp::PackageOwnership),
+            Self::InspectActiveCleanBlockers | Self::QuitBlockingProcesses => None,
             Self::DetectPlatform
             | Self::Resources
             | Self::HardwareHealth
@@ -1194,6 +1206,7 @@ fn clear_task_pending_flags(state: &mut AppState, kind: TaskKind) {
         }
         TaskKind::UpdateCheck => {
             state.update_force_after_check = false;
+            state.update_silent_auto_check = false;
         }
         _ => {}
     }
@@ -1226,6 +1239,12 @@ pub(super) fn apply_tagged_core_msg(
                         state.finish_busy(op);
                     }
                     clear_task_pending_flags(state, kind);
+                    if kind == TaskKind::InspectCollectorBasketRisks
+                        && let Some(review) = &mut state.basket_risk_review
+                    {
+                        review.scanning = false;
+                        review.error = Some(msg.clone());
+                    }
                     if matches!(
                         kind,
                         TaskKind::Clean
@@ -1241,6 +1260,10 @@ pub(super) fn apply_tagged_core_msg(
                             StatusLevel::Warning,
                             crate::i18n::tr(state.language, "update.daemon_busy_redirect"),
                         );
+                    } else if kind == TaskKind::UpdateCheck
+                        && std::mem::take(&mut state.update_silent_auto_check)
+                    {
+                        tracing::debug!(%msg, "silent TUI startup update check failed");
                     } else {
                         let (cmd_module, cmd_feature) = tracker.context(kind, generation);
                         let prefix = format!("[{cmd_module} / {cmd_feature}]");
@@ -1282,6 +1305,15 @@ pub(super) fn apply_tagged_core_msg(
                     state.finish_busy(op);
                 }
                 clear_task_pending_flags(state, kind);
+                if kind == TaskKind::InspectCollectorBasketRisks
+                    && let Some(review) = &mut state.basket_risk_review
+                    && review.scanning
+                {
+                    review.scanning = false;
+                    if review.error.is_none() {
+                        review.error = Some("Basket risk inspection did not complete".to_string());
+                    }
+                }
                 if matches!(
                     kind,
                     TaskKind::Clean
@@ -1379,7 +1411,8 @@ pub async fn run_tui(
         core_tx.clone(),
     );
     tracker.spawn(backend.clone(), CoreCommand::ScanAgents, core_tx.clone());
-    if state.active_tab != TabId::Update {
+    if state.config.auto_check_updates && state.active_tab != TabId::Update {
+        state.update_silent_auto_check = true;
         tracker.spawn(
             backend.clone(),
             CoreCommand::CheckUpdate {
@@ -1637,17 +1670,8 @@ pub async fn run_tui(
                     }
                 }
                 TuiEffect::ShutdownDaemon { graceful } => {
-                    if let Some(dc) = backend.daemon_control() {
-                        match dc.request_shutdown(graceful, !graceful).await {
-                            Ok((_ack, detail)) => {
-                                state.daemon_status_info = None;
-                                state.daemon_background_jobs.clear();
-                                state.set_banner(StatusLevel::Success, detail);
-                            }
-                            Err(err) => {
-                                state.set_banner(StatusLevel::Error, err.to_string());
-                            }
-                        }
+                    if handle_shutdown_daemon_effect(&mut state, backend.as_ref(), graceful).await {
+                        needs_redraw = true;
                     }
                 }
                 TuiEffect::ProbeSystemPermissions { probe_user_folders } => {
@@ -1977,6 +2001,38 @@ pub async fn run_tui(
     guard.restore();
     drop(clipboard_worker);
     Ok(())
+}
+
+pub(super) async fn handle_shutdown_daemon_effect(
+    state: &mut AppState,
+    backend: &dyn CoreBackend,
+    graceful: bool,
+) -> bool {
+    let Some(dc) = backend.daemon_control() else {
+        return false;
+    };
+    match dc.request_shutdown(graceful, !graceful).await {
+        Ok((accepted, detail)) => {
+            state.runtime_info = backend.runtime_info();
+            if accepted {
+                state.daemon_status_info = None;
+                state.daemon_background_jobs.clear();
+                state.set_banner(StatusLevel::Success, detail);
+            } else {
+                state.set_banner(StatusLevel::Warning, detail);
+            }
+            true
+        }
+        Err(err) => {
+            state.runtime_info = backend.runtime_info();
+            if !matches!(state.runtime_info.mode, BackendMode::Daemon { .. }) {
+                state.daemon_status_info = None;
+                state.daemon_background_jobs.clear();
+            }
+            state.set_banner(StatusLevel::Error, err.to_string());
+            true
+        }
+    }
 }
 
 fn render_clean_report_markdown(state: &AppState) -> String {

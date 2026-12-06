@@ -438,6 +438,10 @@ pub enum CoreCommand {
     ScanGitHygiene {
         roots: Vec<PathBuf>,
     },
+    OptimizeGitRepos {
+        targets: Vec<broomie_cleaners::GitRepoOptimizeRequest>,
+        dry_run: bool,
+    },
     ScanDevInfra,
     AuditPersistence {
         hide_verified_os: bool,
@@ -470,9 +474,14 @@ pub enum CoreCommand {
         scanned_bytes: u64,
         cloud_apparent_bytes: u64,
     },
+    InspectCollectorBasketRisks {
+        items: Vec<BasketItem>,
+    },
     CleanCollectorBasket {
         items: Vec<BasketItem>,
         mode: DeletionMode,
+        #[serde(default)]
+        allow_nested_project_markers: bool,
     },
     PlanUniversalUpgrade {
         policy_override: Option<UpgradePolicy>,
@@ -560,6 +569,13 @@ pub enum CoreCommand {
     InspectPackageDiskOwnership {
         root: PathBuf,
         max_files: usize,
+    },
+    InspectActiveCleanBlockers {
+        items: Vec<CleanItem>,
+    },
+    QuitBlockingProcesses {
+        targets: Vec<crate::process_quit::QuitProcessTarget>,
+        force: bool,
     },
 }
 
@@ -875,6 +891,10 @@ impl CoreCommand {
                 "broomie_cleaners::git_hygiene",
                 "Dev / Git Hygiene -> ScanGitHygiene",
             ),
+            Self::OptimizeGitRepos { .. } => (
+                "broomie_cleaners::git_hygiene",
+                "Dev / Git Hygiene -> OptimizeGitRepos",
+            ),
             Self::ScanDevInfra => ("broomie_cleaners::dev_infra", "Dev / Infra -> ScanDevInfra"),
             Self::AuditPersistence { .. } => (
                 "broomie_analyzer::persistence",
@@ -915,6 +935,10 @@ impl CoreCommand {
             Self::InspectVolumeSpaceBreakdown { .. } => (
                 "broomie_analyzer::space_lens",
                 "Disk / Space Lens -> InspectVolumeSpaceBreakdown",
+            ),
+            Self::InspectCollectorBasketRisks { .. } => (
+                "broomie_core::safety",
+                "Disk / Collector Basket -> InspectCollectorBasketRisks",
             ),
             Self::CleanCollectorBasket { .. } => (
                 "broomie_analyzer::space_lens",
@@ -1015,6 +1039,14 @@ impl CoreCommand {
             Self::InspectPackageDiskOwnership { .. } => (
                 "broomie_analyzer::pkg_lens",
                 "Disk / Package Lens -> InspectPackageDiskOwnership",
+            ),
+            Self::InspectActiveCleanBlockers { .. } => (
+                "broomie_core::process_quit",
+                "Cleaner -> InspectActiveCleanBlockers",
+            ),
+            Self::QuitBlockingProcesses { .. } => (
+                "broomie_core::process_quit",
+                "Cleaner -> QuitBlockingProcesses",
             ),
         }
     }
@@ -1209,6 +1241,7 @@ pub enum CoreEvent {
     AiModelsReady(Box<broomie_cleaners::AiModelInventory>),
     AgentStorageReady(Box<broomie_cleaners::AgentStorageReport>),
     GitHygieneReady(Box<broomie_cleaners::GitHygieneReport>),
+    GitReposOptimized(broomie_cleaners::GitOptimizeSummary),
     DevInfraReady(Box<DevInfraInventory>),
     PersistenceAuditReady(Box<broomie_analyzer::PersistenceAuditReport>),
     VirusTotalHashReady(VirusTotalHashVerdict),
@@ -1263,6 +1296,9 @@ pub enum CoreEvent {
         dry_run: bool,
     },
     PackageOwnershipReady(Box<broomie_analyzer::PackageOwnershipReport>),
+    CollectorBasketRisksReady(Vec<crate::safety::BasketItemRiskReport>),
+    ActiveCleanBlockers(crate::process_quit::ActiveCleanBlockersReport),
+    QuitBlockingProcessesCompleted(crate::process_quit::QuitBlockingReport),
     Error(String),
 }
 

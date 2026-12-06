@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub use client::{
-    DaemonClientConfig, DaemonCoreBackend, DaemonUpdatePrepOutcome, connect_existing,
-    connect_or_fallback, connect_or_spawn, ensure_daemon_pid_stopped, force_stop_running_daemon,
-    prepare_daemon_for_self_update, resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with,
+    DaemonClientConfig, DaemonCoreBackend, DaemonUpdatePrepOutcome, RecoveryTimings,
+    connect_existing, connect_or_fallback, connect_or_spawn, ensure_daemon_pid_stopped,
+    force_stop_running_daemon, is_idempotent_retryable_command, prepare_daemon_for_self_update,
+    resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with,
 };
 pub use protocol::{
     BackgroundJobInfo, BackgroundJobState, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,

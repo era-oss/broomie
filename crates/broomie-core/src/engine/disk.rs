@@ -13,7 +13,6 @@ use broomie_analyzer::{
     find_media_duplicates, inspect_volume_space_breakdown, scan_disk_tree,
     scan_disk_tree_with_progress,
 };
-use broomie_cleaners::CleanItem;
 use broomie_storage::{AuditRecord, DiskSnapshotRecord, DiskSnapshotSummary};
 use chrono::Utc;
 use tokio::sync::mpsc;
@@ -24,7 +23,7 @@ use crate::error::{BroomieError, SafetyError};
 use crate::events::CoreEvent;
 use crate::hidden_insights::{HiddenSpaceInsightAction, execute_hidden_space_insight_action};
 use crate::media_cache::StorageMediaHashCache;
-use crate::safety::{SafetyGuard, clean_item_from_basket_item, clean_item_from_duplicate_path};
+use crate::safety::{SafetyGuard, clean_item_from_duplicate_path};
 
 use super::RealCoreBackend;
 
@@ -49,7 +48,7 @@ impl RealCoreBackend {
         let cancel_bg = cancel.clone();
         let events_bg = events.clone();
         let root_bg = root.clone();
-        let (tree, cloud_stats) = tokio::task::spawn_blocking(move || {
+        let (mut tree, cloud_stats) = tokio::task::spawn_blocking(move || {
             let progress_cb = |progress: broomie_analyzer::DiskScanProgress| {
                 drop(events_bg.try_send(CoreEvent::ScanProgress {
                     module_id: "disk_tree".to_string(),
@@ -61,6 +60,20 @@ impl RealCoreBackend {
         })
         .await
         .map_err(|e| BroomieError::Other(format!("disk scan join error: {e}")))??;
+
+        let before_nodes = broomie_analyzer::count_disk_tree_nodes(&tree);
+        if broomie_analyzer::compact_disk_tree_for_ipc(
+            &mut tree,
+            broomie_analyzer::MAX_IPC_DISK_TREE_NODES,
+        ) {
+            let after_nodes = broomie_analyzer::count_disk_tree_nodes(&tree);
+            tracing::debug!(
+                root = %root.display(),
+                before_nodes,
+                after_nodes,
+                "compacted disk tree to stay within IPC frame node budget"
+            );
+        }
 
         {
             let mut guard = self
@@ -194,15 +207,16 @@ impl RealCoreBackend {
         let existing_storage = self.storage.clone();
         let read_only = self.read_only;
         let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
         let cancel_bg = cancel.clone();
         let report =
             tokio::task::spawn_blocking(move || -> Result<MediaDuplicateReport, BroomieError> {
                 let storage = if let Some(db) = existing_storage {
                     Some(db)
                 } else if read_only {
-                    super::open_storage_ro_graceful(&db_path)?.map(Arc::new)
+                    super::open_storage_ro_graceful(&db_path, Some(&blocked))?.map(Arc::new)
                 } else {
-                    super::open_storage_rw_graceful(&db_path)?.map(Arc::new)
+                    super::open_storage_rw_graceful(&db_path, Some(&blocked))?.map(Arc::new)
                 };
                 let cache = StorageMediaHashCache::new(storage, read_only);
                 Ok(find_media_duplicates(
@@ -468,9 +482,11 @@ impl RealCoreBackend {
     ) -> Result<(), BroomieError> {
         let existing_storage = self.storage.clone();
         let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
         let snapshots = tokio::task::spawn_blocking(
             move || -> Result<Vec<DiskSnapshotSummary>, BroomieError> {
-                let storage = super::open_storage_or_read_only(existing_storage, &db_path)?;
+                let storage =
+                    super::open_storage_or_read_only(existing_storage, &db_path, &blocked)?;
                 let Some(db) = storage else {
                     return Ok(Vec::new());
                 };
@@ -496,11 +512,13 @@ impl RealCoreBackend {
     ) -> Result<(), BroomieError> {
         let existing_storage = self.storage.clone();
         let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
         let cancel_bg = cancel.clone();
 
         let diff =
             tokio::task::spawn_blocking(move || -> Result<DiskSnapshotDiff, BroomieError> {
-                let storage = super::open_storage_or_read_only(existing_storage, &db_path)?;
+                let storage =
+                    super::open_storage_or_read_only(existing_storage, &db_path, &blocked)?;
                 let db = storage.ok_or_else(|| {
                     BroomieError::NotFound(format!("disk snapshot `{before_id}` not found"))
                 })?;
@@ -572,6 +590,7 @@ impl RealCoreBackend {
         let guard = self.guard.clone();
         let existing_storage = self.storage.clone();
         let db_path = self.paths.broomie_telemetry_db();
+        let blocked = self.storage_newer_schema_blocked.clone();
         let cancel_bg = cancel.clone();
         let out_bg = out_path.clone();
 
@@ -588,7 +607,8 @@ impl RealCoreBackend {
             }
 
             let tree = if let Some(sid) = snapshot_id {
-                let storage = super::open_storage_or_read_only(existing_storage, &db_path)?;
+                let storage =
+                    super::open_storage_or_read_only(existing_storage, &db_path, &blocked)?;
                 let db = storage.ok_or_else(|| {
                     BroomieError::NotFound(format!("disk snapshot `{sid}` not found"))
                 })?;
@@ -683,19 +703,70 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    pub(super) async fn cmd_inspect_collector_basket_risks(
+        &self,
+        items: Vec<BasketItem>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        let guard = self.guard.clone();
+        let cancel_bg = cancel.clone();
+        let reports = tokio::task::spawn_blocking(move || {
+            guard.inspect_basket_item_risks(&items, &cancel_bg)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("inspect basket risks join error: {e}")))??;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::CollectorBasketRisksReady(reports)).await;
+        Ok(())
+    }
+
     pub(super) async fn cmd_clean_collector_basket(
         &self,
         items: Vec<BasketItem>,
         mode: DeletionMode,
+        allow_nested_project_markers: bool,
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
         if self.read_only {
             return Err(BroomieError::Other("backend is read-only".to_string()));
         }
-        let clean_items: Vec<CleanItem> = items.iter().map(clean_item_from_basket_item).collect();
-        self.cmd_clean_items(clean_items, mode, false, events, cancel)
-            .await
+        let guard = self.guard.clone();
+        let inspector = self.inspector.clone();
+        let storage = self.storage.clone();
+        let cancel_bg = cancel.clone();
+        let events_bg = events.clone();
+
+        let summary = tokio::task::spawn_blocking(move || {
+            guard.execute_user_basket_clean_with_progress(
+                &items,
+                mode,
+                allow_nested_project_markers,
+                inspector.as_ref(),
+                storage.as_deref(),
+                &cancel_bg,
+                Some(&|completed, total, freed_bytes| {
+                    if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                        completed,
+                        total,
+                        freed_bytes,
+                    }) {
+                        tracing::trace!(%err, "collector basket clean progress event dropped");
+                    }
+                }),
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("clean collector basket join error: {e}")))??;
+
+        if mode != DeletionMode::DryRun && summary.succeeded_count > 0 {
+            self.invalidate_disk_scan_metrics();
+        }
+        Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+        Ok(())
     }
 }
 

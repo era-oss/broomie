@@ -47,9 +47,28 @@ pub(crate) fn format_optimize_dry_run_detail(
             "Dry-run: would execute `{cmd_display}` (`paccache {flag}` runs without sudo)"
         );
     }
-    if rec_id == "opt.storage.btrfs_metadata_balance" {
+    if let Some(rest) = rec_id.strip_prefix("opt.storage.btrfs_metadata_balance")
+        && (rest.is_empty() || rest.starts_with(':'))
+    {
+        let mp = rest.strip_prefix(':').unwrap_or("/");
         return format!(
-            "Dry-run (manual-only light metadata balance): would execute `{cmd_display}` after `btrfs balance status /` pre-flight check"
+            "Dry-run (manual-only light metadata balance): would execute `{cmd_display}` after `btrfs balance status {mp}` pre-flight check"
+        );
+    }
+    if let Some(rest) = rec_id.strip_prefix("opt.storage.btrfs_health")
+        && (rest.is_empty() || rest.starts_with(':'))
+    {
+        let mp = rest.strip_prefix(':').unwrap_or("/");
+        return format!(
+            "Dry-run (heavy-I/O filtered data+metadata balance): would execute `{cmd_display}` after `btrfs balance status {mp}` pre-flight check"
+        );
+    }
+    if let Some(rest) = rec_id.strip_prefix("opt.storage.btrfs_resize_max")
+        && (rest.is_empty() || rest.starts_with(':'))
+    {
+        let mp = rest.strip_prefix(':').unwrap_or("/");
+        return format!(
+            "Dry-run (online Btrfs resize max): would check `btrfs balance status {mp}`, execute `{cmd_display}`, and follow with discrete `fstrim -v {mp}` if discard is supported"
         );
     }
     format!("Dry-run: would execute `{cmd_display}`")

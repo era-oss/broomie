@@ -19,14 +19,17 @@ pub use dns_network::{
     evaluate_hardware_health_recommendation, is_vpn_active_from_routes,
     parse_systemd_resolved_active, should_vacuum_sqlite,
 };
+pub(crate) use linux::btrfs_mount_supports_discard;
 pub use linux::{
-    BlockDiscardInfo, BtrfsMountInfo, BtrfsUsageMetrics, DiscardableMountInfo, LuksDiscardFinding,
-    PaccacheDryRunSummary, build_fstrim_now_recommendation, build_paccache_recommendations,
-    detect_vm_hypervisor_from_strings, evaluate_btrfs_metadata_balance,
-    evaluate_btrfs_snapshot_advisory, evaluate_btrfs_snapshot_advisory_with_audit,
-    has_journald_size_cap, parse_btrfs_mounts_missing_discard, parse_btrfs_usage_bytes,
-    parse_btrfs_usage_metadata, parse_desktop_exec_binary, parse_discardable_mounts,
-    parse_failed_systemd_units, parse_fstrim_timer_needs_enable, parse_luks_missing_discard,
+    BTRFS_RESIZE_SLACK_THRESHOLD_BYTES, BlockDiscardInfo, BtrfsMountInfo, BtrfsUsageMetrics,
+    DiscardableMountInfo, LuksDiscardFinding, PaccacheDryRunSummary,
+    build_fstrim_now_recommendation, build_paccache_recommendations,
+    detect_vm_hypervisor_from_strings, evaluate_btrfs_health_balance,
+    evaluate_btrfs_metadata_balance, evaluate_btrfs_resize_max, evaluate_btrfs_snapshot_advisory,
+    evaluate_btrfs_snapshot_advisory_with_audit, has_journald_size_cap,
+    parse_btrfs_mounts_missing_discard, parse_btrfs_usage_bytes, parse_btrfs_usage_metadata,
+    parse_desktop_exec_binary, parse_discardable_mounts, parse_failed_systemd_units,
+    parse_fstrim_timer_needs_enable, parse_fstrim_verbose_summary, parse_luks_missing_discard,
     parse_paccache_dry_run_output, probe_paccache_dry_run_preview, should_recommend_btrfs_balance,
 };
 pub use macos::{
@@ -50,9 +53,10 @@ use dns_network::{
     WindowsDnsFlushRule,
 };
 use linux::{
-    BtrfsDiscardRule, BtrfsHealthRule, BtrfsMetadataBalanceRule, BtrfsSnapshotsAdvisoryRule,
-    FstrimNowRule, FstrimTimerRule, JournaldCapRule, LinuxBrokenDesktopEntriesRule,
-    LinuxFailedSystemdUnitsRule, LuksDiscardRule, PacmanCacheRule, VmDiscardAdvisoryRule,
+    BtrfsDiscardRule, BtrfsHealthRule, BtrfsMetadataBalanceRule, BtrfsResizeMaxRule,
+    BtrfsSnapshotsAdvisoryRule, FstrimNowRule, FstrimTimerRule, JournaldCapRule,
+    LinuxBrokenDesktopEntriesRule, LinuxFailedSystemdUnitsRule, LuksDiscardRule, PacmanCacheRule,
+    VmDiscardAdvisoryRule,
 };
 use macos::{
     MacosColimaFstrimRule, MacosCorruptPlistsRule, MacosDsStoreNetworkRule,
@@ -216,6 +220,7 @@ impl OptimizationRegistry {
         reg.register(Box::new(VmDiscardAdvisoryRule));
         reg.register(Box::new(BtrfsHealthRule));
         reg.register(Box::new(BtrfsMetadataBalanceRule));
+        reg.register(Box::new(BtrfsResizeMaxRule));
         reg.register(Box::new(BtrfsSnapshotsAdvisoryRule));
         reg.register(Box::new(PacmanCacheRule));
         reg.register(Box::new(JournaldCapRule));
@@ -295,7 +300,7 @@ pub(super) fn elevation_if_user(
     }
 }
 
-pub(super) fn has_in_path(bin_name: &str) -> bool {
+pub(crate) fn has_in_path(bin_name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
@@ -314,7 +319,7 @@ pub(super) fn has_in_path(bin_name: &str) -> bool {
     false
 }
 
-pub(super) fn probe_command_output(
+pub(crate) fn probe_command_output(
     program: &str,
     args: &[&str],
     timeout: Duration,

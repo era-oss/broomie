@@ -9,19 +9,29 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use broomie_platform::{
+    ProcessInfo, collect_mount_points_under, is_container_or_vm_storage_path,
+    is_read_only_filesystem, path_device_id,
+};
 use jwalk::WalkDirGeneric;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::fs_util::{is_protected_cleaner_target, is_real_dir, make_item_id, measure_path};
+use crate::fs_util::{
+    is_protected_cleaner_target, is_real_dir, make_item_id, measure_path, normalize_proc_token,
+};
 use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const BLOAT_GIT_DIR_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
 const BLOAT_LFS_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
+const BLOAT_GARBAGE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
+const BLOAT_COMMIT_GRAPH_MIN_OBJECTS_BYTES: u64 = 50 * 1024 * 1024;
 const BLOAT_LOOSE_OBJECTS_THRESHOLD: u64 = 256;
+const BLOAT_PACK_COUNT_THRESHOLD: usize = 4;
 
 /// Metadata for a linked Git worktree registered under `<repo_root>/.git/worktrees/*`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +58,15 @@ pub struct GitWorktreeInfo {
     pub untracked_count: usize,
     #[serde(default)]
     pub is_unmerged: bool,
+    /// Number of commits on this branch ahead of its upstream tracking branch (`@{u}..HEAD`).
+    #[serde(default)]
+    pub ahead_count: usize,
+    /// `true` when `index.lock` or an active merge/rebase/cherry-pick/revert state exists.
+    #[serde(default)]
+    pub has_active_lock: bool,
+    /// Active `git` process PIDs currently running inside this worktree checkout/admin directory.
+    #[serde(default)]
+    pub active_git_pids: Vec<u32>,
 }
 
 impl GitWorktreeInfo {
@@ -76,20 +95,24 @@ impl GitWorktreeInfo {
 
     /// Returns `true` if this worktree is eligible for explicit user selection and removal.
     ///
-    /// Primary repository checkouts, locked worktrees, active-CWD worktrees, and protected paths
-    /// are strictly excluded.
+    /// Primary repository checkouts, locked worktrees, lock-file/active-git checkouts,
+    /// active-CWD worktrees, and protected paths are strictly excluded.
     pub fn is_removable(&self) -> bool {
         !self.is_primary_worktree()
             && !self.is_locked
+            && !self.has_active_lock
+            && self.active_git_pids.is_empty()
             && !is_active_cwd(&self.worktree_path)
             && !is_protected_cleaner_target(&self.worktree_path)
             && !(self.is_orphaned && is_protected_cleaner_target(&self.gitdir_admin_path))
     }
 
     /// Returns `true` if this worktree is safe for bulk "Select All" (never selects primary,
-    /// locked, dirty, or non-orphaned unmerged worktrees).
+    /// locked, dirty, unpushed, or non-orphaned unmerged worktrees).
     pub fn is_safe_for_select_all(&self) -> bool {
-        self.is_removable() && !self.is_dirty && (self.is_orphaned || !self.is_unmerged)
+        self.is_removable()
+            && !self.is_dirty
+            && (self.is_orphaned || (!self.is_unmerged && self.ahead_count == 0))
     }
 
     /// Returns `true` if this worktree should be auto-selected on scan completion (orphaned &
@@ -112,7 +135,7 @@ fn same_worktree_path(a: &Path, b: &Path) -> bool {
 }
 
 /// Disk bloat and working-tree status summary for a Git repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitRepoBloatInfo {
     pub repo_root: PathBuf,
     pub git_dir_bytes: u64,
@@ -124,6 +147,380 @@ pub struct GitRepoBloatInfo {
     pub stash_count: usize,
     pub branch: Option<String>,
     pub recommendations: Vec<String>,
+    /// Total bytes occupied by packfiles under `.git/objects/pack`.
+    #[serde(default)]
+    pub pack_bytes: u64,
+    /// Number of `.pack` files under `.git/objects/pack`.
+    #[serde(default)]
+    pub pack_count: usize,
+    /// Reclaimable temporary/garbage bytes reported by `git count-objects -v` (`size-garbage`).
+    #[serde(default)]
+    pub garbage_bytes: u64,
+    /// Whether `.git/objects/info/commit-graph` (or multi-pack commit-graph chain) is present.
+    #[serde(default)]
+    pub has_commit_graph: bool,
+    /// `true` when `.git` contains `index.lock`, `gc.pid`, or an active merge/rebase/bisect state.
+    #[serde(default)]
+    pub has_active_lock: bool,
+    /// `true` when `.git/worktrees` contains at least one orphaned/prunable entry.
+    #[serde(default)]
+    pub has_orphaned_worktrees: bool,
+    /// Active `git` process PIDs currently running against this repository.
+    #[serde(default)]
+    pub active_git_pids: Vec<u32>,
+}
+
+impl GitRepoBloatInfo {
+    /// Returns `true` when this repository qualifies as bloated or in need of maintenance.
+    pub fn is_bloated(&self) -> bool {
+        self.git_dir_bytes >= BLOAT_GIT_DIR_THRESHOLD_BYTES
+            || self.objects_bytes >= BLOAT_GIT_DIR_THRESHOLD_BYTES
+            || self.lfs_bytes >= BLOAT_LFS_THRESHOLD_BYTES
+            || self.loose_objects_estimate >= BLOAT_LOOSE_OBJECTS_THRESHOLD
+            || self.pack_count > BLOAT_PACK_COUNT_THRESHOLD
+            || self.garbage_bytes >= BLOAT_GARBAGE_THRESHOLD_BYTES
+            || self.has_orphaned_worktrees
+            || (!self.has_commit_graph
+                && self.objects_bytes >= BLOAT_COMMIT_GRAPH_MIN_OBJECTS_BYTES)
+    }
+
+    /// Returns `true` when running non-destructive optimization (`gc`/`repack`/commit-graph/prune)
+    /// is safe against lock/process/protected-path constraints.
+    pub fn is_safe_to_optimize(&self) -> bool {
+        !self.has_active_lock
+            && self.active_git_pids.is_empty()
+            && !is_protected_cleaner_target(&self.repo_root)
+    }
+}
+
+/// Optimization depth preset for large or fragmented Git repositories.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum GitRepoOptimizePreset {
+    /// Safe everyday maintenance: `worktree prune` (if needed), `gc --auto` (or `--prune=14.days.ago`
+    /// when bloated), and `commit-graph write --reachable --changed-paths`.
+    #[default]
+    StandardSafe,
+    /// Full delta compaction: `worktree prune` (if needed), `repack -a -d -f --depth=50 --window=250`,
+    /// `gc --prune=14.days.ago`, and `commit-graph write --reachable --changed-paths`.
+    DeepRepack,
+    /// Prunes stale local Git LFS cache versions (`git lfs prune`) alongside standard safe GC.
+    LfsPrune,
+}
+
+/// Target request passed to `CoreCommand::OptimizeGitRepos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRepoOptimizeRequest {
+    pub repo_root: PathBuf,
+    #[serde(default)]
+    pub preset: GitRepoOptimizePreset,
+}
+
+/// Per-repository result produced after optimizing a Git repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRepoOptimizeOutcome {
+    pub repo_root: PathBuf,
+    pub preset: GitRepoOptimizePreset,
+    pub succeeded: bool,
+    pub skipped_reason: Option<String>,
+    pub error: Option<String>,
+    pub before_git_bytes: u64,
+    pub after_git_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub loose_before: u64,
+    pub loose_after: u64,
+    pub commands_run: Vec<String>,
+}
+
+/// Aggregate summary returned by `CoreEvent::GitReposOptimized`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitOptimizeSummary {
+    pub dry_run: bool,
+    pub attempted: usize,
+    pub succeeded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub total_before_bytes: u64,
+    pub total_after_bytes: u64,
+    pub total_reclaimed_bytes: u64,
+    pub outcomes: Vec<GitRepoOptimizeOutcome>,
+}
+
+/// Plans exact allowlisted `git -C <repo_root> ...` argument vectors for optimizing `repo`.
+pub fn plan_git_repo_optimize_commands(
+    repo: &GitRepoBloatInfo,
+    preset: GitRepoOptimizePreset,
+) -> Vec<Vec<String>> {
+    let repo_arg = repo.repo_root.to_string_lossy().into_owned();
+    let mut cmds = Vec::new();
+    if repo.has_orphaned_worktrees {
+        cmds.push(vec![
+            "-C".to_string(),
+            repo_arg.clone(),
+            "worktree".to_string(),
+            "prune".to_string(),
+        ]);
+    }
+    let needs_full_gc = repo.git_dir_bytes >= BLOAT_GIT_DIR_THRESHOLD_BYTES
+        || repo.objects_bytes >= BLOAT_GIT_DIR_THRESHOLD_BYTES
+        || repo.loose_objects_estimate >= BLOAT_LOOSE_OBJECTS_THRESHOLD
+        || repo.pack_count > BLOAT_PACK_COUNT_THRESHOLD
+        || repo.garbage_bytes > 0;
+    match preset {
+        GitRepoOptimizePreset::StandardSafe => {
+            if needs_full_gc {
+                cmds.push(vec![
+                    "-C".to_string(),
+                    repo_arg.clone(),
+                    "gc".to_string(),
+                    "--prune=14.days.ago".to_string(),
+                ]);
+            } else {
+                cmds.push(vec![
+                    "-C".to_string(),
+                    repo_arg.clone(),
+                    "gc".to_string(),
+                    "--auto".to_string(),
+                ]);
+            }
+        }
+        GitRepoOptimizePreset::DeepRepack => {
+            cmds.push(vec![
+                "-C".to_string(),
+                repo_arg.clone(),
+                "repack".to_string(),
+                "-a".to_string(),
+                "-d".to_string(),
+                "-f".to_string(),
+                "--depth=50".to_string(),
+                "--window=250".to_string(),
+            ]);
+            cmds.push(vec![
+                "-C".to_string(),
+                repo_arg.clone(),
+                "gc".to_string(),
+                "--prune=14.days.ago".to_string(),
+            ]);
+        }
+        GitRepoOptimizePreset::LfsPrune => {
+            if repo.lfs_bytes > 0 {
+                cmds.push(vec![
+                    "-C".to_string(),
+                    repo_arg.clone(),
+                    "lfs".to_string(),
+                    "prune".to_string(),
+                ]);
+            }
+            if needs_full_gc {
+                cmds.push(vec![
+                    "-C".to_string(),
+                    repo_arg.clone(),
+                    "gc".to_string(),
+                    "--prune=14.days.ago".to_string(),
+                ]);
+            } else {
+                cmds.push(vec![
+                    "-C".to_string(),
+                    repo_arg.clone(),
+                    "gc".to_string(),
+                    "--auto".to_string(),
+                ]);
+            }
+        }
+    }
+    cmds.push(vec![
+        "-C".to_string(),
+        repo_arg,
+        "commit-graph".to_string(),
+        "write".to_string(),
+        "--reachable".to_string(),
+        "--changed-paths".to_string(),
+    ]);
+    cmds
+}
+
+/// Returns PIDs of active `git` processes whose working directory or command arguments reference `target_root`.
+pub fn find_active_git_pids_for_path(processes: &[ProcessInfo], target_root: &Path) -> Vec<u32> {
+    if target_root.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let canon_root = std::fs::canonicalize(target_root).ok();
+    let mut pids = Vec::new();
+    for proc_info in processes {
+        let exe_name = proc_info
+            .exe
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or(&proc_info.name);
+        let norm_proc = normalize_proc_token(&proc_info.name);
+        let norm_exe = normalize_proc_token(exe_name);
+        let is_git = norm_proc == "git"
+            || norm_proc.starts_with("git-")
+            || norm_exe == "git"
+            || norm_exe.starts_with("git-");
+        if !is_git {
+            continue;
+        }
+        let matches_path = |candidate: &Path| -> bool {
+            if candidate == target_root || candidate.starts_with(target_root) {
+                return true;
+            }
+            if let Some(root_c) = &canon_root {
+                if candidate == root_c || candidate.starts_with(root_c) {
+                    return true;
+                }
+                if let Ok(cand_c) = std::fs::canonicalize(candidate) {
+                    return cand_c == *root_c || cand_c.starts_with(root_c);
+                }
+            }
+            false
+        };
+        let cwd_match = proc_info.cwd.as_deref().is_some_and(matches_path);
+        let arg_match = proc_info
+            .cmd
+            .iter()
+            .any(|arg| !arg.is_empty() && matches_path(Path::new(arg)));
+        if cwd_match || arg_match {
+            pids.push(proc_info.pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// Checks whether a `.git` or `.git/worktrees/<name>` directory currently holds active lock or operation markers.
+pub fn has_git_lock_markers(git_or_admin_dir: &Path) -> bool {
+    if !git_or_admin_dir.is_dir() {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "index.lock",
+        "gc.pid",
+        "packed-refs.lock",
+        "shallow.lock",
+        "config.lock",
+        "HEAD.lock",
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+    ];
+    MARKERS
+        .iter()
+        .any(|marker| std::fs::symlink_metadata(git_or_admin_dir.join(marker)).is_ok())
+}
+
+/// Inspects live bloat metrics, lock markers, and active git PIDs for a single repository root.
+pub fn inspect_single_git_repo(
+    repo_root: &Path,
+    processes: &[ProcessInfo],
+    cancel: &CancellationToken,
+) -> Option<GitRepoBloatInfo> {
+    inspect_single_git_repo_with_worktrees(repo_root, processes, cancel).map(|(repo, _)| repo)
+}
+
+fn inspect_single_git_repo_with_worktrees(
+    repo_root: &Path,
+    processes: &[ProcessInfo],
+    cancel: &CancellationToken,
+) -> Option<(GitRepoBloatInfo, Vec<GitWorktreeInfo>)> {
+    let git_dir = repo_root.join(".git");
+    if !is_real_dir(&git_dir) {
+        return None;
+    }
+
+    let repo_worktrees = inspect_worktrees(repo_root, &git_dir, processes, cancel);
+    let has_orphaned_worktrees = repo_worktrees
+        .iter()
+        .any(|w| w.is_orphaned && w.is_prunable);
+
+    let git_dir_bytes = measure_path(&git_dir, cancel).map(|(b, _)| b).unwrap_or(0);
+    let objects_dir = git_dir.join("objects");
+    let objects_bytes = measure_path(&objects_dir, cancel)
+        .map(|(b, _)| b)
+        .unwrap_or(0);
+    let lfs_bytes = measure_path(&git_dir.join("lfs").join("objects"), cancel)
+        .map(|(b, _)| b)
+        .unwrap_or(0);
+    let fs_loose = count_loose_objects(&objects_dir, cancel);
+    let (fs_pack_bytes, fs_pack_count) = inspect_pack_dir(&objects_dir.join("pack"), cancel);
+    let count_obj = inspect_git_count_objects(repo_root);
+    let loose_objects_estimate = fs_loose.max(count_obj.loose_count);
+    let pack_bytes = fs_pack_bytes.max(count_obj.pack_bytes);
+    let pack_count = fs_pack_count.max(count_obj.pack_count);
+    let garbage_bytes = count_obj.garbage_bytes;
+    let has_commit_graph = detect_commit_graph(&objects_dir);
+    let has_active_lock =
+        has_git_lock_markers(&git_dir) || repo_worktrees.iter().any(|wt| wt.has_active_lock);
+    let mut active_git_pids = find_active_git_pids_for_path(processes, repo_root);
+    for wt in &repo_worktrees {
+        active_git_pids.extend(wt.active_git_pids.iter().copied());
+    }
+    active_git_pids.sort_unstable();
+    active_git_pids.dedup();
+
+    let stash_count = count_stashes(&git_dir);
+    let dirty = inspect_git_dirty_state(repo_root, &git_dir);
+    let branch = dirty.branch.or_else(|| read_head_branch(&git_dir));
+
+    let mut recommendations = Vec::new();
+    if loose_objects_estimate >= BLOAT_LOOSE_OBJECTS_THRESHOLD {
+        recommendations.push(format!(
+            "Run `git gc --auto` ({loose_objects_estimate} loose objects in .git/objects)"
+        ));
+    }
+    if pack_count > BLOAT_PACK_COUNT_THRESHOLD {
+        recommendations.push(format!(
+            "Repack {pack_count} fragmented pack files into a single packed store"
+        ));
+    }
+    if objects_bytes >= BLOAT_GIT_DIR_THRESHOLD_BYTES {
+        recommendations.push(
+            "Large .git/objects pack store; run `git count-objects -vH` or Deep Repack".to_string(),
+        );
+    }
+    if garbage_bytes >= BLOAT_GARBAGE_THRESHOLD_BYTES {
+        recommendations.push(format!(
+            "Run `git gc` to reclaim {garbage_bytes} B of temporary/garbage pack objects"
+        ));
+    }
+    if !has_commit_graph && objects_bytes >= BLOAT_COMMIT_GRAPH_MIN_OBJECTS_BYTES {
+        recommendations
+            .push("Write `.git/objects/info/commit-graph` for faster git log/status".to_string());
+    }
+    if lfs_bytes >= BLOAT_LFS_THRESHOLD_BYTES {
+        recommendations
+            .push("Run `git lfs prune` to remove old local Git LFS object versions".to_string());
+    }
+    if has_orphaned_worktrees {
+        recommendations
+            .push("Run `git worktree prune` to clean orphaned .git/worktrees metadata".to_string());
+    }
+
+    let info = GitRepoBloatInfo {
+        repo_root: repo_root.to_path_buf(),
+        git_dir_bytes,
+        objects_bytes,
+        lfs_bytes,
+        loose_objects_estimate,
+        is_dirty: dirty.is_dirty,
+        untracked_count: dirty.untracked_count,
+        stash_count,
+        branch,
+        recommendations,
+        pack_bytes,
+        pack_count,
+        garbage_bytes,
+        has_commit_graph,
+        has_active_lock,
+        has_orphaned_worktrees,
+        active_git_pids,
+    };
+    Some((info, repo_worktrees))
 }
 
 /// Aggregated Git repository bloat and orphaned worktree report.
@@ -147,6 +544,30 @@ pub(crate) struct GitDirtyContext {
 /// Scans `roots` for Git repositories, `.git` object/LFS bloat, and orphaned `.git/worktrees/*`
 /// admin entries without mutating any repository.
 pub fn scan_git_hygiene(roots: &[PathBuf], cancel: &CancellationToken) -> GitHygieneReport {
+    let resolved_home = broomie_platform::StandardPaths::resolve()
+        .ok()
+        .map(|p| p.home);
+    scan_git_hygiene_with_home(roots, resolved_home.as_deref(), cancel)
+}
+
+/// Scans `roots` for Git repositories using an explicit `home` directory for `$HOME`-relative
+/// container/VM runtime storage exclusions (such as `$HOME/OrbStack` or `$HOME/.colima`).
+pub fn scan_git_hygiene_with_home(
+    roots: &[PathBuf],
+    home: Option<&Path>,
+    cancel: &CancellationToken,
+) -> GitHygieneReport {
+    scan_git_hygiene_with_processes(roots, home, &[], cancel)
+}
+
+/// Scans `roots` for Git repositories and worktrees with live OS `processes` awareness so
+/// active `git` processes can be surfaced and guarded on both repositories and worktrees.
+pub fn scan_git_hygiene_with_processes(
+    roots: &[PathBuf],
+    home: Option<&Path>,
+    processes: &[ProcessInfo],
+    cancel: &CancellationToken,
+) -> GitHygieneReport {
     if cancel.is_cancelled() {
         return GitHygieneReport::default();
     }
@@ -161,7 +582,7 @@ pub fn scan_git_hygiene(roots: &[PathBuf], cancel: &CancellationToken) -> GitHyg
         if !is_real_dir(root) {
             continue;
         }
-        for repo_root in discover_git_repos(root, cancel) {
+        for repo_root in discover_git_repos(root, home, cancel) {
             if seen_repos.insert(repo_root.clone()) {
                 repo_roots.push(repo_root);
             }
@@ -178,76 +599,23 @@ pub fn scan_git_hygiene(roots: &[PathBuf], cancel: &CancellationToken) -> GitHyg
         if cancel.is_cancelled() {
             return GitHygieneReport::default();
         }
-        let git_dir = repo_root.join(".git");
-        if !is_real_dir(&git_dir) {
+        let Some((repo_info, repo_worktrees)) =
+            inspect_single_git_repo_with_worktrees(&repo_root, processes, cancel)
+        else {
             continue;
-        }
-
-        let repo_worktrees = inspect_worktrees(&repo_root, &git_dir, cancel);
-        let has_orphaned_wt = repo_worktrees.iter().any(|w| w.is_orphaned);
+        };
         for wt in &repo_worktrees {
             if wt.is_orphaned {
                 total_orphaned_worktree_bytes =
                     total_orphaned_worktree_bytes.saturating_add(wt.size_bytes);
             }
         }
+        if repo_info.is_bloated() {
+            total_bloated_git_bytes =
+                total_bloated_git_bytes.saturating_add(repo_info.git_dir_bytes);
+        }
         worktrees.extend(repo_worktrees);
-
-        let git_dir_bytes = measure_path(&git_dir, cancel).map(|(b, _)| b).unwrap_or(0);
-        let objects_bytes = measure_path(&git_dir.join("objects"), cancel)
-            .map(|(b, _)| b)
-            .unwrap_or(0);
-        let lfs_bytes = measure_path(&git_dir.join("lfs").join("objects"), cancel)
-            .map(|(b, _)| b)
-            .unwrap_or(0);
-        let loose_objects_estimate = count_loose_objects(&git_dir.join("objects"), cancel);
-        let stash_count = count_stashes(&git_dir);
-        let dirty = inspect_git_dirty_state(&repo_root, &git_dir);
-        let branch = dirty.branch.or_else(|| read_head_branch(&git_dir));
-
-        let mut recommendations = Vec::new();
-        if loose_objects_estimate >= BLOAT_LOOSE_OBJECTS_THRESHOLD {
-            recommendations.push(format!(
-                "Run `git gc --auto` ({loose_objects_estimate} loose objects in .git/objects)"
-            ));
-        }
-        if objects_bytes >= BLOAT_GIT_DIR_THRESHOLD_BYTES {
-            recommendations.push(
-                "Large .git/objects pack store; run `git count-objects -vH` or `git gc --aggressive`"
-                    .to_string(),
-            );
-        }
-        if lfs_bytes >= BLOAT_LFS_THRESHOLD_BYTES {
-            recommendations.push(
-                "Run `git lfs prune` to remove old local Git LFS object versions".to_string(),
-            );
-        }
-        if has_orphaned_wt {
-            recommendations.push(
-                "Run `git worktree prune` to clean orphaned .git/worktrees metadata".to_string(),
-            );
-        }
-
-        let is_bloated = git_dir_bytes >= BLOAT_GIT_DIR_THRESHOLD_BYTES
-            || objects_bytes >= BLOAT_GIT_DIR_THRESHOLD_BYTES
-            || lfs_bytes >= BLOAT_LFS_THRESHOLD_BYTES
-            || loose_objects_estimate >= BLOAT_LOOSE_OBJECTS_THRESHOLD;
-        if is_bloated {
-            total_bloated_git_bytes = total_bloated_git_bytes.saturating_add(git_dir_bytes);
-        }
-
-        repos.push(GitRepoBloatInfo {
-            repo_root,
-            git_dir_bytes,
-            objects_bytes,
-            lfs_bytes,
-            loose_objects_estimate,
-            is_dirty: dirty.is_dirty,
-            untracked_count: dirty.untracked_count,
-            stash_count,
-            branch,
-            recommendations,
-        });
+        repos.push(repo_info);
     }
 
     GitHygieneReport {
@@ -333,6 +701,8 @@ pub fn git_worktree_to_clean_item(wt: &GitWorktreeInfo, force_dirty: bool) -> Op
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: Some(format!(
                 "Runs `git worktree prune` to clean orphaned metadata; missing target: {}",
                 wt.worktree_path.display()
@@ -355,7 +725,7 @@ pub fn git_worktree_to_clean_item(wt: &GitWorktreeInfo, force_dirty: bool) -> Op
     }
     args.push(wt_arg);
 
-    let (label, risk, notes) = if wt.is_dirty {
+    let (label, mut risk, mut notes) = if wt.is_dirty {
         (
             format!("Dirty Git Worktree: {}{}", wt.worktree_name, branch_info),
             RiskLevel::Caution,
@@ -387,6 +757,13 @@ pub fn git_worktree_to_clean_item(wt: &GitWorktreeInfo, force_dirty: bool) -> Op
             "Linked Git worktree; runs `git worktree remove`".to_string(),
         )
     };
+    if wt.ahead_count > 0 {
+        risk = RiskLevel::Caution;
+        notes = format!(
+            "{notes}; {} unpushed commit(s) ahead of upstream",
+            wt.ahead_count
+        );
+    }
 
     Some(CleanItem {
         id: wt.clean_item_id(),
@@ -404,8 +781,10 @@ pub fn git_worktree_to_clean_item(wt: &GitWorktreeInfo, force_dirty: bool) -> Op
         },
         selected_by_default: false,
         requires_elevation: None,
-        active_pids: Vec::new(),
+        active_pids: wt.active_git_pids.clone(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: Some(notes),
     })
 }
@@ -423,8 +802,17 @@ pub(crate) fn inspect_project_git_dirty(
 }
 
 fn find_enclosing_git_root(project_dir: &Path, scan_root: &Path) -> Option<PathBuf> {
+    let base_dev = path_device_id(project_dir);
     let mut current = Some(project_dir);
     while let Some(dir) = current {
+        #[cfg(unix)]
+        if let Some(expected_dev) = base_dev
+            && path_device_id(dir) != Some(expected_dev)
+        {
+            break;
+        }
+        #[cfg(not(unix))]
+        let _ = base_dev;
         let dot_git = dir.join(".git");
         if std::fs::symlink_metadata(&dot_git).is_ok() {
             return Some(dir.to_path_buf());
@@ -437,13 +825,41 @@ fn find_enclosing_git_root(project_dir: &Path, scan_root: &Path) -> Option<PathB
     None
 }
 
-fn discover_git_repos(root: &Path, cancel: &CancellationToken) -> Vec<PathBuf> {
+fn discover_git_repos(
+    root: &Path,
+    home: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Vec<PathBuf> {
+    if !is_real_dir(root)
+        || is_read_only_filesystem(root)
+        || is_container_or_vm_storage_path(root, home)
+    {
+        return Vec::new();
+    }
+
+    let root_dev = path_device_id(root);
+    #[cfg(not(unix))]
+    let _ = root_dev;
+    let child_mounts = Arc::new(collect_mount_points_under(root));
+    let child_mounts_cb = Arc::clone(&child_mounts);
+    let root_owned = root.to_path_buf();
+    let home_owned = home.map(Path::to_path_buf);
+
     let mut repos = Vec::new();
     let walker = WalkDirGeneric::<((), ())>::new(root)
         .follow_links(false)
         .skip_hidden(false)
-        .process_read_dir(|depth, _dir_path, _state, children| {
+        .process_read_dir(move |depth, dir_path, _state, children| {
             if depth.is_none() {
+                return;
+            }
+            if dir_path != root_owned
+                && (is_protected_cleaner_target(dir_path)
+                    || is_container_or_vm_storage_path(dir_path, home_owned.as_deref()))
+            {
+                for child in children.iter_mut().flatten() {
+                    child.read_children = None;
+                }
                 return;
             }
             for child in children.iter_mut().flatten() {
@@ -451,18 +867,51 @@ fn discover_git_repos(root: &Path, cancel: &CancellationToken) -> Vec<PathBuf> {
                     continue;
                 }
                 let name = child.file_name().to_string_lossy();
-                if matches!(
-                    name.as_ref(),
-                    ".git"
-                        | "node_modules"
-                        | "target"
-                        | ".venv"
-                        | "venv"
-                        | "__pycache__"
-                        | ".cargo"
-                        | ".rustup"
-                ) {
+                let is_home_media_root = home_owned.as_deref() == Some(dir_path)
+                    && matches!(name.as_ref(), "Movies" | "Music" | "Pictures");
+                if is_home_media_root
+                    || matches!(
+                        name.as_ref(),
+                        ".git"
+                            | "node_modules"
+                            | "target"
+                            | ".venv"
+                            | "venv"
+                            | "__pycache__"
+                            | ".cargo"
+                            | ".rustup"
+                            | ".cache"
+                            | ".local"
+                            | ".npm"
+                            | ".pnpm"
+                            | "Library"
+                            | "AppData"
+                            | ".Trash"
+                            | "Trash"
+                    )
+                {
                     child.read_children = None;
+                    continue;
+                }
+
+                let child_path = child.path();
+                if child_mounts_cb.contains(&child_path)
+                    || is_protected_cleaner_target(&child_path)
+                    || is_container_or_vm_storage_path(&child_path, home_owned.as_deref())
+                {
+                    child.read_children = None;
+                    continue;
+                }
+
+                #[cfg(unix)]
+                if let Some(expected_dev) = root_dev {
+                    use std::os::unix::fs::MetadataExt;
+                    let same_dev = child
+                        .metadata()
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.dev() == expected_dev);
+                    if !same_dev {
+                        child.read_children = None;
+                    }
                 }
             }
         });
@@ -475,20 +924,118 @@ fn discover_git_repos(root: &Path, cancel: &CancellationToken) -> Vec<PathBuf> {
             continue;
         };
         if entry.file_name() == ".git"
-            && entry.file_type().is_dir()
             && !entry.file_type().is_symlink()
             && let Some(parent) = entry.path().parent()
         {
-            repos.push(parent.to_path_buf());
+            if entry.file_type().is_dir() {
+                let git_path = entry.path();
+                if is_safe_discovered_repo_root(parent, &git_path, &child_mounts, home, root_dev) {
+                    repos.push(parent.to_path_buf());
+                }
+            } else if entry.file_type().is_file()
+                && let Some(main_repo) = resolve_linked_git_repo_root(&entry.path())
+            {
+                let main_git = main_repo.join(".git");
+                if is_real_dir(&main_git)
+                    && is_safe_discovered_repo_root(
+                        &main_repo,
+                        &main_git,
+                        &child_mounts,
+                        home,
+                        root_dev,
+                    )
+                {
+                    repos.push(main_repo);
+                }
+            }
         }
     }
 
     repos
 }
 
+fn is_safe_discovered_repo_root(
+    repo_root: &Path,
+    git_dir: &Path,
+    child_mounts: &HashSet<PathBuf>,
+    home: Option<&Path>,
+    root_dev: Option<u64>,
+) -> bool {
+    if child_mounts.contains(git_dir)
+        || child_mounts.contains(repo_root)
+        || is_protected_cleaner_target(repo_root)
+        || is_container_or_vm_storage_path(repo_root, home)
+        || is_read_only_filesystem(repo_root)
+        || is_read_only_filesystem(git_dir)
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    if let Some(expected_dev) = root_dev
+        && (path_device_id(git_dir) != Some(expected_dev)
+            || path_device_id(repo_root) != Some(expected_dev))
+    {
+        return false;
+    }
+    #[cfg(not(unix))]
+    let _ = root_dev;
+    true
+}
+
+fn resolve_linked_git_repo_root(dot_git_file: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(dot_git_file).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(dot_git_file).ok()?;
+    let gitdir_raw = raw.lines().find_map(|line| {
+        let trimmed = line.trim();
+        trimmed
+            .strip_prefix("gitdir:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })?;
+    let parent_dir = dot_git_file.parent()?;
+    let gitdir_candidate = Path::new(gitdir_raw);
+    let resolved_gitdir = if gitdir_candidate.is_absolute() {
+        normalize_lexical(gitdir_candidate)?
+    } else {
+        normalize_lexical(&parent_dir.join(gitdir_candidate))?
+    };
+    if !is_real_dir(&resolved_gitdir) {
+        return None;
+    }
+    let commondir_path = resolved_gitdir.join("commondir");
+    let common_git_dir = if let Ok(cmeta) = std::fs::symlink_metadata(&commondir_path)
+        && !cmeta.file_type().is_symlink()
+        && cmeta.is_file()
+        && cmeta.len() <= 4096
+        && let Ok(craw) = std::fs::read_to_string(&commondir_path)
+        && !craw.trim().is_empty()
+    {
+        let crel = Path::new(craw.trim());
+        if crel.is_absolute() {
+            normalize_lexical(crel)?
+        } else {
+            normalize_lexical(&resolved_gitdir.join(crel))?
+        }
+    } else {
+        resolved_gitdir.parent()?.parent()?.to_path_buf()
+    };
+    if !is_real_dir(&common_git_dir) {
+        return None;
+    }
+    if common_git_dir.file_name().is_some_and(|n| n == ".git") {
+        common_git_dir.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
 fn inspect_worktrees(
     repo_root: &Path,
     git_dir: &Path,
+    processes: &[ProcessInfo],
     cancel: &CancellationToken,
 ) -> Vec<GitWorktreeInfo> {
     let worktrees_dir = git_dir.join("worktrees");
@@ -558,7 +1105,9 @@ fn inspect_worktrees(
         let size_bytes = admin_bytes.saturating_add(checkout_bytes);
         let branch = read_head_branch(&admin_dir);
 
-        let (is_dirty, dirty_count, untracked_count, is_unmerged) = if !is_orphaned && !is_primary {
+        let (is_dirty, dirty_count, untracked_count, is_unmerged, ahead_count) = if !is_orphaned
+            && !is_primary
+        {
             let wt_dirty = inspect_git_dirty_state(&worktree_path, &admin_dir);
             let unmerged =
                 match run_git_readonly_stdout(&worktree_path, &["rev-parse", "--verify", "HEAD"]) {
@@ -568,23 +1117,36 @@ fn inspect_worktrees(
                     }
                     None => false,
                 };
+            let ahead = inspect_ahead_count(&worktree_path);
             (
                 wt_dirty.is_dirty,
                 wt_dirty.dirty_count,
                 wt_dirty.untracked_count,
                 unmerged,
+                ahead,
             )
         } else {
-            (false, 0, 0, false)
+            (false, 0, 0, false, 0)
         };
+
+        let has_active_lock = has_git_lock_markers(&admin_dir);
+        let mut active_git_pids = find_active_git_pids_for_path(processes, &worktree_path);
+        if is_orphaned {
+            active_git_pids.extend(find_active_git_pids_for_path(processes, &admin_dir));
+            active_git_pids.sort_unstable();
+            active_git_pids.dedup();
+        }
 
         let is_stale_agent_worktree = !is_orphaned
             && !is_locked
+            && !has_active_lock
+            && active_git_pids.is_empty()
             && !is_primary
             && is_agent_worktree_path(&worktree_path)
             && !is_active_cwd(&worktree_path)
             && !is_dirty
             && !is_unmerged
+            && ahead_count == 0
             && run_git_status_readonly(&worktree_path).is_some()
             && run_git_readonly_stdout(&worktree_path, &["rev-parse", "--verify", "HEAD"])
                 .is_some();
@@ -605,10 +1167,99 @@ fn inspect_worktrees(
             dirty_count,
             untracked_count,
             is_unmerged,
+            ahead_count,
+            has_active_lock,
+            active_git_pids,
         });
     }
 
     out
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct GitCountObjects {
+    loose_count: u64,
+    pack_bytes: u64,
+    pack_count: usize,
+    garbage_bytes: u64,
+}
+
+fn parse_git_count_objects_output(raw: &str) -> GitCountObjects {
+    let mut out = GitCountObjects::default();
+    for line in raw.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let Ok(num) = val.trim().parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "count" => out.loose_count = num,
+            "size-pack" => out.pack_bytes = num.saturating_mul(1024),
+            "packs" => out.pack_count = usize::try_from(num).unwrap_or(usize::MAX),
+            "size-garbage" => out.garbage_bytes = num.saturating_mul(1024),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn inspect_git_count_objects(repo_root: &Path) -> GitCountObjects {
+    run_git_readonly_stdout(repo_root, &["count-objects", "-v"])
+        .map(|raw| parse_git_count_objects_output(&raw))
+        .unwrap_or_default()
+}
+
+fn inspect_ahead_count(worktree_path: &Path) -> usize {
+    run_git_readonly_stdout(worktree_path, &["rev-list", "--count", "@{u}..HEAD"])
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn inspect_pack_dir(pack_dir: &Path, cancel: &CancellationToken) -> (u64, usize) {
+    if !is_real_dir(pack_dir) {
+        return (0, 0);
+    }
+    let total_bytes = measure_path(pack_dir, cancel).map(|(b, _)| b).unwrap_or(0);
+    let mut pack_count = 0usize;
+    if let Ok(entries) = std::fs::read_dir(pack_dir) {
+        for entry in entries.flatten() {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_file())
+                && entry.path().extension().is_some_and(|ext| ext == "pack")
+            {
+                pack_count = pack_count.saturating_add(1);
+            }
+        }
+    }
+    (total_bytes, pack_count)
+}
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+fn detect_commit_graph(objects_dir: &Path) -> bool {
+    let info_dir = objects_dir.join("info");
+    if is_regular_non_symlink(&info_dir.join("commit-graph")) {
+        return true;
+    }
+    let chain_dir = info_dir.join("commit-graphs");
+    if is_regular_non_symlink(&chain_dir.join("commit-graph-chain")) {
+        return true;
+    }
+    if is_real_dir(&chain_dir)
+        && let Ok(entries) = std::fs::read_dir(&chain_dir)
+    {
+        return entries.flatten().any(|e| {
+            e.file_type().is_ok_and(|ft| ft.is_file())
+                && e.path().extension().is_some_and(|ext| ext == "graph")
+        });
+    }
+    false
 }
 
 fn normalize_lexical(path: &Path) -> Option<PathBuf> {
@@ -962,5 +1613,140 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert!(items.iter().any(|i| i.path == orphan_wt.gitdir_admin_path));
         assert!(items.iter().any(|i| i.path == clean_wt.worktree_path));
+    }
+
+    #[test]
+    fn linked_git_file_discovers_parent_repo_and_respects_lock_and_ahead_guards() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let main_repo = tmp.path().join("workspace/main-repo");
+        let worktree_dir = tmp.path().join("agent-worktrees/wt-feature");
+        let admin_dir = main_repo.join(".git/worktrees/wt-feature");
+        std::fs::create_dir_all(main_repo.join(".git/objects/info")).expect("mkdir objects");
+        std::fs::create_dir_all(main_repo.join(".git/objects/pack")).expect("mkdir pack");
+        std::fs::create_dir_all(&admin_dir).expect("mkdir admin");
+        std::fs::create_dir_all(&worktree_dir).expect("mkdir wt");
+
+        // Linked worktree .git file points into main_repo/.git/worktrees/wt-feature.
+        std::fs::write(
+            worktree_dir.join(".git"),
+            format!("gitdir: {}\n", admin_dir.display()),
+        )
+        .expect("write .git file");
+        std::fs::write(admin_dir.join("commondir"), "../..\n").expect("write commondir");
+        std::fs::write(
+            admin_dir.join("gitdir"),
+            format!("{}\n", worktree_dir.join(".git").display()),
+        )
+        .expect("write admin gitdir");
+        std::fs::write(admin_dir.join("HEAD"), "ref: refs/heads/feat/abc\n").expect("HEAD");
+        std::fs::write(main_repo.join(".git/HEAD"), "ref: refs/heads/main\n").expect("main HEAD");
+
+        // Scanning ONLY the agent-worktrees folder resolves back to main_repo.
+        let report = scan_git_hygiene_with_home(
+            &[tmp.path().join("agent-worktrees")],
+            Some(tmp.path()),
+            &CancellationToken::new(),
+        );
+        assert_eq!(report.repos.len(), 1);
+        assert_eq!(report.repos[0].repo_root, main_repo);
+        assert_eq!(report.worktrees.len(), 1);
+        assert_eq!(report.worktrees[0].worktree_path, worktree_dir);
+
+        // Active index.lock blocks worktree removal and blocks repo optimization.
+        let locked_wt = GitWorktreeInfo {
+            repo_root: main_repo.clone(),
+            worktree_name: "wt-feature".to_string(),
+            worktree_path: worktree_dir.clone(),
+            gitdir_admin_path: admin_dir.clone(),
+            has_active_lock: true,
+            ..Default::default()
+        };
+        assert!(!locked_wt.is_removable());
+        assert!(git_worktree_to_clean_item(&locked_wt, true).is_none());
+
+        // Active git PID blocks worktree removal and repo optimization.
+        let busy_wt = GitWorktreeInfo {
+            repo_root: main_repo.clone(),
+            worktree_name: "wt-feature".to_string(),
+            worktree_path: worktree_dir.clone(),
+            gitdir_admin_path: admin_dir.clone(),
+            active_git_pids: vec![4242],
+            ..Default::default()
+        };
+        assert!(!busy_wt.is_removable());
+
+        // Ahead commits prevent Select-All but allow explicit user selection with warning note.
+        let ahead_wt = GitWorktreeInfo {
+            repo_root: main_repo.clone(),
+            worktree_name: "wt-feature".to_string(),
+            worktree_path: worktree_dir,
+            gitdir_admin_path: admin_dir,
+            ahead_count: 3,
+            ..Default::default()
+        };
+        assert!(ahead_wt.is_removable());
+        assert!(!ahead_wt.is_safe_for_select_all());
+        let item = git_worktree_to_clean_item(&ahead_wt, false).expect("explicit clean item");
+        assert_eq!(item.risk, RiskLevel::Caution);
+        assert!(
+            item.notes
+                .as_deref()
+                .is_some_and(|n| n.contains("3 unpushed commit(s)"))
+        );
+    }
+
+    #[test]
+    fn git_count_objects_parser_and_optimize_planner_cover_all_presets() {
+        let parsed = parse_git_count_objects_output(
+            "count: 412\nsize: 1850\nin-pack: 9800\npacks: 7\nsize-pack: 262144\nprune-packable: 12\ngarbage: 4\nsize-garbage: 20480\n",
+        );
+        assert_eq!(parsed.loose_count, 412);
+        assert_eq!(parsed.pack_count, 7);
+        assert_eq!(parsed.pack_bytes, 262_144 * 1024);
+        assert_eq!(parsed.garbage_bytes, 20_480 * 1024);
+
+        let repo = GitRepoBloatInfo {
+            repo_root: PathBuf::from("/tmp/big-repo"),
+            git_dir_bytes: 300 * 1024 * 1024,
+            objects_bytes: 280 * 1024 * 1024,
+            lfs_bytes: 150 * 1024 * 1024,
+            loose_objects_estimate: 412,
+            pack_count: 7,
+            garbage_bytes: 20 * 1024 * 1024,
+            has_orphaned_worktrees: true,
+            ..Default::default()
+        };
+        assert!(repo.is_bloated());
+        assert!(repo.is_safe_to_optimize());
+
+        let std_cmds = plan_git_repo_optimize_commands(&repo, GitRepoOptimizePreset::StandardSafe);
+        assert!(
+            std_cmds
+                .iter()
+                .any(|c| c.ends_with(&["worktree".into(), "prune".into()]))
+        );
+        assert!(std_cmds.iter().any(
+            |c| c.contains(&"gc".to_string()) && c.contains(&"--prune=14.days.ago".to_string())
+        ));
+        assert!(
+            std_cmds
+                .iter()
+                .any(|c| c.contains(&"commit-graph".to_string()))
+        );
+
+        let deep_cmds = plan_git_repo_optimize_commands(&repo, GitRepoOptimizePreset::DeepRepack);
+        assert!(
+            deep_cmds
+                .iter()
+                .any(|c| c.contains(&"repack".to_string())
+                    && c.contains(&"--window=250".to_string()))
+        );
+
+        let lfs_cmds = plan_git_repo_optimize_commands(&repo, GitRepoOptimizePreset::LfsPrune);
+        assert!(
+            lfs_cmds
+                .iter()
+                .any(|c| c.ends_with(&["lfs".into(), "prune".into()]))
+        );
     }
 }

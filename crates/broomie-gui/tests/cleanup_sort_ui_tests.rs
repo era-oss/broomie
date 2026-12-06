@@ -83,6 +83,8 @@ fn mk_clean_item(
         requires_elevation: None,
         active_pids: Vec::new(),
         activity,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     }
 }
@@ -425,6 +427,8 @@ fn sample_full_cleanup_state(theme: ThemeKind, lang: Language) -> GuiState {
                 safe_action_hint: "Trash stale logs".to_string(),
                 can_vacuum: false,
                 is_selected_by_default: false,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
             },
             AgentStorageEntry {
                 id: "ag:claude".to_string(),
@@ -437,6 +441,8 @@ fn sample_full_cleanup_state(theme: ThemeKind, lang: Language) -> GuiState {
                 safe_action_hint: "Trash old transcripts".to_string(),
                 can_vacuum: false,
                 is_selected_by_default: false,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
             },
         ],
         total_bytes: 650_000_000,
@@ -455,6 +461,7 @@ fn sample_full_cleanup_state(theme: ThemeKind, lang: Language) -> GuiState {
             stash_count: 0,
             branch: Some("main".to_string()),
             recommendations: vec!["git gc --prune=now".to_string()],
+            ..Default::default()
         }],
         worktrees: vec![
             GitWorktreeInfo {

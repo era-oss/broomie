@@ -12,11 +12,12 @@ use broomie_core::optimizer::{
     build_macos_quicklook_reset_recommendation, build_macos_spotlight_reindex_advisory,
     build_vss_shadowstorage_recommendation, build_winsxs_cleanup_recommendation,
     detect_vm_hypervisor_from_strings, discover_colima_instances, discover_lima_instances,
-    find_oversized_macos_system_dbs, has_journald_size_cap, is_valid_vm_instance_name,
-    is_vpn_active_from_routes, measure_windows_explorer_caches, parse_btrfs_mounts_missing_discard,
-    parse_btrfs_usage_bytes, parse_colima_list_json, parse_defaults_bool,
-    parse_desktop_exec_binary, parse_discardable_mounts, parse_failed_systemd_units,
-    parse_fstrim_timer_needs_enable, parse_lima_list_json, parse_luks_missing_discard,
+    evaluate_btrfs_health_balance, evaluate_btrfs_resize_max, find_oversized_macos_system_dbs,
+    has_journald_size_cap, is_valid_vm_instance_name, is_vpn_active_from_routes,
+    measure_windows_explorer_caches, parse_btrfs_mounts_missing_discard, parse_btrfs_usage_bytes,
+    parse_colima_list_json, parse_defaults_bool, parse_desktop_exec_binary,
+    parse_discardable_mounts, parse_failed_systemd_units, parse_fstrim_timer_needs_enable,
+    parse_fstrim_verbose_summary, parse_lima_list_json, parse_luks_missing_discard,
     parse_plist_launch_program, parse_plutil_lint_failures, parse_spotlight_orphan_bundle_ids,
     parse_systemd_resolved_active, parse_vss_shadowstorage_output, parse_windows_trim_disabled,
     should_recommend_btrfs_balance, should_vacuum_sqlite,
@@ -382,7 +383,7 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .iter()
             .filter(|r| r.is_supported(&linux_prof))
             .count(),
-        14
+        15
     );
     assert_eq!(
         builtins
@@ -400,7 +401,7 @@ fn optimization_registry_gates_by_platform_and_supports_custom_rules() {
             .count(),
         8
     );
-    assert_eq!(builtins.rules().len(), 35);
+    assert_eq!(builtins.rules().len(), 36);
     assert!(
         builtins
             .rules()
@@ -802,7 +803,7 @@ async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_rea
     let ro_scan = dispatch(&ro_backend, CoreCommand::ScanOptimizations).await;
     assert!(matches!(
         ro_scan.as_slice(),
-        [CoreEvent::OptimizationsReady(r)] if r.scanned_rules == 14
+        [CoreEvent::OptimizationsReady(r)] if r.scanned_rules == 15
     ));
 
     let (tx_ro, _rx_ro) = mpsc::channel(8);
@@ -1448,6 +1449,66 @@ fn linux_fstrim_now_emitted_both_when_timer_inactive_and_active() {
         other => panic!("expected Command action, got {other:?}"),
     }
 
+    assert_eq!(
+        parse_discardable_mounts(
+            "/dev/nvme0n1p1 /boot vfat rw,relatime 0 0\n\
+             /dev/nvme0n1p3 /flash f2fs rw,relatime 0 0\n\
+             /dev/loop0 /snap/core/1 ext4 ro 0 0\n"
+        ),
+        vec![
+            DiscardableMountInfo {
+                device: "/dev/nvme0n1p1".to_string(),
+                mount_point: "/boot".to_string(),
+                fstype: "vfat".to_string(),
+            },
+            DiscardableMountInfo {
+                device: "/dev/nvme0n1p3".to_string(),
+                mount_point: "/flash".to_string(),
+                fstype: "f2fs".to_string(),
+            },
+        ]
+    );
+
+    // Per-mount discard gate: mounted HDD (`sda` = 0 B) must NOT trigger `fstrim -av` even if another
+    // unmounted block device (`nvme0n1` > 0 B) supports discard!
+    let hdd_only_mounts = vec![DiscardableMountInfo {
+        device: "/dev/sda1".to_string(),
+        mount_point: "/".to_string(),
+        fstype: "ext4".to_string(),
+    }];
+    let mixed_devs = vec![
+        BlockDiscardInfo {
+            name: "nvme0n1".to_string(),
+            discard_max_bytes: 2_199_023_255_040,
+        },
+        BlockDiscardInfo {
+            name: "sda".to_string(),
+            discard_max_bytes: 0,
+        },
+    ];
+    assert!(
+        build_fstrim_now_recommendation(&user_prof, &hdd_only_mounts, &mixed_devs, false, None)
+            .is_none(),
+        "fstrim_now must filter mounts by backing_device_supports_discard"
+    );
+
+    // fstrim -av verbose stdout summary parser
+    let fstrim_out = "\
+/boot: 256.0 MiB (268435456 bytes) trimmed on /dev/nvme0n1p1\n\
+/: 2.0 GiB (2147483648 bytes) trimmed on /dev/mapper/cryptroot\n";
+    let summary = parse_fstrim_verbose_summary(fstrim_out).expect("parse fstrim stdout");
+    assert!(summary.contains("2 mount(s)"));
+    assert!(summary.contains("/boot"));
+    assert!(summary.contains("/"));
+    assert!(summary.contains("2.2 GiB"));
+
+    let zero_trim = "/: 0 B (0 bytes) trimmed on /dev/nvme0n1p2\n";
+    assert!(
+        parse_fstrim_verbose_summary(zero_trim)
+            .expect("zero trim summary")
+            .contains("Trimmed 0 B across 1 mount(s)")
+    );
+    assert!(parse_fstrim_verbose_summary("unrelated output").is_none());
     // 3. Active timer inside VM guest includes hypervisor evidence + Info severity; Root omits elevation.
     let rec_vm_root =
         build_fstrim_now_recommendation(&root_prof, &mounts, &discard_devs, true, Some("QEMU/KVM"))
@@ -1839,14 +1900,27 @@ async fn btrfs_metadata_balance_evaluation_and_guardrails_cross_platform() {
         exclusive_operation: Some("none".to_string()),
     };
 
-    // Non-Linux or non-root mount returns None
+    // Non-Linux returns None, whereas secondary Linux Btrfs mount (/home) gets :<mount> ID
     assert!(evaluate_btrfs_metadata_balance(&macos_profile(), &bloated_meta, None).is_none());
     let mut home_meta = bloated_meta.clone();
     home_meta.mount_point = PathBuf::from("/home");
-    assert!(
-        evaluate_btrfs_metadata_balance(&linux_profile(PrivilegeLevel::User), &home_meta, None)
-            .is_none()
-    );
+    let home_rec = evaluate_btrfs_metadata_balance(
+        &linux_profile(PrivilegeLevel::User),
+        &home_meta,
+        Some(&BtrfsBalanceStatus::Idle),
+    )
+    .expect("secondary /home Btrfs volume must emit metadata balance");
+    assert_eq!(home_rec.id, "opt.storage.btrfs_metadata_balance:/home");
+    assert!(matches!(
+        home_rec.action,
+        OptimizationAction::Command { ref program, ref args, .. }
+            if program == "btrfs" && args == &vec![
+                "balance".to_string(),
+                "start".to_string(),
+                "-musage=50".to_string(),
+                "/home".to_string(),
+            ]
+    ));
 
     // Fallback `btrfs filesystem usage -b` parser
     let usage_out = "\
@@ -2000,4 +2074,199 @@ Metadata,DUP: Size:30601641984, Used:17958584320 (58.69%)\n";
         runner.executed_commands().is_empty(),
         "tampered unfiltered btrfs balance must be rejected BEFORE invoking elevation"
     );
+}
+
+#[test]
+fn btrfs_health_and_resize_max_rules_thresholds_and_advisories() {
+    use broomie_core::analyzer::{BtrfsBalanceStatus, BtrfsResizeSlack};
+    use broomie_core::optimizer::BtrfsUsageMetrics;
+    use std::path::Path;
+
+    let gib = 1024_u64 * 1024 * 1024;
+    let mib = 1024_u64 * 1024;
+    let linux_user = linux_profile(PrivilegeLevel::User);
+    let mac = macos_profile();
+
+    // 1. Both BtrfsHealthRule and BtrfsResizeMaxRule are registered in builtins
+    let reg = OptimizationRegistry::with_builtins();
+    let rule_ids: Vec<&str> = reg.rules().iter().map(|r| r.id()).collect();
+    assert!(rule_ids.contains(&"opt.storage.btrfs_health"));
+    assert!(rule_ids.contains(&"opt.storage.btrfs_metadata_balance"));
+    assert!(rule_ids.contains(&"opt.storage.btrfs_resize_max"));
+
+    // Non-Linux profiles emit zero Btrfs recommendations during scan
+    assert!(
+        reg.rules()
+            .iter()
+            .filter(|r| r.id().starts_with("opt.storage.btrfs_"))
+            .all(|r| !r.is_supported(&mac))
+    );
+
+    // 2. BtrfsHealthRule: fragmented volume on /home with snapshots + exclusive_operation guard
+    let frag_metrics = BtrfsUsageMetrics {
+        device_size_bytes: 100 * gib,
+        allocated_bytes: 95 * gib,
+        unallocated_bytes: 5 * gib,
+        used_bytes: 60 * gib,
+    };
+    assert!(
+        evaluate_btrfs_health_balance(
+            &mac,
+            Path::new("/home"),
+            &frag_metrics,
+            Some("none"),
+            Some(&BtrfsBalanceStatus::Idle),
+            None,
+            0,
+        )
+        .is_none()
+    );
+
+    let health_rec = evaluate_btrfs_health_balance(
+        &linux_user,
+        Path::new("/home"),
+        &frag_metrics,
+        Some("none"),
+        Some(&BtrfsBalanceStatus::Idle),
+        Some(12),
+        1,
+    )
+    .expect("fragmented /home btrfs health");
+    assert_eq!(health_rec.id, "opt.storage.btrfs_health:/home");
+    assert_eq!(health_rec.risk, OptimizationRisk::Caution);
+    assert!(
+        health_rec
+            .summary
+            .evidence
+            .iter()
+            .any(|e| e.contains("Heavy I/O"))
+    );
+    assert!(
+        health_rec
+            .summary
+            .evidence
+            .iter()
+            .any(|e| e.contains("12 accessible snapshots"))
+    );
+    assert!(matches!(
+        health_rec.action,
+        OptimizationAction::Command { ref program, ref args, .. }
+            if program == "btrfs" && args == &vec![
+                "balance".to_string(),
+                "start".to_string(),
+                "-dusage=50".to_string(),
+                "-musage=50".to_string(),
+                "/home".to_string(),
+            ]
+    ));
+
+    let busy_health = evaluate_btrfs_health_balance(
+        &linux_user,
+        Path::new("/home"),
+        &frag_metrics,
+        Some("balance"),
+        None,
+        None,
+        0,
+    )
+    .expect("active exclusive_operation yields advisory");
+    assert!(matches!(
+        busy_health.action,
+        OptimizationAction::Advisory { .. }
+    ));
+
+    // 3. BtrfsResizeMaxRule: 64 MiB threshold gate, single-device command, multi-device advisory
+    let small_slack = BtrfsResizeSlack {
+        uuid: "u1".to_string(),
+        mount_point: PathBuf::from("/"),
+        device_names: vec!["nvme0n1p2".to_string()],
+        device_count: 1,
+        block_device_bytes: 100 * gib + 32 * mib,
+        fs_device_bytes: Some(100 * gib),
+    };
+    assert!(
+        evaluate_btrfs_resize_max(
+            &linux_user,
+            &small_slack,
+            Some("none"),
+            Some(&BtrfsBalanceStatus::Idle),
+            true,
+        )
+        .is_none(),
+        "< 64 MiB slack must remain hidden"
+    );
+
+    let big_slack = BtrfsResizeSlack {
+        uuid: "u1".to_string(),
+        mount_point: PathBuf::from("/mnt/work"),
+        device_names: vec!["dm-0".to_string()],
+        device_count: 1,
+        block_device_bytes: 120 * gib,
+        fs_device_bytes: Some(100 * gib),
+    };
+    let resize_rec = evaluate_btrfs_resize_max(
+        &linux_user,
+        &big_slack,
+        Some("none"),
+        Some(&BtrfsBalanceStatus::Idle),
+        true,
+    )
+    .expect(">= 64 MiB single-device slack emits resize command");
+    assert_eq!(resize_rec.id, "opt.storage.btrfs_resize_max:/mnt/work");
+    assert_eq!(resize_rec.risk, OptimizationRisk::Moderate);
+    assert_eq!(resize_rec.severity, OptimizationSeverity::Warning);
+    match &resize_rec.action {
+        OptimizationAction::Command {
+            program,
+            args,
+            requires_elevation,
+        } => {
+            assert_eq!(program, "btrfs");
+            assert_ne!(program, "sh");
+            assert_eq!(
+                args,
+                &vec![
+                    "filesystem".to_string(),
+                    "resize".to_string(),
+                    "max".to_string(),
+                    "/mnt/work".to_string(),
+                ]
+            );
+            assert!(requires_elevation.is_some());
+        }
+        other => panic!("expected Command action, got {other:?}"),
+    }
+
+    // Active exclusive_operation downgrades resize_max to Advisory
+    let busy_resize =
+        evaluate_btrfs_resize_max(&linux_user, &big_slack, Some("device replace"), None, true)
+            .expect("busy exclusive_op emits advisory");
+    assert!(matches!(
+        busy_resize.action,
+        OptimizationAction::Advisory { .. }
+    ));
+
+    // Multi-device pool emits Advisory with `<devid>:max` guidance
+    let multi_dev_slack = BtrfsResizeSlack {
+        uuid: "u2".to_string(),
+        mount_point: PathBuf::from("/mnt/pool"),
+        device_names: vec!["sda1".to_string(), "sdb1".to_string()],
+        device_count: 2,
+        block_device_bytes: 400 * gib,
+        fs_device_bytes: Some(300 * gib),
+    };
+    let multi_rec = evaluate_btrfs_resize_max(
+        &linux_user,
+        &multi_dev_slack,
+        Some("none"),
+        Some(&BtrfsBalanceStatus::Idle),
+        false,
+    )
+    .expect("multi-device slack emits advisory");
+    match &multi_rec.action {
+        OptimizationAction::Advisory { manual_steps, .. } => {
+            assert!(manual_steps.iter().any(|s| s.contains("<devid>:max")));
+        }
+        other => panic!("expected Advisory for multi-device resize, got {other:?}"),
+    }
 }

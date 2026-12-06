@@ -157,15 +157,13 @@ impl CleanerModule for GoDevCleaner {
             .await?,
         );
 
+        let go_proc_names = vec![
+            "go".to_string(),
+            "gopls".to_string(),
+            "golangci-lint".to_string(),
+        ];
         let procs = list_processes_blocking_safe(ctx.inspector)?;
-        let active_pids = matching_process_pids(
-            &procs,
-            &[
-                "go".to_string(),
-                "gopls".to_string(),
-                "golangci-lint".to_string(),
-            ],
-        );
+        let active_pids = matching_process_pids(&procs, &go_proc_names);
 
         let has_go = ctx.profile.has_toolchain(DevToolchain::Go) || is_program_in_path("go");
         let paths = ctx.paths.clone();
@@ -220,6 +218,8 @@ impl CleanerModule for GoDevCleaner {
                     requires_elevation: None,
                     active_pids: active_pids.clone(),
                     activity: None,
+                    guard_process_names: go_proc_names.clone(),
+                    guard_app_label: Some("Go".to_string()),
                     notes,
                 });
             }
@@ -278,6 +278,8 @@ impl CleanerModule for GoDevCleaner {
                         requires_elevation: None,
                         active_pids: active_pids.clone(),
                         activity: None,
+                        guard_process_names: go_proc_names.clone(),
+                        guard_app_label: Some("Go".to_string()),
                         notes: Some(notes),
                     });
                 }

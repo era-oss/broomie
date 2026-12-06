@@ -1639,6 +1639,7 @@ impl CoreBackend for RecordingReadOnlyAuditBackend {
                 ..
             } => "GenerateCleanupPlan",
             CoreCommand::InspectVolumeSpaceBreakdown { .. } => "InspectVolumeSpaceBreakdown",
+            CoreCommand::InspectCollectorBasketRisks { .. } => "InspectCollectorBasketRisks",
             CoreCommand::PlanUniversalUpgrade { .. } => "PlanUniversalUpgrade",
             CoreCommand::ExportMachineBundle { out_path: None } => "ExportMachineBundle",
             CoreCommand::SearchLostPartitions { .. } => "SearchLostPartitions",
@@ -1653,6 +1654,7 @@ impl CoreBackend for RecordingReadOnlyAuditBackend {
             CoreCommand::EvaluateSmartCareContext { .. } => "EvaluateSmartCareContext",
             CoreCommand::ImportCleanerMlXml { .. } => "ImportCleanerMlXml",
             CoreCommand::InspectPackageDiskOwnership { .. } => "InspectPackageDiskOwnership",
+            CoreCommand::InspectActiveCleanBlockers { .. } => "InspectActiveCleanBlockers",
             other => {
                 let msg = format!("mutating or disallowed CoreCommand in MCP: {other:?}");
                 if let Ok(mut guard) = self.recorded_commands.lock() {

@@ -49,13 +49,14 @@ use broomie_core::storage::{
 };
 use broomie_core::{
     AutoStartStatus, BackendMode, BackendRuntimeInfo, BackgroundJobInfo, BackgroundJobState,
-    BroomieConfig, CleanSummary, CleanupPlan, CoreCommand, DaemonStatusInfo, DeletionMode,
-    DevInfraInventory, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel, DiagnosticOrigin,
-    ElevationPreference, HiddenSpaceInsightAction, IconSet, Language, OptimizationAction,
-    OptimizationRecommendation, OptimizationReport, RecoverySessionSummary, ResolvedSupportedAgent,
-    ScanSummary, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult, SmartCareReport,
-    ThemeKind, TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult, UpdateCheckResult,
-    UpdatePackage, VirusTotalHashVerdict, build_slim_execution_plan, clean_item_from_hygiene_path,
+    BasketItemRiskReport, BroomieConfig, CleanSummary, CleanupPlan, CoreCommand, DaemonStatusInfo,
+    DeletionMode, DevInfraInventory, DiagnosticCounts, DiagnosticEntry, DiagnosticLevel,
+    DiagnosticOrigin, ElevationPreference, HiddenSpaceInsightAction, IconSet, Language,
+    OptimizationAction, OptimizationRecommendation, OptimizationReport, RecoverySessionSummary,
+    ResolvedSupportedAgent, ScanSummary, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult,
+    SmartCareReport, ThemeKind, TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult,
+    UpdateCheckResult, UpdateInstallTarget, UpdatePackage, VirusTotalHashVerdict,
+    build_slim_execution_plan, clean_item_from_hygiene_path, detect_update_install_target,
     load_logs_cleared_after, resolve_supported_coding_agents,
 };
 use chrono::{DateTime, Utc};
@@ -80,7 +81,7 @@ pub const LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
 pub(super) const MAX_DIAGNOSTIC_LOGS: usize = 500;
 
 /// Number of settings entries in `8: Tools -> Settings`.
-pub const SETTINGS_COUNT: usize = 35;
+pub const SETTINGS_COUNT: usize = 37;
 
 /// Number of interactive Quick Actions on `1: Dashboard`.
 pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
@@ -453,6 +454,7 @@ pub enum ConfirmAction {
     },
     ApplyOptimization(Box<OptimizationRecommendation>),
     ApplySmartCareSafe,
+    UpdateAvailablePrompt,
     ApplyUpdate,
     ForceApplyUpdate,
     RecoveryUndoSession {
@@ -601,6 +603,7 @@ impl PartialEq for ConfirmAction {
             | (Self::CleanLargeFiles, Self::CleanLargeFiles)
             | (Self::CleanDuplicatesAndHygiene, Self::CleanDuplicatesAndHygiene)
             | (Self::ApplySmartCareSafe, Self::ApplySmartCareSafe)
+            | (Self::UpdateAvailablePrompt, Self::UpdateAvailablePrompt)
             | (Self::ApplyUpdate, Self::ApplyUpdate)
             | (Self::ForceApplyUpdate, Self::ForceApplyUpdate)
             | (Self::RecoveryEmptyTrash, Self::RecoveryEmptyTrash) => true,
@@ -1311,6 +1314,57 @@ pub struct ConfirmModal {
     pub action: ConfirmAction,
 }
 
+/// Preflight safety inspection state attached to [`ConfirmAction::CleanCollectorBasket`].
+#[derive(Debug, Clone, Default)]
+pub struct BasketRiskReviewState {
+    pub scanning: bool,
+    pub reports: Vec<BasketItemRiskReport>,
+    pub acknowledged: bool,
+    pub error: Option<String>,
+}
+
+impl BasketRiskReviewState {
+    /// Returns `true` when any staged item contains nested `.git`/`.env*` markers or hit scan truncation.
+    pub fn has_nested_project_markers_or_truncated(&self) -> bool {
+        self.reports
+            .iter()
+            .any(|r| r.has_nested_project_markers() || r.scan_truncated)
+    }
+
+    /// Returns `true` when at least one staged item is unconditionally hard-blocked.
+    pub fn any_hard_blocked(&self) -> bool {
+        self.reports.iter().any(|r| r.hard_blocked_reason.is_some())
+    }
+
+    /// Returns `true` when every staged item in `items` is hard-blocked.
+    pub fn all_hard_blocked(&self, items: &[BasketItem]) -> bool {
+        !items.is_empty()
+            && self.reports.len() == items.len()
+            && self.reports.iter().all(|r| r.hard_blocked_reason.is_some())
+    }
+
+    /// Returns `true` when user acknowledgment is required before cleaning can proceed.
+    pub fn requires_acknowledgment(&self) -> bool {
+        self.has_nested_project_markers_or_truncated()
+    }
+
+    /// Looks up the preflight risk report matching `path`.
+    pub fn report_for_path(&self, path: &Path) -> Option<&BasketItemRiskReport> {
+        self.reports.iter().find(|r| r.path == path)
+    }
+
+    /// Returns `true` when preflight inspection succeeded without error and covers every `item`.
+    pub fn is_ready_for(&self, items: &[BasketItem]) -> bool {
+        !self.scanning
+            && self.error.is_none()
+            && !items.is_empty()
+            && self.reports.len() == items.len()
+            && items
+                .iter()
+                .all(|i| self.report_for_path(&i.path).is_some())
+    }
+}
+
 /// Target operation guarded by [`ElevationModal`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ElevationTarget {
@@ -1405,6 +1459,8 @@ impl ElevationModal {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             });
             let fallback_plan = ElevationPlan {
@@ -1460,6 +1516,8 @@ impl ElevationModal {
             requires_elevation: Some(plan.clone()),
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         };
         Self {
@@ -1503,6 +1561,8 @@ impl ElevationModal {
             requires_elevation: Some(plan.clone()),
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         };
         Self {
@@ -1543,6 +1603,8 @@ impl ElevationModal {
             requires_elevation: Some(plan.clone()),
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         };
         Self {
@@ -2759,6 +2821,7 @@ pub struct AppState {
     pub status_banner: Option<StatusBanner>,
 
     pub confirm_modal: Option<ConfirmModal>,
+    pub basket_risk_review: Option<BasketRiskReviewState>,
     pub prompt_modal: Option<PromptModal>,
     pub uninstall_review: Option<UninstallReviewState>,
     pub uninstall_remnants_only: bool,
@@ -2874,6 +2937,8 @@ pub struct AppState {
     pub disk_tree: Option<DiskTreeNode>,
     pub disk_scanned_root: Option<PathBuf>,
     pub disk_rescan_needed: bool,
+    pub(super) disk_drill_scanning_path: Option<PathBuf>,
+    pub(super) disk_drill_scanned_paths: HashSet<PathBuf>,
     pub large_files_scanned_root: Option<PathBuf>,
     pub(super) pending_large_files_root: Option<PathBuf>,
     pub(super) preserve_disk_breadcrumb_on_next_scan: bool,
@@ -2981,10 +3046,14 @@ pub struct AppState {
     pub logs_selected: usize,
     pub unread_error_count: usize,
     pub update_check: Option<UpdateCheckResult>,
+    pub update_install_target: UpdateInstallTarget,
     pub last_update_apply: Option<UpdateApplyResult>,
     pub update_notified: bool,
     pub update_cooldown_notice: bool,
     pub update_force_after_check: bool,
+    pub update_modal_pending: bool,
+    pub dismissed_update_version: Option<String>,
+    pub update_silent_auto_check: bool,
     pub toasts: Vec<ToastNotification>,
     pub toast_areas: Vec<(u64, Rect)>,
 
@@ -3141,6 +3210,8 @@ impl AppState {
     ) -> Self {
         let recovery_restore_dest = paths.home.join("broomie-recovered");
         let recovery_export_dest = std::env::temp_dir().join("broomie-recovery-export");
+        let exe_path = std::env::current_exe().unwrap_or_default();
+        let update_install_target = detect_update_install_target(&exe_path, &profile);
         let disk_root = paths.home.clone();
         let system_permissions = SystemPermissionsSnapshot::baseline_for_profile(&profile, None);
         let logs_cleared_after = load_logs_cleared_after(&paths);
@@ -3172,6 +3243,7 @@ impl AppState {
             busy_label: None,
             status_banner: None,
             confirm_modal: None,
+            basket_risk_review: None,
             prompt_modal: None,
             uninstall_review: None,
             uninstall_remnants_only: true,
@@ -3283,6 +3355,8 @@ impl AppState {
             disk_tree: None,
             disk_scanned_root: None,
             disk_rescan_needed: true,
+            disk_drill_scanning_path: None,
+            disk_drill_scanned_paths: HashSet::new(),
             large_files_scanned_root: None,
             pending_large_files_root: None,
             preserve_disk_breadcrumb_on_next_scan: false,
@@ -3387,10 +3461,14 @@ impl AppState {
             logs_selected: 0,
             unread_error_count: 0,
             update_check: None,
+            update_install_target,
             last_update_apply: None,
             update_notified: false,
             update_cooldown_notice: false,
             update_force_after_check: false,
+            update_modal_pending: false,
+            dismissed_update_version: None,
+            update_silent_auto_check: false,
             toasts: Vec::new(),
             toast_areas: Vec::new(),
             tab_bar_areas: Vec::new(),
@@ -5150,6 +5228,31 @@ impl AppState {
         Some(cur)
     }
 
+    /// Returns `Some(path)` when the currently drilled-in directory was pruned by `max_depth` or
+    /// IPC compaction (empty `children` despite having files or subdirectories) and has not yet
+    /// been lazily scanned.
+    pub fn active_disk_node_needs_drill_scan(&self) -> Option<PathBuf> {
+        let active = self.current_disk_node()?;
+        if active.is_dir
+            && active.children.is_empty()
+            && (active.file_count > 0 || active.dir_count > 0)
+            && !self.disk_drill_scanned_paths.contains(&active.path)
+        {
+            Some(active.path.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Splices a lazily scanned subdirectory [`DiskTreeNode`] into [`Self::disk_tree`] while
+    /// preserving [`Self::disk_breadcrumb`].
+    pub fn merge_disk_subtree(&mut self, subtree: &DiskTreeNode) -> bool {
+        let Some(root) = self.disk_tree.as_mut() else {
+            return false;
+        };
+        merge_disk_subtree_recursive(root, subtree)
+    }
+
     pub fn filtered_palette_commands(&self) -> Vec<&PaletteCommand> {
         let Some(palette) = &self.command_palette else {
             return Vec::new();
@@ -6138,6 +6241,130 @@ impl AppState {
         !self.active_background_work_for_update().is_empty()
     }
 
+    /// Returns `true` when a modal overlay is currently open in the TUI.
+    #[must_use]
+    pub fn has_active_modal_for_update_popup(&self) -> bool {
+        self.show_help
+            || self.command_palette.is_some()
+            || self.prompt_modal.is_some()
+            || self.elevation_modal.is_some()
+            || self.confirm_modal.is_some()
+    }
+
+    /// Returns `true` when `res` should open the TUI "New Version Available" modal.
+    #[must_use]
+    pub fn should_open_update_popup(&self, res: &UpdateCheckResult) -> bool {
+        if !res.update_available
+            || self.last_update_apply.is_some()
+            || self.active_tab == TabId::Update
+            || self.busy_ops.contains(&BusyOp::UpdateApply)
+        {
+            return false;
+        }
+        let latest_norm = broomie_core::strip_v_prefix(&res.latest_version);
+        if latest_norm.is_empty() || self.config.is_update_version_skipped(latest_norm) {
+            return false;
+        }
+        if self
+            .dismissed_update_version
+            .as_deref()
+            .is_some_and(|d| broomie_core::strip_v_prefix(d).eq_ignore_ascii_case(latest_norm))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Builds the non-destructive "New Version Available" modal for `check`.
+    pub fn build_update_available_modal(&self, check: &UpdateCheckResult) -> ConfirmModal {
+        let cur = broomie_core::strip_v_prefix(&check.current_version);
+        let lat = broomie_core::strip_v_prefix(&check.latest_version);
+        let method_lbl = tr(
+            self.language,
+            self.update_install_target.method().i18n_key(),
+        );
+        let mut message = format!(
+            "{}\n\nv{cur} → v{lat}\n{}: {method_lbl}",
+            tr(self.language, "update.popup_subtitle"),
+            tr(self.language, "update.method_label"),
+        );
+        if let Some((mgr, pkg, cmd)) = self.update_install_target.external_manager_info() {
+            message.push_str(&format!(
+                "\n\n{mgr} ({pkg}): {cmd}\n{}",
+                tr(self.language, "update.external_pkg_hint")
+            ));
+        }
+        if let Some(notes) = check
+            .notes_excerpt
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            let excerpt: String = notes.lines().take(6).collect::<Vec<_>>().join("\n");
+            message.push_str(&format!(
+                "\n\n{}:\n{}",
+                tr(self.language, "update.release_notes"),
+                excerpt
+            ));
+        }
+        ConfirmModal {
+            title: format!("{} (v{lat})", tr(self.language, "update.popup_title")),
+            message,
+            action: ConfirmAction::UpdateAvailablePrompt,
+        }
+    }
+
+    /// Opens the queued TUI update popup once no blocking overlay remains open.
+    pub fn maybe_flush_pending_update_popup(&mut self) {
+        if !self.update_modal_pending || self.has_active_modal_for_update_popup() {
+            return;
+        }
+        self.update_modal_pending = false;
+        if let Some(upd) = self.update_check.clone()
+            && self.should_open_update_popup(&upd)
+        {
+            self.confirm_modal = Some(self.build_update_available_modal(&upd));
+        }
+    }
+
+    /// Dismisses the TUI update announcement popup for the current session.
+    pub fn remind_later_update_popup(&mut self) {
+        if let Some(ver) = self
+            .update_check
+            .as_ref()
+            .map(|u| broomie_core::strip_v_prefix(&u.latest_version).to_string())
+            .filter(|v| !v.is_empty())
+        {
+            self.dismissed_update_version = Some(ver);
+        }
+        if matches!(
+            self.confirm_modal.as_ref().map(|m| &m.action),
+            Some(ConfirmAction::UpdateAvailablePrompt)
+        ) {
+            self.confirm_modal = None;
+        }
+        self.update_modal_pending = false;
+    }
+
+    /// Records the latest released version as permanently skipped in `config`.
+    pub fn skip_current_update_version(&mut self) {
+        if let Some(ver) = self
+            .update_check
+            .as_ref()
+            .map(|u| broomie_core::strip_v_prefix(&u.latest_version).to_string())
+            .filter(|v| !v.is_empty())
+        {
+            self.config.skipped_update_version = Some(ver);
+        }
+        if matches!(
+            self.confirm_modal.as_ref().map(|m| &m.action),
+            Some(ConfirmAction::UpdateAvailablePrompt)
+        ) {
+            self.confirm_modal = None;
+        }
+        self.update_modal_pending = false;
+    }
+
     /// Clears all TUI recovery candidates and their `O(1)` lookup index.
     pub fn clear_recovery_candidates(&mut self) {
         self.recovery_candidates.clear();
@@ -6835,7 +7062,7 @@ pub fn take_post_event_commands(state: &mut AppState) -> Vec<CoreCommand> {
         state.start_busy(BusyOp::DiskTree, Some(scan_label));
         cmds.push(CoreCommand::ScanDisk {
             root,
-            max_depth: Some(4),
+            max_depth: Some(3),
         });
         cmds.push(CoreCommand::ListHiddenSpaceInsights);
     }
@@ -7384,4 +7611,66 @@ impl Drop for AppState {
             modal.password.zeroize();
         }
     }
+}
+
+fn merge_disk_subtree_recursive(node: &mut DiskTreeNode, subtree: &DiskTreeNode) -> bool {
+    if node.path == subtree.path {
+        node.size_bytes = subtree.size_bytes;
+        node.apparent_bytes = subtree.apparent_bytes;
+        node.file_count = subtree.file_count;
+        node.dir_count = subtree.dir_count;
+        node.modified_at = subtree.modified_at;
+        node.children = subtree.children.clone();
+        return true;
+    }
+    let mut merged = false;
+    for child in &mut node.children {
+        if child.is_dir
+            && (child.path == subtree.path || subtree.path.starts_with(&child.path))
+            && merge_disk_subtree_recursive(child, subtree)
+        {
+            merged = true;
+            break;
+        }
+    }
+    if !merged {
+        for child in &mut node.children {
+            if child.is_dir && merge_disk_subtree_recursive(child, subtree) {
+                merged = true;
+                break;
+            }
+        }
+    }
+    if merged {
+        recompute_disk_dir_totals(node);
+    }
+    merged
+}
+
+fn recompute_disk_dir_totals(node: &mut DiskTreeNode) {
+    if !node.is_dir || node.children.is_empty() {
+        return;
+    }
+    let mut sz = 0u64;
+    let mut app = 0u64;
+    let mut fc = 0u64;
+    let mut dc = 0u64;
+    for child in &node.children {
+        sz = sz.saturating_add(child.size_bytes);
+        app = app.saturating_add(child.apparent_bytes);
+        fc = fc.saturating_add(child.file_count);
+        dc = dc
+            .saturating_add(child.dir_count)
+            .saturating_add(u64::from(child.is_dir));
+    }
+    node.size_bytes = sz;
+    node.apparent_bytes = app;
+    node.file_count = fc;
+    node.dir_count = dc;
+    node.children.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| b.apparent_bytes.cmp(&a.apparent_bytes))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }

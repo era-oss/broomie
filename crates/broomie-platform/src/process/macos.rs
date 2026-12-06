@@ -8,8 +8,51 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 const LSOF_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(target_os = "macos")]
+const OSASCRIPT_QUIT_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(any(target_os = "macos", all(test, unix)))]
 const MAX_LSOF_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Builds the argument vector for `/usr/bin/osascript` to ask a GUI `.app` to quit cleanly
+/// without interpolating `app_name` into AppleScript source text.
+pub fn macos_osascript_quit_args(app_name: &str) -> [&str; 8] {
+    [
+        "-e",
+        "on run argv",
+        "-e",
+        "tell application (item 1 of argv) to quit",
+        "-e",
+        "end run",
+        "--",
+        app_name,
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn wait_child_status_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                drop(child.kill());
+                drop(child.wait());
+                return None;
+            }
+        }
+    }
+}
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn run_command_stdout_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<String> {
@@ -94,7 +137,10 @@ mod native {
     use nix::unistd::Pid;
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-    use super::{LSOF_TIMEOUT, parse_lsof_ports, run_command_stdout_with_timeout};
+    use super::{
+        LSOF_TIMEOUT, OSASCRIPT_QUIT_TIMEOUT, macos_osascript_quit_args, parse_lsof_ports,
+        run_command_stdout_with_timeout, wait_child_status_with_timeout,
+    };
     use crate::error::PlatformError;
     use crate::process::{ProcessInfo, SignalKind, map_sysinfo_status};
 
@@ -207,6 +253,22 @@ mod native {
         })
     }
 
+    pub fn request_graceful_app_quit(app_name: &str) -> Result<bool, PlatformError> {
+        let mut cmd = Command::new("/usr/bin/osascript");
+        cmd.args(macos_osascript_quit_args(app_name))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(_) => return Ok(false),
+        };
+        Ok(
+            wait_child_status_with_timeout(&mut child, OSASCRIPT_QUIT_TIMEOUT)
+                .is_some_and(|status| status.success()),
+        )
+    }
+
     pub fn send_signal_pgid(pgid: u32, signal: SignalKind) -> Result<(), PlatformError> {
         let raw_pgid = i32::try_from(pgid).map_err(|_| PlatformError::SignalFailed {
             pid: pgid,
@@ -241,7 +303,7 @@ mod native {
 #[cfg(target_os = "macos")]
 pub use native::{
     is_process_alive, list_processes, list_processes_light, list_processes_light_with_system,
-    list_processes_with_system, send_signal, send_signal_pgid,
+    list_processes_with_system, request_graceful_app_quit, send_signal, send_signal_pgid,
 };
 
 #[cfg(all(test, unix))]
@@ -269,5 +331,13 @@ mod tests {
             .expect("fast command should return stdout");
         let ports = parse_lsof_ports(&out);
         assert_eq!(ports.get(&101), Some(&vec![3000]));
+    }
+
+    #[test]
+    fn osascript_quit_args_passes_app_name_via_argv_only() {
+        let args = macos_osascript_quit_args("Google Chrome\" & do shell script \"id");
+        assert_eq!(args[6], "--");
+        assert_eq!(args[7], "Google Chrome\" & do shell script \"id");
+        assert!(args[3].contains("item 1 of argv"));
     }
 }

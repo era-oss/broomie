@@ -1050,6 +1050,7 @@ fn is_dev_sweep_project_cache(item: &CleanItem) -> bool {
         || item.path.ends_with(".moon/cache")
         || item.path.ends_with(".nx/cache")
         || item.path.ends_with(".nx/workspace-data")
+        || item.path.ends_with(".turbo/cache")
 }
 
 /// Builds a safety-guarded [`DevCacheSweepPlan`] from pre-scanned developer/agent items.
@@ -1060,7 +1061,7 @@ fn is_dev_sweep_project_cache(item: &CleanItem) -> bool {
 /// - Optional CLI steps (`mise prune -y`, `go clean -cache`) gracefully skipped when absent from
 ///   PATH, active, or running inside an isolated test home without an injected CLI runner
 /// - Native `cargo sweep` across discovered Rust `target/` trees older than `stale_days`
-/// - Stale project `.zig-cache` / `.moon/cache` / `.nx/{cache,workspace-data}` (`>= stale_days`)
+/// - Stale project `.zig-cache` / `.moon/cache` / `.nx/{cache,workspace-data}` / `.turbo/cache` (`>= stale_days`)
 /// - Safe global dev caches and stale AI agent scratch (`brain/*/scratch` > 24h)
 #[allow(clippy::too_many_arguments)]
 pub fn build_dev_cache_sweep_plan(

@@ -17,9 +17,9 @@ use crate::components::widgets::{
 use crate::i18n::tr;
 
 use super::state::{
-    AppState, BusyOp, ConfirmAction, ConfirmModal, RecoverySubView, SshPermFixSummary, StatusLevel,
-    TabId, ToolsSubView, UninstallLeftoverChoice, clamp_index, compute_dedup_scan_totals,
-    is_personal_remnant_path, push_bounded, sync_agent_tree_open_state,
+    AppState, BasketRiskReviewState, BusyOp, ConfirmAction, ConfirmModal, RecoverySubView,
+    SshPermFixSummary, StatusLevel, TabId, ToolsSubView, UninstallLeftoverChoice, clamp_index,
+    compute_dedup_scan_totals, is_personal_remnant_path, push_bounded, sync_agent_tree_open_state,
 };
 
 impl AppState {
@@ -531,6 +531,17 @@ impl AppState {
             }
             CoreEvent::DiskTreeReady(tree) => {
                 self.finish_busy(BusyOp::DiskTree);
+                if self.disk_drill_scanning_path.as_deref() == Some(tree.path.as_path())
+                    && self.merge_disk_subtree(&tree)
+                {
+                    self.disk_drill_scanning_path = None;
+                    self.disk_drill_scanned_paths.insert(tree.path);
+                    self.disk_rescan_needed = false;
+                    self.mark_dirty_and_clamp_selections();
+                    return;
+                }
+                self.disk_drill_scanning_path = None;
+                self.disk_drill_scanned_paths.clear();
                 self.disk_scanned_root = Some(tree.path.clone());
                 self.disk_rescan_needed = false;
                 if std::mem::take(&mut self.preserve_disk_breadcrumb_on_next_scan) {
@@ -1106,9 +1117,14 @@ impl AppState {
             }
             CoreEvent::UpdateCheckReady(result) => {
                 self.finish_busy(BusyOp::UpdateCheck);
+                self.update_silent_auto_check = false;
                 let manual_recheck = std::mem::take(&mut self.update_manual_recheck);
                 self.update_cooldown_notice = manual_recheck && result.from_cache;
-                if result.update_available && !self.update_notified {
+                let skipped = result.update_available
+                    && self
+                        .config
+                        .is_update_version_skipped(&result.latest_version);
+                if result.update_available && !skipped && !self.update_notified {
                     self.update_notified = true;
                     let ver = result.latest_version.trim_start_matches(['v', 'V']);
                     let msg = format!(
@@ -1124,6 +1140,7 @@ impl AppState {
                         tr(self.language, "update.cooldown_notice"),
                     );
                 }
+                let result_snapshot = (*result).clone();
                 self.update_check = Some(*result);
                 if std::mem::take(&mut self.update_force_after_check)
                     && let Some(check) = self.update_check.clone()
@@ -1134,10 +1151,27 @@ impl AppState {
                     } else {
                         self.set_banner(StatusLevel::Info, tr(self.language, "update.up_to_date"));
                     }
+                } else if self.should_open_update_popup(&result_snapshot) {
+                    if self.has_active_modal_for_update_popup() {
+                        self.update_modal_pending = true;
+                    } else {
+                        self.confirm_modal =
+                            Some(self.build_update_available_modal(&result_snapshot));
+                        self.update_modal_pending = false;
+                    }
+                } else if !result_snapshot.update_available || skipped {
+                    self.update_modal_pending = false;
                 }
             }
             CoreEvent::UpdateApplied(res) => {
                 self.finish_busy(BusyOp::UpdateApply);
+                self.update_modal_pending = false;
+                if matches!(
+                    self.confirm_modal.as_ref().map(|m| &m.action),
+                    Some(ConfirmAction::UpdateAvailablePrompt)
+                ) {
+                    self.confirm_modal = None;
+                }
                 let msg = format!(
                     "{} (v{} → v{})",
                     tr(self.language, "update.applied_restart"),
@@ -1987,6 +2021,9 @@ impl AppState {
                 self.mark_dirty_and_clamp_selections();
                 self.set_banner_only(StatusLevel::Info, msg);
             }
+            CoreEvent::GitReposOptimized(_) => {
+                self.finish_busy(BusyOp::GitHygiene);
+            }
             CoreEvent::DevInfraReady(inventory) => {
                 self.finish_busy(BusyOp::DevInfra);
                 let msg = format!(
@@ -2478,6 +2515,34 @@ impl AppState {
                 self.inspector_max_scroll = None;
                 self.set_banner_only(StatusLevel::Info, msg);
             }
+            CoreEvent::CollectorBasketRisksReady(reports) => {
+                let matches_modal = matches!(
+                    &self.confirm_modal,
+                    Some(modal) if matches!(
+                        &modal.action,
+                        ConfirmAction::CleanCollectorBasket { items }
+                            if items.len() == reports.len()
+                                && items.iter().all(|i| reports.iter().any(|r| r.path == i.path))
+                    )
+                );
+                if !matches_modal {
+                    return;
+                }
+                if let Some(review) = &mut self.basket_risk_review {
+                    review.scanning = false;
+                    review.reports = reports;
+                    review.acknowledged = false;
+                    review.error = None;
+                } else {
+                    self.basket_risk_review = Some(BasketRiskReviewState {
+                        scanning: false,
+                        reports,
+                        acknowledged: false,
+                        error: None,
+                    });
+                }
+            }
+            CoreEvent::ActiveCleanBlockers(_) | CoreEvent::QuitBlockingProcessesCompleted(_) => {}
             CoreEvent::Error(msg) => {
                 self.clear_busy();
                 self.clear_pending_passwordless_fallback();
@@ -2538,5 +2603,6 @@ impl AppState {
                 self.record_core_error(msg);
             }
         }
+        self.maybe_flush_pending_update_popup();
     }
 }

@@ -246,6 +246,8 @@ fn build_mise_version_items(
             requires_elevation: None,
             active_pids: item_pids,
             activity: None,
+            guard_process_names: vec!["mise".to_string()],
+            guard_app_label: Some("mise".to_string()),
             notes: Some(notes),
         });
     }

@@ -470,6 +470,8 @@ impl GuiState {
                     requires_elevation: None,
                     active_pids: Vec::new(),
                     activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
                     notes: Some(entry.reason.clone()),
                 });
             }
@@ -496,6 +498,8 @@ impl GuiState {
                     requires_elevation: None,
                     active_pids: Vec::new(),
                     activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
                     notes: Some(entry.detected_mime.clone()),
                 });
             }
@@ -604,6 +608,8 @@ impl GuiState {
                     requires_elevation: None,
                     active_pids: Vec::new(),
                     activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
                     notes: Some(format!("Group {}", group.group_key)),
                 });
             }

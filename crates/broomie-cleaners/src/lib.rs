@@ -45,8 +45,12 @@ pub use dev::docker::{
     parse_docker_volumes_json, probe_container_inventory,
 };
 pub use dev::git_hygiene::{
-    GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, git_worktree_to_clean_item,
-    git_worktrees_to_clean_items, git_worktrees_to_selected_clean_items, scan_git_hygiene,
+    GitHygieneReport, GitOptimizeSummary, GitRepoBloatInfo, GitRepoOptimizeOutcome,
+    GitRepoOptimizePreset, GitRepoOptimizeRequest, GitWorktreeInfo, find_active_git_pids_for_path,
+    git_worktree_to_clean_item, git_worktrees_to_clean_items,
+    git_worktrees_to_selected_clean_items, has_git_lock_markers, inspect_single_git_repo,
+    plan_git_repo_optimize_commands, scan_git_hygiene, scan_git_hygiene_with_home,
+    scan_git_hygiene_with_processes,
 };
 pub use dev::jvm_mobile::{SimulatorDeviceInfo, parse_simulator_device_plist};
 pub use dev::rust::{
@@ -67,7 +71,7 @@ pub use dev::xcode::{
 };
 pub use dev::{AGENT_WORKTREE_ROOTS, HomeProjectScanner};
 pub use error::CleanerError;
-pub use fs_util::measure_path_dedup_inodes;
+pub use fs_util::{matching_process_pids, measure_path_dedup_inodes};
 pub use privacy::{
     BrowserPrivacyCleaner, DomainStorageEntry, SUGGESTED_LOGIN_DOMAINS, SqliteVacuumCleaner,
     execute_sqlite_domain_prune, execute_sqlite_vacuum, inspect_browser_domain_storage,

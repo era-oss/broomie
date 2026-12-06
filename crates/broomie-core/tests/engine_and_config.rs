@@ -77,6 +77,36 @@ fn broomie_config_defaults_and_roundtrip() {
 }
 
 #[test]
+fn auto_check_updates_defaults_legacy_toml_and_skipped_version_roundtrip() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+    let default_cfg = BroomieConfig::default();
+    assert!(default_cfg.auto_check_updates);
+    assert_eq!(default_cfg.skipped_update_version, None);
+    assert!(!default_cfg.is_update_version_skipped("0.10.0"));
+
+    // Legacy TOML without the Wave 5 update-popup fields keeps auto_check_updates enabled.
+    let legacy_toml = "idle_days = 21\ntheme = \"Catppuccin\"\n";
+    let parsed: BroomieConfig = toml::from_str(legacy_toml).expect("parse legacy config");
+    assert!(parsed.auto_check_updates);
+    assert_eq!(parsed.skipped_update_version, None);
+
+    let custom = BroomieConfig {
+        auto_check_updates: false,
+        skipped_update_version: Some("v0.10.0".to_string()),
+        ..BroomieConfig::default()
+    };
+    custom.save(&paths).expect("save custom config");
+    let loaded = BroomieConfig::load_or_default(&paths).expect("reload custom config");
+    assert!(!loaded.auto_check_updates);
+    assert_eq!(loaded.skipped_update_version.as_deref(), Some("v0.10.0"));
+    assert!(loaded.is_update_version_skipped("0.10.0"));
+    assert!(loaded.is_update_version_skipped("V0.10.0"));
+    assert!(!loaded.is_update_version_skipped("0.10.1"));
+}
+
+#[test]
 fn legacy_toml_without_icon_set_defaults_to_nerd_font_and_new_themes_roundtrip() {
     let legacy_toml = r#"
 idle_days = 21
@@ -836,6 +866,8 @@ async fn read_only_backend_fails_closed_for_all_mutating_commands_with_zero_side
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -1220,6 +1252,8 @@ async fn real_core_backend_clean_items_elevated_with_mock_runner() {
         ),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -1892,6 +1926,8 @@ fn minimize_to_tray_defaults_false_and_write_clean_report_ledger_writes_summary(
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     let summary = CleanSummary {
@@ -2273,4 +2309,121 @@ async fn sample_resources_uses_list_processes_light_for_io_tracker() {
 
     assert_eq!(spy.full_calls.load(Ordering::SeqCst), 0);
     assert_eq!(spy.light_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn real_backend_heals_mixed_v090_v080_db_and_degrades_cleanly_on_future_db() {
+    use broomie_core::storage::{AuditRecord, LATEST_SCHEMA_VERSION};
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Mixed v0.9.0 + v0.8.0 state (`user_version = 1`, `schema_migrations = [1..=7]`) heals on startup.
+    let mixed_home = tmp.path().join("mixed_home");
+    std::fs::create_dir_all(&mixed_home).expect("mkdir mixed_home");
+    let mixed_paths = StandardPaths::for_home(mixed_home);
+    let mixed_db_path = mixed_paths.broomie_telemetry_db();
+    {
+        let seeded = StorageDb::open(&mixed_db_path).expect("seed baseline");
+        seeded
+            .record_audit(&AuditRecord {
+                id: None,
+                session_id: "mixed-s1".to_string(),
+                timestamp: chrono::Utc::now(),
+                cleaner_id: "system.temp".to_string(),
+                path: "/tmp/mixed".to_string(),
+                size_bytes: 512,
+                deletion_mode: "Trash".to_string(),
+                risk_level: "Safe".to_string(),
+                outcome: "Trashed".to_string(),
+                error_msg: None,
+            })
+            .expect("seed audit");
+        drop(seeded);
+
+        let conn = rusqlite::Connection::open(&mixed_db_path).expect("raw open mixed");
+        conn.execute("DELETE FROM schema_migrations", [])
+            .expect("clear schema_migrations");
+        for v in 1..=7_i64 {
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (?1)", [v])
+                .expect("seed legacy row");
+        }
+        conn.pragma_update(None, "user_version", 1_i64)
+            .expect("set user_version=1");
+    }
+
+    let healed_backend = RealCoreBackend::new_with_paths(mixed_paths.clone())
+        .expect("mixed v0.9.0/v0.8.0 db heals cleanly");
+    assert!(healed_backend.storage().is_some());
+    let logs = dispatch(&healed_backend, CoreCommand::ListAuditLogs { limit: 10 }).await;
+    match logs.as_slice() {
+        [CoreEvent::AuditLogsReady(entries)] => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].session_id, "mixed-s1");
+        }
+        other => panic!("unexpected ListAuditLogs event: {other:?}"),
+    }
+
+    // 2. Future schema (v9) fails closed: Sentinel leftover build returns NotFound (not raw SQLite
+    //    DataCorruption) and ProtectFileInVault fails fast without creating orphan clone files.
+    let future_home = tmp.path().join("future_home");
+    std::fs::create_dir_all(&future_home).expect("mkdir future_home");
+    let future_paths = StandardPaths::for_home(future_home);
+    let future_db_path = future_paths.broomie_telemetry_db();
+    {
+        let db = StorageDb::open(&future_db_path).expect("seed baseline");
+        drop(db);
+        let conn = rusqlite::Connection::open(&future_db_path).expect("raw open future");
+        conn.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION + 1)
+            .expect("set future user_version");
+    }
+
+    let watched_dir = tmp.path().join("watched");
+    let sample_file = watched_dir.join("keep.txt");
+    std::fs::create_dir_all(&watched_dir).expect("mkdir watched");
+    std::fs::write(&sample_file, b"important").expect("write watched file");
+
+    let mut cfg = BroomieConfig::default();
+    cfg.vault_config.enabled = true;
+    cfg.vault_config.watched_dirs = vec![watched_dir.clone()];
+    cfg.vault_config.vault_root = tmp.path().join("vault_store");
+    cfg.save(&future_paths).expect("save config");
+
+    let future_backend =
+        RealCoreBackend::new_with_paths(future_paths).expect("degrade cleanly on v9");
+    assert!(future_backend.storage().is_none());
+
+    let (tx_sent, _rx_sent) = mpsc::channel(4);
+    let sent_err = future_backend
+        .execute(
+            CoreCommand::BuildSentinelLeftoverItems { event_id: 42 },
+            tx_sent,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("sentinel leftover lookup must return NotFound when storage disabled");
+    assert!(
+        matches!(sent_err, BroomieError::NotFound(_)),
+        "expected NotFound, got {sent_err:?}"
+    );
+
+    let (tx_vault, _rx_vault) = mpsc::channel(4);
+    let vault_err = future_backend
+        .execute(
+            CoreCommand::ProtectFileInVault {
+                path: sample_file,
+                watched_root: Some(watched_dir),
+            },
+            tx_vault,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("vault protect must fail fast when storage unavailable");
+    assert!(
+        matches!(vault_err, BroomieError::Other(_)),
+        "expected storage-unavailable error, got {vault_err:?}"
+    );
+    assert!(
+        !cfg.vault_config.vault_root.exists(),
+        "vault must not leave untracked orphan files on disk when DB is unavailable"
+    );
 }

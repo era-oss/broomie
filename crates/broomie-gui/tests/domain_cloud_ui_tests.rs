@@ -229,6 +229,8 @@ fn sample_scan_summary_with_cloud_and_privacy() -> ScanSummary {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: Some("Evicts local SSD blocks while keeping iCloud copy intact".to_string()),
         },
         CleanItem {
@@ -246,6 +248,8 @@ fn sample_scan_summary_with_cloud_and_privacy() -> ScanSummary {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: Some("Internal Dropbox local cache only".to_string()),
         },
         CleanItem {
@@ -268,6 +272,8 @@ fn sample_scan_summary_with_cloud_and_privacy() -> ScanSummary {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: Some("Prunes non-allowlisted domain rows".to_string()),
         },
     ];
@@ -758,6 +764,8 @@ fn cleaner_user_cache_tab_filters_user_caches_selects_all_and_wraps_cleanly() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         },
         CleanItem {
@@ -775,6 +783,8 @@ fn cleaner_user_cache_tab_filters_user_caches_selects_all_and_wraps_cleanly() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         },
         CleanItem {
@@ -792,6 +802,8 @@ fn cleaner_user_cache_tab_filters_user_caches_selects_all_and_wraps_cleanly() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         },
         CleanItem {
@@ -811,6 +823,8 @@ fn cleaner_user_cache_tab_filters_user_caches_selects_all_and_wraps_cleanly() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         },
         CleanItem {
@@ -828,6 +842,8 @@ fn cleaner_user_cache_tab_filters_user_caches_selects_all_and_wraps_cleanly() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         },
     ];

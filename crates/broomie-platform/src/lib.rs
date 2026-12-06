@@ -9,6 +9,7 @@ pub mod cmd;
 pub mod detect;
 pub mod elevation;
 pub mod error;
+pub mod fs_probe;
 pub mod paths;
 pub mod process;
 pub mod trust;
@@ -29,14 +30,21 @@ pub use detect::{
     PrivilegeLevel,
 };
 pub use elevation::{
-    ElevationCredential, ElevationExecOutcome, ElevationPassword, ElevationPlan, ElevationRunner,
-    MockElevationRunner, SupportStatus, SystemElevationRunner,
+    ElevationCommandOutput, ElevationCredential, ElevationExecOutcome, ElevationPassword,
+    ElevationPlan, ElevationRunner, MockElevationRunner, SupportStatus, SystemElevationRunner,
 };
 pub use error::PlatformError;
+#[cfg(unix)]
+pub use fs_probe::is_fd_read_only_filesystem;
+pub use fs_probe::{
+    collect_mount_points_under, dir_device_id, is_container_or_vm_storage_path,
+    is_read_only_filesystem, path_device_id,
+};
 pub use paths::{StandardPaths, is_real_home_dir};
 pub use process::mock::{MockProcessBackend, RecordedSignal};
 pub use process::{
     ProcessInfo, ProcessInspector, ProcessSignaler, ProcessStatus, SignalKind, SysProcessBackend,
+    compute_protected_ancestors, extract_macos_app_bundle_name, is_critical_session_process,
 };
 pub use trust::{
     BinaryTrustInfo, TrustStatus, VolumeSanitizationProfile, parse_macos_codesign_info,

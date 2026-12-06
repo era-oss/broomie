@@ -434,6 +434,8 @@ fn execute_allowlisted_trash(
         requires_elevation: None,
         active_pids,
         activity: None,
+        guard_process_names: vec![active_proc_name.to_string()],
+        guard_app_label: Some(active_proc_name.to_string()),
         notes: Some(command_display.clone()),
     };
 

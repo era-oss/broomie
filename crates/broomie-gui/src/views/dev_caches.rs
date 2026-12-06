@@ -10,7 +10,9 @@
 //! - Floating frosted-glass `StickyActionDock`, `skeleton_table_rows` while scanning, and
 //!   `render_post_clean_impact_card` after live cleans.
 
-use broomie_core::cleaners::{AgentStorageKind, CleanItem, CleanMethod, ProjectActivityStatus};
+use broomie_core::cleaners::{
+    AgentStorageKind, CleanItem, CleanMethod, GitRepoOptimizePreset, ProjectActivityStatus,
+};
 use broomie_core::{DeletionMode, Language};
 use broomie_i18n::tr;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
@@ -23,17 +25,17 @@ use crate::components::celebration::{
     PostCleanImpact, render_post_clean_impact_card, should_show_post_clean_impact,
 };
 use crate::components::inspector::{
-    HubTabItem, InteractiveRow, MetricTileSize, SortPillItem, StickyActionDock, apply_card_surface,
-    bento_card_hero, callout_banner, copyable_command_box, deletion_mode_bar,
+    HubTabItem, InteractiveRow, MetricTileSize, SortPillItem, StickyActionDock, active_pids_badge,
+    apply_card_surface, bento_card_hero, callout_banner, copyable_command_box,
     dev_deletion_mode_bar, hub_tabs_bar_with_badges, kv_row, metric_tile_v2, neutral_badge,
     risk_badge, section_card, sort_controls_bar, status_pill,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::cleaner::format_selection_summary;
 use crate::state::{
-    AgentStorageSortBy, AiModelSortBy, CargoSweepOption, DevCachesSubView, DevEcosystem,
-    DevEcosystemStat, DevSortBy, GitHygieneSortBy, GuiAction, GuiListKind, GuiState, TaskSlot,
-    classify_dev_ecosystem, format_activity, format_bytes,
+    AgentStorageSortBy, AiModelSortBy, CargoSweepOption, DevCacheGroup, DevCachesSubView,
+    DevEcosystem, DevEcosystemStat, DevGroupBy, DevSortBy, GitHygieneSortBy, GuiAction,
+    GuiListKind, GuiState, TaskSlot, classify_dev_ecosystem, format_activity, format_bytes,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner::{
@@ -872,6 +874,8 @@ fn render_dev_caches_tab<S: GuiHost>(
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
+    let all_filtered_items = state.filtered_dev_cache_items();
+    let groups = state.grouped_dev_cache_items();
     let items = state.visual_dev_cache_items();
     let eco_stats = state.dev_ecosystem_counts();
 
@@ -898,6 +902,70 @@ fn render_dev_caches_tab<S: GuiHost>(
         GuiAction::ToggleDevSortDir,
         dispatch,
     );
+
+    let any_collapsed = groups
+        .iter()
+        .any(|g| state.collapsed_dev_groups.contains(&g.group_key));
+    let all_collapsed = !groups.is_empty()
+        && groups
+            .iter()
+            .all(|g| state.collapsed_dev_groups.contains(&g.group_key));
+    let mut dev_group_bar = row()
+        .key("dev-group-by-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(format!("{}:", tr(lang, "dev.group_by.label")))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+    for &group_by in &DevGroupBy::ALL {
+        let active = state.dev_group_by == group_by;
+        dev_group_bar = dev_group_bar.child(
+            Button::new(tr(lang, group_by.i18n_key()))
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDevGroupBy(group_by));
+                })
+                .build(k)
+                .key(format!("dev-group-by-{}", group_by.key_slug())),
+        );
+    }
+    if state.dev_group_by != DevGroupBy::Flat && !groups.is_empty() {
+        dev_group_bar = dev_group_bar.child(spacer());
+        if any_collapsed {
+            dev_group_bar = dev_group_bar.child(
+                Button::new(tr(lang, "dev.group.expand_all"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetAllDevGroupsExpanded(true));
+                    })
+                    .build(k)
+                    .key("dev-groups-expand-all-btn"),
+            );
+        }
+        if !all_collapsed {
+            dev_group_bar = dev_group_bar.child(
+                Button::new(tr(lang, "dev.group.collapse_all"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetAllDevGroupsExpanded(false));
+                    })
+                    .build(k)
+                    .key("dev-groups-collapse-all-btn"),
+            );
+        }
+    }
 
     let controls_strip = apply_card_surface(
         col()
@@ -930,7 +998,7 @@ fn render_dev_caches_tab<S: GuiHost>(
                         ))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
-                        .disabled(items.is_empty())
+                        .disabled(all_filtered_items.is_empty())
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ToggleSelectAllDevCacheItems);
                         })
@@ -972,7 +1040,8 @@ fn render_dev_caches_tab<S: GuiHost>(
                             .key("dev-export-report-btn"),
                     ),
             )
-            .child(dev_sort_bar),
+            .child(dev_sort_bar)
+            .child(dev_group_bar),
         theme,
         k.radius.md,
     );
@@ -1009,14 +1078,14 @@ fn render_dev_caches_tab<S: GuiHost>(
         list_col = list_col.child(report_card);
     }
 
-    if is_scanning && items.is_empty() {
+    if is_scanning && groups.is_empty() {
         list_col = list_col.child(skeleton_table_rows(
             theme,
             "dev-scan-skeleton",
             6,
             reduced_motion,
         ));
-    } else if items.is_empty() {
+    } else if groups.is_empty() {
         let scan_cta = Button::new(tr(lang, "dev.rescan"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
@@ -1036,7 +1105,18 @@ fn render_dev_caches_tab<S: GuiHost>(
             Some(scan_cta),
         ));
     } else {
-        let max_bytes = items.iter().map(|i| i.size_bytes).max().unwrap_or(1).max(1);
+        let max_bytes = all_filtered_items
+            .iter()
+            .map(|i| i.size_bytes)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let max_group_bytes = groups
+            .iter()
+            .map(|g| g.total_bytes)
+            .max()
+            .unwrap_or(1)
+            .max(1);
         let (start, end, page_bar) = pagination_bar(
             theme,
             "dev",
@@ -1048,38 +1128,57 @@ fn render_dev_caches_tab<S: GuiHost>(
         if let Some(bar) = page_bar {
             list_col = list_col.child(bar);
         }
-        let global_items: Vec<(usize, &CleanItem)> = items[start..end]
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.activity.is_none())
-            .map(|(offset, i)| (start + offset, *i))
-            .collect();
-        let project_items: Vec<(usize, &CleanItem)> = items[start..end]
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.activity.is_some())
-            .map(|(offset, i)| (start + offset, *i))
-            .collect();
 
-        if !global_items.is_empty() {
-            list_col = list_col.child(render_dev_group(
-                state,
-                theme,
-                tr(lang, "dev.global"),
-                &global_items,
-                max_bytes,
-                dispatch,
-            ));
-        }
-        if !project_items.is_empty() {
-            list_col = list_col.child(render_dev_group(
-                state,
-                theme,
-                tr(lang, "dev.projects"),
-                &project_items,
-                max_bytes,
-                dispatch,
-            ));
+        if state.dev_group_by == DevGroupBy::Flat {
+            let page_items: Vec<(usize, &CleanItem)> = items[start..end]
+                .iter()
+                .enumerate()
+                .map(|(offset, i)| (start + offset, *i))
+                .collect();
+            if !page_items.is_empty() {
+                list_col = list_col.child(render_dev_group(
+                    state,
+                    theme,
+                    tr(lang, "dev.group_by.flat"),
+                    &page_items,
+                    max_bytes,
+                    dispatch,
+                ));
+            }
+        } else {
+            let mut row_cursor = 0usize;
+            let paginated = start > 0 || end < items.len();
+            for group in &groups {
+                let is_collapsed = state.collapsed_dev_groups.contains(&group.group_key);
+                let page_items: Vec<(usize, &CleanItem)> = if is_collapsed {
+                    Vec::new()
+                } else {
+                    let g_start = row_cursor;
+                    row_cursor += group.items.len();
+                    group
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(offset, item)| {
+                            let idx = g_start + offset;
+                            (idx >= start && idx < end).then_some((idx, *item))
+                        })
+                        .collect()
+                };
+                if !is_collapsed && paginated && page_items.is_empty() {
+                    continue;
+                }
+                list_col = list_col.child(render_dev_collapsible_group(
+                    state,
+                    theme,
+                    group,
+                    is_collapsed,
+                    &page_items,
+                    max_bytes,
+                    max_group_bytes,
+                    dispatch,
+                ));
+            }
         }
     }
 
@@ -1961,6 +2060,14 @@ fn render_agent_storage_tab<S: GuiHost>(
                     .font(k.ty.small)
                     .color(k.c.text_muted),
             );
+        if !entry.active_pids.is_empty() {
+            top = top.child(active_pids_badge(
+                theme,
+                lang,
+                entry.active_pids.len(),
+                format!("agent-storage-active-pids-{idx}"),
+            ));
+        }
         if let Some(outcome) = item_outcome
             && let Some(badge) = render_clean_outcome_badge(
                 theme,
@@ -2080,7 +2187,11 @@ fn render_git_hygiene_tab<S: GuiHost>(
     let lang = state.active_lang();
     let (wt_sel_count, wt_rem_count, wt_safe_count, wt_sel_bytes, wt_total_bytes) =
         state.worktree_selection_stats();
+    let (repo_sel_count, _repo_opt_count, bloated_count, repo_sel_bytes, _repo_total_bytes) =
+        state.git_repo_selection_stats();
     let all_safe_wt = state.are_all_safe_worktrees_selected();
+    let all_bloated_repos = state.are_all_bloated_git_repos_selected();
+    let is_dry_run = state.git_worktree_deletion_mode == DeletionMode::DryRun;
 
     let clean_wt_label = if wt_sel_count > 0 {
         format!(
@@ -2091,6 +2202,39 @@ fn render_git_hygiene_tab<S: GuiHost>(
         tr(lang, "git_hygiene.remove_selected").to_string()
     };
 
+    let mode_toggle = row()
+        .key("git-hygiene-mode-bar")
+        .gap(4.0)
+        .center_y()
+        .child(
+            Button::new(tr(lang, "git_hygiene.dry_run_mode"))
+                .variant(if is_dry_run {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetGitHygieneDryRun(true));
+                })
+                .build(k)
+                .key("git-hygiene-mode-dry-run"),
+        )
+        .child(
+            Button::new(tr(lang, "git_hygiene.live_mode"))
+                .variant(if !is_dry_run {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetGitHygieneDryRun(false));
+                })
+                .build(k)
+                .key("git-hygiene-mode-live"),
+        );
+
     let mut toolbar = row()
         .key("git-hygiene-toolbar")
         .w_full()
@@ -2098,12 +2242,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
         .gap(8.0)
         .flex_wrap()
         .center_y()
-        .child(deletion_mode_bar(
-            theme,
-            lang,
-            state.git_worktree_deletion_mode,
-            dispatch,
-        ))
+        .child(mode_toggle)
         .child(
             Button::new(tr(
                 lang,
@@ -2133,7 +2272,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 .key("git-hygiene-scan-btn"),
         )
         .child(
-            Button::new(clean_wt_label)
+            Button::new(clean_wt_label.clone())
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(wt_sel_count == 0)
@@ -2199,7 +2338,93 @@ fn render_git_hygiene_tab<S: GuiHost>(
         out = out.child(report_card);
     }
 
+    if let Some(opt_summary) = &state.last_git_optimize_summary {
+        let accent = if opt_summary.failed > 0 {
+            k.c.danger
+        } else if opt_summary.skipped > 0 {
+            k.c.warning
+        } else {
+            k.c.success
+        };
+        let mut sum_col = col().w_full().min_w(0.0).gap(6.0);
+        for (idx, item) in opt_summary.outcomes.iter().take(10).enumerate() {
+            let line = if let Some(reason) = &item.skipped_reason {
+                format!("{} — skipped: {reason}", item.repo_root.display())
+            } else if let Some(err) = &item.error {
+                format!("{} — error: {err}", item.repo_root.display())
+            } else if opt_summary.dry_run {
+                format!(
+                    "{} — dry-run ({})",
+                    item.repo_root.display(),
+                    item.commands_run.join("; ")
+                )
+            } else {
+                format!(
+                    "{} — {} -> {} (reclaimed {}, loose {} -> {})",
+                    item.repo_root.display(),
+                    format_bytes(item.before_git_bytes),
+                    format_bytes(item.after_git_bytes),
+                    format_bytes(item.reclaimed_bytes),
+                    item.loose_before,
+                    item.loose_after,
+                )
+            };
+            sum_col = sum_col.child(
+                text(line)
+                    .key(format!("git-optimize-outcome-{idx}"))
+                    .font(theme.ty_mono_path)
+                    .color(k.c.text_base)
+                    .wrap(),
+            );
+        }
+        let dismiss_btn = Button::new(tr(lang, "modal.btn_close"))
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::DismissGitOptimizeSummary);
+            })
+            .build(k)
+            .key("git-optimize-summary-dismiss-btn");
+        out = out.child(section_card(
+            theme,
+            "git-optimize-summary-card",
+            tr(lang, "git_hygiene.repo.summary_title"),
+            Some(format!(
+                "{} -> {} · reclaimed {} ({} ok, {} skipped, {} failed)",
+                format_bytes(opt_summary.total_before_bytes),
+                format_bytes(opt_summary.total_after_bytes),
+                format_bytes(opt_summary.total_reclaimed_bytes),
+                opt_summary.succeeded,
+                opt_summary.skipped,
+                opt_summary.failed,
+            )),
+            Some(accent.fg),
+            Some(&glyphs::SPARKLE),
+            vec![dismiss_btn],
+            sum_col,
+        ));
+    }
+
+    let is_scanning = state
+        .visible_running_tasks()
+        .iter()
+        .any(|t| matches!(t.slot, TaskSlot::DevGitHygiene | TaskSlot::DevScan));
+
     let Some(report) = &state.git_hygiene else {
+        if is_scanning {
+            return out
+                .child(
+                    text(tr(lang, "git_hygiene.scanning_hint"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(skeleton_table_rows(
+                    theme,
+                    "git-hygiene-skeleton",
+                    5,
+                    reduced_motion,
+                ));
+        }
         let scan_cta = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
@@ -2268,16 +2493,51 @@ fn render_git_hygiene_tab<S: GuiHost>(
         k.radius.md,
     ));
 
+    let reveal_lbl = match lang {
+        Language::En => "Reveal in File Manager",
+        Language::Vi => "Mở trong trình quản lý tệp",
+    };
+    let copy_lbl = match lang {
+        Language::En => "Copy path",
+        Language::Vi => "Sao chép đường dẫn",
+    };
+
     let sorted_worktrees = state.sorted_git_worktrees();
-    if !sorted_worktrees.is_empty() {
+    let wt_card_body = if sorted_worktrees.is_empty() {
+        let refresh_cta = Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ScanGitHygiene);
+            })
+            .build(k);
+        row()
+            .key("git-worktrees-empty")
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .center_y()
+            .child(
+                text(tr(lang, "git_hygiene.worktrees_empty"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .grow(1.0),
+            )
+            .child(refresh_cta)
+    } else {
         let mut wt_col = col().w_full().min_w(0.0).gap(5.0);
         for (idx, wt) in sorted_worktrees.iter().enumerate() {
             let wt_id = wt.clean_item_id();
             let wt_id_inspect = wt_id.clone();
+            let wt_id_remove = wt_id.clone();
+            let path_reveal = wt.worktree_path.clone();
+            let path_copy = wt.worktree_path.clone();
             let is_primary = wt.is_primary_worktree();
             let is_removable = wt.is_removable();
             let selected = is_removable && state.selected_worktree_ids.contains(&wt_id);
-            let inspected = state.selected_dev_item_id.as_deref() == Some(wt_id.as_str());
+            let inspected = state.selected_git_repo_inspect.is_none()
+                && state.selected_dev_item_id.as_deref() == Some(wt_id.as_str());
             let item_outcome = state.dev_item_outcome(&wt_id);
 
             let mut top = row()
@@ -2315,6 +2575,26 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     k.c.warning.border,
                 ));
             }
+            if wt.has_active_lock {
+                top = top.child(
+                    status_pill(
+                        theme,
+                        tr(lang, "git_hygiene.badge_active_lock"),
+                        k.c.danger.fg,
+                        k.c.danger.bg,
+                        k.c.danger.border,
+                    )
+                    .key(format!("git-worktree-lock-{idx}")),
+                );
+            }
+            if !wt.active_git_pids.is_empty() {
+                top = top.child(active_pids_badge(
+                    theme,
+                    lang,
+                    wt.active_git_pids.len(),
+                    format!("git-worktree-pids-{idx}"),
+                ));
+            }
             if wt.is_orphaned {
                 top = top.child(status_pill(
                     theme,
@@ -2334,6 +2614,22 @@ fn render_git_hygiene_tab<S: GuiHost>(
                         k.c.danger.border,
                     )
                     .key(format!("git-worktree-stale-agent-{idx}")),
+                );
+            }
+            if wt.ahead_count > 0 {
+                top = top.child(
+                    status_pill(
+                        theme,
+                        format!(
+                            "{} ({})",
+                            tr(lang, "git_hygiene.badge_ahead"),
+                            wt.ahead_count
+                        ),
+                        k.c.warning.fg,
+                        k.c.warning.bg,
+                        k.c.warning.border,
+                    )
+                    .key(format!("git-worktree-ahead-{idx}")),
                 );
             }
             if wt.is_dirty {
@@ -2421,6 +2717,36 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 );
             }
 
+            let wt_trailing = row()
+                .shrink()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format_bytes(wt.size_bytes))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_accent),
+                )
+                .child(
+                    Button::new(tr(lang, "git_hygiene.remove_btn"))
+                        .variant(if wt.is_dirty {
+                            ButtonVariant::Danger
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Mini)
+                        .disabled(!is_removable)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestCleanSingleWorktree(wt_id_remove.clone()),
+                            );
+                        })
+                        .build(k)
+                        .key(format!("git-worktree-remove-{idx}")),
+                );
+
             let card = InteractiveRow::new(
                 format!("git-worktree-row-{idx}"),
                 format!("{} ({})", wt.worktree_name, format_bytes(wt.size_bytes)),
@@ -2446,11 +2772,27 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     .build(k)
                     .key(format!("git-worktree-check-{idx}")),
             )
-            .trailing(
-                text(format_bytes(wt.size_bytes))
-                    .font(theme.ty_mono_num)
-                    .color(k.c.text_accent),
+            .hover_action(
+                IconButton::new(&glyphs::FOLDER)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .label(reveal_lbl)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RevealPath(path_reveal.clone()));
+                    })
+                    .build(k),
             )
+            .hover_action(
+                IconButton::new(&glyphs::COPY)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .label(copy_lbl)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
+                    })
+                    .build(k),
+            )
+            .trailing(wt_trailing)
             .build(theme)
             .border(
                 1.0,
@@ -2462,35 +2804,59 @@ fn render_git_hygiene_tab<S: GuiHost>(
             );
             wt_col = wt_col.child(card);
         }
-        out = out.child(section_card(
-            theme,
-            "git-worktrees-card",
-            tr(lang, "git_hygiene.worktrees_card"),
-            Some(match lang {
-                Language::En => format!(
-                    "{} worktree(s) • {} • {} orphaned",
-                    report.worktrees.len(),
-                    format_bytes(wt_total_bytes),
-                    format_bytes(report.total_orphaned_worktree_bytes)
-                ),
-                Language::Vi => format!(
-                    "{} worktree • {} • {} mồ côi",
-                    report.worktrees.len(),
-                    format_bytes(wt_total_bytes),
-                    format_bytes(report.total_orphaned_worktree_bytes)
-                ),
-            }),
-            Some(k.c.warning.fg),
-            Some(&glyphs::FILE_CODE),
-            vec![],
-            wt_col,
-        ));
-    }
+        wt_col
+    };
+
+    out = out.child(section_card(
+        theme,
+        "git-worktrees-card",
+        tr(lang, "git_hygiene.worktrees_card"),
+        Some(match lang {
+            Language::En => format!(
+                "{} worktree(s) • {} • {} orphaned",
+                report.worktrees.len(),
+                format_bytes(wt_total_bytes),
+                format_bytes(report.total_orphaned_worktree_bytes)
+            ),
+            Language::Vi => format!(
+                "{} worktree • {} • {} mồ côi",
+                report.worktrees.len(),
+                format_bytes(wt_total_bytes),
+                format_bytes(report.total_orphaned_worktree_bytes)
+            ),
+        }),
+        Some(k.c.warning.fg),
+        Some(&glyphs::FILE_CODE),
+        vec![],
+        wt_card_body,
+    ));
 
     let sorted_repos = state.sorted_git_repos();
     if !sorted_repos.is_empty() {
         let mut repo_col = col().w_full().min_w(0.0).gap(6.0);
         for (idx, repo) in sorted_repos.iter().enumerate() {
+            let repo_path_check = repo.repo_root.clone();
+            let repo_path_insp = repo.repo_root.clone();
+            let repo_path_opt = repo.repo_root.clone();
+            let repo_path_preset = repo.repo_root.clone();
+            let path_reveal = repo.repo_root.clone();
+            let path_copy = repo.repo_root.clone();
+            let safe_opt = repo.is_safe_to_optimize();
+            let selected = safe_opt && state.selected_git_repo_paths.contains(&repo.repo_root);
+            let inspected = state.selected_git_repo_inspect.as_ref() == Some(&repo.repo_root);
+            let bloated = repo.is_bloated();
+            let current_preset = state.git_repo_preset(&repo.repo_root);
+            let next_preset = match current_preset {
+                GitRepoOptimizePreset::StandardSafe => GitRepoOptimizePreset::DeepRepack,
+                GitRepoOptimizePreset::DeepRepack => GitRepoOptimizePreset::LfsPrune,
+                GitRepoOptimizePreset::LfsPrune => GitRepoOptimizePreset::StandardSafe,
+            };
+            let preset_key = match current_preset {
+                GitRepoOptimizePreset::StandardSafe => "git_hygiene.repo.preset.standard",
+                GitRepoOptimizePreset::DeepRepack => "git_hygiene.repo.preset.deep",
+                GitRepoOptimizePreset::LfsPrune => "git_hygiene.repo.preset.lfs",
+            };
+
             let mut top = row()
                 .w_full()
                 .min_w(0.0)
@@ -2512,6 +2878,41 @@ fn render_git_hygiene_tab<S: GuiHost>(
             if let Some(branch) = &repo.branch {
                 top = top.child(neutral_badge(theme, branch));
             }
+            if bloated {
+                top = top.child(
+                    status_pill(
+                        theme,
+                        tr(lang, "git_hygiene.badge_bloated"),
+                        k.c.warning.fg,
+                        k.c.warning.bg,
+                        k.c.warning.border,
+                    )
+                    .key(format!("git-repo-bloated-{idx}")),
+                );
+            }
+            if repo.has_commit_graph {
+                top = top.child(neutral_badge(
+                    theme,
+                    tr(lang, "git_hygiene.badge_commit_graph"),
+                ));
+            }
+            if repo.has_active_lock {
+                top = top.child(status_pill(
+                    theme,
+                    tr(lang, "git_hygiene.badge_active_lock"),
+                    k.c.danger.fg,
+                    k.c.danger.bg,
+                    k.c.danger.border,
+                ));
+            }
+            if !repo.active_git_pids.is_empty() {
+                top = top.child(active_pids_badge(
+                    theme,
+                    lang,
+                    repo.active_git_pids.len(),
+                    format!("git-repo-pids-{idx}"),
+                ));
+            }
             if repo.is_dirty {
                 top = top.child(status_pill(
                     theme,
@@ -2521,64 +2922,307 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     k.c.danger.border,
                 ));
             }
-            top = top.child(spacer()).child(
-                text(match lang {
-                    Language::En => format!(
-                        ".git {} • objects {} • loose {}",
-                        format_bytes(repo.git_dir_bytes),
-                        format_bytes(repo.objects_bytes),
-                        repo.loose_objects_estimate
-                    ),
-                    Language::Vi => format!(
-                        ".git {} • đối tượng {} • rời {}",
-                        format_bytes(repo.git_dir_bytes),
-                        format_bytes(repo.objects_bytes),
-                        repo.loose_objects_estimate
-                    ),
-                })
-                .font(theme.ty_mono_num)
-                .color(k.c.text_accent),
-            );
 
-            let mut card = col()
-                .key(format!("git-repo-row-{idx}"))
+            let metrics_line = match lang {
+                Language::En => format!(
+                    ".git {} • pack {} ({} packs) • loose {} • garbage {}{}",
+                    format_bytes(repo.git_dir_bytes),
+                    format_bytes(repo.pack_bytes),
+                    repo.pack_count,
+                    repo.loose_objects_estimate,
+                    format_bytes(repo.garbage_bytes),
+                    if repo.lfs_bytes > 0 {
+                        format!(" • lfs {}", format_bytes(repo.lfs_bytes))
+                    } else {
+                        String::new()
+                    },
+                ),
+                Language::Vi => format!(
+                    ".git {} • pack {} ({} pack) • rời {} • rác {}{}",
+                    format_bytes(repo.git_dir_bytes),
+                    format_bytes(repo.pack_bytes),
+                    repo.pack_count,
+                    repo.loose_objects_estimate,
+                    format_bytes(repo.garbage_bytes),
+                    if repo.lfs_bytes > 0 {
+                        format!(" • lfs {}", format_bytes(repo.lfs_bytes))
+                    } else {
+                        String::new()
+                    },
+                ),
+            };
+
+            let mut body = col()
+                .key(format!("git-repo-item-{idx}"))
+                .role("button")
+                .label(format!(
+                    "{} ({})",
+                    repo.repo_root.display(),
+                    format_bytes(repo.git_dir_bytes)
+                ))
                 .w_full()
                 .min_w(0.0)
-                .padding(8.0)
                 .gap(4.0)
-                .radius(k.radius.sm)
-                .continuous_corners()
-                .fill(k.c.layer_02)
-                .child(top);
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::InspectGitRepo(repo_path_insp.clone()));
+                })
+                .child(top)
+                .child(
+                    text(metrics_line)
+                        .font(theme.ty_mono_path)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                );
             for rec in &repo.recommendations {
-                card = card.child(text(rec).font(k.ty.small).color(k.c.text_muted).wrap());
+                body = body.child(text(rec).font(k.ty.small).color(k.c.text_muted).wrap());
             }
+
+            let repo_trailing = row()
+                .shrink()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(format_bytes(repo.git_dir_bytes))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_accent),
+                )
+                .child(
+                    Button::new(tr(lang, preset_key))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetGitRepoOptimizePreset {
+                                    repo_root: repo_path_preset.clone(),
+                                    preset: next_preset,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("git-repo-preset-{idx}")),
+                )
+                .child(
+                    Button::new(tr(lang, "git_hygiene.repo.optimize_btn"))
+                        .variant(if bloated {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Mini)
+                        .disabled(!safe_opt)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestOptimizeGitRepos {
+                                    repo_roots: Some(vec![repo_path_opt.clone()]),
+                                    dry_run: is_dry_run,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("git-repo-optimize-{idx}")),
+                );
+
+            let card = InteractiveRow::new(
+                format!("git-repo-row-{idx}"),
+                format!(
+                    "{} ({})",
+                    repo.repo_root.display(),
+                    format_bytes(repo.git_dir_bytes)
+                ),
+                body,
+            )
+            .selected(inspected || selected)
+            .accent(if bloated { k.c.warning.fg } else { k.c.info.fg })
+            .padding(10.0, 8.0)
+            .leading(
+                Checkbox::new(selected)
+                    .label(repo.repo_root.display().to_string())
+                    .hide_label()
+                    .disabled(!safe_opt)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::ToggleGitRepoSelection(repo_path_check.clone()),
+                        );
+                    })
+                    .build(k)
+                    .key(format!("git-repo-check-{idx}")),
+            )
+            .hover_action(
+                IconButton::new(&glyphs::FOLDER)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .label(reveal_lbl)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RevealPath(path_reveal.clone()));
+                    })
+                    .build(k),
+            )
+            .hover_action(
+                IconButton::new(&glyphs::COPY)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .label(copy_lbl)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CopyPathToClipboard(path_copy.clone()));
+                    })
+                    .build(k),
+            )
+            .trailing(repo_trailing)
+            .build(theme)
+            .border(
+                1.0,
+                if inspected || selected {
+                    k.c.border_focus
+                } else {
+                    k.c.border_muted
+                },
+            );
             repo_col = repo_col.child(card);
         }
+
+        let select_bloated_btn = Button::new(if all_bloated_repos {
+            tr(lang, "git_hygiene.deselect_all").to_string()
+        } else {
+            format!(
+                "{} ({bloated_count})",
+                tr(lang, "git_hygiene.repo.select_bloated")
+            )
+        })
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .disabled(bloated_count == 0)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleSelectBloatedGitRepos);
+        })
+        .build(k)
+        .key("git-repos-select-bloated-btn");
+
+        let optimize_selected_btn = Button::new(if repo_sel_count > 0 {
+            format!(
+                "{} ({repo_sel_count})",
+                tr(lang, "git_hygiene.repo.optimize_selected_btn")
+            )
+        } else {
+            tr(lang, "git_hygiene.repo.optimize_selected_btn").to_string()
+        })
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Mini)
+        .disabled(repo_sel_count == 0)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::RequestOptimizeGitRepos {
+                    repo_roots: None,
+                    dry_run: is_dry_run,
+                },
+            );
+        })
+        .build(k)
+        .key("git-repos-optimize-selected-btn");
+
         out = out.child(section_card(
             theme,
             "git-repos-card",
             tr(lang, "git_hygiene.repo_bloat"),
             Some(match lang {
                 Language::En => format!(
-                    "{} repo(s) • {}",
+                    "{} repo(s) • {} • {} bloated",
                     report.repos.len(),
-                    format_bytes(report.total_bloated_git_bytes)
+                    format_bytes(report.total_bloated_git_bytes),
+                    bloated_count,
                 ),
                 Language::Vi => format!(
-                    "{} kho • {}",
+                    "{} kho • {} • {} cần tối ưu",
                     report.repos.len(),
-                    format_bytes(report.total_bloated_git_bytes)
+                    format_bytes(report.total_bloated_git_bytes),
+                    bloated_count,
                 ),
             }),
             None,
             None,
-            vec![],
+            vec![select_bloated_btn, optimize_selected_btn],
             repo_col,
         ));
     }
 
-    out
+    let total_dock_bytes = wt_sel_bytes.saturating_add(repo_sel_bytes);
+    let dock_summary = if wt_sel_count == 0 && repo_sel_count == 0 {
+        tr(lang, "git_hygiene.dock_summary_idle").to_string()
+    } else {
+        match lang {
+            Language::En => format!("{wt_sel_count} worktree(s) · {repo_sel_count} repo(s)"),
+            Language::Vi => format!("{wt_sel_count} worktree · {repo_sel_count} kho Git"),
+        }
+    };
+    let mode_role = if is_dry_run { k.c.info } else { k.c.success };
+    let dock = StickyActionDock::new("git-hygiene-action-dock")
+        .leading(neutral_badge(theme, dock_summary))
+        .leading(
+            RollingText::new(
+                "git-hygiene-dock-bytes-rolling",
+                format_bytes(total_dock_bytes),
+            )
+            .font(theme.ty_kpi)
+            .color(k.c.text_accent)
+            .duration(0.38)
+            .reduced_motion(reduced_motion)
+            .build(k),
+        )
+        .center(status_pill(
+            theme,
+            tr(
+                lang,
+                if is_dry_run {
+                    "git_hygiene.dry_run_mode"
+                } else {
+                    "git_hygiene.live_mode"
+                },
+            ),
+            mode_role.fg,
+            mode_role.bg,
+            mode_role.border,
+        ))
+        .trailing(
+            Button::new(clean_wt_label)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .disabled(wt_sel_count == 0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RequestCleanSelectedWorktrees);
+                })
+                .build(k)
+                .key("git-hygiene-dock-clean-wt-btn"),
+        )
+        .trailing(
+            Button::new(tr(lang, "git_hygiene.repo.optimize_selected_btn"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .disabled(repo_sel_count == 0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestOptimizeGitRepos {
+                            repo_roots: None,
+                            dry_run: is_dry_run,
+                        },
+                    );
+                })
+                .build(k)
+                .key("git-hygiene-dock-optimize-btn"),
+        )
+        .build(theme)
+        .role("region");
+
+    out.child(el().w_full().h(76.0).a11y_hidden()).child(dock)
 }
 
 fn render_vm_dual_comparison_bar(
@@ -3121,11 +3765,184 @@ fn render_dev_group<S: GuiHost>(
     max_bytes: u64,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    let k = &theme.kit;
     let lang = state.active_lang();
     let total_bytes: u64 = group_items
         .iter()
         .fold(0u64, |acc, (_, i)| acc.saturating_add(i.size_bytes));
+    let rows_col = render_dev_item_rows(state, theme, group_items, max_bytes, dispatch);
+
+    section_card(
+        theme,
+        &format!("dev-group-{}", title.to_ascii_lowercase().replace(' ', "-")),
+        title,
+        Some(match lang {
+            Language::En => format!(
+                "{} item(s) • {}",
+                group_items.len(),
+                format_bytes(total_bytes)
+            ),
+            Language::Vi => format!("{} mục • {}", group_items.len(), format_bytes(total_bytes)),
+        }),
+        None,
+        None,
+        vec![],
+        rows_col,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_dev_collapsible_group<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    group: &DevCacheGroup<'_>,
+    is_collapsed: bool,
+    visible_items: &[(usize, &CleanItem)],
+    max_item_bytes: u64,
+    max_group_bytes: u64,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let slug = group.group_key.clone();
+    let accent_color = group
+        .accent_ecosystem
+        .map(|eco| ecosystem_accent_color(theme, eco))
+        .unwrap_or(k.c.info.fg);
+    let group_ratio = (group.total_bytes as f32 / max_group_bytes.max(1) as f32).clamp(0.0, 1.0);
+    let all_in_group_selected = state.are_all_dev_group_items_selected(group);
+
+    let count_text = match lang {
+        Language::En => format!("{} item(s)", group.items.len()),
+        Language::Vi => format!("{} mục", group.items.len()),
+    };
+
+    let key_toggle = group.group_key.clone();
+    let mut toggle_header = row()
+        .key(format!("dev-group-toggle-{slug}"))
+        .role("button")
+        .label(format!(
+            "{} ({count_text}, {})",
+            group.label,
+            format_bytes(group.total_bytes)
+        ))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .py(2.0)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::ToggleDevGroupCollapsed(key_toggle.clone()),
+            );
+        })
+        .child(
+            text(if is_collapsed { "▸" } else { "▾" })
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+
+    if group.accent_ecosystem.is_some() {
+        toggle_header = toggle_header.child(el().w(8.0).h(8.0).radius(4.0).fill(accent_color));
+    }
+
+    toggle_header = toggle_header
+        .child(
+            text(&group.label)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .wrap()
+                .shrink(),
+        )
+        .child(neutral_badge(theme, count_text).key(format!("dev-group-count-{slug}")));
+
+    if group.selected_count > 0 {
+        let sel_label = match lang {
+            Language::En => format!(
+                "{} selected · {}",
+                group.selected_count,
+                format_bytes(group.selected_bytes)
+            ),
+            Language::Vi => format!(
+                "{} đã chọn · {}",
+                group.selected_count,
+                format_bytes(group.selected_bytes)
+            ),
+        };
+        toggle_header = toggle_header.child(status_pill(
+            theme,
+            sel_label,
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+        ));
+    }
+
+    toggle_header = toggle_header
+        .child(spacer())
+        .child(el().w(96.0).min_w(60.0).child(render_single_progress_bar(
+            theme,
+            group_ratio,
+            accent_color,
+        )))
+        .child(
+            text(format_bytes(group.total_bytes))
+                .font(theme.ty_mono_num)
+                .color(k.c.text_accent),
+        );
+
+    let key_select = group.group_key.clone();
+    let header_bar = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(toggle_header)
+        .child(
+            Button::new(tr(
+                lang,
+                if all_in_group_selected {
+                    "dev.group.deselect"
+                } else {
+                    "dev.group.select"
+                },
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleSelectDevGroup(key_select.clone()));
+            })
+            .build(k)
+            .key(format!("dev-group-select-{slug}")),
+        );
+
+    let mut card_body = col()
+        .key(format!("dev-group-{slug}"))
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(10.0)
+        .child(header_bar);
+
+    if !is_collapsed && !visible_items.is_empty() {
+        let rows_inner =
+            render_dev_item_rows(state, theme, visible_items, max_item_bytes, dispatch);
+        card_body = card_body.child(rows_inner);
+    }
+
+    apply_card_surface(card_body, theme, k.radius.md)
+}
+
+fn render_dev_item_rows<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    group_items: &[(usize, &CleanItem)],
+    max_bytes: u64,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
     let mut rows_col = col().w_full().min_w(0.0).gap(5.0);
 
     let reveal_lbl = match lang {
@@ -3145,7 +3962,7 @@ fn render_dev_group<S: GuiHost>(
         let path_copy = item.path.clone();
         let checked = state.is_item_selected(&item.id);
         let inspected = state.selected_dev_item_id.as_deref() == Some(item.id.as_str());
-        let ratio = (item.size_bytes as f32 / max_bytes as f32).clamp(0.0, 1.0);
+        let ratio = (item.size_bytes as f32 / max_bytes.max(1) as f32).clamp(0.0, 1.0);
         let activity_str = localized_activity(lang, item.activity.as_ref());
         let eco = classify_dev_ecosystem(item);
         let eco_color = ecosystem_accent_color(theme, eco);
@@ -3203,6 +4020,16 @@ fn render_dev_group<S: GuiHost>(
                 format!("dev-item-staleness-{idx}"),
             ));
         }
+        if !item.active_pids.is_empty()
+            && !matches!(item.activity, Some(ProjectActivityStatus::Active { .. }))
+        {
+            title_row = title_row.child(active_pids_badge(
+                theme,
+                lang,
+                item.active_pids.len(),
+                format!("dev-active-pids-{idx}"),
+            ));
+        }
         if let Some(outcome) = item_outcome
             && let Some(badge) =
                 render_clean_outcome_badge(theme, lang, outcome, format!("dev-item-outcome-{idx}"))
@@ -3230,7 +4057,6 @@ fn render_dev_group<S: GuiHost>(
             (base_detail, k.c.text_muted)
         };
 
-        // Strictly separate row click = Inspect (Global Right Inspector) vs checkbox = Select!
         let inspect_body = col()
             .key(format!("dev-item-{idx}"))
             .role("button")
@@ -3328,23 +4154,7 @@ fn render_dev_group<S: GuiHost>(
         rows_col = rows_col.child(outer);
     }
 
-    section_card(
-        theme,
-        &format!("dev-group-{}", title.to_ascii_lowercase().replace(' ', "-")),
-        title,
-        Some(match lang {
-            Language::En => format!(
-                "{} item(s) • {}",
-                group_items.len(),
-                format_bytes(total_bytes)
-            ),
-            Language::Vi => format!("{} mục • {}", group_items.len(), format_bytes(total_bytes)),
-        }),
-        None,
-        None,
-        vec![],
-        rows_col,
-    )
+    rows_col
 }
 
 fn render_dev_clean_report_card<S: GuiHost>(

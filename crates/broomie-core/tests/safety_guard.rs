@@ -10,13 +10,15 @@ use broomie_core::cleaners::{
 use broomie_core::cleaners::{CleanerModule, ScanContext};
 use broomie_core::platform::{
     ElevationPlan, ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile,
-    PrivilegeLevel, ProcessInfo, ProcessStatus, StandardPaths,
+    PrivilegeLevel, ProcessInfo, ProcessStatus, RecordedSignal, SignalKind, StandardPaths,
+    extract_macos_app_bundle_name,
 };
 use broomie_core::storage::StorageDb;
 use broomie_core::{
-    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    RealCoreBackend, SafetyError, SafetyGuard, clean_item_from_duplicate_path,
-    clean_item_from_hygiene_path, clean_item_from_large_file, clean_item_from_remnant,
+    BlockingProcessKind, BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent,
+    DeletionMode, QuitProcessTarget, RealCoreBackend, SafetyError, SafetyGuard,
+    clean_item_from_duplicate_path, clean_item_from_hygiene_path, clean_item_from_large_file,
+    clean_item_from_remnant, inspect_active_clean_blockers, quit_blocking_processes,
 };
 use chrono::Utc;
 use tempfile::TempDir;
@@ -53,6 +55,8 @@ fn make_file_item(id: &str, path: PathBuf, allowed_root: Option<PathBuf>, size: 
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     }
 }
@@ -389,6 +393,8 @@ fn elevation_required_item_is_skipped_and_batch_continues() {
         requires_elevation: plan,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     let user_item = make_file_item("user.temp", user_file.clone(), Some(cache_dir), 8);
@@ -578,6 +584,8 @@ fn sqlite_domain_prune_preserves_whitelisted_rows() {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -651,6 +659,8 @@ fn sqlite_vacuum_and_cancellation_work() {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -1330,7 +1340,11 @@ async fn macos_cleaner_scan_and_clean_items_handles_brave_sparkle_symlink_end_to
     let db = StorageDb::open_in_memory().expect("db");
     let backend =
         RealCoreBackend::with_context(mac_profile, paths, BroomieConfig::default(), Some(db))
-            .expect("backend");
+            .expect("backend")
+            .with_process_backends(
+                std::sync::Arc::new(MockProcessBackend::default()),
+                std::sync::Arc::new(MockProcessBackend::default()),
+            );
 
     // 2. CleanItems in Permanent mode must succeed and remove com.brave.Browser cleanly.
     let (clean_tx, mut clean_rx) = tokio::sync::mpsc::channel(32);
@@ -1421,7 +1435,11 @@ async fn apply_smart_care_safe_cleans_sparkle_symlink_cache_dir_and_rejects_real
     let db = StorageDb::open_in_memory().expect("db");
     let backend =
         RealCoreBackend::with_context(mac_profile, paths, BroomieConfig::default(), Some(db))
-            .expect("backend");
+            .expect("backend")
+            .with_process_backends(
+                std::sync::Arc::new(MockProcessBackend::default()),
+                std::sync::Arc::new(MockProcessBackend::default()),
+            );
 
     // 1. ApplySmartCareSafe dry-run succeeds cleanly without mutating.
     let (dry_tx, mut dry_rx) = tokio::sync::mpsc::channel(16);
@@ -1592,7 +1610,11 @@ async fn vanished_targets_skip_cleanly_without_failing_while_rejecting_missing_e
         BroomieConfig::default(),
         Some(db),
     )
-    .expect("backend");
+    .expect("backend")
+    .with_process_backends(
+        std::sync::Arc::new(MockProcessBackend::default()),
+        std::sync::Arc::new(MockProcessBackend::default()),
+    );
 
     // 1. ApplySmartCareSafe (dry_run: true and dry_run: false) skips vanished targets instead of failing.
     for dry_run in [true, false] {
@@ -2451,7 +2473,11 @@ async fn prek_and_known_tool_cache_git_checkouts_clean_via_smart_care_while_real
         BroomieConfig::default(),
         Some(db),
     )
-    .expect("backend");
+    .expect("backend")
+    .with_process_backends(
+        std::sync::Arc::new(MockProcessBackend::default()),
+        std::sync::Arc::new(MockProcessBackend::default()),
+    );
 
     for dry_run in [true, false] {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -2478,7 +2504,12 @@ async fn prek_and_known_tool_cache_git_checkouts_clean_via_smart_care_while_real
         }
         let applied = applied.expect("SmartCareApplied");
         assert_eq!(applied.clean_summary.failed_count, 0, "dry_run={dry_run}");
-        if !dry_run && applied.clean_summary.succeeded_count > 0 {
+        if !dry_run {
+            assert_eq!(
+                applied.clean_summary.skipped_count, 0,
+                "isolated MockProcessBackend prevents live pre-commit/prek skips"
+            );
+            assert_eq!(applied.clean_summary.succeeded_count, 2);
             assert!(!prek_cache.exists());
             assert!(!precommit_cache.exists());
             #[cfg(target_os = "linux")]
@@ -2733,7 +2764,11 @@ async fn apply_smart_care_safe_mixed_batch_isolates_safety_violation_and_complet
     let db = StorageDb::open_in_memory().expect("db");
     let backend =
         RealCoreBackend::with_context(profile, paths.clone(), BroomieConfig::default(), Some(db))
-            .expect("backend");
+            .expect("backend")
+            .with_process_backends(
+                std::sync::Arc::new(MockProcessBackend::default()),
+                std::sync::Arc::new(MockProcessBackend::default()),
+            );
 
     let items = vec![
         make_file_item("good-1", good_dir_1.clone(), Some(cache_root.clone()), 5),
@@ -2969,7 +3004,11 @@ async fn os_user_cache_git_clones_like_helm_clean_via_cleaner_while_real_repos_a
 
     let db = StorageDb::open_in_memory().expect("db");
     let backend = RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), Some(db))
-        .expect("backend");
+        .expect("backend")
+        .with_process_backends(
+            std::sync::Arc::new(MockProcessBackend::default()),
+            std::sync::Arc::new(MockProcessBackend::default()),
+        );
 
     // Mixed `Cleaner -> CleanItems` batch: `helm_item` and `some-future-tool` succeed, while
     // `tainted_cache` (with `.env`) and `user_repo` (outside cache) fail per-item without
@@ -3048,4 +3087,542 @@ async fn os_user_cache_git_clones_like_helm_clean_via_cleaner_while_real_repos_a
         assert_eq!(sum.succeeded_count, 1);
         assert!(!target.exists());
     }
+}
+
+#[test]
+fn safety_guard_allows_root_scoped_nx_env_and_spm_index_build_git_while_blocking_unsafely_rooted_or_atomic_violations()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let db = StorageDb::open_in_memory().expect("db");
+
+    // 1. Reproduce reported macOS v0.9.0 `dev.projects` failures (Permanent & Trash):
+    //    - vtalent-nestjs-monorepo/.nx/cache/.../dist/apps/vtalent-api/.env
+    //    - renovisor-nestjs-monorepo/.nx/cache/.../dist/apps/renovisor-api/.env
+    //    - bino-api-client/.build/index-build/checkouts/Alamofire/.git
+    for (id, rel_env) in [
+        ("vtalent-nx", "vtalent-nestjs-monorepo/.nx/cache"),
+        ("renovisor-nx", "renovisor-nestjs-monorepo/.nx/cache"),
+    ] {
+        let nx_root = home.join("Projects").join(rel_env);
+        let proj_root = nx_root.parent().and_then(Path::parent).expect("proj");
+        let dist_env = nx_root.join(format!("hash123/dist/apps/{id}-api/.env"));
+        std::fs::create_dir_all(dist_env.parent().expect("parent")).expect("mkdir nx");
+        std::fs::write(&dist_env, b"NODE_ENV=production\n").expect("write dist env");
+
+        let sum = guard
+            .execute_clean(
+                &[make_file_item(
+                    id,
+                    nx_root.clone(),
+                    Some(proj_root.to_path_buf()),
+                    128,
+                )],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                Some(&db),
+                &CancellationToken::new(),
+            )
+            .unwrap_or_else(|e| panic!("{id} .nx/cache clean must succeed: {e:?}"));
+        assert_eq!(sum.succeeded_count, 1);
+        assert!(!nx_root.exists());
+    }
+
+    let bino_proj = home.join("Projects/bino-api-client");
+    let bino_build = bino_proj.join(".build");
+    let index_git = bino_build.join("index-build/checkouts/Alamofire/.git/HEAD");
+    std::fs::create_dir_all(index_git.parent().expect("parent")).expect("mkdir bino git");
+    std::fs::write(&index_git, b"ref: refs/heads/main\n").expect("write HEAD");
+    let bino_sum = guard
+        .execute_clean(
+            &[make_file_item(
+                "bino-spm",
+                bino_build.clone(),
+                Some(bino_proj),
+                256,
+            )],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            Some(&db),
+            &CancellationToken::new(),
+        )
+        .expect("SwiftPM .build/index-build/checkouts/<dep>/.git must clean cleanly");
+    assert_eq!(bino_sum.succeeded_count, 1);
+    assert!(!bino_build.exists());
+
+    // 2. `.moon/cache`, `.next/standalone`, `.turbo/cache`, `~/.cache/nx` exempt build `.env`,
+    //    whereas cleaning parent project root containing `.nx/cache/.../.env` MUST FAIL.
+    for (id, root, target, env_rel) in [
+        (
+            "moon",
+            home.join("Projects/moon-app"),
+            home.join("Projects/moon-app/.moon/cache"),
+            "task1/app/.env.local",
+        ),
+        (
+            "next-standalone",
+            home.join("Projects/next-app"),
+            home.join("Projects/next-app/.next/standalone"),
+            "apps/web/.env",
+        ),
+        (
+            "next-root",
+            home.join("Projects/next-whole"),
+            home.join("Projects/next-whole/.next"),
+            "standalone/apps/web/.env",
+        ),
+        (
+            "turbo",
+            home.join("Projects/turbo-app"),
+            home.join("Projects/turbo-app/.turbo/cache"),
+            "abc123/dist/.env",
+        ),
+        (
+            "xdg-nx",
+            home.join(".cache"),
+            home.join(".cache/nx"),
+            "deadbeef/dist/api/.env",
+        ),
+    ] {
+        let env_file = target.join(env_rel);
+        std::fs::create_dir_all(env_file.parent().expect("parent")).expect("mkdir cache env");
+        std::fs::write(&env_file, b"K=V\n").expect("write env");
+        let sum = guard
+            .execute_clean(
+                &[make_file_item(id, target.clone(), Some(root), 64)],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .unwrap_or_else(|e| panic!("build cache {id} must succeed: {e:?}"));
+        assert_eq!(sum.succeeded_count, 1);
+        assert!(!target.exists());
+    }
+
+    let proj_with_nx = home.join("Projects/parent-scoped-proj");
+    let proj_nx_env = proj_with_nx.join(".nx/cache/h1/dist/.env");
+    std::fs::create_dir_all(proj_nx_env.parent().expect("parent")).expect("mkdir proj nx");
+    std::fs::write(&proj_nx_env, b"SECRET=keep\n").expect("write proj nx env");
+    let proj_err = guard
+        .execute_clean(
+            &[make_file_item(
+                "parent-proj",
+                proj_with_nx.clone(),
+                Some(home.join("Projects")),
+                64,
+            )],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect_err("non-cache parent project root must NOT gain .nx/cache descendant exemptions");
+    assert!(matches!(
+        proj_err,
+        BroomieError::SafetyViolation(SafetyError::ProtectedPath { .. })
+    ));
+    assert!(proj_nx_env.exists());
+
+    // `.next/.env` directly inside `<proj>/.next` (not under `standalone`) must STILL fail!
+    let next_shallow_root = home.join("Projects/next-shallow/.next");
+    let next_shallow_env = next_shallow_root.join(".env");
+    std::fs::create_dir_all(&next_shallow_root).expect("mkdir next shallow");
+    std::fs::write(&next_shallow_env, b"SECRET=keep\n").expect("write next shallow .env");
+    let next_shallow_err = guard
+        .execute_clean(
+            &[make_file_item(
+                "next-shallow",
+                next_shallow_root,
+                Some(home.join("Projects/next-shallow")),
+                64,
+            )],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect_err("<proj>/.next/.env outside standalone must remain protected");
+    assert!(matches!(
+        next_shallow_err,
+        BroomieError::SafetyViolation(SafetyError::ProtectedPath { .. })
+    ));
+    assert!(next_shallow_env.exists());
+
+    // 3. Symlink leaf named `.env` inside `.nx/cache` must still be rejected.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_nx = home.join("Projects/sym-nx/.nx/cache");
+        let benign = sym_nx.join("a/dist/real.txt");
+        let outside_env = home.join("Projects/real.env");
+        std::fs::create_dir_all(benign.parent().expect("parent")).expect("mkdir sym nx");
+        std::fs::write(&benign, b"safe").expect("write safe");
+        std::fs::write(&outside_env, b"OUTSIDE=secret\n").expect("write outside env");
+        symlink(&outside_env, sym_nx.join("a/dist/.env")).expect("symlink .env");
+
+        let sym_err = guard
+            .execute_clean(
+                &[make_file_item(
+                    "sym-nx",
+                    sym_nx.clone(),
+                    Some(home.join("Projects/sym-nx")),
+                    64,
+                )],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect_err(
+                "symlink .env inside .nx/cache must fail atomically before deleting siblings",
+            );
+        assert!(matches!(
+            sym_err,
+            BroomieError::SafetyViolation(SafetyError::ProtectedPath { .. })
+        ));
+        assert!(outside_env.exists());
+        assert!(
+            benign.exists(),
+            "Permanent pre-validation must keep sibling files intact when protected entry is present"
+        );
+    }
+
+    // 4. Atomic Permanent pre-validation across any protected entry: even if earlier files
+    //    sort first alphabetically, pre-validation must prevent partial deletion.
+    let partial_guard_cache = home.join("Projects/atomic-test/.nx/cache");
+    let first_file = partial_guard_cache.join("000_first_artifact.bin");
+    let protected_ssh = partial_guard_cache.join("zzz_hidden/.ssh/id_ed25519");
+    std::fs::create_dir_all(protected_ssh.parent().expect("parent")).expect("mkdir ssh");
+    std::fs::write(&first_file, b"artifact").expect("write artifact");
+    std::fs::write(&protected_ssh, b"SSH-KEY").expect("write ssh");
+    for mode in [
+        DeletionMode::Trash,
+        DeletionMode::Permanent,
+        DeletionMode::Shred,
+    ] {
+        let atomic_err = guard
+            .execute_clean(
+                &[make_file_item(
+                    "atomic-nx",
+                    partial_guard_cache.clone(),
+                    Some(home.join("Projects/atomic-test")),
+                    128,
+                )],
+                mode,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .expect_err(".ssh inside .nx/cache must fail in all modes before partial deletion");
+        assert!(matches!(
+            atomic_err,
+            BroomieError::SafetyViolation(SafetyError::ProtectedPath { .. })
+        ));
+        assert!(
+            first_file.exists(),
+            "atomic pre-validation in {mode:?} must keep {first_file:?} intact when .ssh exists"
+        );
+        assert!(protected_ssh.exists());
+    }
+}
+
+#[tokio::test]
+async fn preclean_blocker_inspection_live_safety_guard_and_safe_quit_flow() {
+    use std::time::Duration;
+
+    fn mk_proc(
+        pid: u32,
+        ppid: Option<u32>,
+        name: &str,
+        start_time_secs: u64,
+        exe: Option<&str>,
+    ) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            ppid,
+            pgid: Some(pid),
+            name: name.to_string(),
+            cmd: vec![exe.unwrap_or(name).to_string()],
+            exe: exe.map(PathBuf::from),
+            cwd: Some(PathBuf::from("/tmp")),
+            status: ProcessStatus::Sleeping,
+            cpu_percent: 0.0,
+            memory_bytes: 1024,
+            written_bytes: 0,
+            start_time_secs,
+            run_time_secs: 5,
+            listening_ports: Vec::new(),
+        }
+    }
+
+    // 1. Outermost macOS .app bundle name extraction ignores inner helper .app wrappers.
+    assert_eq!(
+        extract_macos_app_bundle_name(
+            Some(Path::new(
+                "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"
+            )),
+            &[],
+        ),
+        Some("Google Chrome".to_string())
+    );
+    assert_eq!(
+        extract_macos_app_bundle_name(Some(Path::new("/usr/local/bin/opencode")), &[]),
+        None
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home-user");
+    let opencode_cache = home.join(".cache/opencode");
+    let chrome_cache = home.join("Library/Caches/Google/Chrome");
+    let zsh_cache = home.join(".cache/shell-test");
+    std::fs::create_dir_all(&opencode_cache).expect("mkdir opencode");
+    std::fs::create_dir_all(&chrome_cache).expect("mkdir chrome");
+    std::fs::create_dir_all(&zsh_cache).expect("mkdir zsh_cache");
+    std::fs::write(opencode_cache.join("snap.bin"), b"1234").expect("write");
+    std::fs::write(chrome_cache.join("data.bin"), b"5678").expect("write");
+    std::fs::write(zsh_cache.join("z.bin"), b"9").expect("write");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+    // 2. Post-scan process launch detection via `guard_process_names` even when `active_pids` was empty at scan time.
+    let mut opencode_item = make_file_item(
+        "agent.opencode",
+        opencode_cache.clone(),
+        opencode_cache.parent().map(Path::to_path_buf),
+        1024,
+    );
+    opencode_item.cleaner_id = "rule:agent.opencode".to_string();
+    opencode_item.label = "OpenCode Cache".to_string();
+    opencode_item.guard_process_names = vec!["opencode".to_string()];
+    opencode_item.guard_app_label = Some("OpenCode".to_string());
+
+    let mut chrome_item = make_file_item(
+        "rule:browser.chrome",
+        chrome_cache.clone(),
+        chrome_cache.parent().map(Path::to_path_buf),
+        4096,
+    );
+    chrome_item.guard_process_names = vec![
+        "chrome".to_string(),
+        "Google Chrome".to_string(),
+        "Google Chrome Helper".to_string(),
+    ];
+    chrome_item.guard_app_label = Some("Google Chrome".to_string());
+
+    let mut ancestor_item = make_file_item(
+        "rule:ancestor",
+        zsh_cache.clone(),
+        zsh_cache.parent().map(Path::to_path_buf),
+        64,
+    );
+    ancestor_item.guard_process_names = vec!["zsh".to_string()];
+    ancestor_item.guard_app_label = Some("Zsh".to_string());
+
+    let backend_with_live = MockProcessBackend::new(
+        vec![
+            mk_proc(1, None, "launchd", 1, None),
+            mk_proc(100, Some(1), "zsh", 10, Some("/bin/zsh")),
+            mk_proc(200, Some(100), "broomie", 20, Some("/usr/bin/broomie")),
+            mk_proc(
+                501,
+                Some(1),
+                "Google Chrome",
+                100,
+                Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ),
+            mk_proc(
+                502,
+                Some(501),
+                "Google Chrome Helper",
+                101,
+                Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper"),
+            ),
+            mk_proc(
+                601,
+                Some(1),
+                "opencode",
+                150,
+                Some("/usr/local/bin/opencode"),
+            ),
+        ],
+        200,
+    )
+    .with_stubborn_pids(vec![601]);
+
+    // SafetyGuard catches `opencode` even though `opencode_item.active_pids` was empty!
+    let active_err = guard
+        .check_active_process(&opencode_item, &backend_with_live, false)
+        .expect_err("post-scan running guard_process_names must block clean");
+    assert!(matches!(
+        active_err,
+        SafetyError::ActiveProcess { ref pids, .. } if pids == &vec![601]
+    ));
+
+    // 3. inspect_active_clean_blockers groups multi-PID `.app` bundle, CLI tool, and marks ancestor non-terminable.
+    let items = vec![
+        opencode_item.clone(),
+        chrome_item.clone(),
+        ancestor_item.clone(),
+    ];
+    let report = inspect_active_clean_blockers(&items, &backend_with_live);
+    assert!(report.probe_error.is_none());
+    assert_eq!(report.affected_item_ids.len(), 3);
+
+    let chrome_group = report
+        .groups
+        .iter()
+        .find(|g| g.display_name == "Google Chrome")
+        .expect("chrome group");
+    assert_eq!(chrome_group.kind, BlockingProcessKind::GuiApp);
+    assert!(chrome_group.terminable);
+    assert_eq!(chrome_group.processes.len(), 2);
+    assert_eq!(chrome_group.total_affected_bytes, 4096);
+
+    let opencode_group = report
+        .groups
+        .iter()
+        .find(|g| g.display_name == "OpenCode")
+        .expect("opencode group");
+    assert_eq!(opencode_group.kind, BlockingProcessKind::CliOrBackground);
+    assert!(opencode_group.terminable);
+    assert_eq!(opencode_group.total_affected_bytes, 1024);
+
+    let zsh_group = report
+        .groups
+        .iter()
+        .find(|g| g.group_key.starts_with("protected:"))
+        .expect("protected ancestor group");
+    assert_eq!(zsh_group.kind, BlockingProcessKind::ProtectedAncestor);
+    assert!(!zsh_group.terminable);
+
+    // 4. quit_blocking_processes rejects PID reuse before signaling, skips protected ancestors even on force=true.
+    let mismatch_report = quit_blocking_processes(
+        &[
+            QuitProcessTarget {
+                pid: 601,
+                name: "opencode".to_string(),
+                start_time_secs: 999, // mismatch vs 150!
+            },
+            QuitProcessTarget {
+                pid: 100,
+                name: "zsh".to_string(),
+                start_time_secs: 10,
+            },
+        ],
+        true,
+        Duration::from_millis(20),
+        &backend_with_live,
+        &backend_with_live,
+    )
+    .await;
+    assert_eq!(mismatch_report.skipped_protected, vec![100]);
+    assert_eq!(mismatch_report.failed.len(), 1);
+    assert_eq!(mismatch_report.failed[0].0, 601);
+    assert!(
+        backend_with_live.recorded_signals().is_empty(),
+        "PID reuse and protected ancestor must never emit any OS signal"
+    );
+
+    // 5. Graceful quit kills Chrome (501, 502) and leaves stubborn OpenCode (601) in `still_running`;
+    //    then force=true sends SigKill and terminates 601 cleanly.
+    let targets = vec![
+        QuitProcessTarget {
+            pid: 501,
+            name: "Google Chrome".to_string(),
+            start_time_secs: 100,
+        },
+        QuitProcessTarget {
+            pid: 502,
+            name: "Google Chrome Helper".to_string(),
+            start_time_secs: 101,
+        },
+        QuitProcessTarget {
+            pid: 601,
+            name: "opencode".to_string(),
+            start_time_secs: 150,
+        },
+    ];
+    let graceful = quit_blocking_processes(
+        &targets,
+        false,
+        Duration::from_millis(30),
+        &backend_with_live,
+        &backend_with_live,
+    )
+    .await;
+    assert_eq!(graceful.terminated_pids, vec![501, 502]);
+    assert_eq!(graceful.still_running.len(), 1);
+    assert_eq!(graceful.still_running[0].pid, 601);
+
+    let forced = quit_blocking_processes(
+        &[QuitProcessTarget {
+            pid: 601,
+            name: "opencode".to_string(),
+            start_time_secs: 150,
+        }],
+        true,
+        Duration::from_millis(30),
+        &backend_with_live,
+        &backend_with_live,
+    )
+    .await;
+    assert_eq!(forced.terminated_pids, vec![601]);
+    assert!(forced.still_running.is_empty());
+    assert!(
+        backend_with_live
+            .recorded_signals()
+            .contains(&RecordedSignal::Pid {
+                pid: 601,
+                signal: SignalKind::SigKill,
+            })
+    );
+
+    // Verify `opencode_item` now passes `check_active_process` after `opencode` exited!
+    guard
+        .check_active_process(&opencode_item, &backend_with_live, false)
+        .expect("after process exit, SafetyGuard must allow clean");
+
+    // 6. RealCoreBackend::execute handles both commands end-to-end and daemon allowlists InspectActiveCleanBlockers only.
+    assert!(broomie_core::daemon::server::is_background_job_allowed(
+        &CoreCommand::InspectActiveCleanBlockers { items: Vec::new() }
+    ));
+    assert!(!broomie_core::daemon::server::is_background_job_allowed(
+        &CoreCommand::QuitBlockingProcesses {
+            targets: Vec::new(),
+            force: false,
+        }
+    ));
+
+    let backend =
+        RealCoreBackend::with_context(fake_user_profile(), paths, BroomieConfig::default(), None)
+            .expect("real backend")
+            .with_process_backends(
+                std::sync::Arc::new(MockProcessBackend::default()),
+                std::sync::Arc::new(MockProcessBackend::default()),
+            );
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(4);
+    backend
+        .execute(
+            CoreCommand::InspectActiveCleanBlockers {
+                items: vec![opencode_item],
+            },
+            ev_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("inspect clean blockers cmd");
+    let ev = ev_rx.recv().await.expect("ActiveCleanBlockers event");
+    assert!(matches!(ev, CoreEvent::ActiveCleanBlockers(_)));
 }

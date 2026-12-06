@@ -679,6 +679,8 @@ impl CleanerModule for BrowserPrivacyCleaner {
                             requires_elevation: None,
                             active_pids: active_pids.clone(),
                             activity: None,
+                            guard_process_names: proc_names.clone(),
+                            guard_app_label: Some(spec.label.to_string()),
                             notes,
                         });
                     }

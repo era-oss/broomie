@@ -170,7 +170,18 @@ mod native {
             SignalKind::SigChld => Err(PlatformError::Unsupported(
                 "SIGCHLD is a POSIX-only signal".to_string(),
             )),
-            SignalKind::SigTerm | SignalKind::SigKill => {
+            SignalKind::SigTerm => {
+                if request_graceful_close(pid)? {
+                    Ok(())
+                } else {
+                    Err(PlatformError::SignalFailed {
+                        pid,
+                        reason: "graceful close rejected or timed out; force quit required"
+                            .to_string(),
+                    })
+                }
+            }
+            SignalKind::SigKill => {
                 // SAFETY: OpenProcess returns null on failure and a valid handle on success.
                 let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
                 if handle.is_null() {
@@ -193,6 +204,51 @@ mod native {
                     });
                 }
                 Ok(())
+            }
+        }
+    }
+
+    /// Sends a graceful close request via `taskkill /PID <pid>` (without `/F`) with a 3s timeout.
+    pub fn request_graceful_close(pid: u32) -> Result<bool, PlatformError> {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid_str = pid.to_string();
+        let mut child = Command::new("taskkill")
+            .args(["/PID", &pid_str])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| PlatformError::SignalFailed {
+                pid,
+                reason: e.to_string(),
+            })?;
+
+        let started = Instant::now();
+        let timeout = Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status.success()),
+                Ok(None) => {
+                    if started.elapsed() >= timeout {
+                        drop(child.kill());
+                        drop(child.wait());
+                        return Ok(false);
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(PlatformError::SignalFailed {
+                        pid,
+                        reason: e.to_string(),
+                    });
+                }
             }
         }
     }
@@ -340,5 +396,5 @@ mod native {
 #[cfg(target_os = "windows")]
 pub use native::{
     is_process_alive, list_processes, list_processes_light, list_processes_light_with_system,
-    list_processes_with_system, send_signal, send_signal_pgid,
+    list_processes_with_system, request_graceful_close, send_signal, send_signal_pgid,
 };

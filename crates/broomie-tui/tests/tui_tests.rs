@@ -899,6 +899,8 @@ async fn select_safe_scoped_respects_docker_full_prune_and_dev_elevation_modal()
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     });
     items.push(CleanItem {
@@ -929,6 +931,8 @@ async fn select_safe_scoped_respects_docker_full_prune_and_dev_elevation_modal()
         }),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     });
 
@@ -1464,6 +1468,8 @@ async fn elevation_options_mode_tab_copy_native_and_windows_uac() {
         requires_elevation: Some(win_plan),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -4207,6 +4213,8 @@ async fn clean_completed_prunes_smart_care_and_sentinel_toggle_and_scroll_clamp(
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
             CleanItem {
@@ -4224,6 +4232,8 @@ async fn clean_completed_prunes_smart_care_and_sentinel_toggle_and_scroll_clamp(
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
         ],
@@ -5258,6 +5268,8 @@ async fn elevation_routing_suspends_tty_for_optimize_and_multi_item_clean_batch(
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     let locked_sudo_item = CleanItem {
@@ -5281,6 +5293,8 @@ async fn elevation_routing_suspends_tty_for_optimize_and_multi_item_clean_batch(
         ),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     state.elevation_modal = Some(ElevationModal::for_batch(
@@ -5857,6 +5871,8 @@ async fn v0_3_0_cloud_storage_summary_and_dehydrate_flow() {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     state
@@ -6783,17 +6799,63 @@ async fn v0_5_0_f03_space_lens_breakdown_color_mode_and_collector_basket() {
     assert!(staged_txt.contains("Basket: 1 •"));
     assert!(staged_txt.contains("Collector Basket"));
 
-    state.apply_action(Action::BasketConfirmClean);
+    let fx_preflight = state.apply_action(Action::BasketConfirmClean);
     assert!(matches!(
         state.confirm_modal.as_ref().map(|m| &m.action),
         Some(ConfirmAction::CleanCollectorBasket { items }) if items.len() == 1
     ));
+    assert!(fx_preflight.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::InspectCollectorBasketRisks { items }) if items.len() == 1
+    )));
 
+    // Confirm while risk scan is in flight must stay blocked; unrelated CoreEvent::Error
+    // must NOT clear `scanning` prematurely, and an incomplete/errored report stays blocked.
+    state.apply_event(CoreEvent::Error("unrelated error".to_string()));
+    assert!(
+        state
+            .basket_risk_review
+            .as_ref()
+            .is_some_and(|r| r.scanning && r.error.is_none())
+    );
+    assert!(state.apply_action(Action::Confirm).is_empty());
+    assert!(state.confirm_modal.is_some());
+    // Stale report for wrong path must be ignored.
+    state.apply_event(CoreEvent::CollectorBasketRisksReady(vec![
+        broomie_core::BasketItemRiskReport {
+            path: PathBuf::from("/tmp/unrelated-stale-item"),
+            hard_blocked_reason: None,
+            nested_git_samples: Vec::new(),
+            nested_git_count: 0,
+            nested_env_samples: Vec::new(),
+            nested_env_count: 0,
+            scan_truncated: false,
+        },
+    ]));
+    assert!(
+        state
+            .basket_risk_review
+            .as_ref()
+            .is_some_and(|r| r.scanning && r.reports.is_empty())
+    );
+
+    state.apply_event(CoreEvent::CollectorBasketRisksReady(vec![
+        broomie_core::BasketItemRiskReport {
+            path: expected_path.clone(),
+            hard_blocked_reason: None,
+            nested_git_samples: Vec::new(),
+            nested_git_count: 0,
+            nested_env_samples: Vec::new(),
+            nested_env_count: 0,
+            scan_truncated: false,
+        },
+    ]));
     let fx_confirm = state.apply_action(Action::Confirm);
     assert!(fx_confirm.iter().any(|e| matches!(
         e,
         TuiEffect::DispatchCore(CoreCommand::CleanCollectorBasket {
             mode: DeletionMode::Trash,
+            allow_nested_project_markers: false,
             ..
         })
     )));
@@ -6815,6 +6877,37 @@ async fn v0_5_0_f03_space_lens_breakdown_color_mode_and_collector_basket() {
         }],
     }));
     assert!(state.collector_basket.items().is_empty());
+
+    // Nested `.git`/`.env` risk report requires Spacebar checkbox acknowledgment before confirming.
+    state.apply_action(Action::BasketAddFocused);
+    let marker_path = state.collector_basket.items()[0].path.clone();
+    state.apply_action(Action::BasketConfirmClean);
+    state.apply_event(CoreEvent::CollectorBasketRisksReady(vec![
+        broomie_core::BasketItemRiskReport {
+            path: marker_path.clone(),
+            hard_blocked_reason: None,
+            nested_git_samples: vec![marker_path.join(".git")],
+            nested_git_count: 1,
+            nested_env_samples: vec![marker_path.join(".env")],
+            nested_env_count: 1,
+            scan_truncated: false,
+        },
+    ]));
+    let (_b_risk, risk_txt) = draw_to_string(&mut state, 140, 56);
+    assert!(risk_txt.contains(".git") || risk_txt.contains("Warning"));
+    assert!(state.apply_action(Action::Confirm).is_empty());
+    assert!(state.confirm_modal.is_some());
+    state.apply_action(Action::ToggleSelect);
+    let fx_ack = state.apply_action(Action::Confirm);
+    assert!(fx_ack.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CleanCollectorBasket {
+            mode: DeletionMode::Trash,
+            allow_nested_project_markers: true,
+            ..
+        })
+    )));
+    state.apply_action(Action::BasketClear);
 
     // Re-add then clear with `X`.
     state.apply_action(Action::BasketAddFocused);
@@ -7735,6 +7828,8 @@ async fn batch3_cleaner_user_cache_domain_privacy_cloud_and_safe_fixes() {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     assert!(is_user_cache_clean_item(&user_cache_item));
@@ -7816,6 +7911,8 @@ async fn batch3_cleaner_user_cache_domain_privacy_cloud_and_safe_fixes() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }],
         total_bytes: 12 * 1024 * 1024,
@@ -7936,6 +8033,8 @@ async fn batch3_dev_cleanup_naming_ecosystems_and_git_hygiene_worktree_delete() 
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         });
     }
@@ -7955,6 +8054,8 @@ async fn batch3_dev_cleanup_naming_ecosystems_and_git_hygiene_worktree_delete() 
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }),
         DevEcosystem::Python
@@ -9180,6 +9281,8 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
             CleanItem {
@@ -9197,6 +9300,8 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
         ]);
@@ -9261,6 +9366,8 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         },
         CleanItem {
@@ -9278,6 +9385,8 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         },
     ];
@@ -9525,6 +9634,8 @@ async fn dev_deletion_mode_defaults_permanent_while_git_worktrees_stay_trash() {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
         selected_by_default: true,
     };
@@ -10314,4 +10425,154 @@ async fn tui_session_elevation_password_caching_lifecycle_and_invalidation() {
         Some(TabId::Dashboard),
     );
     assert!(!fresh.has_cached_session_elevation_password());
+}
+
+#[tokio::test]
+async fn tui_update_available_popup_queue_actions_and_external_pkg() {
+    use broomie_core::{UpdateCheckResult, UpdateInstallTarget};
+
+    let backend = Arc::new(MockCoreBackend::new());
+    let mut state = AppState::new(
+        backend.profile(),
+        backend.config(),
+        backend.paths(),
+        Some(TabId::Dashboard),
+    );
+    state.update_install_target = UpdateInstallTarget::StandaloneBinary {
+        exe: PathBuf::from("/usr/local/bin/broomie"),
+    };
+
+    let mk_release = |ver: &str, notes: &str| {
+        Box::new(UpdateCheckResult {
+            current_version: "0.1.1".to_string(),
+            latest_version: ver.to_string(),
+            update_available: true,
+            release_url: format!("https://github.com/era-oss/broomie/releases/tag/v{ver}"),
+            asset_name: Some("broomie-x86_64-unknown-linux-gnu.tar.xz".to_string()),
+            asset_url: Some("https://example.test/broomie.tar.xz".to_string()),
+            sha256_url: Some("https://example.test/SHA256SUMS".to_string()),
+            notes_excerpt: Some(notes.to_string()),
+            ..UpdateCheckResult::default()
+        })
+    };
+
+    // 1. UpdateCheckReady opens UpdateAvailablePrompt on Dashboard and renders release notes.
+    state.apply_event(CoreEvent::UpdateCheckReady(mk_release(
+        "0.2.5",
+        "### Changes\n- TUI queued popup\n- Btrfs speedups",
+    )));
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::UpdateAvailablePrompt)
+    ));
+    let mut terminal = Terminal::new(TestBackend::new(100, 34)).unwrap();
+    terminal
+        .draw(|frame| render_app(frame, &mut state))
+        .expect("render UpdateAvailablePrompt");
+    let rendered = buffer_text(terminal.backend().buffer());
+    assert!(rendered.contains("0.2.5"));
+    assert!(rendered.contains("TUI queued popup"));
+
+    // 2. Pressing 'l' maps to RemindLaterUpdate and suppresses 0.2.5 until 0.2.6 arrives.
+    let later_action = map_key_event(
+        KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(later_action, Action::RemindLaterUpdate);
+    state.apply_action(later_action);
+    assert!(state.confirm_modal.is_none());
+    assert_eq!(state.dismissed_update_version.as_deref(), Some("0.2.5"));
+
+    state.apply_event(CoreEvent::UpdateCheckReady(mk_release("0.2.5", "same")));
+    assert!(state.confirm_modal.is_none());
+
+    // 3. If another ConfirmModal is open, 0.2.6 queues and flushes when the blocking modal closes.
+    state.confirm_modal = Some(ConfirmModal {
+        title: "Dummy".to_string(),
+        message: "Busy confirmation".to_string(),
+        action: ConfirmAction::ApplySmartCareSafe,
+    });
+    state.apply_event(CoreEvent::UpdateCheckReady(mk_release(
+        "0.2.6",
+        "queued notes",
+    )));
+    assert!(state.update_modal_pending);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::ApplySmartCareSafe)
+    ));
+    state.apply_action(Action::Cancel);
+    assert!(!state.update_modal_pending);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::UpdateAvailablePrompt)
+    ));
+
+    // 4. Pressing 's' skips 0.2.6 and persists via SaveConfig; 0.2.7 overrides skip.
+    let skip_action = map_key_event(
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(skip_action, Action::SkipUpdateVersion);
+    let skip_effects = state.apply_action(skip_action);
+    assert!(state.confirm_modal.is_none());
+    assert_eq!(
+        state.config.skipped_update_version.as_deref(),
+        Some("0.2.6")
+    );
+    assert!(skip_effects.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SaveConfig(cfg))
+            if cfg.skipped_update_version.as_deref() == Some("0.2.6")
+    )));
+
+    state.apply_event(CoreEvent::UpdateCheckReady(mk_release("0.2.6", "skipped")));
+    assert!(state.confirm_modal.is_none());
+
+    state.apply_event(CoreEvent::UpdateCheckReady(mk_release(
+        "0.2.7",
+        "0.2.7 notes",
+    )));
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::UpdateAvailablePrompt)
+    ));
+
+    // 5. Pressing '0' switches to TabId::Update and closes the modal.
+    let open_notes = map_key_event(
+        KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(open_notes, Action::OpenUpdateNotesFromModal);
+    state.apply_action(open_notes);
+    assert_eq!(state.active_tab, TabId::Update);
+    assert!(state.confirm_modal.is_none());
+
+    // 6. On Dashboard, Enter on ExternalPackageManager copies upgrade command instead of ApplyUpdate.
+    state.active_tab = TabId::Dashboard;
+    state.update_install_target = UpdateInstallTarget::ExternalPackageManager {
+        manager: "pacman".to_string(),
+        package: "broomie".to_string(),
+        upgrade_command: "sudo pacman -Syu broomie".to_string(),
+    };
+    state.apply_event(CoreEvent::UpdateCheckReady(mk_release(
+        "0.2.8",
+        "pkg update",
+    )));
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::UpdateAvailablePrompt)
+    ));
+    let confirm_action = map_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &state);
+    let effs = state.apply_action(confirm_action);
+    assert!(state.confirm_modal.is_none());
+    assert!(effs.iter().any(|e| matches!(
+        e,
+        TuiEffect::CopyClipboard(cmd) if cmd == "sudo pacman -Syu broomie"
+    )));
+    assert!(
+        !effs
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ApplyUpdate { .. })))
+    );
 }

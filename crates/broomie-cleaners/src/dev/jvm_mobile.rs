@@ -527,6 +527,8 @@ async fn scan_shutdown_coresimulator_leaves(
                     requires_elevation: None,
                     active_pids: active_pids.clone(),
                     activity: None,
+                    guard_process_names: sim_proc_names.clone(),
+                    guard_app_label: Some("Simulator".to_string()),
                     notes: Some(notes),
                 });
             }

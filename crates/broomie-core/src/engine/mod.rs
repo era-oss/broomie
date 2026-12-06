@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -52,6 +53,7 @@ pub struct RealCoreBackend {
     pub(super) config: RwLock<BroomieConfig>,
     pub(super) config_save_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) storage: Option<Arc<StorageDb>>,
+    pub(super) storage_newer_schema_blocked: Arc<AtomicBool>,
     pub(super) read_only: bool,
     pub(super) registry: Arc<CleanerRegistry>,
     pub(super) monitor_tx: Mutex<Option<std::sync::mpsc::Sender<MonitorReq>>>,
@@ -69,32 +71,52 @@ pub struct RealCoreBackend {
     pub(super) probe_daemon_on_update: bool,
 }
 
-pub(super) fn open_storage_rw_graceful(db_path: &Path) -> Result<Option<StorageDb>, BroomieError> {
+pub(crate) fn open_storage_rw_graceful(
+    db_path: &Path,
+    newer_schema_blocked: Option<&AtomicBool>,
+) -> Result<Option<StorageDb>, BroomieError> {
+    if newer_schema_blocked.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(None);
+    }
     match StorageDb::open(db_path) {
         Ok(db) => Ok(Some(db)),
         Err(err) if err.is_newer_schema_version() => {
-            tracing::warn!(
-                %err,
-                path = %db_path.display(),
-                supported_schema = broomie_storage::LATEST_SCHEMA_VERSION,
-                "telemetry database uses a newer schema version than supported by this build; continuing with local telemetry storage disabled"
-            );
+            let already_logged =
+                newer_schema_blocked.is_some_and(|flag| flag.swap(true, Ordering::AcqRel));
+            if !already_logged {
+                tracing::warn!(
+                    %err,
+                    path = %db_path.display(),
+                    supported_schema = broomie_storage::LATEST_SCHEMA_VERSION,
+                    "telemetry database uses a newer schema version than supported by this build; continuing with local telemetry storage disabled"
+                );
+            }
             Ok(None)
         }
         Err(err) => Err(err.into()),
     }
 }
 
-pub(super) fn open_storage_ro_graceful(db_path: &Path) -> Result<Option<StorageDb>, BroomieError> {
+pub(super) fn open_storage_ro_graceful(
+    db_path: &Path,
+    newer_schema_blocked: Option<&AtomicBool>,
+) -> Result<Option<StorageDb>, BroomieError> {
+    if newer_schema_blocked.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(None);
+    }
     match StorageDb::open_read_only(db_path) {
         Ok(db) => Ok(db),
         Err(err) if err.is_newer_schema_version() => {
-            tracing::warn!(
-                %err,
-                path = %db_path.display(),
-                supported_schema = broomie_storage::LATEST_SCHEMA_VERSION,
-                "telemetry database uses a newer schema version than supported by this build; continuing with read-only telemetry storage disabled"
-            );
+            let already_logged =
+                newer_schema_blocked.is_some_and(|flag| flag.swap(true, Ordering::AcqRel));
+            if !already_logged {
+                tracing::warn!(
+                    %err,
+                    path = %db_path.display(),
+                    supported_schema = broomie_storage::LATEST_SCHEMA_VERSION,
+                    "telemetry database uses a newer schema version than supported by this build; continuing with read-only telemetry storage disabled"
+                );
+            }
             Ok(None)
         }
         Err(err) => Err(err.into()),
@@ -104,11 +126,12 @@ pub(super) fn open_storage_ro_graceful(db_path: &Path) -> Result<Option<StorageD
 pub(super) fn open_storage_or_read_only(
     existing: Option<Arc<StorageDb>>,
     db_path: &Path,
+    newer_schema_blocked: &AtomicBool,
 ) -> Result<Option<Arc<StorageDb>>, BroomieError> {
     if let Some(db) = existing {
         Ok(Some(db))
     } else {
-        Ok(open_storage_ro_graceful(db_path)?.map(Arc::new))
+        Ok(open_storage_ro_graceful(db_path, Some(newer_schema_blocked))?.map(Arc::new))
     }
 }
 
@@ -127,12 +150,14 @@ impl RealCoreBackend {
     pub fn new_with_paths(paths: StandardPaths) -> Result<Self, BroomieError> {
         let profile = PlatformProfile::detect();
         let config = BroomieConfig::load_or_default(&paths)?;
-        let storage = open_storage_rw_graceful(&paths.broomie_telemetry_db())?;
+        let blocked = Arc::new(AtomicBool::new(false));
+        let storage = open_storage_rw_graceful(&paths.broomie_telemetry_db(), Some(&blocked))?;
         let no_daemon = std::env::var(BROOMIE_NO_DAEMON_ENV).is_ok_and(|v| {
             let t = v.trim();
             t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
         });
         let mut backend = Self::with_context(profile, paths, config, storage)?;
+        backend.storage_newer_schema_blocked = blocked;
         backend.probe_daemon_on_update = !no_daemon;
         Ok(backend)
     }
@@ -149,8 +174,11 @@ impl RealCoreBackend {
     pub fn new_read_only_with_paths(paths: StandardPaths) -> Result<Self, BroomieError> {
         let profile = PlatformProfile::detect();
         let config = BroomieConfig::load_or_default(&paths)?;
-        let storage = open_storage_ro_graceful(&paths.broomie_telemetry_db())?;
-        Ok(Self::with_context(profile, paths, config, storage)?.with_read_only(true))
+        let blocked = Arc::new(AtomicBool::new(false));
+        let storage = open_storage_ro_graceful(&paths.broomie_telemetry_db(), Some(&blocked))?;
+        let mut backend = Self::with_context(profile, paths, config, storage)?.with_read_only(true);
+        backend.storage_newer_schema_blocked = blocked;
+        Ok(backend)
     }
 
     /// Constructs a [`RealCoreBackend`] with explicit context (useful for isolated tests).
@@ -170,6 +198,7 @@ impl RealCoreBackend {
             config: RwLock::new(config),
             config_save_lock: Arc::new(tokio::sync::Mutex::new(())),
             storage: storage.map(Arc::new),
+            storage_newer_schema_blocked: Arc::new(AtomicBool::new(false)),
             read_only: false,
             registry,
             monitor_tx: Mutex::new(None),
@@ -192,6 +221,11 @@ impl RealCoreBackend {
     pub fn with_daemon_endpoint(mut self, endpoint: DaemonEndpoint) -> Self {
         self.daemon_endpoint_override = Some(endpoint);
         self.probe_daemon_on_update = true;
+        self
+    }
+
+    pub(crate) fn with_storage_newer_schema_blocked(mut self, blocked: Arc<AtomicBool>) -> Self {
+        self.storage_newer_schema_blocked = blocked;
         self
     }
 
@@ -636,6 +670,10 @@ impl CoreBackend for RealCoreBackend {
             CoreCommand::ScanGitHygiene { roots } => {
                 self.cmd_scan_git_hygiene(roots, events, cancel).await
             }
+            CoreCommand::OptimizeGitRepos { targets, dry_run } => {
+                self.cmd_optimize_git_repos(targets, dry_run, events, cancel)
+                    .await
+            }
             CoreCommand::ScanDevInfra => self.cmd_scan_dev_infra(events, cancel).await,
             CoreCommand::AuditPersistence { hide_verified_os } => {
                 self.cmd_audit_persistence(hide_verified_os, events, cancel)
@@ -682,9 +720,23 @@ impl CoreBackend for RealCoreBackend {
                 )
                 .await
             }
-            CoreCommand::CleanCollectorBasket { items, mode } => {
-                self.cmd_clean_collector_basket(items, mode, events, cancel)
+            CoreCommand::InspectCollectorBasketRisks { items } => {
+                self.cmd_inspect_collector_basket_risks(items, events, cancel)
                     .await
+            }
+            CoreCommand::CleanCollectorBasket {
+                items,
+                mode,
+                allow_nested_project_markers,
+            } => {
+                self.cmd_clean_collector_basket(
+                    items,
+                    mode,
+                    allow_nested_project_markers,
+                    events,
+                    cancel,
+                )
+                .await
             }
             CoreCommand::PlanUniversalUpgrade { policy_override } => {
                 self.cmd_plan_universal_upgrade(policy_override, events, cancel)
@@ -783,6 +835,14 @@ impl CoreBackend for RealCoreBackend {
             }
             CoreCommand::InspectPackageDiskOwnership { root, max_files } => {
                 self.cmd_inspect_package_disk_ownership(root, max_files, events, cancel)
+                    .await
+            }
+            CoreCommand::InspectActiveCleanBlockers { items } => {
+                self.cmd_inspect_active_clean_blockers(items, events, cancel)
+                    .await
+            }
+            CoreCommand::QuitBlockingProcesses { targets, force } => {
+                self.cmd_quit_blocking_processes(targets, force, events, cancel)
                     .await
             }
 
@@ -886,5 +946,88 @@ mod tests {
         let _ = safe_since_timestamp(i64::MAX);
         let _ = safe_since_timestamp(i64::MIN);
         let _ = safe_since_timestamp(0);
+    }
+
+    #[test]
+    fn newer_schema_warns_once_and_suppresses_repeated_reopen_spam() {
+        use std::sync::Arc;
+
+        use broomie_platform::StandardPaths;
+        use broomie_storage::{LATEST_SCHEMA_VERSION, StorageDb};
+        use tempfile::TempDir;
+        use tracing_subscriber::prelude::*;
+
+        use super::RealCoreBackend;
+        use crate::diagnostics::{DiagnosticLevel, DiagnosticLogStore, TracingDiagnosticLayer};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home);
+        let db_path = paths.broomie_telemetry_db();
+
+        {
+            let db = StorageDb::open(&db_path).expect("seed baseline db");
+            drop(db);
+            let conn = rusqlite::Connection::open(&db_path).expect("raw open");
+            conn.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION + 1)
+                .expect("bump user_version");
+        }
+
+        let store = Arc::new(DiagnosticLogStore::new(32));
+        let subscriber =
+            tracing_subscriber::registry().with(TracingDiagnosticLayer::with_store(store.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let rw_backend = RealCoreBackend::new_with_paths(paths.clone())
+                .expect("rw backend degrades gracefully");
+            assert!(rw_backend.storage().is_none());
+
+            // Repeated read/write open checks against the same backend must NOT re-log WARN.
+            for _ in 0..5 {
+                assert!(
+                    super::open_storage_or_read_only(
+                        rw_backend.storage.clone(),
+                        &db_path,
+                        &rw_backend.storage_newer_schema_blocked,
+                    )
+                    .expect("graceful ro check")
+                    .is_none()
+                );
+                assert!(
+                    super::open_storage_rw_graceful(
+                        &db_path,
+                        Some(&rw_backend.storage_newer_schema_blocked),
+                    )
+                    .expect("graceful rw check")
+                    .is_none()
+                );
+            }
+
+            let ro_backend = RealCoreBackend::new_read_only_with_paths(paths.clone())
+                .expect("ro backend degrades gracefully");
+            assert!(ro_backend.storage().is_none());
+            for _ in 0..5 {
+                assert!(
+                    super::open_storage_ro_graceful(
+                        &db_path,
+                        Some(&ro_backend.storage_newer_schema_blocked),
+                    )
+                    .expect("graceful ro re-check")
+                    .is_none()
+                );
+            }
+        });
+
+        let warnings: Vec<_> = store
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.level == DiagnosticLevel::Warn)
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            2,
+            "expected exactly 1 RW startup warn + 1 RO startup warn without spam, got: {warnings:?}"
+        );
     }
 }

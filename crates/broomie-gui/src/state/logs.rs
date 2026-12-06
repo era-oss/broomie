@@ -288,6 +288,14 @@ impl GuiState {
         msg: impl Into<String>,
     ) {
         let msg = msg.into();
+        if cmd_feature.contains("InspectCollectorBasketRisks") {
+            self.fail_basket_risk_review(msg.clone());
+        }
+        if cmd_feature.contains("InspectActiveCleanBlockers") {
+            self.fail_blocker_inspect(msg.clone());
+        } else if cmd_feature.contains("QuitBlockingProcesses") {
+            self.fail_blocker_quit(msg.clone());
+        }
         self.clear_pending_elevation_auth();
         if let Some(prompt) = &mut self.elevation_prompt
             && prompt.submitting
@@ -309,8 +317,6 @@ impl GuiState {
             self.section, self.runtime_info.mode
         );
         if broomie_core::is_daemon_busy_error_message(&msg) {
-            let lang = self.active_lang();
-            let redirect_msg = broomie_i18n::tr(lang, "update.daemon_busy_redirect").to_string();
             let entry = self.make_diagnostic(
                 DiagnosticLevel::Warn,
                 "broomie_gui::core",
@@ -318,16 +324,7 @@ impl GuiState {
                 Some(detail),
             );
             self.push_diagnostic(entry, true);
-            let bg_items = self.active_background_work_for_update();
-            self.confirm_modal = Some(super::modals::build_daemon_busy_force_update_modal(
-                lang,
-                self.update_check.as_ref(),
-                self.update_method,
-                &bg_items,
-                &msg,
-            ));
-            self.status_message = redirect_msg;
-            self.busy = false;
+            self.open_daemon_busy_force_update_modal(&msg);
             return;
         }
         let entry = self.make_diagnostic(
@@ -338,6 +335,34 @@ impl GuiState {
         );
         self.push_diagnostic(entry, true);
         self.status_message = format!("Error: {formatted_msg}");
+        self.busy = false;
+    }
+
+    /// Records a transient background startup update check failure at `Info` level without
+    /// setting an error status bar message, incrementing unread errors, or popping a toast.
+    pub fn record_silent_update_check_failure(
+        &mut self,
+        cmd_module: &str,
+        cmd_feature: &str,
+        msg: impl Into<String>,
+    ) {
+        let msg = msg.into();
+        self.update_checking = false;
+        self.update_silent_auto_check = false;
+        self.update_prompt_after_check = false;
+        self.update_force_after_check = false;
+        tracing::debug!(%msg, "silent background update check failed");
+        let detail = format!(
+            "module={cmd_module}\nfeature={cmd_feature}\nsection={:?}\nbackend={:?}\nsilent_auto_check=true",
+            self.section, self.runtime_info.mode
+        );
+        let entry = self.make_diagnostic(
+            DiagnosticLevel::Info,
+            "broomie_gui::core",
+            format!("[{cmd_feature}] {msg}"),
+            Some(detail),
+        );
+        self.push_diagnostic(entry, false);
         self.busy = false;
     }
 

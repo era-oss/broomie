@@ -1201,3 +1201,128 @@ ID 257 gen 4500 cgen 400 top level 256 path @/.snapshots/42/snapshot\n";
         BtrfsBalanceStatus::PermissionDenied
     );
 }
+
+#[test]
+fn btrfs_multi_uuid_mounts_and_resize_slack_probe() {
+    use broomie_analyzer::btrfs::{
+        collect_writable_btrfs_uuid_mounts_from_roots, probe_btrfs_resize_slack_from_roots,
+    };
+    use std::path::{Path, PathBuf};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sysfs = tmp.path().join("sys_fs_btrfs");
+    let sys_block = tmp.path().join("sys_class_block");
+    let gib = 1024_u64 * 1024 * 1024;
+    let uuid_root = "aaaaaaaa-1111-2222-3333-444444444444";
+    let uuid_data = "bbbbbbbb-1111-2222-3333-555555555555";
+    let uuid_pool = "cccccccc-1111-2222-3333-666666666666";
+
+    // UUID A: / and /home (dedup -> / chosen), plus a VFS read-only snapshot bind mount (ignored)
+    std::fs::create_dir_all(sysfs.join(uuid_root).join("devices/nvme0n1p2")).expect("dev A");
+    std::fs::create_dir_all(sysfs.join(uuid_root).join("allocation/metadata/dup")).expect("meta A");
+    std::fs::write(
+        sysfs.join(uuid_root).join("allocation/metadata/bytes_used"),
+        (12 * gib).to_string(),
+    )
+    .expect("used A");
+    std::fs::write(
+        sysfs
+            .join(uuid_root)
+            .join("allocation/metadata/total_bytes"),
+        (20 * gib).to_string(),
+    )
+    .expect("total A");
+    std::fs::write(sysfs.join(uuid_root).join("exclusive_operation"), "none\n").expect("excl A");
+    std::fs::create_dir_all(sys_block.join("nvme0n1p2")).expect("block A");
+    // 100 GiB in 512B sectors
+    std::fs::write(
+        sys_block.join("nvme0n1p2/size"),
+        ((100 * gib) / 512).to_string(),
+    )
+    .expect("size A");
+
+    // UUID B: /mnt/data mounted rw on /dev/sda1 (plus shorter /var/ro mounted ro via VFS flags)
+    std::fs::create_dir_all(sysfs.join(uuid_data).join("devices/sda1")).expect("dev B");
+    std::fs::create_dir_all(sys_block.join("sda1")).expect("block B");
+    // 250 GiB in 512B sectors
+    std::fs::write(sys_block.join("sda1/size"), ((250 * gib) / 512).to_string()).expect("size B");
+
+    // UUID C: multi-device /mnt/pool (dm-0 + dm-1)
+    std::fs::create_dir_all(sysfs.join(uuid_pool).join("devices/dm-0")).expect("dev C0");
+    std::fs::create_dir_all(sysfs.join(uuid_pool).join("devices/dm-1")).expect("dev C1");
+    std::fs::create_dir_all(sys_block.join("dm-0")).expect("block C0");
+    std::fs::create_dir_all(sys_block.join("dm-1")).expect("block C1");
+    std::fs::write(sys_block.join("dm-0/size"), ((200 * gib) / 512).to_string()).expect("size C0");
+    std::fs::write(sys_block.join("dm-1/size"), ((200 * gib) / 512).to_string()).expect("size C1");
+
+    let mountinfo = "\
+31 2 0:28 /@ / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,ssd,subvol=/@\n\
+32 31 0:28 /@home /home rw,relatime shared:2 - btrfs /dev/nvme0n1p2 rw,ssd,subvol=/@home\n\
+33 31 0:28 /@snaps /.snapshots ro,relatime shared:3 - btrfs /dev/nvme0n1p2 rw,subvol=/@snaps\n\
+40 31 8:1 / /mnt/data rw,relatime - btrfs /dev/sda1 rw,space_cache=v2\n\
+41 31 8:1 /sub /var/ro ro,relatime - btrfs /dev/sda1 rw,subvol=/sub\n\
+50 31 0:45 / /mnt/pool rw,relatime - btrfs /dev/dm-0 rw,space_cache=v2\n\
+60 31 0:50 / /ext ext4 rw,relatime - ext4 /dev/sdb1 rw\n";
+
+    let uuid_mounts = collect_writable_btrfs_uuid_mounts_from_roots(mountinfo, &sysfs, &|_| None);
+    assert_eq!(uuid_mounts.len(), 3);
+    assert_eq!(uuid_mounts[0].uuid.as_deref(), Some(uuid_root));
+    assert_eq!(uuid_mounts[0].primary_mount.mount_point, PathBuf::from("/"));
+    assert_eq!(
+        uuid_mounts[0].mount_points,
+        vec![PathBuf::from("/"), PathBuf::from("/home")]
+    );
+    assert!(uuid_mounts[0].metadata.is_some());
+
+    // Read-only VFS mount `/var/ro` is excluded even though superblock options said `rw`
+    assert_eq!(uuid_mounts[1].uuid.as_deref(), Some(uuid_data));
+    assert_eq!(
+        uuid_mounts[1].primary_mount.mount_point,
+        PathBuf::from("/mnt/data")
+    );
+    assert_eq!(uuid_mounts[2].uuid.as_deref(), Some(uuid_pool));
+    assert_eq!(
+        uuid_mounts[2].primary_mount.mount_point,
+        PathBuf::from("/mnt/pool")
+    );
+
+    // Resize slack: single device 100 GiB block vs 80 GiB fs -> 20 GiB slack
+    let slack_a = probe_btrfs_resize_slack_from_roots(
+        &sysfs,
+        &sys_block,
+        uuid_root,
+        Path::new("/"),
+        Some(80 * gib),
+    )
+    .expect("slack A");
+    assert_eq!(slack_a.device_count, 1);
+    assert_eq!(slack_a.block_device_bytes, 100 * gib);
+    assert_eq!(slack_a.fs_device_bytes, Some(80 * gib));
+    assert_eq!(slack_a.slack_bytes(), 20 * gib);
+
+    // Multi-device pool: sums 200 GiB + 200 GiB = 400 GiB, device_count == 2
+    let slack_pool = probe_btrfs_resize_slack_from_roots(
+        &sysfs,
+        &sys_block,
+        uuid_pool,
+        Path::new("/mnt/pool"),
+        Some(350 * gib),
+    )
+    .expect("slack pool");
+    assert_eq!(slack_pool.device_count, 2);
+    assert_eq!(slack_pool.device_names, vec!["dm-0", "dm-1"]);
+    assert_eq!(slack_pool.block_device_bytes, 400 * gib);
+    assert_eq!(slack_pool.slack_bytes(), 50 * gib);
+
+    // Missing block size returns None rather than misreporting 0
+    assert!(
+        probe_btrfs_resize_slack_from_roots(
+            &sysfs,
+            tmp.path(),
+            uuid_root,
+            Path::new("/"),
+            Some(80 * gib),
+        )
+        .is_none()
+    );
+}

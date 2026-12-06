@@ -31,6 +31,7 @@ struct MockState {
     processes: Vec<ProcessInfo>,
     current_pid: u32,
     extra_protected: Vec<u32>,
+    stubborn_pids: HashSet<u32>,
     recorded_signals: Vec<RecordedSignal>,
     dead_pids: HashSet<u32>,
 }
@@ -55,6 +56,7 @@ impl MockProcessBackend {
                 processes,
                 current_pid,
                 extra_protected: Vec::new(),
+                stubborn_pids: HashSet::new(),
                 recorded_signals: Vec::new(),
                 dead_pids: HashSet::new(),
             }),
@@ -65,6 +67,15 @@ impl MockProcessBackend {
     pub fn with_protected_pids(self, pids: Vec<u32>) -> Self {
         if let Ok(mut guard) = self.state.lock() {
             guard.extra_protected = pids;
+        }
+        self
+    }
+
+    /// Marks PIDs as stubborn: they ignore [`SignalKind::SigTerm`] (staying alive) until
+    /// signaled with [`SignalKind::SigKill`].
+    pub fn with_stubborn_pids(self, pids: Vec<u32>) -> Self {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.stubborn_pids = pids.into_iter().collect();
         }
         self
     }
@@ -125,7 +136,9 @@ impl MockProcessBackend {
         state
             .recorded_signals
             .push(RecordedSignal::Pid { pid, signal });
-        if matches!(signal, SignalKind::SigTerm | SignalKind::SigKill) {
+        if signal == SignalKind::SigKill
+            || (signal == SignalKind::SigTerm && !state.stubborn_pids.contains(&pid))
+        {
             state.dead_pids.insert(pid);
         }
         Ok(())
@@ -201,7 +214,9 @@ impl ProcessSignaler for MockProcessBackend {
             .push(RecordedSignal::Pgid { pgid, signal });
         if matches!(signal, SignalKind::SigTerm | SignalKind::SigKill) {
             for pid in matching_pids {
-                state.dead_pids.insert(pid);
+                if signal == SignalKind::SigKill || !state.stubborn_pids.contains(&pid) {
+                    state.dead_pids.insert(pid);
+                }
             }
         }
         Ok(())

@@ -42,6 +42,8 @@ fn make_file_item(id: &str, path: PathBuf, allowed_root: Option<PathBuf>, size: 
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     }
 }
@@ -419,6 +421,8 @@ fn elevation_mixed_batch_continues_and_logs_all_outcomes_to_sqlite() {
         ),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -445,6 +449,8 @@ fn elevation_mixed_batch_continues_and_logs_all_outcomes_to_sqlite() {
         ),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -575,6 +581,8 @@ fn safety_guard_sqlite_domain_prune_respects_dry_run_active_process_and_quotes()
         requires_elevation: None,
         active_pids: vec![8888],
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -752,6 +760,8 @@ fn cli_command_respects_cancellation_token() {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -812,6 +822,8 @@ fn elevated_clean_wrong_password_prevalidation_aborts_before_touching_any_files(
         ),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -897,6 +909,8 @@ fn elevated_clean_mixed_batch_dry_run_active_guard_and_midbatch_failures() {
         ),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -923,6 +937,8 @@ fn elevated_clean_mixed_batch_dry_run_active_guard_and_midbatch_failures() {
         ),
         active_pids: vec![live_pid],
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -949,6 +965,8 @@ fn elevated_clean_mixed_batch_dry_run_active_guard_and_midbatch_failures() {
         ),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -1220,6 +1238,8 @@ fn sec04_elevated_clean_refuses_trash_mode_and_plan_path_mismatch() {
         ),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     let trash_runner = MockElevationRunner::new().with_passwordless(true);
@@ -1261,6 +1281,8 @@ fn sec04_elevated_clean_refuses_trash_mode_and_plan_path_mismatch() {
         ),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     let tampered_runner = MockElevationRunner::new().with_passwordless(true);

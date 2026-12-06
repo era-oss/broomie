@@ -627,6 +627,8 @@ fn common_candidates_to_clean_items(
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: cand.notes,
         });
     }
@@ -709,6 +711,8 @@ fn collect_empty_trash_items(
                     requires_elevation: None,
                     active_pids: Vec::new(),
                     activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
                     notes: Some(
                         "Empties FreeDesktop Trash ({files,info,expunged}) directly without moving Trash into Trash"
                             .to_string(),
@@ -779,6 +783,8 @@ fn collect_empty_trash_items(
                     requires_elevation: None,
                     active_pids: Vec::new(),
                     activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
                     notes: Some(
                         "Empties ~/.Trash contents directly without moving Trash into Trash"
                             .to_string(),

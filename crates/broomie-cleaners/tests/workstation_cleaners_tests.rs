@@ -20,8 +20,9 @@ use broomie_cleaners::system::{
 };
 use broomie_cleaners::{
     ANTIGRAVITY_CLI_SCRATCH_STALE_HOURS, AgentStorageCleaner, CleanMethod, CleanerModule,
-    CleanerRegistry, HomeProjectScanner, RiskLevel, ScanContext, ScanFilter,
-    agent_storage_to_clean_items_with_inspector, scan_agent_storage_with_inspector,
+    CleanerRegistry, HomeProjectScanner, RiskLevel, RuleCleaner, RuleDefinition, ScanContext,
+    ScanFilter, agent_storage_to_clean_items, agent_storage_to_clean_items_with_inspector,
+    scan_agent_storage_with_inspector,
 };
 use broomie_platform::{
     ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PackageManager, PlatformProfile,
@@ -180,10 +181,23 @@ async fn project_build_caches_zig_moon_nx_turbo_and_source_guardrails() {
         b"nx-ws",
     );
 
-    // 5. Turborepo with turbo.json (no package.json in root)
+    // 5. Turborepo with turbo.json (no package.json in root); config.json/cookies must be preserved
     let turbo_repo = root.join("work/turbo-polyglot");
     write_bytes(&turbo_repo.join("turbo.json"), b"{}\n");
+    write_bytes(
+        &turbo_repo.join(".turbo/config.json"),
+        b"{\"teamId\":\"t\"}\n",
+    );
+    write_bytes(&turbo_repo.join(".turbo/cookies"), b"cookie");
     write_bytes(&turbo_repo.join(".turbo/cache/hash.tar.zst"), b"turbo");
+
+    let turbo_config_only = root.join("work/turbo-config-only");
+    write_bytes(&turbo_config_only.join("package.json"), b"{}\n");
+    write_bytes(
+        &turbo_config_only.join(".turbo/config.json"),
+        b"{\"teamId\":\"t\"}\n",
+    );
+    write_bytes(&turbo_config_only.join(".turbo/cookies"), b"cookie");
 
     let profile = fake_profile(OsKind::Linux(LinuxDistro::Arch));
     let inspector = MockProcessBackend::new(
@@ -253,7 +267,17 @@ async fn project_build_caches_zig_moon_nx_turbo_and_source_guardrails() {
     assert_eq!(nx_ws.active_pids, vec![4201]);
     assert!(!items.iter().any(|i| i.path == nx_repo.join(".nx")));
 
-    assert!(items.iter().any(|i| i.path == turbo_repo.join(".turbo")));
+    let turbo_cache = items
+        .iter()
+        .find(|i| i.path == turbo_repo.join(".turbo/cache"))
+        .expect("expected .turbo/cache");
+    assert_eq!(turbo_cache.risk, RiskLevel::Safe);
+    assert!(!items.iter().any(|i| i.path == turbo_repo.join(".turbo")));
+    assert!(
+        !items
+            .iter()
+            .any(|i| i.path.starts_with(turbo_config_only.join(".turbo")))
+    );
 
     // Guardrail: real .git and user source files are NEVER targeted
     assert!(
@@ -981,4 +1005,344 @@ async fn linux_system_coredump_tracker3_and_pacman_guards() {
         assert_eq!(coredump.risk, RiskLevel::Moderate);
         assert!(coredump.requires_elevation.is_some());
     }
+}
+
+#[tokio::test]
+async fn dev_projects_and_git_hygiene_skip_container_overlayfs_vm_and_preserve_user_repos() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+
+    // 1. Exact BuildKit / runc-overlayfs repro under ~/Kiri
+    let kiri_app = root.join(
+        "Kiri/buildx_buildkit_kiri-build0/var/lib/buildkit/runc-overlayfs/snapshots/snapshots/89/fs/app",
+    );
+    write_bytes(&kiri_app.join("package.json"), b"{\"name\":\"app\"}\n");
+    write_bytes(
+        &kiri_app.join("node_modules/@ant-design/colors/dist/index.js"),
+        b"export {};",
+    );
+    write_bytes(&kiri_app.join(".next/BUILD_ID"), b"12345");
+    write_bytes(&kiri_app.join(".git/HEAD"), b"ref: refs/heads/main\n");
+
+    // 2. Docker overlay2, containerd snapshotter, and $HOME/OrbStack VM mount trees
+    let docker_app = root.join("containers-root/var/lib/docker/overlay2/layer1/merged/app");
+    write_bytes(&docker_app.join("package.json"), b"{}");
+    write_bytes(&docker_app.join("node_modules/pkg/index.js"), b"x");
+    write_bytes(&docker_app.join(".git/HEAD"), b"ref: refs/heads/main\n");
+
+    let containerd_app = root.join(
+        "runtime/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/4/fs/app",
+    );
+    write_bytes(&containerd_app.join("package.json"), b"{}");
+    write_bytes(&containerd_app.join("node_modules/pkg/index.js"), b"x");
+    write_bytes(&containerd_app.join(".git/HEAD"), b"ref: refs/heads/main\n");
+
+    let orbstack_app = root.join("OrbStack/ubuntu/home/user/app");
+    write_bytes(&orbstack_app.join("package.json"), b"{}");
+    write_bytes(&orbstack_app.join("node_modules/pkg/index.js"), b"x");
+    write_bytes(&orbstack_app.join(".git/HEAD"), b"ref: refs/heads/main\n");
+
+    // 3. Legitimate user repositories that happen to share keywords (`buildkit`, `Kiri`, `OrbStack`)
+    let user_buildkit = root.join("Projects/buildkit");
+    write_bytes(&user_buildkit.join("package.json"), b"{}");
+    write_bytes(&user_buildkit.join("node_modules/dep/index.js"), b"ok");
+    write_bytes(&user_buildkit.join(".git/HEAD"), b"ref: refs/heads/main\n");
+
+    let user_kiri_app = root.join("Kiri/my-app");
+    write_bytes(&user_kiri_app.join("package.json"), b"{}");
+    write_bytes(&user_kiri_app.join("node_modules/dep/index.js"), b"ok");
+    write_bytes(&user_kiri_app.join(".git/HEAD"), b"ref: refs/heads/main\n");
+
+    let user_orbstack_repo = root.join("Projects/OrbStack");
+    write_bytes(&user_orbstack_repo.join("package.json"), b"{}");
+    write_bytes(&user_orbstack_repo.join("node_modules/dep/index.js"), b"ok");
+    write_bytes(
+        &user_orbstack_repo.join(".git/HEAD"),
+        b"ref: refs/heads/main\n",
+    );
+
+    let profile = fake_profile(OsKind::Linux(LinuxDistro::Arch));
+    let inspector = MockProcessBackend::default();
+    let ctx = ScanContext {
+        profile: &profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: true,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let cancel = CancellationToken::new();
+
+    let items = HomeProjectScanner::with_root(root)
+        .scan(&ctx, &cancel)
+        .await
+        .expect("project scan");
+    let found_paths: Vec<&Path> = items.iter().map(|i| i.path.as_path()).collect();
+
+    assert!(
+        !found_paths
+            .iter()
+            .any(|p| p.starts_with(root.join("Kiri/buildx_buildkit_kiri-build0")))
+    );
+    assert!(
+        !found_paths
+            .iter()
+            .any(|p| p.starts_with(root.join("containers-root")))
+    );
+    assert!(
+        !found_paths
+            .iter()
+            .any(|p| p.starts_with(root.join("runtime")))
+    );
+    assert!(
+        !found_paths
+            .iter()
+            .any(|p| p.starts_with(root.join("OrbStack")))
+    );
+
+    assert!(found_paths.contains(&user_buildkit.join("node_modules").as_path()));
+    assert!(found_paths.contains(&user_kiri_app.join("node_modules").as_path()));
+    assert!(found_paths.contains(&user_orbstack_repo.join("node_modules").as_path()));
+
+    // Verify `scan_git_hygiene_with_home` skips container/VM storage & preserves user repos
+    let git_report =
+        broomie_cleaners::scan_git_hygiene_with_home(&[root.to_path_buf()], Some(root), &cancel);
+    let git_roots: Vec<&Path> = git_report
+        .repos
+        .iter()
+        .map(|r| r.repo_root.as_path())
+        .collect();
+    assert!(!git_roots.contains(&kiri_app.as_path()));
+    assert!(!git_roots.contains(&docker_app.as_path()));
+    assert!(!git_roots.contains(&containerd_app.as_path()));
+    assert!(!git_roots.contains(&orbstack_app.as_path()));
+    assert!(git_roots.contains(&user_buildkit.as_path()));
+    assert!(git_roots.contains(&user_kiri_app.as_path()));
+    assert!(git_roots.contains(&user_orbstack_repo.as_path()));
+
+    // Scanning a custom non-`$HOME` root (`root/Projects`) must still preserve `root/Projects/OrbStack`.
+    let custom_git_report =
+        broomie_cleaners::scan_git_hygiene_with_home(&[root.join("Projects")], Some(root), &cancel);
+    assert!(
+        custom_git_report
+            .repos
+            .iter()
+            .any(|r| r.repo_root == user_orbstack_repo),
+        "custom subdir scan must not confuse Projects/OrbStack with $HOME/OrbStack"
+    );
+
+    // Verify `HomeProjectScanner::with_root` uses the scan root's own `st_dev` (not `$HOME`'s)
+    let separate_root_tmp = TempDir::new().expect("separate tempdir");
+    let separate_proj = separate_root_tmp.path().join("external-proj");
+    write_bytes(
+        &separate_proj.join("Cargo.toml"),
+        b"[package]\nname=\"ext\"\n",
+    );
+    write_bytes(&separate_proj.join("target/debug/ext"), b"bin");
+    let separate_home = StandardPaths::for_home(
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.to_path_buf()),
+    );
+    let separate_ctx = ScanContext {
+        profile: &profile,
+        paths: &separate_home,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: true,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let separate_items = HomeProjectScanner::with_root(separate_root_tmp.path())
+        .scan(&separate_ctx, &cancel)
+        .await
+        .expect("separate root scan");
+    assert!(
+        separate_items
+            .iter()
+            .any(|i| i.path == separate_proj.join("target")),
+        "explicit scan root on another volume must use its own st_dev"
+    );
+
+    // Verify `is_protected_cleaner_target` rejects overlayfs/buildkit runtime paths
+    assert!(is_protected_cleaner_target(&kiri_app.join("node_modules")));
+    assert!(is_protected_cleaner_target(
+        &docker_app.join("node_modules")
+    ));
+    assert!(is_protected_cleaner_target(
+        &containerd_app.join("node_modules")
+    ));
+    assert!(!is_protected_cleaner_target(
+        &user_buildkit.join("node_modules")
+    ));
+}
+
+#[tokio::test]
+async fn guard_process_names_and_agent_entry_metadata_populated_across_cleaners() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path();
+
+    // 1. Go cache -> dev.go populates guard_process_names & guard_app_label
+    let go_cache = home.join(".cache/go-build");
+    write_bytes(&go_cache.join("00/01.dat"), b"go-cache-data");
+
+    // 2. Mise cache -> dev.mise populates guard_process_names & guard_app_label
+    let mise_cache = home.join(".cache/mise");
+    write_bytes(&mise_cache.join("downloads/tarball"), b"mise-cache");
+
+    // 3. Cursor Orphan Workspace + Devin CLI Old Version -> AgentStorageEntry + CleanItem metadata
+    let ws_orphan = home.join(".config/Cursor/User/workspaceStorage/deadbeef");
+    write_bytes(
+        &ws_orphan.join("workspace.json"),
+        b"{\"folder\":\"file:///definitely/missing/workspace-path\"}",
+    );
+    write_bytes(&ws_orphan.join("state.vscdb"), b"dummy-orphan-db");
+
+    let devin_versions = home.join(".local/share/devin/cli/_versions");
+    write_bytes(&devin_versions.join("1.0.0/bin/devin"), b"old-devin");
+    write_bytes(&devin_versions.join("2.0.0/bin/devin"), b"new-devin");
+
+    let paths = StandardPaths::for_home(home.to_path_buf());
+    let profile = fake_profile(OsKind::Linux(LinuxDistro::Arch));
+    let cancel = CancellationToken::new();
+
+    let busy = MockProcessBackend::new(
+        vec![
+            make_proc(4101, "gopls", vec!["gopls"], None, None),
+            make_proc(4102, "mise", vec!["mise"], None, None),
+            make_proc(4103, "cursor", vec!["cursor"], None, None),
+            make_proc(
+                4104,
+                "devin",
+                vec![devin_versions.join("2.0.0/bin/devin").to_str().unwrap()],
+                Some(&devin_versions.join("2.0.0/bin/devin")),
+                None,
+            ),
+        ],
+        1,
+    );
+    let ctx = ScanContext {
+        profile: &profile,
+        paths: &paths,
+        inspector: &busy,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+
+    let go_items = GoDevCleaner.scan(&ctx, &cancel).await.expect("go scan");
+    let go_item = go_items
+        .iter()
+        .find(|i| i.path == go_cache)
+        .expect("go cache item");
+    assert!(go_item.guard_process_names.iter().any(|n| n == "go"));
+    assert!(go_item.guard_process_names.iter().any(|n| n == "gopls"));
+    assert!(go_item.guard_app_label.is_some());
+    assert_eq!(go_item.active_pids, vec![4101]);
+
+    let mise_items = MiseDevCleaner.scan(&ctx, &cancel).await.expect("mise scan");
+    let mise_item = mise_items
+        .iter()
+        .find(|i| i.path == mise_cache)
+        .expect("mise cache item");
+    assert_eq!(mise_item.guard_process_names, vec!["mise".to_string()]);
+    assert!(mise_item.guard_app_label.is_some());
+    assert_eq!(mise_item.active_pids, vec![4102]);
+
+    let report = scan_agent_storage_with_inspector(&paths, &busy, &cancel);
+    let orphan_entry = report
+        .entries
+        .iter()
+        .find(|e| e.path == ws_orphan)
+        .expect("Cursor orphan workspace entry");
+    assert_eq!(orphan_entry.agent_name, "Cursor Orphan Workspace");
+    assert_eq!(orphan_entry.active_pids, vec![4103]);
+    assert!(
+        orphan_entry
+            .guard_process_names
+            .iter()
+            .any(|n| n == "cursor")
+    );
+
+    let devin_entry = report
+        .entries
+        .iter()
+        .find(|e| e.path == devin_versions.join("1.0.0"))
+        .expect("old devin entry");
+    assert_eq!(devin_entry.active_pids, vec![4104]);
+    assert!(devin_entry.guard_process_names.iter().any(|n| n == "devin"));
+
+    // Verify `agent_storage_to_clean_items(&report)` preserves `active_pids`, `guard_process_names`,
+    // and `guard_app_label` even without passing a live inspector.
+    let no_inspector_items = agent_storage_to_clean_items(&report);
+    let orphan_item = no_inspector_items
+        .iter()
+        .find(|i| i.path == ws_orphan)
+        .expect("orphan clean item");
+    assert_eq!(orphan_item.active_pids, vec![4103]);
+    assert!(
+        orphan_item
+            .guard_process_names
+            .iter()
+            .any(|n| n == "cursor")
+    );
+    assert_eq!(
+        orphan_item.guard_app_label.as_deref(),
+        Some("Cursor Orphan Workspace")
+    );
+
+    let devin_item = no_inspector_items
+        .iter()
+        .find(|i| i.path == devin_versions.join("1.0.0"))
+        .expect("devin clean item");
+    assert_eq!(devin_item.active_pids, vec![4104]);
+    assert!(devin_item.guard_process_names.iter().any(|n| n == "devin"));
+    assert_eq!(
+        devin_item.guard_app_label.as_deref(),
+        Some("Devin CLI Old Version")
+    );
+
+    // RuleCleaner TOML rule populates guard_process_names & guard_app_label from rule metadata
+    let acme_cache = home.join(".cache/acme-app");
+    write_bytes(&acme_cache.join("blob.bin"), b"acme-blob");
+    let rule = RuleDefinition::from_toml_str(
+        r#"
+id = "rule:app.acme"
+name = "Acme App"
+description = "Acme cache"
+category = "App"
+risk = "Safe"
+process_names = ["acme-app", "AcmeApp"]
+
+[[targets]]
+label = "Acme Cache"
+paths = ["~/.cache/acme-app"]
+"#,
+    )
+    .expect("valid rule");
+    let rule_items = RuleCleaner::new(rule)
+        .scan(&ctx, &cancel)
+        .await
+        .expect("rule scan");
+    assert_eq!(rule_items.len(), 1);
+    assert_eq!(
+        rule_items[0].guard_process_names,
+        vec!["acme-app".to_string(), "AcmeApp".to_string()]
+    );
+    assert_eq!(rule_items[0].guard_app_label.as_deref(), Some("Acme App"));
+
+    let reg = CleanerRegistry::with_builtins(&paths).expect("builtin rules registry");
+    assert!(
+        reg.modules().len() > 5,
+        "expected built-in cleaner registry modules"
+    );
 }

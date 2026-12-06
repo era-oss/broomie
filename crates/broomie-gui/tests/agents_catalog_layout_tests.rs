@@ -228,6 +228,8 @@ fn supported_coding_agents_renders_running_and_detected_statuses_and_search_filt
                 safe_action_hint: "SQLite VACUUM".to_string(),
                 can_vacuum: true,
                 is_selected_by_default: true,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
             }],
             total_bytes: 150 * 1024 * 1024,
             advisories: Vec::new(),

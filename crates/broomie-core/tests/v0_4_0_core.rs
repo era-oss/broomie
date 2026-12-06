@@ -68,6 +68,8 @@ fn sample_clean_item(id: &str, path: PathBuf, size_bytes: u64, selected: bool) -
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     }
 }
@@ -847,6 +849,10 @@ fn daemon_background_job_classification_for_v040_commands() {
             path: PathBuf::from("/home/user/.ssh/id_ed25519"),
             dry_run: false,
         },
+        CoreCommand::OptimizeGitRepos {
+            targets: Vec::new(),
+            dry_run: false,
+        },
     ];
     for cmd in &mutating_cmds {
         assert!(
@@ -857,5 +863,106 @@ fn daemon_background_job_classification_for_v040_commands() {
             is_mutating_command(cmd),
             "expected mutating command {cmd:?} to be marked mutating"
         );
+    }
+}
+
+#[tokio::test]
+async fn real_core_optimize_git_repos_honors_dry_run_locks_and_gc() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = StandardPaths::for_home(dir.path().to_path_buf());
+    let repo_dir = dir.path().join("sample-repo");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("git invocation");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write readme");
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "initial"]);
+
+    // Dry-run emits outcome with commands_run without mutating commit-graph.
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let backend =
+        RealCoreBackend::with_context(linux_profile(), paths, BroomieConfig::default(), Some(db))
+            .expect("real backend");
+    let dry_evs = dispatch(
+        &backend,
+        CoreCommand::OptimizeGitRepos {
+            targets: vec![broomie_cleaners::GitRepoOptimizeRequest {
+                repo_root: repo_dir.clone(),
+                preset: broomie_cleaners::GitRepoOptimizePreset::StandardSafe,
+            }],
+            dry_run: true,
+        },
+    )
+    .await;
+    match dry_evs.as_slice() {
+        [CoreEvent::GitReposOptimized(summary)] => {
+            assert!(summary.dry_run);
+            assert_eq!(summary.succeeded, 1);
+            assert!(!summary.outcomes[0].commands_run.is_empty());
+        }
+        other => panic!("expected GitReposOptimized summary, got {other:?}"),
+    }
+    assert!(!repo_dir.join(".git/objects/info/commit-graph").exists());
+
+    // Live run with index.lock present safely skips optimization.
+    let lock_path = repo_dir.join(".git/index.lock");
+    std::fs::write(&lock_path, "locked").expect("write lock");
+    let skipped_evs = dispatch(
+        &backend,
+        CoreCommand::OptimizeGitRepos {
+            targets: vec![broomie_cleaners::GitRepoOptimizeRequest {
+                repo_root: repo_dir.clone(),
+                preset: broomie_cleaners::GitRepoOptimizePreset::StandardSafe,
+            }],
+            dry_run: false,
+        },
+    )
+    .await;
+    match skipped_evs.as_slice() {
+        [CoreEvent::GitReposOptimized(summary)] => {
+            assert_eq!(summary.skipped, 1);
+            assert!(summary.outcomes[0].skipped_reason.is_some());
+        }
+        other => panic!("expected skipped GitReposOptimized summary, got {other:?}"),
+    }
+    std::fs::remove_file(&lock_path).expect("remove lock");
+
+    // Live optimization runs cleanly and generates commit-graph.
+    let live_evs = dispatch(
+        &backend,
+        CoreCommand::OptimizeGitRepos {
+            targets: vec![broomie_cleaners::GitRepoOptimizeRequest {
+                repo_root: repo_dir.clone(),
+                preset: broomie_cleaners::GitRepoOptimizePreset::StandardSafe,
+            }],
+            dry_run: false,
+        },
+    )
+    .await;
+    match live_evs.as_slice() {
+        [CoreEvent::GitReposOptimized(summary)] => {
+            assert!(!summary.dry_run);
+            assert_eq!(summary.succeeded, 1);
+            assert_eq!(summary.failed, 0);
+        }
+        other => panic!("expected live GitReposOptimized summary, got {other:?}"),
     }
 }

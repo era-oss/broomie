@@ -189,6 +189,8 @@ fn resolve_supported_coding_agents_cross_references_running_detected_and_avoids_
                 safe_action_hint: "stale recording".to_string(),
                 can_vacuum: false,
                 is_selected_by_default: false,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
             },
             AgentStorageEntry {
                 id: "st-2".to_string(),
@@ -201,6 +203,8 @@ fn resolve_supported_coding_agents_cross_references_running_detected_and_avoids_
                 safe_action_hint: "vacuum".to_string(),
                 can_vacuum: true,
                 is_selected_by_default: true,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
             },
         ],
         total_bytes: 162_000_000,
@@ -224,6 +228,8 @@ fn resolve_supported_coding_agents_cross_references_running_detected_and_avoids_
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     }];
 

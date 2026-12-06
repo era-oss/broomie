@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use broomie_platform::process::compute_protected_ancestors;
+use broomie_platform::process::{compute_protected_ancestors, is_critical_session_process};
 use broomie_platform::{ProcessInfo, ProcessInspector, ProcessSignaler, ProcessStatus, SignalKind};
 use serde::{Deserialize, Serialize};
 
@@ -576,60 +576,6 @@ fn is_pid_reused(expected_start: Option<u64>, current_start: u64) -> bool {
         Some(expected) if expected > 0 && current_start > 0 => expected != current_start,
         _ => false,
     }
-}
-
-fn is_critical_session_process(proc: &ProcessInfo) -> bool {
-    let lower = proc.name.to_ascii_lowercase();
-    let base = lower.strip_suffix(".exe").unwrap_or(&lower);
-    matches!(
-        base,
-        "systemd"
-            | "init"
-            | "launchd"
-            | "dbus-daemon"
-            | "dbus-broker"
-            | "hyprland"
-            | "sway"
-            | "gnome-shell"
-            | "gnome-session"
-            | "gnome-session-binary"
-            | "kwin_wayland"
-            | "kwin_x11"
-            | "plasmashell"
-            | "wayfire"
-            | "river"
-            | "niri"
-            | "i3"
-            | "xfwm4"
-            | "tmux"
-            | "tmux: server"
-            | "screen"
-            | "sshd"
-            | "login"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "sh"
-            | "dash"
-            | "nu"
-            | "pwsh"
-            | "powershell"
-            | "cmd"
-            | "kitty"
-            | "alacritty"
-            | "foot"
-            | "ghostty"
-            | "wezterm-gui"
-            | "konsole"
-            | "gnome-terminal-server"
-            | "explorer"
-            | "winlogon"
-            | "csrss"
-            | "services"
-            | "svchost"
-            | "windowserver"
-            | "loginwindow"
-    )
 }
 
 fn flatten_nodes(roots: &[AgentNode]) -> HashMap<u32, &AgentNode> {

@@ -29,9 +29,10 @@ use crate::components::celebration::{
     PostCleanImpact, render_post_clean_impact_card, should_show_post_clean_impact,
 };
 use crate::components::inspector::{
-    HubTabItem, InteractiveRow, SortPillItem, StickyActionDock, apply_card_surface, callout_banner,
-    copyable_command_box, deletion_mode_bar, hub_tabs_bar_with_badges, kv_row, neutral_badge,
-    risk_badge, section_card, sort_controls_bar, status_pill, unified_empty_state,
+    HubTabItem, InteractiveRow, SortPillItem, StickyActionDock, active_pids_badge,
+    apply_card_surface, callout_banner, copyable_command_box, deletion_mode_bar,
+    hub_tabs_bar_with_badges, kv_row, neutral_badge, risk_badge, section_card, sort_controls_bar,
+    status_pill, unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::cleaner::{format_selection_summary, is_user_cache_clean_item};
@@ -918,6 +919,14 @@ fn render_cleaner_items_card<S: GuiHost>(
                 )
                 .key(format!("cleaner-dehydrate-badge-{idx}")),
             );
+        }
+        if !item.active_pids.is_empty() {
+            title_row = title_row.child(active_pids_badge(
+                theme,
+                lang,
+                item.active_pids.len(),
+                format!("cleaner-active-pids-{idx}"),
+            ));
         }
         if let Some(outcome) = item_outcome
             && let Some(badge) = render_clean_outcome_badge(
@@ -2473,6 +2482,8 @@ mod tests {
                 }),
                 active_pids: vec![1234],
                 activity: Some(ProjectActivityStatus::Stale { idle_days: 45 }),
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: Some("Safe to regenerate via cargo fetch".to_string()),
             },
             CleanItem {
@@ -2490,6 +2501,8 @@ mod tests {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
         ];

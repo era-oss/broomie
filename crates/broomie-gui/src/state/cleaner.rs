@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use broomie_core::cleaners::dev::docker::{
     conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
@@ -8,9 +8,9 @@ use broomie_core::cleaners::fs_util::make_item_id;
 use broomie_core::cleaners::privacy::os_traces_to_clean_items;
 use broomie_core::cleaners::{
     AgentStorageEntry, AiModelEntry, CleanItem, CleanMethod, CleanerCategory, DomainStorageEntry,
-    GitRepoBloatInfo, GitWorktreeInfo, ProjectActivityStatus, RiskLevel,
-    agent_storage_to_clean_items, git_worktrees_to_clean_items,
-    git_worktrees_to_selected_clean_items,
+    GitRepoBloatInfo, GitRepoOptimizePreset, GitRepoOptimizeRequest, GitWorktreeInfo,
+    ProjectActivityStatus, RiskLevel, agent_storage_to_clean_items, git_worktree_to_clean_item,
+    git_worktrees_to_clean_items, git_worktrees_to_selected_clean_items,
 };
 use broomie_core::platform::{CloudProvider, ElevationPlan, detect_cloud_provider_for_path};
 use broomie_core::{
@@ -846,6 +846,59 @@ impl GitHygieneSortBy {
     }
 }
 
+/// Grouping dimension for Developer Cleanup -> Developer Cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DevGroupBy {
+    #[default]
+    Ecosystem,
+    Project,
+    Scope,
+    Flat,
+}
+
+impl DevGroupBy {
+    pub const ALL: [Self; 4] = [Self::Ecosystem, Self::Project, Self::Scope, Self::Flat];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Ecosystem => "dev.group_by.ecosystem",
+            Self::Project => "dev.group_by.project",
+            Self::Scope => "dev.group_by.scope",
+            Self::Flat => "dev.group_by.flat",
+        }
+    }
+
+    pub const fn key_slug(self) -> &'static str {
+        match self {
+            Self::Ecosystem => "ecosystem",
+            Self::Project => "project",
+            Self::Scope => "scope",
+            Self::Flat => "flat",
+        }
+    }
+}
+
+/// Collapsible group of filtered Developer Cleanup items with aggregated stats.
+#[derive(Debug, Clone)]
+pub struct DevCacheGroup<'a> {
+    pub group_key: String,
+    pub label: String,
+    pub accent_ecosystem: Option<DevEcosystem>,
+    pub items: Vec<&'a CleanItem>,
+    pub total_bytes: u64,
+    pub selected_count: usize,
+    pub selected_bytes: u64,
+}
+
+/// Modal payload built for explicit single-worktree removal.
+#[derive(Debug, Clone)]
+pub struct WorktreeCleanPayload {
+    pub items: Vec<CleanItem>,
+    pub dirty_names: Vec<String>,
+    pub unmerged_names: Vec<String>,
+    pub untracked_names: Vec<String>,
+}
+
 const fn risk_sort_rank(risk: RiskLevel) -> u8 {
     match risk {
         RiskLevel::Safe => 0,
@@ -1125,15 +1178,203 @@ impl GuiState {
         items
     }
 
-    /// Returns filtered Developer Cleanup items in the exact grouped visual order rendered by
-    /// the Developer Cleanup view: Global items (`activity.is_none()`) followed by Project items
-    /// (`activity.is_some()`), preserving the active sort within each group.
-    pub fn visual_dev_cache_items(&self) -> Vec<&CleanItem> {
+    /// Returns filtered Developer Cleanup items grouped according to [`Self::dev_group_by`].
+    pub fn grouped_dev_cache_items(&self) -> Vec<DevCacheGroup<'_>> {
         let items = self.filtered_dev_cache_items();
-        let mut ordered = Vec::with_capacity(items.len());
-        ordered.extend(items.iter().copied().filter(|i| i.activity.is_none()));
-        ordered.extend(items.iter().copied().filter(|i| i.activity.is_some()));
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let lang = self.active_lang();
+
+        match self.dev_group_by {
+            DevGroupBy::Flat => vec![build_dev_cache_group(
+                &self.selected_clean_ids,
+                "flat".to_string(),
+                tr(lang, "dev.group_by.flat").to_string(),
+                None,
+                items,
+            )],
+            DevGroupBy::Scope => {
+                let global: Vec<&CleanItem> = items
+                    .iter()
+                    .copied()
+                    .filter(|i| i.activity.is_none())
+                    .collect();
+                let projects: Vec<&CleanItem> = items
+                    .iter()
+                    .copied()
+                    .filter(|i| i.activity.is_some())
+                    .collect();
+                let mut groups = Vec::with_capacity(2);
+                if !global.is_empty() {
+                    groups.push(build_dev_cache_group(
+                        &self.selected_clean_ids,
+                        "scope-global".to_string(),
+                        tr(lang, "dev.global").to_string(),
+                        None,
+                        global,
+                    ));
+                }
+                if !projects.is_empty() {
+                    groups.push(build_dev_cache_group(
+                        &self.selected_clean_ids,
+                        "scope-projects".to_string(),
+                        tr(lang, "dev.projects").to_string(),
+                        None,
+                        projects,
+                    ));
+                }
+                groups
+            }
+            DevGroupBy::Ecosystem => {
+                let mut buckets: BTreeMap<String, (DevEcosystem, Vec<&CleanItem>)> =
+                    BTreeMap::new();
+                for item in items {
+                    let eco = classify_dev_ecosystem(item);
+                    buckets
+                        .entry(eco.slug().to_string())
+                        .or_insert_with(|| (eco, Vec::new()))
+                        .1
+                        .push(item);
+                }
+                let mut groups: Vec<(DevEcosystem, DevCacheGroup<'_>)> = buckets
+                    .into_values()
+                    .map(|(eco, bucket)| {
+                        let group = build_dev_cache_group(
+                            &self.selected_clean_ids,
+                            format!("eco-{}", eco.slug()),
+                            tr(lang, eco.i18n_key()).to_string(),
+                            Some(eco),
+                            bucket,
+                        );
+                        (eco, group)
+                    })
+                    .collect();
+                if self.dev_sort_by == DevSortBy::Ecosystem {
+                    let desc = self.dev_sort_desc;
+                    groups.sort_by(|(eco_a, ga), (eco_b, gb)| {
+                        let o = eco_a.slug().cmp(eco_b.slug());
+                        (if desc { o.reverse() } else { o })
+                            .then_with(|| gb.total_bytes.cmp(&ga.total_bytes))
+                    });
+                } else {
+                    groups.sort_by(|(eco_a, ga), (eco_b, gb)| {
+                        gb.total_bytes
+                            .cmp(&ga.total_bytes)
+                            .then_with(|| eco_a.slug().cmp(eco_b.slug()))
+                    });
+                }
+                groups.into_iter().map(|(_, g)| g).collect()
+            }
+            DevGroupBy::Project => {
+                struct ProjectBucket<'a> {
+                    label: String,
+                    accent_eco: Option<DevEcosystem>,
+                    is_global: bool,
+                    items: Vec<&'a CleanItem>,
+                }
+                let mut buckets: BTreeMap<String, ProjectBucket<'_>> = BTreeMap::new();
+                for item in items {
+                    let (key, label, is_global) = dev_item_project_group(item, lang);
+                    let eco = classify_dev_ecosystem(item);
+                    let entry = buckets.entry(key).or_insert_with(|| ProjectBucket {
+                        label,
+                        accent_eco: Some(eco),
+                        is_global,
+                        items: Vec::new(),
+                    });
+                    if entry.accent_eco != Some(eco) {
+                        entry.accent_eco = None;
+                    }
+                    entry.items.push(item);
+                }
+                let mut groups: Vec<(bool, DevCacheGroup<'_>)> = buckets
+                    .into_iter()
+                    .map(|(key, b)| {
+                        (
+                            b.is_global,
+                            build_dev_cache_group(
+                                &self.selected_clean_ids,
+                                key,
+                                b.label,
+                                b.accent_eco,
+                                b.items,
+                            ),
+                        )
+                    })
+                    .collect();
+                groups.sort_by(|(ga_global, ga), (gb_global, gb)| {
+                    gb.total_bytes
+                        .cmp(&ga.total_bytes)
+                        .then_with(|| ga_global.cmp(gb_global))
+                        .then_with(|| {
+                            ga.label
+                                .to_ascii_lowercase()
+                                .cmp(&gb.label.to_ascii_lowercase())
+                        })
+                });
+                groups.into_iter().map(|(_, g)| g).collect()
+            }
+        }
+    }
+
+    /// Returns filtered Developer Cleanup items in the exact grouped visual order rendered by
+    /// the Developer Cleanup view, skipping items inside collapsed groups so keyboard navigation
+    /// aligns 1-to-1 with rendered rows.
+    pub fn visual_dev_cache_items(&self) -> Vec<&CleanItem> {
+        let mut ordered = Vec::new();
+        for group in self.grouped_dev_cache_items() {
+            if self.dev_group_by != DevGroupBy::Flat
+                && self.collapsed_dev_groups.contains(&group.group_key)
+            {
+                continue;
+            }
+            ordered.extend(group.items);
+        }
         ordered
+    }
+
+    /// Toggles collapse state of a single Developer Cleanup group card.
+    pub fn toggle_dev_group_collapsed(&mut self, group_key: &str) {
+        if !self.collapsed_dev_groups.remove(group_key) {
+            self.collapsed_dev_groups.insert(group_key.to_string());
+        }
+    }
+
+    /// Expands or collapses all active Developer Cleanup groups.
+    pub fn set_all_dev_groups_expanded(&mut self, expanded: bool) {
+        if expanded {
+            self.collapsed_dev_groups.clear();
+        } else {
+            self.collapsed_dev_groups = self
+                .grouped_dev_cache_items()
+                .into_iter()
+                .map(|g| g.group_key)
+                .collect();
+        }
+    }
+
+    /// Returns `true` when every selectable item inside `group_key` is selected.
+    pub fn are_all_dev_group_items_selected(&self, group: &DevCacheGroup<'_>) -> bool {
+        are_all_selectable_selected(&group.items, &self.selected_clean_ids)
+    }
+
+    /// Toggles selection of all items belonging to `group_key`, respecting container conflicts.
+    pub fn toggle_select_dev_group(&mut self, group_key: &str) {
+        let Some(group) = self
+            .grouped_dev_cache_items()
+            .into_iter()
+            .find(|g| g.group_key == group_key)
+        else {
+            return;
+        };
+        let ids: Vec<String> = group.items.iter().map(|i| i.id.clone()).collect();
+        if self.are_all_dev_group_items_selected(&group) {
+            let id_set: BTreeSet<String> = ids.into_iter().collect();
+            self.deselect_ids(&id_set);
+        } else {
+            self.select_ids_respecting_conflicts(ids);
+        }
     }
 
     /// Returns the developer cache item currently focused for the Global Right Inspector,
@@ -1283,7 +1524,12 @@ impl GuiState {
         let ids: Vec<String> = self
             .filtered_cleaner_items()
             .into_iter()
-            .filter(|item| item.risk == RiskLevel::Safe && item.requires_elevation.is_none())
+            .filter(|item| {
+                item.risk == RiskLevel::Safe
+                    && item.requires_elevation.is_none()
+                    && item.active_pids.is_empty()
+                    && !matches!(item.activity, Some(ProjectActivityStatus::Active { .. }))
+            })
             .map(|item| item.id.clone())
             .collect();
         self.select_ids_respecting_conflicts(ids);
@@ -1292,6 +1538,8 @@ impl GuiState {
             .filter(|item| {
                 item.risk == RiskLevel::Safe
                     && item.requires_elevation.is_none()
+                    && item.active_pids.is_empty()
+                    && !matches!(item.activity, Some(ProjectActivityStatus::Active { .. }))
                     && self.selected_clean_ids.contains(&item.id)
             })
             .count()
@@ -1312,7 +1560,12 @@ impl GuiState {
         };
         let mut items: Vec<CleanItem> = source
             .into_iter()
-            .filter(|item| item.risk == RiskLevel::Safe && item.requires_elevation.is_none())
+            .filter(|item| {
+                item.risk == RiskLevel::Safe
+                    && item.requires_elevation.is_none()
+                    && item.active_pids.is_empty()
+                    && !matches!(item.activity, Some(ProjectActivityStatus::Active { .. }))
+            })
             .cloned()
             .collect();
         deduplicate_overlapping_prune_items(&mut items);
@@ -1509,6 +1762,7 @@ impl GuiState {
             .filter(|item| {
                 item.risk == RiskLevel::Safe
                     && item.requires_elevation.is_none()
+                    && item.active_pids.is_empty()
                     && !matches!(item.activity, Some(ProjectActivityStatus::Active { .. }))
             })
             .map(|item| item.id.clone())
@@ -2027,6 +2281,13 @@ impl GuiState {
                 None,
             );
         } else {
+            if summary.skipped_count > 0 {
+                self.record_clean_failures(
+                    "broomie_gui::clean",
+                    "Some items were skipped during cleanup",
+                    &summary,
+                );
+            }
             let undo_session = if summary.mode == DeletionMode::Trash
                 && summary.succeeded_count > 0
                 && !summary.session_id.is_empty()
@@ -2035,17 +2296,32 @@ impl GuiState {
             } else {
                 None
             };
-            self.push_toast_with_undo(
-                GuiToastLevel::Success,
-                "Cleaner",
-                format!(
-                    "Cleaned {} item(s) ({} freed)",
-                    summary.succeeded_count,
-                    super::format_bytes(summary.freed_bytes)
-                ),
-                None,
-                undo_session,
-            );
+            if summary.skipped_count > 0 {
+                self.push_toast_with_undo(
+                    GuiToastLevel::Warn,
+                    "Cleaner",
+                    format!(
+                        "Cleaned {} item(s) ({} freed, {} skipped)",
+                        summary.succeeded_count,
+                        super::format_bytes(summary.freed_bytes),
+                        summary.skipped_count,
+                    ),
+                    None,
+                    undo_session,
+                );
+            } else {
+                self.push_toast_with_undo(
+                    GuiToastLevel::Success,
+                    "Cleaner",
+                    format!(
+                        "Cleaned {} item(s) ({} freed)",
+                        summary.succeeded_count,
+                        super::format_bytes(summary.freed_bytes)
+                    ),
+                    None,
+                    undo_session,
+                );
+            }
         }
         self.status_message = format!(
             "Clean complete ({}): {} freed, {} succeeded, {} skipped, {} failed",
@@ -2756,7 +3032,7 @@ impl GuiState {
     ) {
         let mut recorded_any = false;
         for outcome in &summary.outcomes {
-            if outcome.error.is_some() || outcome.outcome.eq_ignore_ascii_case("failed") {
+            if outcome.outcome.eq_ignore_ascii_case("failed") {
                 recorded_any = true;
                 let err_text = outcome.error.as_deref().unwrap_or("Unknown clean failure");
                 let entry = self.make_diagnostic(
@@ -2769,9 +3045,21 @@ impl GuiState {
                     )),
                 );
                 self.push_diagnostic(entry, false);
+            } else if outcome.outcome.eq_ignore_ascii_case("skipped") {
+                let reason = outcome.error.as_deref().unwrap_or("Skipped");
+                let entry = self.make_diagnostic(
+                    DiagnosticLevel::Warn,
+                    source,
+                    format!("Skipped cleaning {}: {reason}", outcome.path.display()),
+                    Some(format!(
+                        "item_id={}\noutcome={}\nreason={reason}",
+                        outcome.item_id, outcome.outcome
+                    )),
+                );
+                self.push_diagnostic(entry, false);
             }
         }
-        if !recorded_any {
+        if !recorded_any && summary.failed_count > 0 {
             let entry = self.make_diagnostic(
                 DiagnosticLevel::Error,
                 source,
@@ -2808,6 +3096,8 @@ impl GuiState {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: Some("Unreferenced AI model blob / partial download".to_string()),
             })
             .collect()
@@ -2983,6 +3273,183 @@ impl GuiState {
             }
         }
         (items, dirty_names, unmerged_names)
+    }
+
+    /// Returns names of selected removable worktrees that carry untracked files.
+    pub fn selected_worktrees_untracked_names(&self) -> Vec<String> {
+        let Some(report) = &self.git_hygiene else {
+            return Vec::new();
+        };
+        report
+            .worktrees
+            .iter()
+            .filter(|wt| {
+                wt.is_removable()
+                    && self.selected_worktree_ids.contains(&wt.clean_item_id())
+                    && wt.untracked_count > 0
+            })
+            .map(|wt| wt.worktree_name.clone())
+            .collect()
+    }
+
+    /// Builds single-worktree removal payload + modal warning lists for `wt_id`.
+    pub fn single_worktree_for_clean(&self, wt_id: &str) -> Option<WorktreeCleanPayload> {
+        let report = self.git_hygiene.as_ref()?;
+        let wt = report
+            .worktrees
+            .iter()
+            .find(|w| w.clean_item_id() == wt_id && w.is_removable())?;
+        let item = git_worktree_to_clean_item(wt, wt.is_dirty)?;
+        let dirty_names = if wt.is_dirty {
+            vec![wt.worktree_name.clone()]
+        } else {
+            Vec::new()
+        };
+        let unmerged_names = if !wt.is_dirty && wt.is_unmerged && !wt.is_orphaned {
+            vec![wt.worktree_name.clone()]
+        } else {
+            Vec::new()
+        };
+        let untracked_names = if wt.untracked_count > 0 {
+            vec![wt.worktree_name.clone()]
+        } else {
+            Vec::new()
+        };
+        Some(WorktreeCleanPayload {
+            items: vec![item],
+            dirty_names,
+            unmerged_names,
+            untracked_names,
+        })
+    }
+
+    /// Toggles selection of a Git repository for safe `.git` optimization.
+    pub fn toggle_git_repo_selection(&mut self, repo_root: &Path) {
+        let Some(report) = &self.git_hygiene else {
+            return;
+        };
+        let allowed = report
+            .repos
+            .iter()
+            .any(|r| r.repo_root == repo_root && r.is_safe_to_optimize());
+        if !allowed {
+            return;
+        }
+        if !self.selected_git_repo_paths.remove(repo_root) {
+            self.selected_git_repo_paths.insert(repo_root.to_path_buf());
+        }
+    }
+
+    /// Returns `(selected_count, optimizable_count, bloated_count, selected_git_bytes, total_git_bytes)`.
+    pub fn git_repo_selection_stats(&self) -> (usize, usize, usize, u64, u64) {
+        let Some(report) = &self.git_hygiene else {
+            return (0, 0, 0, 0, 0);
+        };
+        let mut selected = 0usize;
+        let mut optimizable = 0usize;
+        let mut bloated = 0usize;
+        let mut selected_bytes = 0u64;
+        let mut total_bytes = 0u64;
+        for repo in &report.repos {
+            total_bytes = total_bytes.saturating_add(repo.git_dir_bytes);
+            if repo.is_bloated() {
+                bloated += 1;
+            }
+            if repo.is_safe_to_optimize() {
+                optimizable += 1;
+                if self.selected_git_repo_paths.contains(&repo.repo_root) {
+                    selected += 1;
+                    selected_bytes = selected_bytes.saturating_add(repo.git_dir_bytes);
+                }
+            }
+        }
+        (selected, optimizable, bloated, selected_bytes, total_bytes)
+    }
+
+    /// Returns `true` when every bloated, safe-to-optimize repository is currently selected.
+    pub fn are_all_bloated_git_repos_selected(&self) -> bool {
+        let bloated_safe: Vec<&GitRepoBloatInfo> = self
+            .sorted_git_repos()
+            .into_iter()
+            .filter(|r| r.is_bloated() && r.is_safe_to_optimize())
+            .collect();
+        !bloated_safe.is_empty()
+            && bloated_safe
+                .iter()
+                .all(|r| self.selected_git_repo_paths.contains(&r.repo_root))
+    }
+
+    /// Selects all bloated, safe-to-optimize Git repositories (or deselects them if all selected).
+    pub fn toggle_select_bloated_git_repos(&mut self) {
+        let bloated_paths: Vec<PathBuf> = self
+            .sorted_git_repos()
+            .into_iter()
+            .filter(|r| r.is_bloated() && r.is_safe_to_optimize())
+            .map(|r| r.repo_root.clone())
+            .collect();
+        if bloated_paths.is_empty() {
+            return;
+        }
+        if self.are_all_bloated_git_repos_selected() {
+            for p in &bloated_paths {
+                self.selected_git_repo_paths.remove(p);
+            }
+        } else {
+            for p in bloated_paths {
+                self.selected_git_repo_paths.insert(p);
+            }
+        }
+    }
+
+    /// Returns the active [`GitRepoOptimizePreset`] for `repo_root`, defaulting cleanly based
+    /// on repository characteristics (`LfsPrune` if >= 100 MiB LFS, else `StandardSafe`).
+    pub fn git_repo_preset(&self, repo_root: &Path) -> GitRepoOptimizePreset {
+        if let Some(preset) = self.git_repo_optimize_presets.get(repo_root) {
+            return *preset;
+        }
+        if let Some(report) = &self.git_hygiene
+            && let Some(repo) = report.repos.iter().find(|r| r.repo_root == repo_root)
+            && repo.lfs_bytes >= 100 * 1024 * 1024
+        {
+            return GitRepoOptimizePreset::LfsPrune;
+        }
+        GitRepoOptimizePreset::StandardSafe
+    }
+
+    /// Sets the optimization preset for `repo_root`.
+    pub fn set_git_repo_preset(&mut self, repo_root: PathBuf, preset: GitRepoOptimizePreset) {
+        self.git_repo_optimize_presets.insert(repo_root, preset);
+    }
+
+    /// Builds validated [`GitRepoOptimizeRequest`] entries and total `.git` bytes for either
+    /// explicit `repo_roots` or all currently selected repositories.
+    pub fn git_repo_optimize_requests_for(
+        &self,
+        repo_roots: Option<&[PathBuf]>,
+    ) -> (Vec<GitRepoOptimizeRequest>, u64) {
+        let Some(report) = &self.git_hygiene else {
+            return (Vec::new(), 0);
+        };
+        let mut requests = Vec::new();
+        let mut total_bytes = 0u64;
+        for repo in self.sorted_git_repos() {
+            if !repo.is_safe_to_optimize() {
+                continue;
+            }
+            let include = match repo_roots {
+                Some(roots) => roots.contains(&repo.repo_root),
+                None => self.selected_git_repo_paths.contains(&repo.repo_root),
+            };
+            if include {
+                total_bytes = total_bytes.saturating_add(repo.git_dir_bytes);
+                requests.push(GitRepoOptimizeRequest {
+                    repo_root: repo.repo_root.clone(),
+                    preset: self.git_repo_preset(&repo.repo_root),
+                });
+            }
+        }
+        let _ = report;
+        (requests, total_bytes)
     }
 
     /// Returns AI model entries filtered by global search and sorted by
@@ -3207,6 +3674,68 @@ impl GuiState {
     pub fn os_trace_clean_items(&self) -> Vec<CleanItem> {
         os_traces_to_clean_items(&self.os_traces)
     }
+}
+
+fn build_dev_cache_group<'a>(
+    selected_ids: &BTreeSet<String>,
+    group_key: String,
+    label: String,
+    accent_ecosystem: Option<DevEcosystem>,
+    items: Vec<&'a CleanItem>,
+) -> DevCacheGroup<'a> {
+    let mut total_bytes = 0u64;
+    let mut selected_count = 0usize;
+    let mut selected_bytes = 0u64;
+    for item in &items {
+        total_bytes = total_bytes.saturating_add(item.size_bytes);
+        if selected_ids.contains(&item.id) {
+            selected_count += 1;
+            selected_bytes = selected_bytes.saturating_add(item.size_bytes);
+        }
+    }
+    DevCacheGroup {
+        group_key,
+        label,
+        accent_ecosystem,
+        items,
+        total_bytes,
+        selected_count,
+        selected_bytes,
+    }
+}
+
+fn dev_item_project_group(item: &CleanItem, lang: Language) -> (String, String, bool) {
+    if item.activity.is_none() {
+        return (
+            "project:global".to_string(),
+            tr(lang, "dev.global").to_string(),
+            true,
+        );
+    }
+    let name = item
+        .label
+        .split_once(": ")
+        .map(|(prefix, _)| prefix.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            item.allowed_root
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .or_else(|| {
+            item.path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| tr(lang, "dev.projects").to_string());
+    (
+        format!("project:{}", name.to_ascii_lowercase()),
+        name,
+        false,
+    )
 }
 
 fn sort_ai_model_slice(items: &mut [&AiModelEntry], sort_by: AiModelSortBy, desc: bool) {
@@ -3493,6 +4022,8 @@ mod tests {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }
     }
@@ -3641,6 +4172,8 @@ mod tests {
                     safe_action_hint: "VACUUM".to_string(),
                     can_vacuum: true,
                     is_selected_by_default: false,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
                 },
                 AgentStorageEntry {
                     id: "agent.opencode:cache".to_string(),
@@ -3653,6 +4186,8 @@ mod tests {
                     safe_action_hint: "Trash cache".to_string(),
                     can_vacuum: false,
                     is_selected_by_default: true,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
                 },
                 AgentStorageEntry {
                     id: "agent.codex:logs".to_string(),
@@ -3665,6 +4200,8 @@ mod tests {
                     safe_action_hint: "Trash logs".to_string(),
                     can_vacuum: false,
                     is_selected_by_default: true,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
                 },
             ],
             total_bytes: 262_000,
@@ -4128,6 +4665,8 @@ mod tests {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             })
             .collect();
@@ -4211,6 +4750,8 @@ mod tests {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         };
 
@@ -4434,6 +4975,8 @@ mod tests {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         };
         state.sync_scan_summary(ScanSummary {
@@ -4632,6 +5175,8 @@ mod tests {
                     safe_action_hint: "clean".to_string(),
                     can_vacuum: false,
                     is_selected_by_default: false,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
                 },
                 AgentStorageEntry {
                     id: "a:big".to_string(),
@@ -4644,6 +5189,8 @@ mod tests {
                     safe_action_hint: "clean".to_string(),
                     can_vacuum: false,
                     is_selected_by_default: false,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
                 },
             ],
             total_bytes: 1_000,
@@ -4667,6 +5214,7 @@ mod tests {
                     stash_count: 0,
                     branch: Some("main".to_string()),
                     recommendations: Vec::new(),
+                    ..Default::default()
                 },
                 GitRepoBloatInfo {
                     repo_root: PathBuf::from("/tmp/repo-a"),
@@ -4679,6 +5227,7 @@ mod tests {
                     stash_count: 0,
                     branch: Some("main".to_string()),
                     recommendations: Vec::new(),
+                    ..Default::default()
                 },
             ],
             worktrees: vec![
@@ -4715,5 +5264,149 @@ mod tests {
             "wt-clean-small"
         );
         assert!(!state.sorted_git_repos()[0].is_dirty);
+    }
+
+    #[test]
+    fn safe_selection_helpers_exclude_items_with_active_pids() {
+        let mut state = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+
+        let sys_idle = test_item("sys-safe-idle", "Idle System Cache");
+        let mut sys_busy = test_item("sys-safe-busy", "Busy System Cache");
+        sys_busy.active_pids = vec![4242];
+        sys_busy.guard_process_names = vec!["opencode".to_string()];
+
+        let mut dev_idle = test_item("dev-safe-idle", "Idle Dev Cache");
+        dev_idle.category = CleanerCategory::DevGlobal;
+        dev_idle.cleaner_id = "dev.nodejs".to_string();
+
+        let mut dev_busy = test_item("dev-safe-busy", "Busy Devin Cache");
+        dev_busy.category = CleanerCategory::AiAgent;
+        dev_busy.cleaner_id = "agent.storage".to_string();
+        dev_busy.active_pids = vec![18299];
+        dev_busy.guard_process_names = vec!["devin".to_string()];
+
+        state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![sys_idle, sys_busy, dev_idle, dev_busy],
+            total_bytes: 8192,
+            selected_bytes: 8192,
+            duration_ms: 5,
+        }));
+        state.selected_clean_ids.clear();
+
+        let selected_count = state.select_safe_cleaner_items_counted();
+        assert_eq!(selected_count, 1);
+        assert!(state.is_item_selected("sys-safe-idle"));
+        assert!(!state.is_item_selected("sys-safe-busy"));
+
+        let eligible_ids: Vec<String> = state
+            .eligible_safe_cleaner_items(false)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(eligible_ids, vec!["sys-safe-idle".to_string()]);
+
+        state.select_safe_stale_dev_items();
+        assert!(state.is_item_selected("dev-safe-idle"));
+        assert!(!state.is_item_selected("dev-safe-busy"));
+    }
+
+    #[test]
+    fn skipped_clean_outcomes_log_warnings_without_error_and_surface_skipped_toast() {
+        let mut state = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+        state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Quick,
+            items: vec![
+                test_item("ok-1", "Cleaned Cache"),
+                test_item("skip-1", "Running Devin Version"),
+                test_item("fail-1", "Denied Cache"),
+            ],
+            total_bytes: 6144,
+            selected_bytes: 6144,
+            duration_ms: 5,
+        }));
+        state.diagnostic_logs.clear();
+        state.unread_error_count = 0;
+        state.toasts.clear();
+
+        state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "s-skip-only".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 2048,
+            succeeded_count: 1,
+            failed_count: 0,
+            skipped_count: 1,
+            outcomes: vec![
+                CleanItemOutcome {
+                    item_id: "ok-1".to_string(),
+                    path: PathBuf::from("/tmp/ok-1"),
+                    size_bytes: 2048,
+                    outcome: "Trashed".to_string(),
+                    error: None,
+                },
+                CleanItemOutcome {
+                    item_id: "skip-1".to_string(),
+                    path: PathBuf::from("/tmp/skip-1"),
+                    size_bytes: 2048,
+                    outcome: "Skipped".to_string(),
+                    error: Some("Active process running (PIDs: [18299])".to_string()),
+                },
+            ],
+        }));
+
+        assert_eq!(state.unread_error_count, 0);
+        assert_eq!(state.diagnostic_logs.len(), 1);
+        assert_eq!(
+            state.diagnostic_logs[0].level,
+            broomie_core::DiagnosticLevel::Warn
+        );
+        assert!(
+            state.diagnostic_logs[0]
+                .message
+                .contains("Skipped cleaning")
+        );
+        assert!(state.toasts.last().is_some_and(
+            |t| t.level == crate::state::GuiToastLevel::Warn && t.message.contains("1 skipped")
+        ));
+
+        state.diagnostic_logs.clear();
+        state.toasts.clear();
+        state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+            session_id: "s-mixed".to_string(),
+            mode: DeletionMode::Trash,
+            freed_bytes: 0,
+            succeeded_count: 0,
+            failed_count: 1,
+            skipped_count: 1,
+            outcomes: vec![
+                CleanItemOutcome {
+                    item_id: "fail-1".to_string(),
+                    path: PathBuf::from("/tmp/fail-1"),
+                    size_bytes: 2048,
+                    outcome: "Failed".to_string(),
+                    error: Some("Permission denied".to_string()),
+                },
+                CleanItemOutcome {
+                    item_id: "skip-1".to_string(),
+                    path: PathBuf::from("/tmp/skip-1"),
+                    size_bytes: 2048,
+                    outcome: "Skipped".to_string(),
+                    error: Some("Active process running (PIDs: [18299])".to_string()),
+                },
+            ],
+        }));
+
+        assert!(state.diagnostic_logs.iter().any(|e| {
+            e.level == broomie_core::DiagnosticLevel::Error && e.message.contains("Failed to clean")
+        }));
+        assert!(state.diagnostic_logs.iter().any(|e| {
+            e.level == broomie_core::DiagnosticLevel::Warn && e.message.contains("Skipped cleaning")
+        }));
+        assert!(
+            state
+                .toasts
+                .last()
+                .is_some_and(|t| t.level == crate::state::GuiToastLevel::Error)
+        );
     }
 }

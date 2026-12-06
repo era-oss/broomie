@@ -9,7 +9,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use broomie_platform::StandardPaths;
+use broomie_platform::{
+    StandardPaths, collect_mount_points_under, dir_device_id, is_container_or_vm_storage_path,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -227,6 +229,7 @@ pub fn audit_secret_hygiene_with_roots(
         }
         scan_stale_env_backups(
             &root,
+            Some(&paths.home),
             budget,
             &mut scanned_files,
             &mut seen_paths,
@@ -2026,6 +2029,7 @@ fn inspect_cloud_credential_cache(
 
 fn scan_stale_env_backups(
     root: &Path,
+    home: Option<&Path>,
     budget: usize,
     scanned_files: &mut usize,
     seen_paths: &mut HashSet<PathBuf>,
@@ -2034,6 +2038,8 @@ fn scan_stale_env_backups(
     if !root.is_dir() {
         return;
     }
+    let root_dev = dir_device_id(root);
+    let child_mounts = collect_mount_points_under(root);
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         if *scanned_files >= budget {
@@ -2057,6 +2063,18 @@ fn scan_stale_env_backups(
                 continue;
             };
             if meta.is_dir() {
+                if child_mounts.contains(&path) || is_container_or_vm_storage_path(&path, home) {
+                    continue;
+                }
+                #[cfg(unix)]
+                if let Some(expected_dev) = root_dev {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.dev() != expected_dev {
+                        continue;
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = root_dev;
                 if depth < MAX_ENV_WALK_DEPTH && !is_skipped_env_dir(name) {
                     stack.push((path, depth + 1));
                 }

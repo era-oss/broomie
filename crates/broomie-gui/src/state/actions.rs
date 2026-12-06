@@ -12,8 +12,8 @@ use broomie_core::{
 
 use super::cleaner::{
     AgentStorageSortBy, AiModelSortBy, CargoSweepOption, CleanerCategoryFilter, CleanerSortBy,
-    CleanerSubView, CloudSortBy, DevCachesSubView, DevEcosystem, DevSortBy, DomainFilterMode,
-    DomainSortBy, ExternalSortBy, GitHygieneSortBy, RiskFilter,
+    CleanerSubView, CloudSortBy, DevCachesSubView, DevEcosystem, DevGroupBy, DevSortBy,
+    DomainFilterMode, DomainSortBy, ExternalSortBy, GitHygieneSortBy, RiskFilter,
 };
 use super::disk::{AgeThresholdFilter, DiskSubView, DupesMode};
 use super::logs::{GuiLogFilter, GuiLogSessionFilter};
@@ -51,6 +51,13 @@ pub enum GuiAction {
     SetConfirmDangerAck(bool),
     ConfirmModalExecute,
     ConfirmModalCancel,
+    ToggleRunningAppGroup(String),
+    RunningAppsQuitSelected {
+        force: bool,
+    },
+    RunningAppsSkipRunningAndClean,
+    RunningAppsRecheck,
+    RunningAppsCancel,
 
     // Elevation
     RequestElevateItem(String),
@@ -110,6 +117,10 @@ pub enum GuiAction {
     // Developer Cleanup
     SetDevCachesSubView(DevCachesSubView),
     SetDevEcosystemFilter(DevEcosystem),
+    SetDevGroupBy(DevGroupBy),
+    ToggleDevGroupCollapsed(String),
+    SetAllDevGroupsExpanded(bool),
+    ToggleSelectDevGroup(String),
     SetDevSortBy(DevSortBy),
     ToggleDevSortDir,
     SetAiModelSortBy(AiModelSortBy),
@@ -140,9 +151,23 @@ pub enum GuiAction {
     ToggleSelectAllAgentStorage,
     RequestCleanAgentStorage,
     ScanGitHygiene,
+    SetGitHygieneDryRun(bool),
     ToggleWorktreeSelection(String),
     ToggleSelectAllWorktrees,
     RequestCleanSelectedWorktrees,
+    RequestCleanSingleWorktree(String),
+    ToggleGitRepoSelection(PathBuf),
+    ToggleSelectBloatedGitRepos,
+    SetGitRepoOptimizePreset {
+        repo_root: PathBuf,
+        preset: broomie_core::cleaners::GitRepoOptimizePreset,
+    },
+    InspectGitRepo(PathBuf),
+    RequestOptimizeGitRepos {
+        repo_roots: Option<Vec<PathBuf>>,
+        dry_run: bool,
+    },
+    DismissGitOptimizeSummary,
     ScanDevInfra,
 
     // Disk & Space Lens
@@ -399,6 +424,8 @@ pub enum GuiAction {
     SetDaemonIdleTimeoutSecs(u64),
     ToggleDaemonEmbedSentinel,
     ToggleMinimizeToTray,
+    ToggleAutoCheckUpdates,
+    ResetSkippedUpdateVersion,
     SetVirusTotalApiKey(String),
     ClearVirusTotalApiKey,
     SetMinReleaseAgeDays(u32),
@@ -419,6 +446,10 @@ pub enum GuiAction {
     /// Relaunch into the freshly installed version (runs pending installer on Windows).
     RestartAfterUpdate,
     DismissUpdateBanner,
+    RemindLaterUpdatePopup,
+    SkipUpdateVersion,
+    OpenUpdateReleaseUrl,
+    CopyExternalUpgradeCommand,
 
     // Daemon Background Jobs
     RefreshDaemonJobs,

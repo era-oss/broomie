@@ -1729,6 +1729,28 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 tr(state.language, "elevation.session.inactive").to_string()
             },
         ),
+        simple_row(
+            tr(state.language, "settings.auto_check_updates"),
+            if state.config.auto_check_updates {
+                tr(state.language, "tools.on").to_string()
+            } else {
+                tr(state.language, "tools.off").to_string()
+            },
+        ),
+        simple_row(
+            tr(state.language, "settings.skipped_update_version"),
+            state
+                .config
+                .skipped_update_version
+                .as_deref()
+                .map(|v| {
+                    format!(
+                        "v{v} ([Enter] {})",
+                        tr(state.language, "settings.clear_skipped_version_btn")
+                    )
+                })
+                .unwrap_or_else(|| tr(state.language, "tools.none_config").to_string()),
+        ),
     ];
     debug_assert_eq!(items.len(), SETTINGS_COUNT);
 
@@ -2329,10 +2351,26 @@ fn render_optimize_inspector(
                 tr(state.language, "opt.dry_run_hint"),
                 Style::default().fg(palette.info),
             )));
-            if rec.id == "opt.storage.btrfs_metadata_balance" {
+            if rec.id == "opt.storage.btrfs_metadata_balance"
+                || rec.id.starts_with("opt.storage.btrfs_metadata_balance:")
+            {
                 lines.push(Line::from(Span::styled(
                     tr(state.language, "opt.btrfs_metadata_balance.explain"),
                     Style::default().fg(palette.warning),
+                )));
+            } else if rec.id == "opt.storage.btrfs_health"
+                || rec.id.starts_with("opt.storage.btrfs_health:")
+            {
+                lines.push(Line::from(Span::styled(
+                    tr(state.language, "opt.btrfs_health.explain"),
+                    Style::default().fg(palette.warning),
+                )));
+            } else if rec.id == "opt.storage.btrfs_resize_max"
+                || rec.id.starts_with("opt.storage.btrfs_resize_max:")
+            {
+                lines.push(Line::from(Span::styled(
+                    tr(state.language, "opt.btrfs_resize_max.explain"),
+                    Style::default().fg(palette.info),
                 )));
             } else if rec.id == "opt.system.paccache_keep1"
                 || rec.id == "opt.system.paccache_uninstalled"

@@ -311,12 +311,44 @@ impl GuiTaskManager {
                                 };
                                 let is_uninstaller_ready =
                                     matches!(ev, CoreEvent::UninstallerReady { .. });
+                                let was_quit_blocking_completed = matches!(
+                                    ev,
+                                    CoreEvent::QuitBlockingProcessesCompleted(_)
+                                );
+                                if let CoreEvent::Error(ref msg) = ev {
+                                    s.gui.apply_task_slot_error(slot, msg.clone());
+                                }
                                 s.gui.apply_event(reconcile_live_update_event(
                                     ev,
                                     env!("CARGO_PKG_VERSION"),
                                 ));
                                 if is_uninstaller_ready {
                                     s.tasks.enqueue_visible_app_icons(&mut s.gui);
+                                }
+                                if let Some((action, allow_markers)) =
+                                    s.gui.ready_action_after_blocker_check.take()
+                                {
+                                    crate::app::dispatch::proceed_confirmed_action_after_blocker_check(
+                                        s,
+                                        action,
+                                        allow_markers,
+                                    );
+                                    s.gui.maybe_flush_pending_update_popup();
+                                    s.sync_task_state();
+                                    s.sync_tray_menu();
+                                } else if was_quit_blocking_completed
+                                    && let Some(modal) = &mut s.gui.running_apps_modal
+                                    && let Some(items) = modal
+                                        .pending_action
+                                        .clean_items_for_blocker_check()
+                                        .map(|slice| slice.to_vec())
+                                {
+                                    modal.busy = true;
+                                    s.spawn_command(
+                                        TaskSlot::BlockerInspect,
+                                        CoreCommand::InspectActiveCleanBlockers { items },
+                                    );
+                                    s.sync_task_state();
                                 }
                                 if let Some(root) = refresh_disk_root {
                                     s.gui.preserve_disk_breadcrumb_on_next_scan = true;
@@ -370,8 +402,12 @@ impl GuiTaskManager {
                         break;
                     }
                     Ok(Err(err)) => {
-                        let is_disconnect =
-                            backend.daemon_control().is_some() && is_daemon_ipc_disconnect_error(&err);
+                        let is_disconnect = backend.daemon_control().is_some()
+                            && is_daemon_ipc_disconnect_error(&err)
+                            && !matches!(
+                                backend.runtime_info().mode,
+                                broomie_core::BackendMode::Daemon { .. }
+                            );
                         let msg = err.to_string();
                         if is_disconnect {
                             failed_disconnect = true;
@@ -390,8 +426,19 @@ impl GuiTaskManager {
                                     tx,
                                 );
                             } else if s.tasks.is_current(slot, gen_id) {
-                                s.gui
-                                    .record_command_error(cmd_module, cmd_feature, slot, msg);
+                                s.gui.runtime_info = s.backend.runtime_info();
+                                if slot == TaskSlot::Update
+                                    && std::mem::take(&mut s.gui.update_silent_auto_check)
+                                {
+                                    s.gui.record_silent_update_check_failure(
+                                        cmd_module,
+                                        cmd_feature,
+                                        msg,
+                                    );
+                                } else {
+                                    s.gui
+                                        .record_command_error(cmd_module, cmd_feature, slot, msg);
+                                }
                                 schedule_toast_prune(&s.gui, tx);
                             }
                         });
@@ -496,6 +543,28 @@ pub(super) fn handle_slot_post_completion(
 ) {
     if was_cancelled || failed_disconnect {
         return;
+    }
+    if slot == TaskSlot::BasketRisk {
+        let fallback_err =
+            broomie_i18n::tr(s.gui.active_lang(), "space_lens.basket_risk_error_wait").to_string();
+        if let Some(review) = &mut s.gui.basket_risk_review
+            && review.scanning
+        {
+            review.scanning = false;
+            if review.error.is_none() {
+                review.error = Some(fallback_err);
+            }
+        }
+    }
+    if slot == TaskSlot::BlockerInspect && s.gui.pending_blocker_check.take().is_some() {
+        s.gui.busy = false;
+        s.gui.status_message = "Active process check did not complete".to_string();
+        s.gui.maybe_flush_pending_update_popup();
+    } else if matches!(slot, TaskSlot::BlockerInspect | TaskSlot::BlockerQuit)
+        && let Some(modal) = &mut s.gui.running_apps_modal
+        && modal.busy
+    {
+        modal.busy = false;
     }
     if slot == TaskSlot::RecoveryMeta {
         s.maybe_auto_fetch_recovery_details();
@@ -691,6 +760,7 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
             gui.update_applying = false;
             gui.update_prompt_after_check = false;
             gui.update_force_after_check = false;
+            gui.update_silent_auto_check = false;
             if gui
                 .update_progress
                 .as_ref()
@@ -731,6 +801,23 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
         }
         TaskSlot::DiskInsightCleanup => {
             gui.hidden_insight_running = None;
+        }
+        TaskSlot::BasketRisk => {
+            if let Some(review) = &mut gui.basket_risk_review
+                && review.scanning
+            {
+                review.scanning = false;
+                if review.error.is_none() {
+                    review.error = Some("Basket risk inspection did not complete".to_string());
+                }
+            }
+        }
+        TaskSlot::BlockerInspect | TaskSlot::BlockerQuit => {
+            gui.pending_blocker_check = None;
+            gui.ready_action_after_blocker_check = None;
+            if let Some(modal) = &mut gui.running_apps_modal {
+                modal.busy = false;
+            }
         }
         TaskSlot::LargeFiles => {
             gui.pending_large_files_root = None;

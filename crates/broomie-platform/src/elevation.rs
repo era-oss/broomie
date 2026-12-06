@@ -2,6 +2,8 @@ use std::fmt;
 #[cfg(unix)]
 use std::io::Write;
 use std::io::{ErrorKind, IsTerminal, Read};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,6 +13,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::detect::{ElevationTool, PlatformProfile};
 
+const MAX_CAPTURED_STDOUT_BYTES: usize = 64 * 1024;
 const MAX_CAPTURED_STDERR_BYTES: usize = 8 * 1024;
 #[cfg(unix)]
 const SUDO_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -77,6 +80,13 @@ pub enum ElevationExecOutcome {
     AuthFailed(String),
     /// Elevation failed for a non-authentication reason (e.g., command error, timeout, cancelled).
     Failed(String),
+}
+
+/// Combined outcome and bounded secret-sanitized stdout (up to 64 KiB) from [`ElevationRunner::execute_capturing_output`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElevationCommandOutput {
+    pub outcome: ElevationExecOutcome,
+    pub stdout: String,
 }
 
 /// Per-action privilege-elevation plan (never elevates the full application).
@@ -353,11 +363,125 @@ pub trait ElevationRunner: Send + Sync {
         timeout: Duration,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> ElevationExecOutcome;
+
+    /// Executes an [`ElevationPlan`] and captures bounded, secret-sanitized stdout (up to 64 KiB).
+    fn execute_capturing_output(
+        &self,
+        plan: &ElevationPlan,
+        credential: &ElevationCredential,
+        timeout: Duration,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> ElevationCommandOutput {
+        ElevationCommandOutput {
+            outcome: self.execute(plan, credential, timeout, is_cancelled),
+            stdout: String::new(),
+        }
+    }
 }
 
 /// Production [`ElevationRunner`] executing `sudo -S` and native OS elevation commands.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemElevationRunner;
+
+impl SystemElevationRunner {
+    fn execute_with_capture(
+        plan: &ElevationPlan,
+        credential: &ElevationCredential,
+        timeout: Duration,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+        capture_stdout: bool,
+    ) -> ElevationCommandOutput {
+        match credential {
+            ElevationCredential::Password(password) => {
+                if let Some(err) = validate_password_chars(password) {
+                    return ElevationCommandOutput {
+                        outcome: err,
+                        stdout: String::new(),
+                    };
+                }
+                #[cfg(unix)]
+                {
+                    let Some((program, args)) = plan.sudo_noninteractive_command() else {
+                        return ElevationCommandOutput {
+                            outcome: ElevationExecOutcome::Failed(
+                                "elevation plan does not support password-stdin execution"
+                                    .to_string(),
+                            ),
+                            stdout: String::new(),
+                        };
+                    };
+                    if program != "sudo" {
+                        return ElevationCommandOutput {
+                            outcome: ElevationExecOutcome::Failed(format!(
+                                "unexpected password-stdin program `{program}`"
+                            )),
+                            stdout: String::new(),
+                        };
+                    }
+                    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    let first =
+                        run_sudo_noninteractive(&arg_refs, timeout, is_cancelled, capture_stdout);
+                    match first.outcome {
+                        ElevationExecOutcome::AuthFailed(auth_msg) => {
+                            if password.is_empty() {
+                                return ElevationCommandOutput {
+                                    outcome: ElevationExecOutcome::AuthFailed(auth_msg),
+                                    stdout: String::new(),
+                                };
+                            }
+                            // Execute directly via `sudo -S -k` in a single process instead of
+                            // `sudo -v` followed by `sudo -n`: GUI bundles (e.g. macOS `.app`)
+                            // have no controlling TTY, so macOS `timestamp_type=tty` never shares
+                            // a ticket across two separate `sudo` invocations.
+                            let Some((stdin_program, stdin_args)) =
+                                plan.sudo_stdin_forced_command()
+                            else {
+                                return ElevationCommandOutput {
+                                    outcome: ElevationExecOutcome::Failed(
+                                        "elevation plan does not support password-stdin execution"
+                                            .to_string(),
+                                    ),
+                                    stdout: String::new(),
+                                };
+                            };
+                            if stdin_program != "sudo" {
+                                return ElevationCommandOutput {
+                                    outcome: ElevationExecOutcome::Failed(format!(
+                                        "unexpected password-stdin program `{stdin_program}`"
+                                    )),
+                                    stdout: String::new(),
+                                };
+                            }
+                            let stdin_refs: Vec<&str> =
+                                stdin_args.iter().map(String::as_str).collect();
+                            run_sudo_stdin(
+                                &stdin_refs,
+                                password,
+                                timeout,
+                                is_cancelled,
+                                capture_stdout,
+                            )
+                        }
+                        _ => first,
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (plan, timeout, is_cancelled, capture_stdout);
+                    ElevationCommandOutput {
+                        outcome: ElevationExecOutcome::Failed(
+                            "password stdin elevation is not supported on this OS".to_string(),
+                        ),
+                        stdout: String::new(),
+                    }
+                }
+            }
+            ElevationCredential::NativePrompt => {
+                run_native_prompt(plan, timeout, is_cancelled, capture_stdout)
+            }
+        }
+    }
+}
 
 impl ElevationRunner for SystemElevationRunner {
     fn has_cached_or_nopasswd_sudo(&self) -> bool {
@@ -369,6 +493,7 @@ impl ElevationRunner for SystemElevationRunner {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
+                .process_group(0)
                 .spawn()
             else {
                 return false;
@@ -407,7 +532,7 @@ impl ElevationRunner for SystemElevationRunner {
         #[cfg(unix)]
         {
             let args = ["-S", "-k", "-p", "", "-v"];
-            run_sudo_stdin(&args, password, timeout, is_cancelled)
+            run_sudo_stdin(&args, password, timeout, is_cancelled, false).outcome
         }
         #[cfg(not(unix))]
         {
@@ -425,63 +550,17 @@ impl ElevationRunner for SystemElevationRunner {
         timeout: Duration,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> ElevationExecOutcome {
-        match credential {
-            ElevationCredential::Password(password) => {
-                if let Some(err) = validate_password_chars(password) {
-                    return err;
-                }
-                #[cfg(unix)]
-                {
-                    let Some((program, args)) = plan.sudo_noninteractive_command() else {
-                        return ElevationExecOutcome::Failed(
-                            "elevation plan does not support password-stdin execution".to_string(),
-                        );
-                    };
-                    if program != "sudo" {
-                        return ElevationExecOutcome::Failed(format!(
-                            "unexpected password-stdin program `{program}`"
-                        ));
-                    }
-                    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    match run_sudo_noninteractive(&arg_refs, timeout, is_cancelled) {
-                        ElevationExecOutcome::AuthFailed(auth_msg) => {
-                            if password.is_empty() {
-                                return ElevationExecOutcome::AuthFailed(auth_msg);
-                            }
-                            // Execute directly via `sudo -S -k` in a single process instead of
-                            // `sudo -v` followed by `sudo -n`: GUI bundles (e.g. macOS `.app`)
-                            // have no controlling TTY, so macOS `timestamp_type=tty` never shares
-                            // a ticket across two separate `sudo` invocations.
-                            let Some((stdin_program, stdin_args)) =
-                                plan.sudo_stdin_forced_command()
-                            else {
-                                return ElevationExecOutcome::Failed(
-                                    "elevation plan does not support password-stdin execution"
-                                        .to_string(),
-                                );
-                            };
-                            if stdin_program != "sudo" {
-                                return ElevationExecOutcome::Failed(format!(
-                                    "unexpected password-stdin program `{stdin_program}`"
-                                ));
-                            }
-                            let stdin_refs: Vec<&str> =
-                                stdin_args.iter().map(String::as_str).collect();
-                            run_sudo_stdin(&stdin_refs, password, timeout, is_cancelled)
-                        }
-                        other => other,
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = (plan, timeout, is_cancelled);
-                    ElevationExecOutcome::Failed(
-                        "password stdin elevation is not supported on this OS".to_string(),
-                    )
-                }
-            }
-            ElevationCredential::NativePrompt => run_native_prompt(plan, timeout, is_cancelled),
-        }
+        Self::execute_with_capture(plan, credential, timeout, is_cancelled, false).outcome
+    }
+
+    fn execute_capturing_output(
+        &self,
+        plan: &ElevationPlan,
+        credential: &ElevationCredential,
+        timeout: Duration,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> ElevationCommandOutput {
+        Self::execute_with_capture(plan, credential, timeout, is_cancelled, true)
     }
 }
 
@@ -500,34 +579,59 @@ fn run_sudo_noninteractive(
     args: &[&str],
     timeout: Duration,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> ElevationExecOutcome {
+    capture_stdout: bool,
+) -> ElevationCommandOutput {
     if is_cancelled() {
-        return ElevationExecOutcome::Failed("cancelled".to_string());
+        return ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Failed("cancelled".to_string()),
+            stdout: String::new(),
+        };
     }
 
     let mut child = match Command::new("sudo")
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
     {
         Ok(child) => child,
         Err(err) => {
-            return ElevationExecOutcome::Failed(format!("failed to spawn sudo: {err}"));
+            return ElevationCommandOutput {
+                outcome: ElevationExecOutcome::Failed(format!("failed to spawn sudo: {err}")),
+                stdout: String::new(),
+            };
         }
     };
 
-    let (wait_res, stderr_bytes) =
-        wait_child_with_bounded_stderr(&mut child, timeout, is_cancelled);
+    let (wait_res, stdout_bytes, stderr_bytes) =
+        wait_child_with_bounded_pipes(&mut child, timeout, is_cancelled);
+    let stdout = if capture_stdout {
+        sanitize_stdout(&stdout_bytes, "")
+    } else {
+        String::new()
+    };
     let status = match wait_res {
         Ok(status) => status,
-        Err(msg) => return ElevationExecOutcome::Failed(msg),
+        Err(msg) => {
+            return ElevationCommandOutput {
+                outcome: ElevationExecOutcome::Failed(msg),
+                stdout,
+            };
+        }
     };
 
     if status.success() {
-        return ElevationExecOutcome::Succeeded;
+        return ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Succeeded,
+            stdout,
+        };
     }
 
     let raw_stderr = String::from_utf8_lossy(&stderr_bytes);
@@ -536,11 +640,12 @@ fn run_sudo_noninteractive(
         "",
         &format!("sudo exited with status {status}"),
     );
-    if is_sudo_auth_failure(&sanitized) {
+    let outcome = if is_sudo_auth_failure(&sanitized) {
         ElevationExecOutcome::AuthFailed(sanitized)
     } else {
         ElevationExecOutcome::Failed(sanitized)
-    }
+    };
+    ElevationCommandOutput { outcome, stdout }
 }
 
 #[cfg(unix)]
@@ -549,22 +654,34 @@ fn run_sudo_stdin(
     password: &ElevationPassword,
     timeout: Duration,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> ElevationExecOutcome {
+    capture_stdout: bool,
+) -> ElevationCommandOutput {
     if is_cancelled() {
-        return ElevationExecOutcome::Failed("cancelled".to_string());
+        return ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Failed("cancelled".to_string()),
+            stdout: String::new(),
+        };
     }
 
     let mut child = match Command::new("sudo")
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
     {
         Ok(child) => child,
         Err(err) => {
-            return ElevationExecOutcome::Failed(format!("failed to spawn sudo: {err}"));
+            return ElevationCommandOutput {
+                outcome: ElevationExecOutcome::Failed(format!("failed to spawn sudo: {err}")),
+                stdout: String::new(),
+            };
         }
     };
 
@@ -587,15 +704,28 @@ fn run_sudo_stdin(
         drop(stdin);
     }
 
-    let (wait_res, stderr_bytes) =
-        wait_child_with_bounded_stderr(&mut child, timeout, is_cancelled);
+    let (wait_res, stdout_bytes, stderr_bytes) =
+        wait_child_with_bounded_pipes(&mut child, timeout, is_cancelled);
+    let stdout = if capture_stdout {
+        sanitize_stdout(&stdout_bytes, password.expose())
+    } else {
+        String::new()
+    };
     let status = match wait_res {
         Ok(status) => status,
-        Err(msg) => return ElevationExecOutcome::Failed(msg),
+        Err(msg) => {
+            return ElevationCommandOutput {
+                outcome: ElevationExecOutcome::Failed(msg),
+                stdout,
+            };
+        }
     };
 
     if status.success() {
-        return ElevationExecOutcome::Succeeded;
+        return ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Succeeded,
+            stdout,
+        };
     }
 
     let raw_stderr = String::from_utf8_lossy(&stderr_bytes);
@@ -604,20 +734,25 @@ fn run_sudo_stdin(
         password.expose(),
         &format!("sudo exited with status {status}"),
     );
-    if is_sudo_auth_failure(&sanitized) {
+    let outcome = if is_sudo_auth_failure(&sanitized) {
         ElevationExecOutcome::AuthFailed(sanitized)
     } else {
         ElevationExecOutcome::Failed(sanitized)
-    }
+    };
+    ElevationCommandOutput { outcome, stdout }
 }
 
 fn run_native_prompt(
     plan: &ElevationPlan,
     timeout: Duration,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> ElevationExecOutcome {
+    capture_stdout: bool,
+) -> ElevationCommandOutput {
     if is_cancelled() {
-        return ElevationExecOutcome::Failed("cancelled".to_string());
+        return ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Failed("cancelled".to_string()),
+            stdout: String::new(),
+        };
     }
     if plan.command.is_empty()
         || plan.command.contains('\0')
@@ -625,13 +760,19 @@ fn run_native_prompt(
         || plan.target_program.contains('\0')
         || plan.target_args.iter().any(|arg| arg.contains('\0'))
     {
-        return ElevationExecOutcome::Failed("invalid elevation command".to_string());
+        return ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Failed("invalid elevation command".to_string()),
+            stdout: String::new(),
+        };
     }
     if plan.requires_tty && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
-        return ElevationExecOutcome::Failed(
-            "interactive TTY required for native elevation prompt, but no terminal is attached"
-                .to_string(),
-        );
+        return ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Failed(
+                "interactive TTY required for native elevation prompt, but no terminal is attached"
+                    .to_string(),
+            ),
+            stdout: String::new(),
+        };
     }
 
     let stdin_cfg = if plan.requires_tty {
@@ -640,30 +781,54 @@ fn run_native_prompt(
         Stdio::null()
     };
 
-    let mut child = match Command::new(&plan.command)
-        .args(&plan.args)
+    let mut cmd = Command::new(&plan.command);
+    cmd.args(&plan.args)
         .stdin(stdin_cfg)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    if !plan.requires_tty {
+        // Run non-TTY elevation prompts in their own process group so timeout/cancel kills the
+        // entire elevated child tree via killpg(2), while preserving controlling TTY access for
+        // interactive terminal `sudo`.
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
-            return ElevationExecOutcome::Failed(format!(
-                "failed to spawn `{}`: {err}",
-                plan.command
-            ));
+            return ElevationCommandOutput {
+                outcome: ElevationExecOutcome::Failed(format!(
+                    "failed to spawn `{}`: {err}",
+                    plan.command
+                )),
+                stdout: String::new(),
+            };
         }
     };
 
-    let (wait_res, stderr_bytes) =
-        wait_child_with_bounded_stderr(&mut child, timeout, is_cancelled);
+    let (wait_res, stdout_bytes, stderr_bytes) =
+        wait_child_with_bounded_pipes(&mut child, timeout, is_cancelled);
+    let stdout = if capture_stdout {
+        sanitize_stdout(&stdout_bytes, "")
+    } else {
+        String::new()
+    };
     let status = match wait_res {
         Ok(status) => status,
-        Err(msg) => return ElevationExecOutcome::Failed(msg),
+        Err(msg) => {
+            return ElevationCommandOutput {
+                outcome: ElevationExecOutcome::Failed(msg),
+                stdout,
+            };
+        }
     };
 
-    if status.success() {
+    let outcome = if status.success() {
         ElevationExecOutcome::Succeeded
     } else {
         let msg = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
@@ -672,18 +837,27 @@ fn run_native_prompt(
         } else {
             ElevationExecOutcome::Failed(msg)
         }
-    }
+    };
+    ElevationCommandOutput { outcome, stdout }
 }
 
-fn wait_child_with_bounded_stderr(
+fn wait_child_with_bounded_pipes(
     child: &mut Child,
     timeout: Duration,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> (Result<std::process::ExitStatus, String>, Vec<u8>) {
+) -> (Result<std::process::ExitStatus, String>, Vec<u8>, Vec<u8>) {
+    let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let started = Instant::now();
 
     std::thread::scope(|scope| {
+        let out_handle = stdout_pipe.map(|reader| {
+            scope.spawn(move || {
+                let mut buf = Vec::new();
+                read_bounded_drain(reader, MAX_CAPTURED_STDOUT_BYTES, &mut buf);
+                buf
+            })
+        });
         let err_handle = scope.spawn(move || {
             let mut buf = Vec::new();
             if let Some(reader) = stderr_pipe {
@@ -708,8 +882,11 @@ fn wait_child_with_bounded_stderr(
             }
         };
 
+        let stdout_bytes = out_handle
+            .map(|h| h.join().unwrap_or_default())
+            .unwrap_or_default();
         let stderr_bytes = err_handle.join().unwrap_or_default();
-        (wait_res, stderr_bytes)
+        (wait_res, stdout_bytes, stderr_bytes)
     })
 }
 
@@ -726,7 +903,7 @@ fn read_bounded_drain(mut reader: impl Read, max_bytes: usize, out: &mut Vec<u8>
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => {
-                tracing::debug!(%err, "failed reading elevated command stderr");
+                tracing::debug!(%err, "failed reading elevated command output");
                 break;
             }
         }
@@ -734,6 +911,19 @@ fn read_bounded_drain(mut reader: impl Read, max_bytes: usize, out: &mut Vec<u8>
 }
 
 fn terminate_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(raw_pid) = i32::try_from(child.id())
+            && raw_pid > 0
+        {
+            let pid = nix::unistd::Pid::from_raw(raw_pid);
+            if nix::unistd::getpgid(Some(pid)) == Ok(pid)
+                && let Err(err) = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL)
+            {
+                tracing::debug!(%err, pid = raw_pid, "failed to kill elevated child process group");
+            }
+        }
+    }
     if let Err(err) = child.kill() {
         tracing::debug!(%err, "failed to kill elevated child process");
     }
@@ -742,13 +932,22 @@ fn terminate_child(child: &mut Child) {
     }
 }
 
-#[cfg(any(unix, test))]
-fn sanitize_stderr(raw: &str, secret: &str, fallback: &str) -> String {
-    let redacted = if secret.is_empty() {
+fn redact_secret(raw: &str, secret: &str) -> String {
+    if secret.is_empty() {
         raw.to_string()
     } else {
         raw.replace(secret, "[REDACTED]")
-    };
+    }
+}
+
+fn sanitize_stdout(raw_bytes: &[u8], secret: &str) -> String {
+    let raw = String::from_utf8_lossy(raw_bytes);
+    redact_secret(&raw, secret).trim().to_string()
+}
+
+#[cfg(any(unix, test))]
+fn sanitize_stderr(raw: &str, secret: &str, fallback: &str) -> String {
+    let redacted = redact_secret(raw, secret);
     let trimmed = redacted.trim();
     if trimmed.is_empty() {
         fallback.to_string()
@@ -774,6 +973,7 @@ fn is_sudo_auth_failure(stderr: &str) -> bool {
 }
 
 type OutcomeOverrideFn = Arc<dyn Fn(&ElevationPlan) -> Option<ElevationExecOutcome> + Send + Sync>;
+type OutputOverrideFn = Arc<dyn Fn(&ElevationPlan) -> Option<ElevationCommandOutput> + Send + Sync>;
 
 #[derive(Default)]
 struct MockElevationState {
@@ -789,6 +989,7 @@ struct MockElevationState {
 pub struct MockElevationRunner {
     state: Mutex<MockElevationState>,
     outcome_override: Option<OutcomeOverrideFn>,
+    output_override: Option<OutputOverrideFn>,
 }
 
 impl Default for MockElevationRunner {
@@ -829,6 +1030,7 @@ impl MockElevationRunner {
         Self {
             state: Mutex::new(MockElevationState::default()),
             outcome_override: None,
+            output_override: None,
         }
     }
 
@@ -871,6 +1073,15 @@ impl MockElevationRunner {
         F: Fn(&ElevationPlan) -> Option<ElevationExecOutcome> + Send + Sync + 'static,
     {
         self.outcome_override = Some(Arc::new(pred));
+        self
+    }
+
+    /// Configures a custom [`ElevationCommandOutput`] override for matching [`ElevationPlan`] items.
+    pub fn with_output_override<F>(mut self, pred: F) -> Self
+    where
+        F: Fn(&ElevationPlan) -> Option<ElevationCommandOutput> + Send + Sync + 'static,
+    {
+        self.output_override = Some(Arc::new(pred));
         self
     }
 
@@ -939,25 +1150,45 @@ impl ElevationRunner for MockElevationRunner {
         &self,
         plan: &ElevationPlan,
         credential: &ElevationCredential,
-        _timeout: Duration,
+        timeout: Duration,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> ElevationExecOutcome {
+        self.execute_capturing_output(plan, credential, timeout, is_cancelled)
+            .outcome
+    }
+
+    fn execute_capturing_output(
+        &self,
+        plan: &ElevationPlan,
+        credential: &ElevationCredential,
+        _timeout: Duration,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> ElevationCommandOutput {
         if is_cancelled() {
-            return ElevationExecOutcome::Failed("cancelled".to_string());
+            return ElevationCommandOutput {
+                outcome: ElevationExecOutcome::Failed("cancelled".to_string()),
+                stdout: String::new(),
+            };
         }
 
         let cmd_to_record = match credential {
             ElevationCredential::Password(password) => {
                 let auth_res = {
                     let Ok(state) = self.state.lock() else {
-                        return ElevationExecOutcome::Failed(
-                            "mock elevation mutex poisoned".to_string(),
-                        );
+                        return ElevationCommandOutput {
+                            outcome: ElevationExecOutcome::Failed(
+                                "mock elevation mutex poisoned".to_string(),
+                            ),
+                            stdout: String::new(),
+                        };
                     };
                     Self::check_password(&state, password)
                 };
                 if auth_res != ElevationExecOutcome::Succeeded {
-                    return auth_res;
+                    return ElevationCommandOutput {
+                        outcome: auth_res,
+                        stdout: String::new(),
+                    };
                 }
                 let cmd = if password.is_empty() {
                     plan.sudo_noninteractive_command()
@@ -965,14 +1196,26 @@ impl ElevationRunner for MockElevationRunner {
                     plan.sudo_stdin_command()
                 };
                 let Some(cmd) = cmd else {
-                    return ElevationExecOutcome::Failed(
-                        "elevation plan does not support password-stdin execution".to_string(),
-                    );
+                    return ElevationCommandOutput {
+                        outcome: ElevationExecOutcome::Failed(
+                            "elevation plan does not support password-stdin execution".to_string(),
+                        ),
+                        stdout: String::new(),
+                    };
                 };
                 cmd
             }
             ElevationCredential::NativePrompt => (plan.command.clone(), plan.args.clone()),
         };
+
+        if let Some(ref output_fn) = self.output_override
+            && let Some(output) = output_fn(plan)
+        {
+            if let Ok(mut state) = self.state.lock() {
+                state.executed_commands.push(cmd_to_record);
+            }
+            return output;
+        }
 
         if let Some(ref override_fn) = self.outcome_override
             && let Some(outcome) = override_fn(plan)
@@ -980,13 +1223,19 @@ impl ElevationRunner for MockElevationRunner {
             if let Ok(mut state) = self.state.lock() {
                 state.executed_commands.push(cmd_to_record);
             }
-            return outcome;
+            return ElevationCommandOutput {
+                outcome,
+                stdout: String::new(),
+            };
         }
 
         if let Ok(mut state) = self.state.lock() {
             state.executed_commands.push(cmd_to_record);
         }
-        ElevationExecOutcome::Succeeded
+        ElevationCommandOutput {
+            outcome: ElevationExecOutcome::Succeeded,
+            stdout: String::new(),
+        }
     }
 }
 
@@ -1708,5 +1957,126 @@ mod tests {
         let np_cmds = np_mock.executed_commands();
         assert_eq!(np_cmds.len(), 1);
         assert_eq!(np_cmds[0].1.first().map(String::as_str), Some("-n"));
+
+        // Verify execute_capturing_output captures mocked stdout while recording command
+        let out_mock = MockElevationRunner::new()
+            .with_expected_password("secret-pw")
+            .with_output_override(|_| {
+                Some(ElevationCommandOutput {
+                    outcome: ElevationExecOutcome::Succeeded,
+                    stdout: "/home: 1.5 GiB (1610612736 bytes) trimmed on /dev/nvme0n1p2"
+                        .to_string(),
+                })
+            });
+        let captured = out_mock.execute_capturing_output(
+            &plan,
+            &ElevationCredential::Password(ElevationPassword::new("secret-pw".to_string())),
+            Duration::from_secs(1),
+            &|| false,
+        );
+        assert_eq!(captured.outcome, ElevationExecOutcome::Succeeded);
+        assert!(captured.stdout.contains("1610612736 bytes"));
+        assert_eq!(out_mock.executed_commands().len(), 1);
+
+        // Verify sanitize_stdout redacts password secrets from captured stdout
+        let raw = b"/dev/sda secret-pw trimmed\n";
+        let redacted = sanitize_stdout(raw, "secret-pw");
+        assert_eq!(redacted, "/dev/sda [REDACTED] trimmed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elevation_runner_captures_bounded_stdout_and_kills_process_group_on_cancel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let sys = SystemElevationRunner;
+        // 1. Bounded stdout capture up to 64 KiB
+        let big_out_plan = ElevationPlan {
+            tool: ElevationTool::Sudo,
+            command: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "yes AAAAAAAAAAAAAAAA | head -c 100000".to_string(),
+            ],
+            description: "emit >64 KiB".to_string(),
+            requires_tty: false,
+            target_program: "/bin/sh".to_string(),
+            target_args: vec![
+                "-c".to_string(),
+                "yes AAAAAAAAAAAAAAAA | head -c 100000".to_string(),
+            ],
+            supports_password_stdin: false,
+        };
+        let cap = sys.execute_capturing_output(
+            &big_out_plan,
+            &ElevationCredential::NativePrompt,
+            Duration::from_secs(5),
+            &|| false,
+        );
+        assert_eq!(cap.outcome, ElevationExecOutcome::Succeeded);
+        assert_eq!(cap.stdout.len(), MAX_CAPTURED_STDOUT_BYTES);
+
+        // 2. Process-group cleanup kills spawned grandchild process on cancel
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pid_file = tmp.path().join("child.pid");
+        let pid_file_str = pid_file.display().to_string();
+        let script = format!("sleep 30 & echo $! > '{pid_file_str}'; wait");
+        let cancel_plan = ElevationPlan {
+            tool: ElevationTool::Sudo,
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script.clone()],
+            description: "spawn child in pgid".to_string(),
+            requires_tty: false,
+            target_program: "/bin/sh".to_string(),
+            target_args: vec!["-c".to_string(), script],
+            supports_password_stdin: false,
+        };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_clone = Arc::clone(&cancel_flag);
+        let pid_file_watch = pid_file.clone();
+        let waiter = std::thread::spawn(move || {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(3) {
+                if let Ok(raw) = std::fs::read_to_string(&pid_file_watch)
+                    && let Ok(pid) = raw.trim().parse::<i32>()
+                    && pid > 0
+                {
+                    cancel_clone.store(true, Ordering::SeqCst);
+                    return Some(pid);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            cancel_clone.store(true, Ordering::SeqCst);
+            None
+        });
+
+        let res = sys.execute_capturing_output(
+            &cancel_plan,
+            &ElevationCredential::NativePrompt,
+            Duration::from_secs(5),
+            &|| cancel_flag.load(Ordering::SeqCst),
+        );
+        let child_pid = waiter
+            .join()
+            .expect("watcher")
+            .expect("descendant pid written");
+        assert_eq!(
+            res.outcome,
+            ElevationExecOutcome::Failed("cancelled".to_string())
+        );
+
+        // Wait briefly for kernel process teardown and assert the grandchild sleep is dead.
+        let pid = nix::unistd::Pid::from_raw(child_pid);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if nix::sys::signal::kill(pid, None).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            nix::sys::signal::kill(pid, None).is_err(),
+            "killpg must kill backgrounded descendant PID {child_pid}"
+        );
     }
 }

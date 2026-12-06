@@ -171,6 +171,36 @@ fn v0_5_0_feature_keys_present_in_both_languages() {
         "space_lens.basket_clear",
         "space_lens.basket_execute",
         "space_lens.basket_empty",
+        "space_lens.basket_confirm_title",
+        "space_lens.basket_risk_scanning",
+        "space_lens.basket_risk_blocked_title",
+        "space_lens.basket_risk_blocked_note",
+        "space_lens.basket_risk_markers_title",
+        "space_lens.basket_risk_checkbox",
+        "space_lens.basket_risk_truncated",
+        "space_lens.basket_badge_blocked",
+        "space_lens.basket_badge_markers",
+        "space_lens.basket_risk_error_wait",
+        "space_lens.basket_risk_error_all_blocked",
+        "space_lens.basket_risk_error_ack",
+        "running_apps.modal_title",
+        "running_apps.modal_desc",
+        "running_apps.badge_gui_app",
+        "running_apps.badge_cli",
+        "running_apps.badge_build",
+        "running_apps.badge_protected",
+        "running_apps.badge_system",
+        "running_apps.btn_quit_clean",
+        "running_apps.btn_force_quit",
+        "running_apps.btn_skip_clean",
+        "running_apps.btn_recheck",
+        "running_apps.still_running_warn",
+        "running_apps.probe_error",
+        "running_apps.non_terminable_hint",
+        "running_apps.all_skipped_notice",
+        "running_apps.checking_status",
+        "running_apps.quitting_status",
+        "cleaner.badge.active_pids",
         "space_lens.color_by_type",
         "space_lens.color_by_age",
         "space_lens.color_by_size",
@@ -306,6 +336,43 @@ fn gui_picker_settings_btrfs_hygiene_and_optimize_keys_present_in_both_languages
     let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
     for key in required_keys {
         assert!(all.contains(key), "missing key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert_ne!(en, "Unknown", "missing EN string for {key}");
+        assert_ne!(vi, "Không rõ", "missing VI string for {key}");
+        assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
+        assert_ne!(
+            en, vi,
+            "expected distinct Vietnamese translation for key: {key}"
+        );
+    }
+}
+
+#[test]
+fn update_popup_and_external_pkg_keys_present_in_both_languages() {
+    let required_keys = [
+        "update.method.external_pkg_manager",
+        "update.popup_title",
+        "update.popup_subtitle",
+        "update.remind_later_btn",
+        "update.skip_version_btn",
+        "update.open_release_btn",
+        "update.no_release_notes",
+        "update.external_pkg_hint",
+        "update.external_pkg_cmd_label",
+        "update.external_pkg_copied",
+        "update.tui_popup_actions",
+        "update.tui_external_popup_actions",
+        "update.version_skipped_notice",
+        "settings.auto_check_updates",
+        "settings.auto_check_updates_desc",
+        "settings.skipped_update_version",
+        "settings.clear_skipped_version_btn",
+    ];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in required_keys {
+        assert!(all.contains(key), "missing update key in ALL_KEYS: {key}");
         let en = tr(Language::En, key);
         let vi = tr(Language::Vi, key);
         assert_ne!(en, "Unknown", "missing EN string for {key}");

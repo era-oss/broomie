@@ -63,6 +63,9 @@ pub enum UpdateMethod {
     WindowsInstaller,
     /// Homebrew-managed install: `brew upgrade <formula>`.
     Homebrew,
+    /// Externally managed install (`pacman`/AUR, `apt`/`dpkg`, `dnf`/`rpm`, `cargo`, or
+    /// read-only `/usr/bin/*` system install) updated outside Broomie.
+    ExternalPackageManager,
 }
 
 impl UpdateMethod {
@@ -74,6 +77,7 @@ impl UpdateMethod {
             Self::LinuxAppImage => "update.method.linux_appimage",
             Self::WindowsInstaller => "update.method.windows_installer",
             Self::Homebrew => "update.method.homebrew",
+            Self::ExternalPackageManager => "update.method.external_pkg_manager",
         }
     }
 
@@ -85,6 +89,7 @@ impl UpdateMethod {
             Self::LinuxAppImage => "Linux AppImage (atomic in-place swap)",
             Self::WindowsInstaller => "Windows installer (verified MSI)",
             Self::Homebrew => "Homebrew (brew upgrade)",
+            Self::ExternalPackageManager => "Package manager / Cargo (manual upgrade)",
         }
     }
 }
@@ -109,6 +114,11 @@ pub enum UpdateInstallTarget {
         formula: String,
         relaunch_exe: PathBuf,
     },
+    ExternalPackageManager {
+        manager: String,
+        package: String,
+        upgrade_command: String,
+    },
 }
 
 impl UpdateInstallTarget {
@@ -120,24 +130,60 @@ impl UpdateInstallTarget {
             Self::LinuxAppImage { .. } => UpdateMethod::LinuxAppImage,
             Self::WindowsInstaller { .. } => UpdateMethod::WindowsInstaller,
             Self::Homebrew { .. } => UpdateMethod::Homebrew,
+            Self::ExternalPackageManager { .. } => UpdateMethod::ExternalPackageManager,
+        }
+    }
+
+    /// Returns `true` when Broomie can execute an in-app self-update for this install target.
+    #[must_use]
+    pub fn supports_in_app_update(&self) -> bool {
+        !matches!(self, Self::ExternalPackageManager { .. })
+    }
+
+    /// Returns `(manager, package, upgrade_command)` for externally managed installations.
+    #[must_use]
+    pub fn external_manager_info(&self) -> Option<(&str, &str, &str)> {
+        match self {
+            Self::ExternalPackageManager {
+                manager,
+                package,
+                upgrade_command,
+            } => Some((manager.as_str(), package.as_str(), upgrade_command.as_str())),
+            _ => None,
         }
     }
 }
 
-/// Detects how the executable at `exe` was installed (reads `$APPIMAGE` and canonicalizes
-/// `exe` to see through Homebrew `bin/` symlinks).
+/// Detects how the executable at `exe` was installed (reads `$APPIMAGE`, probes Linux OS
+/// package managers when applicable, and canonicalizes `exe` to see through symlinks).
 pub fn detect_update_install_target(exe: &Path, profile: &PlatformProfile) -> UpdateInstallTarget {
     let appimage_env = std::env::var_os("APPIMAGE").map(|v| v.to_string_lossy().into_owned());
     let canonical = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
-    detect_update_install_target_with(&canonical, profile, appimage_env.as_deref())
+    detect_update_install_target_with_probe(&canonical, profile, appimage_env.as_deref(), |can| {
+        probe_linux_package_owner(exe, can)
+    })
 }
 
-/// Pure, testable variant of [`detect_update_install_target`].
+/// Pure, testable variant of [`detect_update_install_target`] (no subprocess package probes).
 pub fn detect_update_install_target_with(
     exe: &Path,
     profile: &PlatformProfile,
     appimage_env: Option<&str>,
 ) -> UpdateInstallTarget {
+    detect_update_install_target_with_probe(exe, profile, appimage_env, |_| None)
+}
+
+/// Testable variant of [`detect_update_install_target`] accepting an injectable Linux package probe
+/// returning `(manager, package, upgrade_command)`.
+pub fn detect_update_install_target_with_probe<F>(
+    exe: &Path,
+    profile: &PlatformProfile,
+    appimage_env: Option<&str>,
+    mut linux_pkg_probe: F,
+) -> UpdateInstallTarget
+where
+    F: FnMut(&Path) -> Option<(String, String, String)>,
+{
     if !matches!(profile.os, OsKind::Windows { .. })
         && let Some((formula, relaunch_exe)) = homebrew_formula_for_exe(exe)
     {
@@ -176,9 +222,202 @@ pub fn detect_update_install_target_with(
         }
     }
 
+    if let Some((package, upgrade_command)) = detect_cargo_install(exe) {
+        return UpdateInstallTarget::ExternalPackageManager {
+            manager: "cargo".to_string(),
+            package,
+            upgrade_command,
+        };
+    }
+
+    if matches!(profile.os, OsKind::Linux(_)) {
+        if let Some((manager, package, upgrade_command)) = linux_pkg_probe(exe) {
+            return UpdateInstallTarget::ExternalPackageManager {
+                manager,
+                package,
+                upgrade_command,
+            };
+        }
+        if is_linux_system_bin_path(exe) {
+            let package = exe
+                .file_stem()
+                .or_else(|| exe.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "broomie".to_string());
+            return UpdateInstallTarget::ExternalPackageManager {
+                manager: "system package".to_string(),
+                package,
+                upgrade_command:
+                    "Upgrade via your Linux distribution package manager or download from GitHub Releases."
+                        .to_string(),
+            };
+        }
+    }
+
     UpdateInstallTarget::StandaloneBinary {
         exe: exe.to_path_buf(),
     }
+}
+
+/// Detects binaries installed via Cargo (e.g. `~/.cargo/bin/broomie` or `~/.cargo/bin/broomie-gui`),
+/// returning `(crate_name, upgrade_command)`.
+pub fn detect_cargo_install(exe: &Path) -> Option<(String, String)> {
+    let norm = exe.to_string_lossy().replace('\\', "/");
+    if !norm.to_ascii_lowercase().contains("/.cargo/bin/") {
+        return None;
+    }
+    let stem = exe
+        .file_stem()
+        .or_else(|| exe.file_name())
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let crate_name = if stem == "broomie-gui" {
+        "broomie-gui"
+    } else {
+        "broomie-cli"
+    };
+    let upgrade_command =
+        format!("cargo install --git https://github.com/era-oss/broomie {crate_name}");
+    Some((crate_name.to_string(), upgrade_command))
+}
+
+/// Returns `true` when `exe` sits inside a root-owned Linux system bin directory (`/usr/bin`,
+/// `/usr/sbin`, `/bin`, `/sbin`) that must never be swapped in place via `BinarySwap`.
+pub fn is_linux_system_bin_path(exe: &Path) -> bool {
+    let norm = exe.to_string_lossy().replace('\\', "/");
+    norm.starts_with("/usr/bin/")
+        || norm.starts_with("/usr/sbin/")
+        || norm.starts_with("/bin/")
+        || norm.starts_with("/sbin/")
+}
+
+fn is_valid_linux_pkg_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'@'))
+}
+
+/// Parses `<path> is owned by <pkg> <ver>` from `pacman -Qo`.
+pub fn parse_pacman_qo_package(stdout: &str) -> Option<String> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let idx = line.find(" is owned by ")?;
+    let rest = &line[idx + " is owned by ".len()..];
+    let pkg = rest.split_whitespace().next()?.trim();
+    is_valid_linux_pkg_name(pkg).then(|| pkg.to_string())
+}
+
+/// Parses `<pkg>[:arch]: <path>` from `dpkg -S` / `dpkg-query -S`.
+pub fn parse_dpkg_s_package(stdout: &str) -> Option<String> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let (lhs, _) = line.split_once(':')?;
+    let first_entry = lhs.split(',').next()?.trim();
+    let pkg = first_entry.split(':').next()?.trim();
+    is_valid_linux_pkg_name(pkg).then(|| pkg.to_string())
+}
+
+/// Parses `<pkg>` from `rpm -qf --queryformat '%{NAME}\n'`.
+pub fn parse_rpm_qf_package(stdout: &str) -> Option<String> {
+    let pkg = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if pkg.contains(' ') {
+        return None;
+    }
+    is_valid_linux_pkg_name(pkg).then(|| pkg.to_string())
+}
+
+fn probe_linux_package_owner(
+    orig_exe: &Path,
+    canonical_exe: &Path,
+) -> Option<(String, String, String)> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    let mut probe_paths = Vec::with_capacity(2);
+    let can_str = canonical_exe.to_string_lossy().into_owned();
+    probe_paths.push(can_str.clone());
+    let orig_str = orig_exe.to_string_lossy().into_owned();
+    if orig_str != can_str {
+        probe_paths.push(orig_str);
+    }
+
+    if crate::optimizer::has_in_path("pacman") {
+        for p in &probe_paths {
+            if let Some((true, stdout, _)) = crate::optimizer::probe_command_output(
+                "pacman",
+                &["-Qo", p.as_str()],
+                PROBE_TIMEOUT,
+            ) && let Some(pkg) = parse_pacman_qo_package(&stdout)
+            {
+                let is_foreign = crate::optimizer::probe_command_output(
+                    "pacman",
+                    &["-Qm", pkg.as_str()],
+                    PROBE_TIMEOUT,
+                )
+                .is_some_and(|(ok, _, _)| ok);
+                if is_foreign {
+                    let cmd = if crate::optimizer::has_in_path("paru") {
+                        format!("paru -Syu {pkg}")
+                    } else if crate::optimizer::has_in_path("yay") {
+                        format!("yay -Syu {pkg}")
+                    } else {
+                        format!("paru -Syu {pkg}")
+                    };
+                    return Some(("AUR (pacman)".to_string(), pkg, cmd));
+                }
+                return Some((
+                    "pacman".to_string(),
+                    pkg.clone(),
+                    format!("sudo pacman -Syu {pkg}"),
+                ));
+            }
+        }
+    }
+
+    let dpkg_bin = if crate::optimizer::has_in_path("dpkg-query") {
+        Some("dpkg-query")
+    } else if crate::optimizer::has_in_path("dpkg") {
+        Some("dpkg")
+    } else {
+        None
+    };
+    if let Some(bin) = dpkg_bin {
+        for p in &probe_paths {
+            if let Some((true, stdout, _)) =
+                crate::optimizer::probe_command_output(bin, &["-S", p.as_str()], PROBE_TIMEOUT)
+                && let Some(pkg) = parse_dpkg_s_package(&stdout)
+            {
+                return Some((
+                    "apt / dpkg".to_string(),
+                    pkg.clone(),
+                    format!("sudo apt update && sudo apt install --only-upgrade {pkg}"),
+                ));
+            }
+        }
+    }
+
+    if crate::optimizer::has_in_path("rpm") {
+        for p in &probe_paths {
+            if let Some((true, stdout, _)) = crate::optimizer::probe_command_output(
+                "rpm",
+                &["-qf", "--queryformat", "%{NAME}\\n", p.as_str()],
+                PROBE_TIMEOUT,
+            ) && let Some(pkg) = parse_rpm_qf_package(&stdout)
+            {
+                let cmd = if crate::optimizer::has_in_path("dnf") {
+                    format!("sudo dnf upgrade {pkg}")
+                } else if crate::optimizer::has_in_path("zypper") {
+                    format!("sudo zypper update {pkg}")
+                } else {
+                    format!("sudo rpm -Uvh {pkg}")
+                };
+                return Some(("dnf / rpm".to_string(), pkg, cmd));
+            }
+        }
+    }
+
+    None
 }
 
 /// Returns the outermost `*.app` ancestor directory of `exe`, if any.
@@ -309,6 +548,16 @@ pub fn plan_update_install(
     }
 
     let method = target.method();
+    if let UpdateInstallTarget::ExternalPackageManager {
+        manager,
+        upgrade_command,
+        ..
+    } = target
+    {
+        return Err(BroomieError::Other(format!(
+            "installation is managed by {manager} and cannot be replaced in place; run `{upgrade_command}` or update from GitHub Releases"
+        )));
+    }
     if method == UpdateMethod::Homebrew {
         return Ok(UpdateInstallPlan {
             method,
@@ -392,7 +641,7 @@ pub fn plan_update_install(
             })?;
             (asset.name.clone(), asset.url.clone(), sha, asset.size)
         }
-        UpdateMethod::Homebrew => unreachable_homebrew()?,
+        UpdateMethod::Homebrew | UpdateMethod::ExternalPackageManager => unreachable_homebrew()?,
     };
 
     validate_https_url(&asset_url, "asset")?;
@@ -934,7 +1183,8 @@ pub fn run_self_update(
             result.relaunch_path = Some(exe.clone());
             result.pending_installer = Some(persisted);
         }
-        UpdateInstallTarget::Homebrew { .. } => {}
+        UpdateInstallTarget::Homebrew { .. }
+        | UpdateInstallTarget::ExternalPackageManager { .. } => {}
     }
 
     on_progress(UpdateProgress::stage(
@@ -1643,12 +1893,48 @@ mod tests {
         // Relative APPIMAGE values are ignored (fail-safe to standalone).
         assert!(matches!(
             detect_update_install_target_with(
-                Path::new("/home/u/.cargo/bin/broomie-gui"),
+                Path::new("/home/u/.local/bin/broomie-gui"),
                 &linux(),
                 Some("relative.AppImage")
             ),
             UpdateInstallTarget::StandaloneBinary { .. }
         ));
+        assert_eq!(
+            detect_update_install_target_with(
+                Path::new("/home/u/.cargo/bin/broomie-gui"),
+                &linux(),
+                None
+            ),
+            UpdateInstallTarget::ExternalPackageManager {
+                manager: "cargo".to_string(),
+                package: "broomie-gui".to_string(),
+                upgrade_command:
+                    "cargo install --git https://github.com/era-oss/broomie broomie-gui".to_string(),
+            }
+        );
+        // `/usr/bin/*` on Linux never falls back to BinarySwap even without an external probe hit.
+        assert_eq!(
+            detect_update_install_target_with(Path::new("/usr/bin/broomie-gui"), &linux(), None)
+                .method(),
+            UpdateMethod::ExternalPackageManager
+        );
+        assert_eq!(
+            detect_update_install_target_with_probe(
+                Path::new("/usr/bin/broomie"),
+                &linux(),
+                None,
+                |_| Some((
+                    "AUR (pacman)".to_string(),
+                    "broomie-bin".to_string(),
+                    "paru -Syu broomie-bin".to_string(),
+                ))
+            ),
+            UpdateInstallTarget::ExternalPackageManager {
+                manager: "AUR (pacman)".to_string(),
+                package: "broomie-bin".to_string(),
+                upgrade_command: "paru -Syu broomie-bin".to_string(),
+            }
+        );
         assert_eq!(
             detect_update_install_target_with(
                 Path::new(r"C:\Program Files\broomie-gui\bin\broomie-gui.exe"),
@@ -1660,12 +1946,46 @@ mod tests {
         );
         assert_eq!(
             detect_update_install_target_with(
-                Path::new(r"C:\Users\alice\.cargo\bin\broomie-gui.exe"),
+                Path::new(r"C:\Users\alice\AppData\Local\Programs\broomie\broomie-gui.exe"),
                 &windows(),
                 None
             )
             .method(),
             UpdateMethod::BinarySwap
+        );
+        assert_eq!(
+            detect_update_install_target_with(
+                Path::new(r"C:\Users\alice\.cargo\bin\broomie-gui.exe"),
+                &windows(),
+                None
+            )
+            .method(),
+            UpdateMethod::ExternalPackageManager
+        );
+        assert_eq!(
+            parse_pacman_qo_package("/usr/bin/broomie is owned by broomie-bin 0.9.0-1\n"),
+            Some("broomie-bin".to_string())
+        );
+        assert_eq!(
+            parse_dpkg_s_package("broomie-cli:amd64: /usr/bin/broomie\n"),
+            Some("broomie-cli".to_string())
+        );
+        assert_eq!(
+            parse_rpm_qf_package("broomie-gui\n"),
+            Some("broomie-gui".to_string())
+        );
+        assert!(
+            plan_update_install(
+                &v070_release(),
+                &UpdateInstallTarget::ExternalPackageManager {
+                    manager: "pacman".to_string(),
+                    package: "broomie".to_string(),
+                    upgrade_command: "sudo pacman -Syu broomie".to_string(),
+                },
+                "x86_64-unknown-linux-gnu",
+                UpdatePackage::Gui,
+            )
+            .is_err()
         );
         assert_eq!(
             homebrew_formula_for_exe(Path::new("/home/linuxbrew/.linuxbrew/Cellar/-evil/1/bin/x")),

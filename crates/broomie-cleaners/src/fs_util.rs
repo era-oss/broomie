@@ -4,7 +4,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use broomie_platform::{ProcessInfo, StandardPaths};
+pub use broomie_platform::is_container_or_vm_storage_path;
+use broomie_platform::{
+    ProcessInfo, StandardPaths, collect_mount_points_under, is_read_only_filesystem,
+};
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use jwalk::WalkDir;
 use tokio::runtime::RuntimeFlavor;
@@ -495,6 +498,10 @@ pub fn is_program_in_path(program: &str) -> bool {
 /// target (Yarn Berry, Jupyter runtime, Homebrew api/bootsnap, AI session/memory/plugin state,
 /// browser MV3 Extension Settings / Service Worker ScriptCache & Database, or EDR/MDM caches).
 pub fn is_protected_cleaner_target(path: &Path) -> bool {
+    if is_container_or_vm_storage_path(path, None) {
+        return true;
+    }
+
     let norm = path
         .to_string_lossy()
         .replace('\\', "/")
@@ -595,16 +602,20 @@ const NON_SECRET_ENV_TEMPLATE_SUFFIXES: &[&str] = &[
     "example", "sample", "template", "tmpl", "tpl", "dist", "default", "defaults", "schema",
 ];
 
-/// Returns `true` if a single path component names a protected credential/secret entry
-/// (`.ssh`, `.gnupg`, `.aws`, `.env`, or `.env.<suffix>`), while allowing non-secret
-/// template/example files such as `.env.example`, `.env.sample`, `.env.template`, `.env.dist`,
-/// `.env.defaults`, `.env.schema`, and compound names like `.env.local.example`.
-pub fn is_protected_credential_or_env_component_name(s: &str) -> bool {
-    if s.eq_ignore_ascii_case(".ssh")
+/// Returns `true` if a single path component names a protected credential directory/file
+/// (`.ssh`, `.gnupg`, `.aws`), which is never exempted anywhere including inside build caches.
+pub fn is_protected_credential_component_name(s: &str) -> bool {
+    s.eq_ignore_ascii_case(".ssh")
         || s.eq_ignore_ascii_case(".gnupg")
         || s.eq_ignore_ascii_case(".aws")
-        || s.eq_ignore_ascii_case(".env")
-    {
+}
+
+/// Returns `true` if a single path component names a potentially secret environment file
+/// (`.env`, or `.env.<suffix>`), while allowing non-secret template/example files such as
+/// `.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `.env.defaults`, `.env.schema`,
+/// and compound names like `.env.local.example`.
+pub fn is_protected_env_component_name(s: &str) -> bool {
+    if s.eq_ignore_ascii_case(".env") {
         return true;
     }
     if let Some(prefix) = s.get(..5)
@@ -622,6 +633,13 @@ pub fn is_protected_credential_or_env_component_name(s: &str) -> bool {
             .any(|tpl| final_ext.eq_ignore_ascii_case(tpl));
     }
     false
+}
+
+/// Returns `true` if a single path component names a protected credential/secret entry
+/// (`.ssh`, `.gnupg`, `.aws`, `.env`, or `.env.<suffix>`), while allowing non-secret
+/// template/example files.
+pub fn is_protected_credential_or_env_component_name(s: &str) -> bool {
+    is_protected_credential_component_name(s) || is_protected_env_component_name(s)
 }
 
 /// Known package-manager, hook-runner, and build-cache directories inside a standard cache root
@@ -688,9 +706,23 @@ pub fn is_ephemeral_cache_git_at<S: AsRef<str>>(segments: &[S], git_idx: usize) 
         let next = segments.get(i + 1).map(AsRef::as_ref);
         let third = segments.get(i + 2).map(AsRef::as_ref);
 
-        // Swift Package Manager: `.build/checkouts/<dep>/.../.git`
-        if cur == ".build"
-            && next.is_some_and(|n| n.eq_ignore_ascii_case("checkouts"))
+        // Swift Package Manager: `.build/checkouts/<dep>/.../.git`,
+        // `.build/index-build/checkouts/<dep>/.../.git`, or
+        // `.build/<triple>/checkouts/<dep>/.../.git`
+        if cur.eq_ignore_ascii_case(".build")
+            && segments[i + 1..git_idx]
+                .iter()
+                .enumerate()
+                .any(|(offset, seg)| {
+                    seg.as_ref().eq_ignore_ascii_case("checkouts") && i + offset + 2 < git_idx
+                })
+        {
+            return true;
+        }
+        // Nx / Moon workspace build caches: `.nx/cache/<entry>/.../.git`,
+        // `.moon/cache/<entry>/.../.git`
+        if (cur.eq_ignore_ascii_case(".nx") || cur.eq_ignore_ascii_case(".moon"))
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("cache"))
             && i + 2 < git_idx
         {
             return true;
@@ -865,6 +897,23 @@ pub fn is_ephemeral_cache_git_at<S: AsRef<str>>(segments: &[S], git_idx: usize) 
     false
 }
 
+fn path_starts_with_segments<S: AsRef<str>>(segments: &[S], prefix: &[String]) -> bool {
+    if prefix.is_empty() || segments.len() < prefix.len() {
+        return false;
+    }
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        prefix
+            .iter()
+            .zip(segments.iter())
+            .all(|(r, s)| r.eq_ignore_ascii_case(s.as_ref()))
+    } else {
+        prefix
+            .iter()
+            .zip(segments.iter())
+            .all(|(r, s)| r == s.as_ref())
+    }
+}
+
 /// Returns `true` when `path`'s `.git` segment at `git_idx` (out of `segments`) lies at least
 /// two components inside any configured `ephemeral_cache_roots` (for example custom
 /// `$XDG_CACHE_HOME/<tool>/<sub...>/.git`), never matching `<cache_root>/.git` or
@@ -880,22 +929,304 @@ pub fn is_ephemeral_cache_git_under_roots<S: AsRef<str>>(
         if root_segs.is_empty() || root_segs.len() + 1 >= git_idx {
             continue;
         }
-        let matches_root = if cfg!(any(target_os = "macos", target_os = "windows")) {
-            root_segs
-                .iter()
-                .zip(segments.iter())
-                .all(|(r, s)| r.eq_ignore_ascii_case(s.as_ref()))
-        } else {
-            root_segs
-                .iter()
-                .zip(segments.iter())
-                .all(|(r, s)| r == s.as_ref())
-        };
-        if matches_root {
+        if path_starts_with_segments(segments, &root_segs) {
             return true;
         }
     }
     false
+}
+
+/// Returns `true` when `segments[env_idx]` (`.env*`) is a compiled/staged artifact copied into a
+/// recognized ephemeral build-output cache (`.nx/cache/<entry>/...`, `.cache/nx/<entry>/...`,
+/// `Library/Caches/nx/<entry>/...`, `AppData/Local/nx/cache/<entry>/...`,
+/// `.moon/cache/<entry>/...`, `.next/standalone/...`, `.turbo/cache/<entry>/...`).
+///
+/// Dependency checkouts (`.build/checkouts`, `node_modules`, `Pods`, `.venv`, `vendor`) and
+/// generic `~/.cache/<tool>` directories are intentionally excluded so developer secrets in
+/// dependency caches or arbitrary cache paths are never silently deleted.
+pub fn is_ephemeral_build_cache_env_at<S: AsRef<str>>(segments: &[S], env_idx: usize) -> bool {
+    if env_idx < 2 {
+        return false;
+    }
+    for i in 0..env_idx {
+        let cur = segments[i].as_ref();
+        let next = segments.get(i + 1).map(AsRef::as_ref);
+        let third = segments.get(i + 2).map(AsRef::as_ref);
+
+        // Workspace Nx / Moon / Turborepo caches:
+        // `.nx/cache/<hash>/.../.env*`, `.moon/cache/<hash>/.../.env*`, `.turbo/cache/<hash>/.../.env*`
+        if (cur.eq_ignore_ascii_case(".nx")
+            || cur.eq_ignore_ascii_case(".moon")
+            || cur.eq_ignore_ascii_case(".turbo"))
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("cache"))
+            && i + 2 < env_idx
+        {
+            return true;
+        }
+        // Next.js standalone build output: `.next/standalone/.../.env*` (never `.next/.env`)
+        if cur.eq_ignore_ascii_case(".next")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("standalone"))
+            && i + 1 < env_idx
+        {
+            return true;
+        }
+        // Standard OS cache locations for Nx:
+        // `~/.cache/nx/<hash>/.../.env*`, `~/Library/Caches/nx/<hash>/.../.env*`,
+        // `AppData/Local/nx/{cache,Cache}/<hash>/.../.env*`
+        if cur.eq_ignore_ascii_case(".cache")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("nx"))
+            && i + 2 < env_idx
+        {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case("Library")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("Caches"))
+            && third.is_some_and(|t| t.eq_ignore_ascii_case("nx"))
+            && i + 3 < env_idx
+        {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case("AppData")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("Local"))
+            && third.is_some_and(|t| t.eq_ignore_ascii_case("nx"))
+            && i + 3 < env_idx
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Variant of [`is_ephemeral_build_cache_env_at`] for custom `$XDG_CACHE_HOME/nx/<hash>/.../.env*`.
+pub fn is_ephemeral_build_cache_env_under_roots<S: AsRef<str>>(
+    segments: &[S],
+    env_idx: usize,
+    ephemeral_cache_roots: &[PathBuf],
+) -> bool {
+    let strip_win = cfg!(windows);
+    for root in ephemeral_cache_roots {
+        let root_segs = normal_path_segments(root, strip_win);
+        if root_segs.is_empty() || root_segs.len() + 1 >= env_idx {
+            continue;
+        }
+        if path_starts_with_segments(segments, &root_segs)
+            && segments
+                .get(root_segs.len())
+                .is_some_and(|s| s.as_ref().eq_ignore_ascii_case("nx"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `path` contains at least one `.env*` component, contains no `.ssh`/`.gnupg`/`.aws`
+/// credential components, and every `.env*` component resides inside a recognized ephemeral
+/// build-output cache subtree.
+pub fn is_ephemeral_build_cache_env_path_with_roots(
+    path: &Path,
+    ephemeral_cache_roots: &[PathBuf],
+) -> bool {
+    let segments = normal_path_segments(path, cfg!(windows));
+    let mut saw_env = false;
+    for (idx, seg) in segments.iter().enumerate() {
+        if is_protected_credential_component_name(seg) {
+            return false;
+        }
+        if is_protected_env_component_name(seg) {
+            saw_env = true;
+            if !is_ephemeral_build_cache_env_at(&segments, idx)
+                && !is_ephemeral_build_cache_env_under_roots(&segments, idx, ephemeral_cache_roots)
+            {
+                return false;
+            }
+        }
+    }
+    saw_env
+}
+
+fn is_ephemeral_git_cache_root_segments<S: AsRef<str>>(
+    segments: &[S],
+    ephemeral_cache_roots: &[PathBuf],
+) -> bool {
+    let strip_win = cfg!(windows);
+    for root in ephemeral_cache_roots {
+        let root_segs = normal_path_segments(root, strip_win);
+        if !root_segs.is_empty()
+            && segments.len() > root_segs.len()
+            && path_starts_with_segments(segments, &root_segs)
+        {
+            return true;
+        }
+    }
+    for i in 0..segments.len() {
+        let cur = segments[i].as_ref();
+        let next = segments.get(i + 1).map(AsRef::as_ref);
+        let third = segments.get(i + 2).map(AsRef::as_ref);
+
+        if cur.eq_ignore_ascii_case(".build")
+            || cur.eq_ignore_ascii_case("DerivedData")
+            || cur.eq_ignore_ascii_case("SourcePackages")
+            || cur == "target"
+            || matches!(
+                cur,
+                "node_modules"
+                    | "_build"
+                    | "deps"
+                    | ".stack-work"
+                    | "dist-newstyle"
+                    | ".dart_tool"
+                    | ".zig-cache"
+                    | ".terragrunt-cache"
+                    | ".venv"
+                    | "venv"
+                    | ".terraform"
+                    | "vendor"
+                    | ".pub-cache"
+            )
+            || cur.eq_ignore_ascii_case("Pods")
+            || cur.eq_ignore_ascii_case("CocoaPods")
+            || cur.eq_ignore_ascii_case("prek")
+            || cur.eq_ignore_ascii_case("pre-commit")
+            || cur.eq_ignore_ascii_case("uv")
+            || cur.eq_ignore_ascii_case("pip")
+        {
+            return true;
+        }
+        if (cur == ".cargo" || cur.eq_ignore_ascii_case("cargo")) && next == Some("git") {
+            return true;
+        }
+        if cur == "pkg" && next == Some("mod") {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case("Pub") && next.is_some_and(|n| n.eq_ignore_ascii_case("Cache"))
+        {
+            return true;
+        }
+        if (cur.eq_ignore_ascii_case("composer")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("vcs")))
+            || (cur == ".composer" && next.is_some_and(|n| n.eq_ignore_ascii_case("cache")))
+            || (cur.eq_ignore_ascii_case("mise")
+                && next.is_some_and(|n| n.eq_ignore_ascii_case("downloads")))
+            || (cur.eq_ignore_ascii_case("Homebrew")
+                && next.is_some_and(|n| n.eq_ignore_ascii_case("Caches")))
+            || (cur == ".npm" && next == Some("_cacache"))
+            || (cur == ".bun" && next == Some("install") && third == Some("cache"))
+            || ((cur.eq_ignore_ascii_case(".nx") || cur.eq_ignore_ascii_case(".moon"))
+                && next.is_some_and(|n| n.eq_ignore_ascii_case("cache")))
+        {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case(".cache") && i + 1 < segments.len() {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case("Library")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("Caches"))
+            && i + 2 < segments.len()
+        {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case("AppData")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("Local"))
+            && ((third.is_some_and(is_known_cache_tool_dir) && i + 2 < segments.len())
+                || (segments.get(i + 3).is_some_and(|s| {
+                    let s = s.as_ref();
+                    s.eq_ignore_ascii_case("Cache") || s.eq_ignore_ascii_case("Caches")
+                }) && i + 3 < segments.len()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ephemeral_env_build_cache_root_segments<S: AsRef<str>>(
+    segments: &[S],
+    ephemeral_cache_roots: &[PathBuf],
+) -> bool {
+    let strip_win = cfg!(windows);
+    for root in ephemeral_cache_roots {
+        let root_segs = normal_path_segments(root, strip_win);
+        if !root_segs.is_empty()
+            && segments.len() > root_segs.len()
+            && path_starts_with_segments(segments, &root_segs)
+            && segments
+                .get(root_segs.len())
+                .is_some_and(|s| s.as_ref().eq_ignore_ascii_case("nx"))
+        {
+            return true;
+        }
+    }
+    for i in 0..segments.len() {
+        let cur = segments[i].as_ref();
+        let next = segments.get(i + 1).map(AsRef::as_ref);
+        let third = segments.get(i + 2).map(AsRef::as_ref);
+        if (cur.eq_ignore_ascii_case(".nx")
+            || cur.eq_ignore_ascii_case(".moon")
+            || cur.eq_ignore_ascii_case(".turbo"))
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("cache"))
+        {
+            return true;
+        }
+        // `HomeProjectScanner` emits `<proj>/.next`, so `.next` itself must qualify as a root
+        // while `is_ephemeral_build_cache_env_at` strictly confines `.env*` to `.next/standalone/...`.
+        if cur.eq_ignore_ascii_case(".next") {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case(".cache") && next.is_some_and(|n| n.eq_ignore_ascii_case("nx"))
+        {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case("Library")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("Caches"))
+            && third.is_some_and(|t| t.eq_ignore_ascii_case("nx"))
+        {
+            return true;
+        }
+        if cur.eq_ignore_ascii_case("AppData")
+            && next.is_some_and(|n| n.eq_ignore_ascii_case("Local"))
+            && third.is_some_and(|t| t.eq_ignore_ascii_case("nx"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `root` itself (either lexically or canonicalized) is an eligible ephemeral
+/// cache root under which nested ephemeral dependency `.git` checkouts may be exempted.
+pub fn is_ephemeral_git_cache_root(root: &Path, ephemeral_cache_roots: &[PathBuf]) -> bool {
+    let strip_win = cfg!(windows);
+    if is_ephemeral_git_cache_root_segments(
+        &normal_path_segments(root, strip_win),
+        ephemeral_cache_roots,
+    ) {
+        return true;
+    }
+    std::fs::canonicalize(root).ok().is_some_and(|canon| {
+        is_ephemeral_git_cache_root_segments(
+            &normal_path_segments(&canon, strip_win),
+            ephemeral_cache_roots,
+        )
+    })
+}
+
+/// Returns `true` when `root` itself (either lexically or canonicalized) is an eligible ephemeral
+/// build-output cache root under which generated `.env*` copies may be exempted.
+pub fn is_ephemeral_env_build_cache_root(root: &Path, ephemeral_cache_roots: &[PathBuf]) -> bool {
+    let strip_win = cfg!(windows);
+    if is_ephemeral_env_build_cache_root_segments(
+        &normal_path_segments(root, strip_win),
+        ephemeral_cache_roots,
+    ) {
+        return true;
+    }
+    std::fs::canonicalize(root).ok().is_some_and(|canon| {
+        is_ephemeral_env_build_cache_root_segments(
+            &normal_path_segments(&canon, strip_win),
+            ephemeral_cache_roots,
+        )
+    })
 }
 
 /// Returns `true` when `path` contains at least one `.git` component and every `.git` component
@@ -1110,6 +1441,7 @@ const SCAN_WINDOWS_PROTECTED_PREFIXES: &[&str] =
 /// unowned cache directories in a single traversal so cleaners never emit targets that
 /// `SafetyGuard` will reject.
 pub(crate) struct ProtectedScanContext {
+    home_dir: Option<PathBuf>,
     exact_protected: Vec<PathBuf>,
     prefix_protected: Vec<PathBuf>,
     win_prefix_protected: Vec<String>,
@@ -1214,6 +1546,7 @@ impl ProtectedScanContext {
         }
 
         Self {
+            home_dir: home.map(Path::to_path_buf),
             exact_protected,
             prefix_protected,
             win_prefix_protected,
@@ -1400,7 +1733,11 @@ pub(crate) fn measure_dir_if_safe_for_clean(
         return Ok(None);
     };
     let root_ft = meta.file_type();
-    if root_ft.is_symlink() || is_protected_cleaner_target(path) {
+    if root_ft.is_symlink()
+        || is_protected_cleaner_target(path)
+        || is_container_or_vm_storage_path(path, ctx.home_dir.as_deref())
+        || is_read_only_filesystem(path)
+    {
         return Ok(None);
     }
     #[cfg(unix)]
@@ -1422,6 +1759,15 @@ pub(crate) fn measure_dir_if_safe_for_clean(
     if !meta.is_dir() {
         return Ok(Some((meta.len(), 1)));
     }
+
+    #[cfg(unix)]
+    let root_dev = {
+        use std::os::unix::fs::MetadataExt;
+        meta.dev()
+    };
+    let child_mounts = collect_mount_points_under(path);
+    let allow_root_git = is_ephemeral_git_cache_root(path, &ctx.ephemeral_cache_roots);
+    let allow_root_env = is_ephemeral_env_build_cache_root(path, &ctx.ephemeral_cache_roots);
 
     let mut total_bytes: u64 = 0;
     let mut file_count: u64 = 0;
@@ -1470,17 +1816,45 @@ pub(crate) fn measure_dir_if_safe_for_clean(
         } else {
             raw_name.as_ref()
         };
-        if is_protected_credential_or_env_component_name(name) {
+        let entry_path = entry.path();
+        if is_protected_credential_component_name(name) {
             return Ok(None);
         }
-        let entry_path = entry.path();
+        if is_protected_env_component_name(name)
+            && (!allow_root_env
+                || ft.is_symlink()
+                || !is_ephemeral_build_cache_env_path_with_roots(
+                    &entry_path,
+                    &ctx.ephemeral_cache_roots,
+                ))
+        {
+            return Ok(None);
+        }
+        if ft.is_dir() {
+            if child_mounts.contains(&entry_path) {
+                return Ok(None);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let Ok(dir_meta) = entry.metadata() else {
+                    return Ok(None);
+                };
+                if dir_meta.file_type().is_symlink() || dir_meta.dev() != root_dev {
+                    return Ok(None);
+                }
+            }
+        }
         if name.eq_ignore_ascii_case(".git")
-            && (ft.is_symlink()
+            && (!allow_root_git
+                || ft.is_symlink()
                 || !is_ephemeral_cache_git_path_with_roots(&entry_path, &ctx.ephemeral_cache_roots))
         {
             return Ok(None);
         }
-        if is_protected_cleaner_target(&entry_path) {
+        if is_protected_cleaner_target(&entry_path)
+            || is_container_or_vm_storage_path(&entry_path, ctx.home_dir.as_deref())
+        {
             return Ok(None);
         }
         if ft.is_symlink() && ctx.symlink_points_to_protected(&entry_path) {
@@ -1857,5 +2231,134 @@ mod tests {
         cancel.cancel();
         let res = expand_glob_path_with_cancel(&tmp.path().join("**/*"), &cancel);
         assert!(matches!(res, Err(CleanerError::Cancelled)));
+    }
+
+    #[test]
+    fn root_scoped_ephemeral_git_and_env_exemptions_match_only_valid_cache_roots() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cancel = CancellationToken::new();
+        let xdg_cache = tmp.path().join("xdg_cache");
+        let home = tmp.path().join("home");
+        let ctx = ProtectedScanContext::new_with_roots(Some(&home), vec![xdg_cache.clone()]);
+
+        // 1. Nx cache with nested dist/.../.env is safe when measured at `.nx/cache`,
+        //    but unsafe when measured from parent project root!
+        let monorepo = tmp.path().join("Projects/vtalent-nestjs-monorepo");
+        let nx_cache = monorepo.join(".nx/cache");
+        let nx_env = nx_cache.join("123456789/dist/apps/vtalent-api/.env");
+        std::fs::create_dir_all(nx_env.parent().expect("parent")).expect("mkdir nx");
+        std::fs::write(&nx_env, b"PORT=3000\n").expect("write nx env");
+        assert!(
+            measure_dir_if_safe_for_clean(&nx_cache, &ctx, &cancel)
+                .expect("measure nx")
+                .is_some(),
+            ".nx/cache with nested compiled .env must be safely cleanable"
+        );
+        assert!(
+            measure_dir_if_safe_for_clean(&monorepo, &ctx, &cancel)
+                .expect("measure monorepo")
+                .is_none(),
+            "whole monorepo root must NOT inherit .nx/cache .env exemption"
+        );
+
+        // 2. `.moon/cache`, `.next/standalone`, `<proj>/.next` (containing `.next/standalone/.env`),
+        //    `.turbo/cache`, and `<xdg_cache>/nx` exempt build `.env*`, while `.next/.env` directly fails.
+        for cache_root in [
+            tmp.path().join("moon-app/.moon/cache"),
+            tmp.path().join("next-app/.next/standalone"),
+            tmp.path().join("next-whole-root/.next"),
+            tmp.path().join("turbo-app/.turbo/cache"),
+            xdg_cache.join("nx"),
+        ] {
+            let env_file = if cache_root.file_name().is_some_and(|n| n == ".next") {
+                cache_root.join("standalone/apps/web/.env.production")
+            } else {
+                cache_root.join("entry/app/.env.production")
+            };
+            std::fs::create_dir_all(env_file.parent().expect("parent")).expect("mkdir cache");
+            std::fs::write(&env_file, b"K=V\n").expect("write env");
+            assert!(
+                measure_dir_if_safe_for_clean(&cache_root, &ctx, &cancel)
+                    .expect("measure")
+                    .is_some(),
+                "cache root {} must exempt nested build .env",
+                cache_root.display()
+            );
+        }
+        let next_shallow_env = tmp.path().join("next-shallow/.next/.env");
+        std::fs::create_dir_all(next_shallow_env.parent().expect("parent")).expect("mkdir .next");
+        std::fs::write(&next_shallow_env, b"SECRET=keep\n").expect("write shallow .env");
+        assert!(
+            measure_dir_if_safe_for_clean(&tmp.path().join("next-shallow/.next"), &ctx, &cancel)
+                .expect("measure shallow .next")
+                .is_none(),
+            "<proj>/.next/.env directly outside standalone must remain rejected"
+        );
+
+        // 3. SwiftPM `.build/index-build/checkouts/Alamofire/.git` and triple checkouts pass,
+        //    while `.build/.git`, `.build/checkouts/.git`, `.build/index-build/checkouts/.git`,
+        //    and `.build/checkouts/Alamofire/.env` stay rejected.
+        let spm_build = tmp.path().join("bino-api-client/.build");
+        let spm_git = spm_build.join("index-build/checkouts/Alamofire/.git/HEAD");
+        std::fs::create_dir_all(spm_git.parent().expect("parent")).expect("mkdir spm git");
+        std::fs::write(&spm_git, b"ref: refs/heads/main\n").expect("write HEAD");
+        assert!(
+            measure_dir_if_safe_for_clean(&spm_build, &ctx, &cancel)
+                .expect("measure spm build")
+                .is_some(),
+            ".build/index-build/checkouts/Alamofire/.git must be allowed"
+        );
+
+        let spm_env_bad = tmp
+            .path()
+            .join("spm-bad-env/.build/checkouts/Alamofire/.env");
+        std::fs::create_dir_all(spm_env_bad.parent().expect("parent")).expect("mkdir spm bad env");
+        std::fs::write(&spm_env_bad, b"SECRET=1\n").expect("write spm bad env");
+        assert!(
+            measure_dir_if_safe_for_clean(&tmp.path().join("spm-bad-env/.build"), &ctx, &cancel)
+                .expect("measure spm bad env")
+                .is_none(),
+            ".build/checkouts/.../.env must remain rejected"
+        );
+
+        // 4. `.ssh` inside `.nx/cache` must ALWAYS fail closed.
+        let nx_ssh = tmp.path().join("nx-ssh/.nx/cache/abc/.ssh/id_rsa");
+        std::fs::create_dir_all(nx_ssh.parent().expect("parent")).expect("mkdir nx ssh");
+        std::fs::write(&nx_ssh, b"KEY\n").expect("write ssh");
+        assert!(
+            measure_dir_if_safe_for_clean(&tmp.path().join("nx-ssh/.nx/cache"), &ctx, &cancel)
+                .expect("measure nx ssh")
+                .is_none(),
+            ".ssh inside .nx/cache must always be rejected"
+        );
+
+        // 5. Direct negative checks for helper boundaries.
+        assert!(is_ephemeral_cache_git_path(Path::new(
+            "/u/proj/.build/index-build/checkouts/Alamofire/.git"
+        )));
+        assert!(is_ephemeral_cache_git_path(Path::new(
+            "/u/proj/.build/arm64-apple-macosx/checkouts/Foo/.git"
+        )));
+        assert!(!is_ephemeral_cache_git_path(Path::new(
+            "/u/proj/.build/.git"
+        )));
+        assert!(!is_ephemeral_cache_git_path(Path::new(
+            "/u/proj/.build/index-build/checkouts/.git"
+        )));
+        assert!(!is_ephemeral_cache_git_path(Path::new(
+            "/u/proj/.build/user-repo/.git"
+        )));
+        assert!(!is_ephemeral_build_cache_env_path_with_roots(
+            Path::new("/u/proj/.nx/.env"),
+            &[]
+        ));
+        assert!(!is_ephemeral_build_cache_env_path_with_roots(
+            Path::new("/u/proj/.next/.env"),
+            &[]
+        ));
+        assert!(!is_ephemeral_build_cache_env_path_with_roots(
+            Path::new("/u/proj/node_modules/pkg/.env"),
+            &[]
+        ));
     }
 }

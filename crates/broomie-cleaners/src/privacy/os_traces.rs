@@ -253,6 +253,8 @@ pub fn os_traces_to_clean_items(entries: &[OsTraceEntry]) -> Vec<CleanItem> {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: Some(entry.note.clone()),
         });
     }

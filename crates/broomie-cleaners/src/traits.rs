@@ -83,6 +83,10 @@ pub struct CleanItem {
     pub requires_elevation: Option<ElevationPlan>,
     pub active_pids: Vec<u32>,
     pub activity: Option<ProjectActivityStatus>,
+    #[serde(default)]
+    pub guard_process_names: Vec<String>,
+    #[serde(default)]
+    pub guard_app_label: Option<String>,
     pub notes: Option<String>,
 }
 

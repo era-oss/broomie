@@ -45,8 +45,8 @@ use super::diagnostics_report::{
 };
 
 use super::state::{
-    AiModelListRow, AppSortBy, AppState, BusyOp, CleanerCategoryFilter, CleanerSubView,
-    CleanupSortBy, CloudSortBy, CommandPaletteState, ConfirmAction, ConfirmModal,
+    AiModelListRow, AppSortBy, AppState, BasketRiskReviewState, BusyOp, CleanerCategoryFilter,
+    CleanerSubView, CleanupSortBy, CloudSortBy, CommandPaletteState, ConfirmAction, ConfirmModal,
     DASHBOARD_ACTIONS_COUNT, DevEcosystem, DevSortBy, DevSubView, DiskSubView, DomainFilterMode,
     DomainSortBy, DupeListRow, ElevationModal, ElevationTarget, FocusPane, GitHygieneRow,
     LARGE_FILE_THRESHOLDS_MB, LogFilter, LogSessionFilter, MediaDupeListRow, MonitorSubView,
@@ -98,6 +98,14 @@ impl AppState {
                 effects.extend(self.effects_for_tab_entry());
             }
             Action::SelectTab(tab) => {
+                if tab == TabId::Update
+                    && matches!(
+                        self.confirm_modal.as_ref().map(|m| &m.action),
+                        Some(ConfirmAction::UpdateAvailablePrompt)
+                    )
+                {
+                    self.remind_later_update_popup();
+                }
                 self.active_tab = tab;
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
@@ -280,7 +288,7 @@ impl AppState {
                 self.add_focused_disk_node_to_basket();
             }
             Action::BasketConfirmClean => {
-                self.request_clean_collector_basket();
+                effects.extend(self.request_clean_collector_basket());
             }
             Action::BasketClear => {
                 self.collector_basket.clear();
@@ -387,8 +395,16 @@ impl AppState {
                         self.clear_pending_elevation_auth();
                     }
                 } else if self.confirm_modal.is_some() {
-                    self.confirm_modal = None;
-                    self.uninstall_review = None;
+                    if matches!(
+                        self.confirm_modal.as_ref().map(|m| &m.action),
+                        Some(ConfirmAction::UpdateAvailablePrompt)
+                    ) {
+                        self.remind_later_update_popup();
+                    } else {
+                        self.confirm_modal = None;
+                        self.uninstall_review = None;
+                        self.basket_risk_review = None;
+                    }
                 } else if self.search_active {
                     self.search_active = false;
                     self.search_input.reset();
@@ -587,6 +603,27 @@ impl AppState {
                                         dry_run: false,
                                     },
                                 ));
+                            }
+                        }
+                        ConfirmAction::UpdateAvailablePrompt => {
+                            if let Some((_, _, cmd)) =
+                                self.update_install_target.external_manager_info()
+                            {
+                                let cmd = cmd.to_string();
+                                self.remind_later_update_popup();
+                                self.set_banner(
+                                    StatusLevel::Info,
+                                    tr(self.language, "update.external_pkg_copied"),
+                                );
+                                effects.push(TuiEffect::CopyClipboard(cmd));
+                            } else {
+                                self.remind_later_update_popup();
+                                if let Some(check) = self.update_check.clone()
+                                    && check.update_available
+                                {
+                                    self.confirm_modal =
+                                        Some(self.build_update_confirm_modal(&check, false, None));
+                                }
                             }
                         }
                         ConfirmAction::ApplyUpdate => {
@@ -814,15 +851,68 @@ impl AppState {
                             }));
                         }
                         ConfirmAction::CleanCollectorBasket { items } => {
-                            let label = tr(self.language, "status.cleaning").to_string();
-                            self.pending_basket_clean_refresh = true;
-                            self.start_busy(BusyOp::Clean, Some(label));
-                            effects.push(TuiEffect::DispatchCore(
-                                CoreCommand::CleanCollectorBasket {
-                                    items,
-                                    mode: self.cleaner_deletion_mode,
-                                },
-                            ));
+                            let risk_state = self.basket_risk_review.as_ref();
+                            if risk_state.is_some_and(|r| r.scanning) {
+                                self.confirm_modal = Some(ConfirmModal {
+                                    title: modal.title,
+                                    message: modal.message,
+                                    action: ConfirmAction::CleanCollectorBasket { items },
+                                });
+                                self.set_banner(
+                                    StatusLevel::Warning,
+                                    tr(self.language, "space_lens.basket_risk_error_wait"),
+                                );
+                            } else if let Some(review) = risk_state
+                                && !review.is_ready_for(&items)
+                            {
+                                let err_banner = review.error.clone().unwrap_or_else(|| {
+                                    tr(self.language, "space_lens.basket_risk_error_wait")
+                                        .to_string()
+                                });
+                                self.confirm_modal = Some(ConfirmModal {
+                                    title: modal.title,
+                                    message: modal.message,
+                                    action: ConfirmAction::CleanCollectorBasket { items },
+                                });
+                                self.set_banner(StatusLevel::Error, err_banner);
+                            } else if risk_state.is_some_and(|r| r.all_hard_blocked(&items)) {
+                                self.confirm_modal = Some(ConfirmModal {
+                                    title: modal.title,
+                                    message: modal.message,
+                                    action: ConfirmAction::CleanCollectorBasket { items },
+                                });
+                                self.set_banner(
+                                    StatusLevel::Error,
+                                    tr(self.language, "space_lens.basket_risk_error_all_blocked"),
+                                );
+                            } else if risk_state
+                                .is_some_and(|r| r.requires_acknowledgment() && !r.acknowledged)
+                            {
+                                self.confirm_modal = Some(ConfirmModal {
+                                    title: modal.title,
+                                    message: modal.message,
+                                    action: ConfirmAction::CleanCollectorBasket { items },
+                                });
+                                self.set_banner(
+                                    StatusLevel::Warning,
+                                    tr(self.language, "space_lens.basket_risk_error_ack"),
+                                );
+                            } else {
+                                let allow_nested_project_markers = self
+                                    .basket_risk_review
+                                    .take()
+                                    .is_some_and(|r| r.requires_acknowledgment() && r.acknowledged);
+                                let label = tr(self.language, "status.cleaning").to_string();
+                                self.pending_basket_clean_refresh = true;
+                                self.start_busy(BusyOp::Clean, Some(label));
+                                effects.push(TuiEffect::DispatchCore(
+                                    CoreCommand::CleanCollectorBasket {
+                                        items,
+                                        mode: self.cleaner_deletion_mode,
+                                        allow_nested_project_markers,
+                                    },
+                                ));
+                            }
                         }
                         ConfirmAction::CleanHiddenSpaceInsight { insight_id, action } => {
                             let label = tr(self.language, "status.cleaning").to_string();
@@ -1136,7 +1226,7 @@ impl AppState {
                     }
                 } else if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Basket
                 {
-                    self.request_clean_collector_basket();
+                    effects.extend(self.request_clean_collector_basket());
                 } else if self.active_tab == TabId::Disk
                     && self.disk_subview == DiskSubView::Insights
                 {
@@ -1620,6 +1710,28 @@ impl AppState {
                     self.confirm_modal = None;
                     effects.extend(self.start_force_apply_update());
                 }
+            }
+            Action::RemindLaterUpdate => {
+                self.remind_later_update_popup();
+            }
+            Action::SkipUpdateVersion => {
+                self.skip_current_update_version();
+                self.set_banner(
+                    StatusLevel::Info,
+                    tr(self.language, "update.version_skipped_notice"),
+                );
+                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                    self.config.clone(),
+                )));
+            }
+            Action::OpenUpdateNotesFromModal => {
+                self.remind_later_update_popup();
+                self.active_tab = TabId::Update;
+                self.focus_pane = FocusPane::Master;
+                self.inspector_scroll = 0;
+                self.inspector_max_scroll = None;
+                self.clamp_selections();
+                effects.extend(self.effects_for_tab_entry());
             }
             Action::ReapSelected => {
                 let flat = self.flattened_agents();
@@ -3926,11 +4038,13 @@ impl AppState {
             }
             Action::MouseScroll(delta) => {
                 if self.elevation_modal.is_some() || self.confirm_modal.is_some() {
+                    self.maybe_flush_pending_update_popup();
                     return effects;
                 }
                 self.move_selection(delta as isize);
             }
         }
+        self.maybe_flush_pending_update_popup();
         effects
     }
 
@@ -4258,6 +4372,7 @@ impl AppState {
                 }
             }
             TabId::Update => {
+                self.update_silent_auto_check = false;
                 self.update_manual_recheck = false;
                 let label = tr(self.language, "update.checking").to_string();
                 self.start_busy(BusyOp::UpdateCheck, Some(label));
@@ -4383,12 +4498,14 @@ impl AppState {
                 let root = self.disk_root.clone();
                 self.disk_rescan_needed = true;
                 self.preserve_disk_breadcrumb_on_next_scan = false;
+                self.disk_drill_scanning_path = None;
+                self.disk_drill_scanned_paths.clear();
                 let mut effects = match self.disk_subview {
                     DiskSubView::Tree | DiskSubView::Basket => {
                         self.start_busy(BusyOp::DiskTree, Some(scan_label));
                         vec![TuiEffect::DispatchCore(CoreCommand::ScanDisk {
                             root,
-                            max_depth: Some(4),
+                            max_depth: Some(3),
                         })]
                     }
                     DiskSubView::LargeOld => {
@@ -5538,6 +5655,7 @@ impl AppState {
                 }
             }
             TabId::Disk if self.disk_subview == DiskSubView::Tree => {
+                let mut drilled = false;
                 if self.disk_bar_mode {
                     let rows = self.disk_nested_bar_rows(12);
                     let idx = clamp_index(self.disk_selected, rows.len());
@@ -5555,6 +5673,7 @@ impl AppState {
                             {
                                 self.disk_breadcrumb.extend(trail);
                                 self.disk_selected = 0;
+                                drilled = true;
                             }
                         }
                     }
@@ -5578,8 +5697,20 @@ impl AppState {
                             let name = child.name.clone();
                             self.disk_breadcrumb.push(name);
                             self.disk_selected = 0;
+                            drilled = true;
                         }
                     }
+                }
+                if drilled && let Some(scan_path) = self.active_disk_node_needs_drill_scan() {
+                    self.disk_drill_scanning_path = Some(scan_path.clone());
+                    self.start_busy(
+                        BusyOp::DiskTree,
+                        Some(format!("{}...", scan_path.display())),
+                    );
+                    return vec![TuiEffect::DispatchCore(CoreCommand::ScanDisk {
+                        root: scan_path,
+                        max_depth: Some(3),
+                    })];
                 }
                 Vec::new()
             }
@@ -5788,6 +5919,18 @@ impl AppState {
     }
 
     fn toggle_current_selection(&mut self) -> Vec<TuiEffect> {
+        if self
+            .confirm_modal
+            .as_ref()
+            .is_some_and(|m| matches!(m.action, ConfirmAction::CleanCollectorBasket { .. }))
+        {
+            if let Some(review) = &mut self.basket_risk_review
+                && review.requires_acknowledgment()
+            {
+                review.acknowledged = !review.acknowledged;
+            }
+            return Vec::new();
+        }
         if let Some(review) = &mut self.uninstall_review {
             let idx = clamp_index(review.selected_idx, review.leftovers.len());
             if let Some(choice) = review.leftovers.get_mut(idx) {
@@ -6206,6 +6349,15 @@ impl AppState {
 
     fn request_apply_update(&mut self) -> Vec<TuiEffect> {
         self.update_force_after_check = false;
+        self.update_silent_auto_check = false;
+        if let Some((_, _, cmd)) = self.update_install_target.external_manager_info() {
+            let cmd = cmd.to_string();
+            self.set_banner(
+                StatusLevel::Info,
+                format!("{} — {cmd}", tr(self.language, "update.external_pkg_hint")),
+            );
+            return vec![TuiEffect::CopyClipboard(cmd)];
+        }
         let Some(check) = self.update_check.clone() else {
             self.update_manual_recheck = false;
             let label = tr(self.language, "update.checking").to_string();
@@ -6231,6 +6383,15 @@ impl AppState {
     }
 
     fn request_force_update(&mut self) -> Vec<TuiEffect> {
+        self.update_silent_auto_check = false;
+        if let Some((_, _, cmd)) = self.update_install_target.external_manager_info() {
+            let cmd = cmd.to_string();
+            self.set_banner(
+                StatusLevel::Info,
+                format!("{} — {cmd}", tr(self.language, "update.external_pkg_hint")),
+            );
+            return vec![TuiEffect::CopyClipboard(cmd)];
+        }
         let Some(check) = self.update_check.clone() else {
             self.update_force_after_check = true;
             self.update_manual_recheck = false;
@@ -6353,11 +6514,21 @@ impl AppState {
                     args,
                     requires_elevation.as_ref(),
                 );
-                let extra_explain = if rec.id == "opt.storage.btrfs_metadata_balance" {
+                let extra_explain = if rec.id == "opt.storage.btrfs_metadata_balance"
+                    || rec.id.starts_with("opt.storage.btrfs_metadata_balance:")
+                {
                     format!(
                         "\n\n{}",
                         tr(self.language, "opt.btrfs_metadata_balance.explain")
                     )
+                } else if rec.id == "opt.storage.btrfs_health"
+                    || rec.id.starts_with("opt.storage.btrfs_health:")
+                {
+                    format!("\n\n{}", tr(self.language, "opt.btrfs_health.explain"))
+                } else if rec.id == "opt.storage.btrfs_resize_max"
+                    || rec.id.starts_with("opt.storage.btrfs_resize_max:")
+                {
+                    format!("\n\n{}", tr(self.language, "opt.btrfs_resize_max.explain"))
                 } else if rec.id == "opt.system.paccache_keep1"
                     || rec.id == "opt.system.paccache_uninstalled"
                 {
@@ -6744,6 +6915,14 @@ impl AppState {
             34 => {
                 self.trigger_clear_session_elevation_password();
             }
+            35 => {
+                self.config.auto_check_updates = !self.config.auto_check_updates;
+                self.config_dirty = true;
+            }
+            36 if self.config.skipped_update_version.is_some() => {
+                self.config.skipped_update_version = None;
+                self.config_dirty = true;
+            }
             _ => {}
         }
         Vec::new()
@@ -7065,6 +7244,8 @@ impl AppState {
                     requires_elevation: None,
                     active_pids: Vec::new(),
                     activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
                     notes: Some(format!("Modified at {}", e.modified_at.to_rfc3339())),
                 }
             })
@@ -7719,13 +7900,13 @@ impl AppState {
         self.set_banner(StatusLevel::Info, msg);
     }
 
-    fn request_clean_collector_basket(&mut self) {
+    fn request_clean_collector_basket(&mut self) -> Vec<TuiEffect> {
         if self.collector_basket.is_empty() {
             self.set_banner(
                 StatusLevel::Info,
                 tr(self.language, "space_lens.basket_empty"),
             );
-            return;
+            return Vec::new();
         }
         let items = self.collector_basket.items().to_vec();
         let total_bytes = self.collector_basket.total_bytes();
@@ -7748,11 +7929,22 @@ impl AppState {
             0,
             Some(&preview_block),
         );
+        self.basket_risk_review = Some(BasketRiskReviewState {
+            scanning: true,
+            reports: Vec::new(),
+            acknowledged: false,
+            error: None,
+        });
         self.confirm_modal = Some(ConfirmModal {
             title: tr(self.language, "space_lens.basket_confirm_title").to_string(),
             message,
-            action: ConfirmAction::CleanCollectorBasket { items },
+            action: ConfirmAction::CleanCollectorBasket {
+                items: items.clone(),
+            },
         });
+        vec![TuiEffect::DispatchCore(
+            CoreCommand::InspectCollectorBasketRisks { items },
+        )]
     }
 
     fn effects_for_disk_subview(&mut self) -> Vec<TuiEffect> {
@@ -8178,6 +8370,8 @@ impl AppState {
                         requires_elevation: None,
                         active_pids: Vec::new(),
                         activity: None,
+                        guard_process_names: Vec::new(),
+                        guard_app_label: None,
                         notes: Some(o.runtime.display_name().to_string()),
                     })
                     .collect();

@@ -3,9 +3,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use broomie_analyzer::{
-    BtrfsBalanceStatus, BtrfsMetadataAllocation, BtrfsVolumeAudit, format_btrfs_binary_bytes,
-    parse_btrfs_balance_status, probe_btrfs_volume_audit,
+    BtrfsBalanceStatus, BtrfsMetadataAllocation, BtrfsResizeSlack, BtrfsVolumeAudit,
+    collect_writable_btrfs_uuid_mounts, format_btrfs_binary_bytes, parse_btrfs_balance_status,
+    probe_btrfs_resize_slack, probe_btrfs_volume_audit,
 };
+pub use broomie_analyzer::{BtrfsUsageMetrics, parse_btrfs_usage_bytes};
 use broomie_platform::{OsKind, PlatformProfile, PrivilegeLevel};
 
 use super::{
@@ -25,20 +27,22 @@ pub struct BtrfsMountInfo {
     pub options: String,
 }
 
+/// Recommended minimum partition/block-device slack (64 MiB) before offering `btrfs filesystem resize max`.
+pub const BTRFS_RESIZE_SLACK_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+
+fn btrfs_rule_id(base_id: &str, mount_point: &Path) -> String {
+    if mount_point == Path::new("/") {
+        base_id.to_string()
+    } else {
+        format!("{base_id}:{}", mount_point.display())
+    }
+}
+
 /// Parsed dm-crypt / LUKS mapping missing discard / allow-discards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuksDiscardFinding {
     pub mapper_name: String,
     pub source: String,
-}
-
-/// Byte-level allocation metrics parsed from `btrfs filesystem usage -b /`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BtrfsUsageMetrics {
-    pub device_size_bytes: u64,
-    pub allocated_bytes: u64,
-    pub unallocated_bytes: u64,
-    pub used_bytes: u64,
 }
 
 /// Writable filesystem mount entry eligible for `fstrim`.
@@ -126,11 +130,17 @@ pub fn parse_btrfs_mounts_missing_discard(proc_mounts: &str) -> Vec<BtrfsMountIn
         .collect()
 }
 
-/// Parses `/proc/mounts` and returns writable `btrfs`/`ext4`/`xfs` mounts eligible for `fstrim`.
+/// Parses `/proc/mounts` and returns writable `btrfs`/`ext4`/`xfs`/`f2fs`/`vfat` mounts
+/// eligible for `fstrim`.
 pub fn parse_discardable_mounts(proc_mounts: &str) -> Vec<DiscardableMountInfo> {
     parse_proc_mounts(proc_mounts)
         .into_iter()
-        .filter(|m| matches!(m.fstype.as_str(), "btrfs" | "ext4" | "xfs"))
+        .filter(|m| {
+            matches!(
+                m.fstype.as_str(),
+                "btrfs" | "ext4" | "xfs" | "f2fs" | "vfat"
+            )
+        })
         .filter(|m| !m.options.split(',').any(|o| o == "ro"))
         .filter(|m| !m.mount_point.starts_with("/snap/"))
         .map(|m| DiscardableMountInfo {
@@ -139,6 +149,60 @@ pub fn parse_discardable_mounts(proc_mounts: &str) -> Vec<DiscardableMountInfo> 
             fstype: m.fstype,
         })
         .collect()
+}
+
+/// Summarizes per-mount trimmed bytes from `fstrim -av` or `fstrim -v` stdout.
+#[must_use]
+pub fn parse_fstrim_verbose_summary(output: &str) -> Option<String> {
+    let mut entries = Vec::new();
+    let mut total_bytes = 0_u64;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let Some((mount_point, rest)) = line.split_once(": ") else {
+            continue;
+        };
+        if mount_point.is_empty() || !mount_point.starts_with('/') {
+            continue;
+        }
+        let Some(trimmed_idx) = rest.find(" bytes) trimmed") else {
+            continue;
+        };
+        let prefix = &rest[..trimmed_idx];
+        let Some(open_paren) = prefix.rfind('(') else {
+            continue;
+        };
+        let Ok(bytes) = prefix[open_paren + 1..].trim().parse::<u64>() else {
+            continue;
+        };
+        total_bytes = total_bytes.saturating_add(bytes);
+        entries.push(format!(
+            "{mount_point} ({})",
+            format_btrfs_binary_bytes(bytes)
+        ));
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mount_count = entries.len();
+    let shown = if mount_count > 6 {
+        format!("{}, … (+{} more)", entries[..6].join(", "), mount_count - 6)
+    } else {
+        entries.join(", ")
+    };
+
+    if total_bytes == 0 {
+        Some(format!(
+            "Trimmed 0 B across {mount_count} mount(s): {shown}"
+        ))
+    } else {
+        Some(format!(
+            "Trimmed {} total across {mount_count} mount(s): {shown}",
+            format_btrfs_binary_bytes(total_bytes)
+        ))
+    }
 }
 
 /// Parses `/proc/mounts`, `/proc/cmdline`, and optional `/etc/crypttab` for dm-crypt/LUKS mappings
@@ -324,58 +388,6 @@ pub fn detect_vm_hypervisor_from_strings(
         return Some("bhyve".to_string());
     }
     None
-}
-
-/// Parses byte counts from the `Overall:` section of `btrfs filesystem usage -b <mount>`.
-pub fn parse_btrfs_usage_bytes(output: &str) -> Option<BtrfsUsageMetrics> {
-    let mut in_overall = false;
-    let mut device_size_bytes = None;
-    let mut allocated_bytes = None;
-    let mut unallocated_bytes = None;
-    let mut used_bytes = None;
-
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if in_overall && device_size_bytes.is_some() {
-                break;
-            }
-            continue;
-        }
-        if trimmed == "Overall:" {
-            in_overall = true;
-            continue;
-        }
-        if !in_overall {
-            continue;
-        }
-        if !line.starts_with(char::is_whitespace) {
-            break;
-        }
-        if let Some((key, val)) = trimmed.split_once(':') {
-            let parsed = parse_leading_u64(val);
-            match key.trim() {
-                "Device size" => device_size_bytes = parsed,
-                "Device allocated" => allocated_bytes = parsed,
-                "Device unallocated" => unallocated_bytes = parsed,
-                "Used" => used_bytes = parsed,
-                _ => {}
-            }
-        }
-    }
-
-    let device_size_bytes = device_size_bytes?;
-    let allocated_bytes = allocated_bytes?;
-    let used_bytes = used_bytes?;
-    let unallocated_bytes =
-        unallocated_bytes.unwrap_or_else(|| device_size_bytes.saturating_sub(allocated_bytes));
-
-    Some(BtrfsUsageMetrics {
-        device_size_bytes,
-        allocated_bytes,
-        unallocated_bytes,
-        used_bytes,
-    })
 }
 
 fn parse_leading_u64(raw: &str) -> Option<u64> {
@@ -693,7 +705,7 @@ impl OptimizationRule for FstrimTimerRule {
 }
 
 /// Builds the `opt.storage.fstrim_now` recommendation for Linux hosts with discard-capable
-/// block devices and eligible mounted filesystems (`btrfs`/`ext4`/`xfs`).
+/// block devices and eligible mounted filesystems (`btrfs`/`ext4`/`xfs`/`f2fs`/`vfat`).
 ///
 /// Always surfaces an on-demand `fstrim -av` action even when `fstrim.timer` is already active,
 /// using `Info` severity when the weekly timer is active and `Warning` when it is inactive.
@@ -714,8 +726,15 @@ pub fn build_fstrim_now_recommendation(
     if active_discard_devs.is_empty() {
         return None;
     }
+    let eligible_mounts: Vec<&DiscardableMountInfo> = mounts
+        .iter()
+        .filter(|m| backing_device_supports_discard(&m.device, discard_devs))
+        .collect();
+    if eligible_mounts.is_empty() {
+        return None;
+    }
 
-    let mut evidence: Vec<String> = mounts
+    let mut evidence: Vec<String> = eligible_mounts
         .iter()
         .take(5)
         .map(|m| format!("Mounted {}: {} ({})", m.fstype, m.mount_point, m.device))
@@ -753,10 +772,10 @@ pub fn build_fstrim_now_recommendation(
     } else {
         let root_cause = if let Some(hv) = hypervisor {
             format!(
-                "Discard-capable mounted filesystems (btrfs/ext4/xfs) inside {hv} VM guest do not have an active periodic TRIM schedule."
+                "Discard-capable mounted filesystems (btrfs/ext4/xfs/f2fs/vfat) inside {hv} VM guest do not have an active periodic TRIM schedule."
             )
         } else {
-            "Discard-capable mounted filesystems (btrfs/ext4/xfs) do not have an active periodic TRIM schedule."
+            "Discard-capable mounted filesystems (btrfs/ext4/xfs/f2fs/vfat) do not have an active periodic TRIM schedule."
                 .to_string()
         };
         (
@@ -809,17 +828,17 @@ impl OptimizationRule for FstrimNowRule {
         if !has_in_path("fstrim") {
             return Vec::new();
         }
-        let discard_devs: Vec<BlockDiscardInfo> = read_block_discard_info()
-            .into_iter()
-            .filter(|d| d.discard_max_bytes > 0)
-            .collect();
-        if discard_devs.is_empty() {
+        let all_block_devs = read_block_discard_info();
+        if !all_block_devs.iter().any(|d| d.discard_max_bytes > 0) {
             return Vec::new();
         }
         let Ok(proc_mounts) = std::fs::read_to_string("/proc/mounts") else {
             return Vec::new();
         };
-        let mounts = parse_discardable_mounts(&proc_mounts);
+        let mounts: Vec<DiscardableMountInfo> = parse_discardable_mounts(&proc_mounts)
+            .into_iter()
+            .filter(|m| backing_device_supports_discard(&m.device, &all_block_devs))
+            .collect();
         if mounts.is_empty() {
             return Vec::new();
         }
@@ -832,7 +851,7 @@ impl OptimizationRule for FstrimNowRule {
         build_fstrim_now_recommendation(
             ctx.profile,
             &mounts,
-            &discard_devs,
+            &all_block_devs,
             timer_active,
             hypervisor.as_deref(),
         )
@@ -1090,7 +1109,7 @@ fn is_partition_of(dev_name: &str, parent_name: &str) -> bool {
     }
 }
 
-pub(super) fn backing_device_supports_discard(
+pub(crate) fn backing_device_supports_discard(
     device: &str,
     block_devs: &[BlockDiscardInfo],
 ) -> bool {
@@ -1117,6 +1136,31 @@ pub(super) fn backing_device_supports_discard(
     block_devs
         .iter()
         .any(|d| !d.name.starts_with("sr") && d.discard_max_bytes > 0)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn btrfs_mount_supports_discard(mount_point: &Path) -> bool {
+    let block_devs = read_block_discard_info();
+    let mounts = collect_writable_btrfs_uuid_mounts();
+    if let Some(matched) = mounts
+        .iter()
+        .find(|m| m.primary_mount.mount_point == mount_point)
+    {
+        return backing_device_supports_discard(&matched.primary_mount.device, &block_devs);
+    }
+    let Ok(proc_mounts) = std::fs::read_to_string("/proc/mounts") else {
+        return false;
+    };
+    let mp_str = mount_point.to_string_lossy();
+    parse_proc_mounts(&proc_mounts)
+        .into_iter()
+        .find(|m| m.fstype == "btrfs" && m.mount_point == mp_str.as_ref())
+        .is_some_and(|m| backing_device_supports_discard(&m.device, &block_devs))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn btrfs_mount_supports_discard(_mount_point: &Path) -> bool {
+    false
 }
 
 pub(super) fn evaluate_vm_discard_advisory(
@@ -1355,6 +1399,170 @@ impl OptimizationRule for BtrfsSnapshotsAdvisoryRule {
     }
 }
 
+/// Evaluates whether fragmented Btrfs chunk allocations on `mount_point` warrant a filtered
+/// data+metadata balance (`btrfs balance start -dusage=50 -musage=50 <mount>`), guarding against
+/// active exclusive operations and warning about heavy I/O and Snapper snapshot amplification.
+#[must_use]
+pub fn evaluate_btrfs_health_balance(
+    profile: &PlatformProfile,
+    mount_point: &Path,
+    metrics: &BtrfsUsageMetrics,
+    exclusive_operation: Option<&str>,
+    balance_status: Option<&BtrfsBalanceStatus>,
+    snapper_snapshot_count: Option<usize>,
+    snapper_config_count: usize,
+) -> Option<OptimizationRecommendation> {
+    if !matches!(profile.os, OsKind::Linux(_)) || !should_recommend_btrfs_balance(metrics) {
+        return None;
+    }
+
+    let mp = mount_point.display().to_string();
+    let rec_id = btrfs_rule_id("opt.storage.btrfs_health", mount_point);
+    let unused_allocated = metrics.allocated_bytes.saturating_sub(metrics.used_bytes);
+    let unalloc_pct = if metrics.device_size_bytes > 0 {
+        (metrics.unallocated_bytes as f64 / metrics.device_size_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let overhead_pct = if metrics.allocated_bytes > 0 {
+        (unused_allocated as f64 / metrics.allocated_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let sysfs_busy = exclusive_operation
+        .map(str::trim)
+        .is_some_and(|op| !op.is_empty() && !op.eq_ignore_ascii_case("none"));
+    let balance_active_or_paused = sysfs_busy
+        || matches!(
+            balance_status,
+            Some(BtrfsBalanceStatus::Running { .. } | BtrfsBalanceStatus::Paused { .. })
+        );
+
+    if balance_active_or_paused {
+        let status_note = match balance_status {
+            Some(BtrfsBalanceStatus::Running { detail })
+            | Some(BtrfsBalanceStatus::Paused { detail }) => detail.clone(),
+            _ => format!(
+                "sysfs exclusive_operation = {}",
+                exclusive_operation.unwrap_or("active")
+            ),
+        };
+        return Some(OptimizationRecommendation {
+            id: rec_id,
+            title: format!("Btrfs Exclusive Operation or Balance Active on {mp}"),
+            category: OptimizationCategory::Filesystem,
+            severity: OptimizationSeverity::Info,
+            risk: OptimizationRisk::Safe,
+            summary: OptimizationSummary {
+                root_cause: format!(
+                    "Fragmented Btrfs chunks detected on {mp}, but an exclusive Btrfs operation or balance is already active/paused."
+                ),
+                evidence: vec![
+                    status_note,
+                    format!("Device size: {}", format_gib(metrics.device_size_bytes)),
+                    format!(
+                        "Device unallocated: {} ({unalloc_pct:.1}% of device)",
+                        format_gib(metrics.unallocated_bytes)
+                    ),
+                ],
+                why_it_matters: "Btrfs permits only one exclusive operation (balance, resize, device add/remove) at a time. Wait for completion or inspect/cancel the active balance before starting another.".to_string(),
+                expected_outcome: format!(
+                    "Monitor the active operation before running `btrfs balance start -dusage=50 -musage=50 {mp}`."
+                ),
+                rollback_note: Some("Read-only advisory: pre-flight guard prevented a colliding Btrfs balance.".to_string()),
+            },
+            action: OptimizationAction::Advisory {
+                manual_steps: vec![
+                    format!("Inspect current status: `sudo btrfs balance status {mp}`"),
+                    format!("Cancel a paused/stuck balance if desired: `sudo btrfs balance cancel {mp}`"),
+                ],
+                docs_hint: Some(format!(
+                    "Wait until `btrfs balance status {mp}` reports idle before starting `-dusage=50 -musage=50 {mp}`."
+                )),
+            },
+            reversible: true,
+        });
+    }
+
+    let severity = if unalloc_pct < 5.0 || metrics.unallocated_bytes < TWO_GIB {
+        OptimizationSeverity::Critical
+    } else {
+        OptimizationSeverity::Warning
+    };
+
+    let mut evidence = vec![
+        format!("Device size: {}", format_gib(metrics.device_size_bytes)),
+        format!(
+            "Device allocated: {} (Used: {}, unused overhead: {} / {overhead_pct:.1}%)",
+            format_gib(metrics.allocated_bytes),
+            format_gib(metrics.used_bytes),
+            format_gib(unused_allocated)
+        ),
+        format!(
+            "Device unallocated: {} ({unalloc_pct:.1}% of device)",
+            format_gib(metrics.unallocated_bytes)
+        ),
+        "Heavy I/O note: `-dusage=50 -musage=50` rewrites both data and metadata chunks (supersedes `-musage=50`; manual-only, never auto-scheduled).".to_string(),
+    ];
+
+    let has_snapshots = snapper_config_count > 0 || snapper_snapshot_count.is_some_and(|c| c > 0);
+    if has_snapshots {
+        let count_desc = snapper_snapshot_count
+            .map(|c| format!("{c} accessible snapshots"))
+            .unwrap_or_else(|| format!("{snapper_config_count} Snapper config(s)"));
+        evidence.push(format!(
+            "Snapshot amplification warning: {count_desc} present — shared CoW extents across snapshots can significantly increase balance I/O and duration."
+        ));
+    }
+
+    let snapshot_caution = if has_snapshots {
+        " Because Snapper snapshots share CoW extents across subvolumes, consider pruning unneeded snapshots first to reduce write amplification."
+    } else {
+        ""
+    };
+
+    Some(OptimizationRecommendation {
+        id: rec_id,
+        title: format!("Balance Fragmented Btrfs Chunk Allocations ({mp})"),
+        category: OptimizationCategory::Filesystem,
+        severity,
+        risk: OptimizationRisk::Caution,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "Btrfs filesystem on {mp} has low unallocated device space or high allocated-vs-used chunk overhead."
+            ),
+            evidence,
+            why_it_matters: format!(
+                "When Btrfs allocates nearly all raw device space into partially empty chunks, allocations can fail with ENOSPC even when `df` shows free space. Balancing data+metadata performs heavy sustained I/O and can take several minutes on large drives.{snapshot_caution}"
+            ),
+            expected_outcome: format!(
+                "Runs `btrfs balance start -dusage=50 -musage=50 {mp}` (superseding light `-musage=50`) to compact under-utilized data and metadata chunks and return unallocated space."
+            ),
+            rollback_note: Some(format!(
+                "Manual-only optimization (never scheduled automatically). Heavy I/O — verify backups first; cancelling in Broomie invokes `btrfs balance cancel {mp}`."
+            )),
+        },
+        action: OptimizationAction::Command {
+            program: "btrfs".to_string(),
+            args: vec![
+                "balance".to_string(),
+                "start".to_string(),
+                "-dusage=50".to_string(),
+                "-musage=50".to_string(),
+                mp.clone(),
+            ],
+            requires_elevation: elevation_if_user(
+                profile,
+                "btrfs",
+                &["balance", "start", "-dusage=50", "-musage=50", &mp],
+                &format!("Run filtered Btrfs data+metadata balance on {mp}"),
+            ),
+        },
+        reversible: false,
+    })
+}
+
 pub(super) struct BtrfsHealthRule;
 
 impl OptimizationRule for BtrfsHealthRule {
@@ -1370,91 +1578,334 @@ impl OptimizationRule for BtrfsHealthRule {
         if !has_in_path("btrfs") {
             return Vec::new();
         }
-        let Ok(proc_mounts) = std::fs::read_to_string("/proc/mounts") else {
-            return Vec::new();
-        };
-        let root_is_btrfs = parse_proc_mounts(&proc_mounts)
-            .into_iter()
-            .any(|m| m.mount_point == "/" && m.fstype == "btrfs");
-        if !root_is_btrfs {
+        let uuid_mounts = collect_writable_btrfs_uuid_mounts();
+        if uuid_mounts.is_empty() {
             return Vec::new();
         }
 
-        let Some((ok, stdout, _)) =
-            probe_command_output("btrfs", &["filesystem", "usage", "-b", "/"], PROBE_TIMEOUT)
-        else {
-            return Vec::new();
-        };
-        if !ok {
-            return Vec::new();
-        }
-        let Some(metrics) = parse_btrfs_usage_bytes(&stdout) else {
-            return Vec::new();
-        };
-        if !should_recommend_btrfs_balance(&metrics) {
-            return Vec::new();
-        }
+        let mut recs = Vec::new();
+        for um in uuid_mounts {
+            let mp = &um.primary_mount.mount_point;
+            let Some(mp_str) = mp.to_str() else {
+                continue;
+            };
+            let Some((ok, stdout, _)) = probe_command_output(
+                "btrfs",
+                &["filesystem", "usage", "-b", mp_str],
+                PROBE_TIMEOUT,
+            ) else {
+                continue;
+            };
+            if !ok {
+                continue;
+            }
+            let Some(metrics) = parse_btrfs_usage_bytes(&stdout) else {
+                continue;
+            };
+            if !should_recommend_btrfs_balance(&metrics) {
+                continue;
+            }
 
-        let unused_allocated = metrics.allocated_bytes.saturating_sub(metrics.used_bytes);
-        let unalloc_pct = if metrics.device_size_bytes > 0 {
-            (metrics.unallocated_bytes as f64 / metrics.device_size_bytes as f64) * 100.0
-        } else {
-            0.0
-        };
-        let overhead_pct = if metrics.allocated_bytes > 0 {
-            (unused_allocated as f64 / metrics.allocated_bytes as f64) * 100.0
-        } else {
-            0.0
-        };
-        let severity = if unalloc_pct < 5.0 || metrics.unallocated_bytes < TWO_GIB {
-            OptimizationSeverity::Critical
-        } else {
-            OptimizationSeverity::Warning
-        };
+            let exclusive_op = um
+                .metadata
+                .as_ref()
+                .and_then(|m| m.exclusive_operation.as_deref());
+            let balance_status = if ctx.profile.privilege == PrivilegeLevel::Root {
+                probe_command_output("btrfs", &["balance", "status", mp_str], PROBE_TIMEOUT).map(
+                    |(ok, out, err)| parse_btrfs_balance_status(&out, &err, Some(i32::from(!ok))),
+                )
+            } else {
+                None
+            };
+            let audit = probe_btrfs_volume_audit(Some(mp));
+            let snapper_count = audit.as_ref().and_then(|a| a.accessible_snapshot_count);
+            let snapper_configs = audit.as_ref().map_or(0, |a| a.snapper_configs.len());
 
-        vec![OptimizationRecommendation {
-            id: self.id().to_string(),
-            title: "Balance Fragmented Btrfs Chunk Allocations (/)".to_string(),
+            if let Some(rec) = evaluate_btrfs_health_balance(
+                ctx.profile,
+                mp,
+                &metrics,
+                exclusive_op,
+                balance_status.as_ref(),
+                snapper_count,
+                snapper_configs,
+            ) {
+                recs.push(rec);
+            }
+        }
+        recs
+    }
+}
+
+/// Evaluates whether a mounted writable Btrfs filesystem has >= 64 MiB of unallocated backing
+/// block-device slack eligible for `btrfs filesystem resize max <mount>`.
+#[must_use]
+pub fn evaluate_btrfs_resize_max(
+    profile: &PlatformProfile,
+    slack: &BtrfsResizeSlack,
+    exclusive_operation: Option<&str>,
+    balance_status: Option<&BtrfsBalanceStatus>,
+    discard_supported: bool,
+) -> Option<OptimizationRecommendation> {
+    if !matches!(profile.os, OsKind::Linux(_)) {
+        return None;
+    }
+    let fs_bytes = slack.fs_device_bytes?;
+    let delta = slack.block_device_bytes.saturating_sub(fs_bytes);
+    if delta < BTRFS_RESIZE_SLACK_THRESHOLD_BYTES {
+        return None;
+    }
+
+    let mp = slack.mount_point.display().to_string();
+    let rec_id = btrfs_rule_id("opt.storage.btrfs_resize_max", &slack.mount_point);
+
+    let sysfs_busy = exclusive_operation
+        .map(str::trim)
+        .is_some_and(|op| !op.is_empty() && !op.eq_ignore_ascii_case("none"));
+    let balance_active_or_paused = sysfs_busy
+        || matches!(
+            balance_status,
+            Some(BtrfsBalanceStatus::Running { .. } | BtrfsBalanceStatus::Paused { .. })
+        );
+
+    if balance_active_or_paused {
+        let status_note = match balance_status {
+            Some(BtrfsBalanceStatus::Running { detail })
+            | Some(BtrfsBalanceStatus::Paused { detail }) => detail.clone(),
+            _ => format!(
+                "sysfs exclusive_operation = {}",
+                exclusive_operation.unwrap_or("active")
+            ),
+        };
+        return Some(OptimizationRecommendation {
+            id: rec_id,
+            title: format!("Wait for Active Btrfs Operation Before Resizing {mp}"),
             category: OptimizationCategory::Filesystem,
-            severity,
-            risk: OptimizationRisk::Caution,
+            severity: OptimizationSeverity::Info,
+            risk: OptimizationRisk::Safe,
             summary: OptimizationSummary {
-                root_cause: "Btrfs root filesystem has low unallocated device space or high allocated-vs-used chunk overhead.".to_string(),
+                root_cause: format!(
+                    "Backing block device for {mp} has {} of unallocated capacity beyond the Btrfs filesystem, but an exclusive Btrfs operation is currently active/paused.",
+                    format_btrfs_binary_bytes(delta),
+                ),
                 evidence: vec![
-                    format!("Device size: {}", format_gib(metrics.device_size_bytes)),
+                    status_note,
                     format!(
-                        "Device allocated: {} (Used: {}, unused overhead: {} / {overhead_pct:.1}%)",
-                        format_gib(metrics.allocated_bytes),
-                        format_gib(metrics.used_bytes),
-                        format_gib(unused_allocated)
-                    ),
-                    format!(
-                        "Device unallocated: {} ({unalloc_pct:.1}% of device)",
-                        format_gib(metrics.unallocated_bytes)
+                        "Block device size: {}, Btrfs device size: {} ({} slack)",
+                        format_btrfs_binary_bytes(slack.block_device_bytes),
+                        format_btrfs_binary_bytes(fs_bytes),
+                        format_btrfs_binary_bytes(delta),
                     ),
                 ],
-                why_it_matters: "When Btrfs allocates nearly all raw device space into partially empty chunks, metadata allocations can fail with ENOSPC even when `df` shows free space.".to_string(),
-                expected_outcome: "Runs `btrfs balance start -dusage=50 -musage=50 /` to compact under-utilized data/metadata chunks and return unallocated space.".to_string(),
-                rollback_note: Some("Verify recent backups before balancing; balance performs significant I/O and can be cancelled mid-run with `sudo btrfs balance cancel /`.".to_string()),
+                why_it_matters: "Btrfs resize acquires the kernel exclusive-operation lock and cannot run concurrently with an active or paused balance or device operation.".to_string(),
+                expected_outcome: format!(
+                    "Wait for the active operation on {mp} to finish before running `btrfs filesystem resize max {mp}`."
+                ),
+                rollback_note: Some("Read-only advisory: pre-flight guard prevented a colliding exclusive Btrfs operation.".to_string()),
             },
-            action: OptimizationAction::Command {
-                program: "btrfs".to_string(),
-                args: vec![
-                    "balance".to_string(),
-                    "start".to_string(),
-                    "-dusage=50".to_string(),
-                    "-musage=50".to_string(),
-                    "/".to_string(),
+            action: OptimizationAction::Advisory {
+                manual_steps: vec![
+                    format!("Check active balance: `sudo btrfs balance status {mp}`"),
+                    format!("Resize after idle: `sudo btrfs filesystem resize max {mp}`"),
                 ],
-                requires_elevation: elevation_if_user(
-                    ctx.profile,
-                    "btrfs",
-                    &["balance", "start", "-dusage=50", "-musage=50", "/"],
-                    "Run filtered Btrfs balance on /",
+                docs_hint: Some("Wait until exclusive_operation returns `none` before resizing.".to_string()),
+            },
+            reversible: true,
+        });
+    }
+
+    if slack.device_count > 1 {
+        let mut steps = vec![
+            format!("Inspect per-device devids: `sudo btrfs filesystem show {mp}`"),
+            format!(
+                "Expand the target backing device explicitly: `sudo btrfs filesystem resize <devid>:max {mp}`"
+            ),
+        ];
+        if discard_supported {
+            steps.push(format!(
+                "Optionally trim freed space afterwards: `sudo fstrim -v {mp}`"
+            ));
+        }
+        return Some(OptimizationRecommendation {
+            id: rec_id,
+            title: format!("Multi-Device Btrfs Volume Has Unallocated Device Capacity ({mp})"),
+            category: OptimizationCategory::Filesystem,
+            severity: OptimizationSeverity::Warning,
+            risk: OptimizationRisk::Moderate,
+            summary: OptimizationSummary {
+                root_cause: format!(
+                    "Multi-device Btrfs volume on {mp} ({} devices) has {} of backing block device capacity beyond the current filesystem size.",
+                    slack.device_count,
+                    format_btrfs_binary_bytes(delta),
+                ),
+                evidence: vec![
+                    format!(
+                        "Backing block devices ({}): {}",
+                        slack.device_count,
+                        slack.device_names.join(", ")
+                    ),
+                    format!(
+                        "Combined block capacity: {}, Btrfs Device size: {} ({} slack)",
+                        format_btrfs_binary_bytes(slack.block_device_bytes),
+                        format_btrfs_binary_bytes(fs_bytes),
+                        format_btrfs_binary_bytes(delta),
+                    ),
+                ],
+                why_it_matters: "`btrfs filesystem resize max` defaults to devid `1:max` and would only grow device 1 on a multi-device pool, leaving expanded secondary devices untouched or misbalanced.".to_string(),
+                expected_outcome: "Follow the manual `<devid>:max` instructions to expand the specific enlarged backing device safely.".to_string(),
+                rollback_note: Some("Advisory-only for multi-device Btrfs volumes to avoid resizing only devid 1 inadvertently.".to_string()),
+            },
+            action: OptimizationAction::Advisory {
+                manual_steps: steps,
+                docs_hint: Some(
+                    "Identify which backing partition/LUKS mapper grew via `btrfs filesystem show` and pass `<devid>:max` explicitly."
+                        .to_string(),
                 ),
             },
             reversible: false,
-        }]
+        });
+    }
+
+    let severity = if delta >= 1024 * 1024 * 1024 {
+        OptimizationSeverity::Warning
+    } else {
+        OptimizationSeverity::Info
+    };
+    let dev_label = slack
+        .device_names
+        .first()
+        .map(String::as_str)
+        .unwrap_or("block device");
+    let trim_note = if discard_supported {
+        format!(
+            " Follows automatically with a discrete `fstrim -v {mp}` step once resize succeeds because `/dev/{dev_label}` supports discard."
+        )
+    } else {
+        " Post-resize `fstrim` will be skipped because the backing device does not advertise discard support."
+            .to_string()
+    };
+
+    Some(OptimizationRecommendation {
+        id: rec_id,
+        title: format!(
+            "Expand Btrfs Filesystem to Max Device Size ({mp}) — +{}",
+            format_btrfs_binary_bytes(delta)
+        ),
+        category: OptimizationCategory::Filesystem,
+        severity,
+        risk: OptimizationRisk::Moderate,
+        summary: OptimizationSummary {
+            root_cause: format!(
+                "Single-device Btrfs volume on {mp} (/dev/{dev_label}) uses {} of an expanded {} backing block device, leaving {} unused.",
+                format_btrfs_binary_bytes(fs_bytes),
+                format_btrfs_binary_bytes(slack.block_device_bytes),
+                format_btrfs_binary_bytes(delta),
+            ),
+            evidence: vec![
+                format!(
+                    "Backing device /dev/{dev_label} capacity: {}",
+                    format_btrfs_binary_bytes(slack.block_device_bytes)
+                ),
+                format!(
+                    "Btrfs filesystem size: {} ({} expandable slack)",
+                    format_btrfs_binary_bytes(fs_bytes),
+                    format_btrfs_binary_bytes(delta)
+                ),
+                if discard_supported {
+                    format!("Post-resize step: discrete `fstrim -v {mp}` (discard supported)")
+                } else {
+                    "Post-resize `fstrim` skipped (backing device discard unsupported)".to_string()
+                },
+            ],
+            why_it_matters: "After growing a partition, LVM LV, virtual disk, or LUKS container, Btrfs cannot use the new capacity until an online `btrfs filesystem resize max` updates the superblock device size.".to_string(),
+            expected_outcome: format!(
+                "Runs `btrfs filesystem resize max {mp}` online to claim {} of unallocated capacity.{trim_note}",
+                format_btrfs_binary_bytes(delta),
+            ),
+            rollback_note: Some("Online Btrfs expansion is safe and reversible only by manually shrinking (`btrfs filesystem resize -<size>`).".to_string()),
+        },
+        action: OptimizationAction::Command {
+            program: "btrfs".to_string(),
+            args: vec![
+                "filesystem".to_string(),
+                "resize".to_string(),
+                "max".to_string(),
+                mp.clone(),
+            ],
+            requires_elevation: elevation_if_user(
+                profile,
+                "btrfs",
+                &["filesystem", "resize", "max", &mp],
+                &format!("Expand Btrfs filesystem on {mp} to fill backing device"),
+            ),
+        },
+        reversible: false,
+    })
+}
+
+pub(super) struct BtrfsResizeMaxRule;
+
+impl OptimizationRule for BtrfsResizeMaxRule {
+    fn id(&self) -> &'static str {
+        "opt.storage.btrfs_resize_max"
+    }
+
+    fn is_supported(&self, profile: &PlatformProfile) -> bool {
+        matches!(profile.os, OsKind::Linux(_))
+    }
+
+    fn inspect(&self, ctx: &OptimizeContext<'_>) -> Vec<OptimizationRecommendation> {
+        if !has_in_path("btrfs") {
+            return Vec::new();
+        }
+        let uuid_mounts = collect_writable_btrfs_uuid_mounts();
+        if uuid_mounts.is_empty() {
+            return Vec::new();
+        }
+        let all_block_devs = read_block_discard_info();
+        let fstrim_available = has_in_path("fstrim");
+
+        let mut recs = Vec::new();
+        for um in uuid_mounts {
+            let Some(ref uuid) = um.uuid else {
+                continue;
+            };
+            let mp = &um.primary_mount.mount_point;
+            let Some(slack) = probe_btrfs_resize_slack(uuid, mp, None) else {
+                continue;
+            };
+            if slack.slack_bytes() < BTRFS_RESIZE_SLACK_THRESHOLD_BYTES {
+                continue;
+            }
+            let exclusive_op = um
+                .metadata
+                .as_ref()
+                .and_then(|m| m.exclusive_operation.as_deref());
+            let balance_status = if ctx.profile.privilege == PrivilegeLevel::Root {
+                mp.to_str()
+                    .and_then(|s| {
+                        probe_command_output("btrfs", &["balance", "status", s], PROBE_TIMEOUT)
+                    })
+                    .map(|(ok, out, err)| {
+                        parse_btrfs_balance_status(&out, &err, Some(i32::from(!ok)))
+                    })
+            } else {
+                None
+            };
+            let discard_supported = fstrim_available
+                && backing_device_supports_discard(&um.primary_mount.device, &all_block_devs);
+
+            if let Some(rec) = evaluate_btrfs_resize_max(
+                ctx.profile,
+                &slack,
+                exclusive_op,
+                balance_status.as_ref(),
+                discard_supported,
+            ) {
+                recs.push(rec);
+            }
+        }
+        recs
     }
 }
 
@@ -1998,15 +2449,18 @@ pub fn parse_btrfs_usage_metadata(
 }
 
 /// Evaluates whether sparse Btrfs metadata chunks warrant a manual-only light metadata balance
-/// (`btrfs balance start -musage=50 /`), enforcing collision protection against active balances.
+/// (`btrfs balance start -musage=50 <mount>`), enforcing collision protection against active balances.
 pub fn evaluate_btrfs_metadata_balance(
     profile: &PlatformProfile,
     meta: &BtrfsMetadataAllocation,
     balance_status: Option<&BtrfsBalanceStatus>,
 ) -> Option<OptimizationRecommendation> {
-    if !matches!(profile.os, OsKind::Linux(_)) || meta.mount_point != Path::new("/") {
+    if !matches!(profile.os, OsKind::Linux(_)) {
         return None;
     }
+
+    let mp = meta.mount_point.display().to_string();
+    let rec_id = btrfs_rule_id("opt.storage.btrfs_metadata_balance", &meta.mount_point);
 
     let balance_active_or_paused = meta.has_active_exclusive_operation()
         || matches!(
@@ -2027,13 +2481,15 @@ pub fn evaluate_btrfs_metadata_balance(
             ),
         };
         return Some(OptimizationRecommendation {
-            id: "opt.storage.btrfs_metadata_balance".to_string(),
-            title: "Btrfs Metadata Balance Already Active or Paused on /".to_string(),
+            id: rec_id,
+            title: format!("Btrfs Metadata Balance Already Active or Paused on {mp}"),
             category: OptimizationCategory::Filesystem,
             severity: OptimizationSeverity::Info,
             risk: OptimizationRisk::Safe,
             summary: OptimizationSummary {
-                root_cause: "Sparse Btrfs metadata chunks detected, but an exclusive Btrfs operation or balance is already active/paused on /.".to_string(),
+                root_cause: format!(
+                    "Sparse Btrfs metadata chunks detected, but an exclusive Btrfs operation or balance is already active/paused on {mp}."
+                ),
                 evidence: vec![
                     status_note,
                     format!(
@@ -2045,16 +2501,19 @@ pub fn evaluate_btrfs_metadata_balance(
                     ),
                 ],
                 why_it_matters: "Starting a second balance while one is running or paused would collide; wait for completion or cancel/resume explicitly first.".to_string(),
-                expected_outcome: "Monitor the active balance until completion before running `btrfs balance start -musage=50 /`.".to_string(),
+                expected_outcome: format!(
+                    "Monitor the active balance until completion before running `btrfs balance start -musage=50 {mp}`."
+                ),
                 rollback_note: Some("Read-only advisory: pre-flight guard prevented a colliding balance.".to_string()),
             },
             action: OptimizationAction::Advisory {
                 manual_steps: vec![
-                    "Inspect current status: `sudo btrfs balance status /`".to_string(),
-                    "Cancel a paused/stuck balance if desired: `sudo btrfs balance cancel /`"
-                        .to_string(),
+                    format!("Inspect current status: `sudo btrfs balance status {mp}`"),
+                    format!("Cancel a paused/stuck balance if desired: `sudo btrfs balance cancel {mp}`"),
                 ],
-                docs_hint: Some("Wait until `btrfs balance status /` reports idle before starting `-musage=50 /`.".to_string()),
+                docs_hint: Some(format!(
+                    "Wait until `btrfs balance status {mp}` reports idle before starting `-musage=50 {mp}`."
+                )),
             },
             reversible: true,
         });
@@ -2089,9 +2548,9 @@ pub fn evaluate_btrfs_metadata_balance(
             format_btrfs_binary_bytes(data_total),
         ));
     }
-    evidence.push(
-        "Command (manual-only, strictly filtered): btrfs balance start -musage=50 /".to_string(),
-    );
+    evidence.push(format!(
+        "Command (manual-only, strictly filtered): btrfs balance start -musage=50 {mp}"
+    ));
 
     let severity =
         if meta.usage_percent() < 60.0 || meta.physical_sparse_bytes >= 16 * 1024 * 1024 * 1024 {
@@ -2101,9 +2560,9 @@ pub fn evaluate_btrfs_metadata_balance(
         };
 
     Some(OptimizationRecommendation {
-        id: "opt.storage.btrfs_metadata_balance".to_string(),
+        id: rec_id,
         title: format!(
-            "Light Btrfs Metadata Balance (-musage=50 /) — Reclaim {} {}",
+            "Light Btrfs Metadata Balance (-musage=50 {mp}) — Reclaim {} {}",
             format_btrfs_binary_bytes(if meta.is_dup {
                 meta.physical_sparse_bytes
             } else {
@@ -2116,7 +2575,7 @@ pub fn evaluate_btrfs_metadata_balance(
         risk: OptimizationRisk::Caution,
         summary: OptimizationSummary {
             root_cause: format!(
-                "Btrfs metadata on / ({}) has {} allocated with only {} used ({:.1}%), leaving sparse metadata chunks after large deletions.",
+                "Btrfs metadata on {mp} ({}) has {} allocated with only {} used ({:.1}%), leaving sparse metadata chunks after large deletions.",
                 meta.profile_label,
                 format_btrfs_binary_bytes(meta.total_bytes),
                 format_btrfs_binary_bytes(meta.bytes_used),
@@ -2124,11 +2583,12 @@ pub fn evaluate_btrfs_metadata_balance(
             ),
             evidence,
             why_it_matters: "Sparse Btrfs metadata chunks tie up unallocated device space—doubled under DUP (2x) physical allocation—and can cause false ENOSPC errors when allocating new chunks.".to_string(),
-            expected_outcome: "Runs `btrfs balance start -musage=50 /` to compact under-utilized metadata chunks without rewriting data chunks or deleting snapshots, returning sparse metadata space to unallocated storage.".to_string(),
-            rollback_note: Some(
-                "Manual-only optimization (never scheduled automatically). Strictly filtered to `-musage=50` (never unfiltered `btrfs balance start /`); check or cancel mid-run with `sudo btrfs balance status /` or `sudo btrfs balance cancel /`."
-                    .to_string(),
+            expected_outcome: format!(
+                "Runs `btrfs balance start -musage=50 {mp}` to compact under-utilized metadata chunks without rewriting data chunks or deleting snapshots, returning sparse metadata space to unallocated storage."
             ),
+            rollback_note: Some(format!(
+                "Manual-only optimization (never scheduled automatically). Strictly filtered to `-musage=50` (never unfiltered `btrfs balance start {mp}`); check or cancel mid-run with `sudo btrfs balance status {mp}` or `sudo btrfs balance cancel {mp}`."
+            )),
         },
         action: OptimizationAction::Command {
             program: "btrfs".to_string(),
@@ -2136,13 +2596,13 @@ pub fn evaluate_btrfs_metadata_balance(
                 "balance".to_string(),
                 "start".to_string(),
                 "-musage=50".to_string(),
-                "/".to_string(),
+                mp.clone(),
             ],
             requires_elevation: elevation_if_user(
                 profile,
                 "btrfs",
-                &["balance", "start", "-musage=50", "/"],
-                "Run safe light Btrfs metadata balance (-musage=50) on /",
+                &["balance", "start", "-musage=50", &mp],
+                &format!("Run safe light Btrfs metadata balance (-musage=50) on {mp}"),
             ),
         },
         reversible: false,
@@ -2164,42 +2624,47 @@ impl OptimizationRule for BtrfsMetadataBalanceRule {
         if !has_in_path("btrfs") {
             return Vec::new();
         }
-        let audit = probe_btrfs_volume_audit(Some(Path::new("/")));
-        let is_root_btrfs = audit
-            .as_ref()
-            .is_some_and(|a| a.mounts.iter().any(|m| m.mount_point == Path::new("/")));
-        if !is_root_btrfs {
+        let uuid_mounts = collect_writable_btrfs_uuid_mounts();
+        if uuid_mounts.is_empty() {
             return Vec::new();
         }
 
-        let meta = audit
-            .and_then(|a| a.metadata)
-            .filter(|m| m.mount_point == Path::new("/"))
-            .or_else(|| {
+        let mut recs = Vec::new();
+        for um in uuid_mounts {
+            let mp = &um.primary_mount.mount_point;
+            let Some(mp_str) = mp.to_str() else {
+                continue;
+            };
+            let meta = um.metadata.or_else(|| {
                 let (ok, stdout, _) = probe_command_output(
                     "btrfs",
-                    &["filesystem", "usage", "-b", "/"],
+                    &["filesystem", "usage", "-b", mp_str],
                     PROBE_TIMEOUT,
                 )?;
                 if !ok {
                     return None;
                 }
-                parse_btrfs_usage_metadata(&stdout, Path::new("/"))
+                parse_btrfs_usage_metadata(&stdout, mp)
             });
 
-        let Some(meta) = meta else {
-            return Vec::new();
-        };
+            let Some(meta) = meta else {
+                continue;
+            };
 
-        let balance_status = if ctx.profile.privilege == PrivilegeLevel::Root {
-            probe_command_output("btrfs", &["balance", "status", "/"], PROBE_TIMEOUT)
-                .map(|(ok, out, err)| parse_btrfs_balance_status(&out, &err, Some(i32::from(!ok))))
-        } else {
-            None
-        };
+            let balance_status = if ctx.profile.privilege == PrivilegeLevel::Root {
+                probe_command_output("btrfs", &["balance", "status", mp_str], PROBE_TIMEOUT).map(
+                    |(ok, out, err)| parse_btrfs_balance_status(&out, &err, Some(i32::from(!ok))),
+                )
+            } else {
+                None
+            };
 
-        evaluate_btrfs_metadata_balance(ctx.profile, &meta, balance_status.as_ref())
-            .into_iter()
-            .collect()
+            if let Some(rec) =
+                evaluate_btrfs_metadata_balance(ctx.profile, &meta, balance_status.as_ref())
+            {
+                recs.push(rec);
+            }
+        }
+        recs
     }
 }

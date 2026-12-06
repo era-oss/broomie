@@ -4,7 +4,9 @@
 //! Apps Uninstaller, Cleaner, Developer Cleanup, Space Lens, Recovery, Coding Agents, and Optimize.
 
 use broomie_core::analyzer::RemnantConfidence;
-use broomie_core::cleaners::{CleanItem, CleanMethod, ProjectActivityStatus, RiskLevel};
+use broomie_core::cleaners::{
+    CleanItem, CleanMethod, GitRepoOptimizePreset, ProjectActivityStatus, RiskLevel,
+};
 use broomie_core::monitor::{AgentRole, AgentState, ReapAction};
 use broomie_core::recovery::{DestinationCheck, PreviewKind, Recoverability, ValidationLevel};
 use broomie_core::{Language, OptimizationAction};
@@ -1959,32 +1961,63 @@ fn render_optimize_inspector<S: GuiHost>(
                 },
                 dispatch,
             ));
-            if opt.id == "opt.storage.btrfs_metadata_balance"
+            let is_btrfs_meta = opt.id == "opt.storage.btrfs_metadata_balance"
+                || opt.id.starts_with("opt.storage.btrfs_metadata_balance:");
+            let is_btrfs_health = opt.id == "opt.storage.btrfs_health"
+                || opt.id.starts_with("opt.storage.btrfs_health:");
+            let is_btrfs_resize = opt.id == "opt.storage.btrfs_resize_max"
+                || opt.id.starts_with("opt.storage.btrfs_resize_max:");
+            if is_btrfs_meta
+                || is_btrfs_health
+                || is_btrfs_resize
                 || opt.id == "opt.system.paccache_keep1"
                 || opt.id == "opt.system.paccache_uninstalled"
             {
-                let (callout_id, title, explain_key, (fg, bg, border)) =
-                    if opt.id == "opt.storage.btrfs_metadata_balance" {
-                        (
-                            "opt-btrfs-balance-explain",
-                            match lang {
-                                Language::En => "Safe Light Btrfs Metadata Balance (-musage=50)",
-                                Language::Vi => "Cân bằng nhẹ Metadata Btrfs (-musage=50)",
-                            },
-                            "opt.btrfs_metadata_balance.explain",
-                            (k.c.warning.fg, k.c.warning.bg, k.c.warning.border),
-                        )
-                    } else {
-                        (
-                            "opt-paccache-explain",
-                            match lang {
-                                Language::En => "Safe Pacman Cache Pruning",
-                                Language::Vi => "Dọn bộ đệm Pacman an toàn",
-                            },
-                            "opt.paccache.explain",
-                            (k.c.info.fg, k.c.info.bg, k.c.info.border),
-                        )
-                    };
+                let (callout_id, title, explain_key, (fg, bg, border)) = if is_btrfs_meta {
+                    (
+                        "opt-btrfs-balance-explain",
+                        match lang {
+                            Language::En => "Safe Light Btrfs Metadata Balance (-musage=50)",
+                            Language::Vi => "Cân bằng nhẹ Metadata Btrfs (-musage=50)",
+                        },
+                        "opt.btrfs_metadata_balance.explain",
+                        (k.c.warning.fg, k.c.warning.bg, k.c.warning.border),
+                    )
+                } else if is_btrfs_health {
+                    (
+                        "opt-btrfs-health-explain",
+                        match lang {
+                            Language::En => {
+                                "Heavy I/O: Filtered Btrfs Balance (-dusage=50 -musage=50)"
+                            }
+                            Language::Vi => {
+                                "I/O nặng: Cân bằng Btrfs có lọc (-dusage=50 -musage=50)"
+                            }
+                        },
+                        "opt.btrfs_health.explain",
+                        (k.c.warning.fg, k.c.warning.bg, k.c.warning.border),
+                    )
+                } else if is_btrfs_resize {
+                    (
+                        "opt-btrfs-resize-explain",
+                        match lang {
+                            Language::En => "Online Btrfs Resize Max (+ Optional Post-Resize TRIM)",
+                            Language::Vi => "Mở rộng Btrfs tối đa trực tuyến (+ TRIM sau mở rộng)",
+                        },
+                        "opt.btrfs_resize_max.explain",
+                        (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                    )
+                } else {
+                    (
+                        "opt-paccache-explain",
+                        match lang {
+                            Language::En => "Safe Pacman Cache Pruning",
+                            Language::Vi => "Dọn bộ đệm Pacman an toàn",
+                        },
+                        "opt.paccache.explain",
+                        (k.c.info.fg, k.c.info.bg, k.c.info.border),
+                    )
+                };
                 content = content.child(crate::components::inspector::callout_banner(
                     theme,
                     callout_id,
@@ -2448,8 +2481,256 @@ fn render_dev_caches_inspector<S: GuiHost>(
         }
         DevCachesSubView::GitHygiene => {
             if let Some(rep) = &state.git_hygiene {
-                let target_id = state.selected_dev_item_id.as_deref();
                 let sorted_wts = state.sorted_git_worktrees();
+                let sorted_repos = state.sorted_git_repos();
+                let inspected_repo = state
+                    .selected_git_repo_inspect
+                    .as_ref()
+                    .and_then(|path| rep.repos.iter().find(|r| &r.repo_root == path))
+                    .or_else(|| {
+                        if state.selected_dev_item_id.is_none() && sorted_wts.is_empty() {
+                            sorted_repos.first().copied()
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(repo) = inspected_repo {
+                    let eco_color = theme.ecosystem_color_by_key("git");
+                    let repo_path = repo.repo_root.clone();
+                    let reveal_path = repo_path.clone();
+                    let copy_path = repo_path.clone();
+                    let opt_path = repo_path.clone();
+                    let dry_path = repo_path.clone();
+                    let current_preset = state.git_repo_preset(&repo_path);
+                    let safe_opt = repo.is_safe_to_optimize();
+
+                    let mut insp = col()
+                        .key("dev-inspector-git-repo")
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(10.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    el().size(4.0, 28.0)
+                                        .radius(2.0)
+                                        .fill(eco_color)
+                                        .a11y_hidden(),
+                                )
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            text(tr(lang, "git_hygiene.repo.inspector_title"))
+                                                .font(theme.ty_section)
+                                                .color(k.c.text_base)
+                                                .wrap(),
+                                        )
+                                        .child(status_pill(
+                                            theme,
+                                            repo.branch.as_deref().unwrap_or("HEAD"),
+                                            eco_color,
+                                            k.c.layer_02,
+                                            eco_color,
+                                        )),
+                                ),
+                        )
+                        .child(kv_row(
+                            theme,
+                            tr(lang, "dev.inspector.path"),
+                            repo_path.display().to_string(),
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            ".git",
+                            format_bytes(repo.git_dir_bytes),
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            "Objects / Packs",
+                            format!(
+                                "{} / {} ({} packs)",
+                                format_bytes(repo.objects_bytes),
+                                format_bytes(repo.pack_bytes),
+                                repo.pack_count
+                            ),
+                            true,
+                        ))
+                        .child(kv_row(
+                            theme,
+                            "Loose / Garbage",
+                            format!(
+                                "{} / {}",
+                                repo.loose_objects_estimate,
+                                format_bytes(repo.garbage_bytes)
+                            ),
+                            true,
+                        ));
+                    if repo.lfs_bytes > 0 {
+                        insp = insp.child(kv_row(
+                            theme,
+                            "Git LFS",
+                            format_bytes(repo.lfs_bytes),
+                            true,
+                        ));
+                    }
+                    insp = insp.child(kv_row(
+                        theme,
+                        "Commit-Graph",
+                        if repo.has_commit_graph {
+                            "Present"
+                        } else {
+                            "Missing"
+                        }
+                        .to_string(),
+                        false,
+                    ));
+                    if !repo.recommendations.is_empty() {
+                        insp = insp.child(
+                            text(tr(lang, "git_hygiene.repo.recommendations"))
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_muted),
+                        );
+                        for rec in &repo.recommendations {
+                            insp = insp.child(
+                                text(format!("• {rec}"))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_base)
+                                    .wrap(),
+                            );
+                        }
+                    }
+
+                    let mut preset_row = row().w_full().gap(6.0).flex_wrap();
+                    for (preset, slug, key) in [
+                        (
+                            GitRepoOptimizePreset::StandardSafe,
+                            "standard",
+                            "git_hygiene.repo.preset.standard",
+                        ),
+                        (
+                            GitRepoOptimizePreset::DeepRepack,
+                            "deep",
+                            "git_hygiene.repo.preset.deep",
+                        ),
+                        (
+                            GitRepoOptimizePreset::LfsPrune,
+                            "lfs",
+                            "git_hygiene.repo.preset.lfs",
+                        ),
+                    ] {
+                        let p_path = repo_path.clone();
+                        let active = current_preset == preset;
+                        preset_row = preset_row.child(
+                            Button::new(tr(lang, key))
+                                .variant(if active {
+                                    ButtonVariant::Submit
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .control_size(ControlSize::Mini)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::SetGitRepoOptimizePreset {
+                                            repo_root: p_path.clone(),
+                                            preset,
+                                        },
+                                    );
+                                })
+                                .build(k)
+                                .key(format!("dev-insp-repo-preset-{slug}")),
+                        );
+                    }
+
+                    return insp
+                        .child(
+                            text(tr(lang, "git_hygiene.repo.preset_label"))
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_muted),
+                        )
+                        .child(preset_row)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .flex_wrap()
+                                .child(
+                                    Button::new(tr(lang, "git_hygiene.repo.confirm_dry_run_btn"))
+                                        .variant(ButtonVariant::Outline)
+                                        .control_size(ControlSize::Small)
+                                        .disabled(!safe_opt)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::RequestOptimizeGitRepos {
+                                                    repo_roots: Some(vec![dry_path.clone()]),
+                                                    dry_run: true,
+                                                },
+                                            );
+                                        })
+                                        .build(k)
+                                        .key("dev-insp-repo-dryrun-btn"),
+                                )
+                                .child(
+                                    Button::new(tr(lang, "git_hygiene.repo.optimize_btn"))
+                                        .variant(ButtonVariant::Submit)
+                                        .control_size(ControlSize::Small)
+                                        .disabled(!safe_opt)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::RequestOptimizeGitRepos {
+                                                    repo_roots: Some(vec![opt_path.clone()]),
+                                                    dry_run: false,
+                                                },
+                                            );
+                                        })
+                                        .build(k)
+                                        .key("dev-insp-repo-optimize-btn"),
+                                )
+                                .child(
+                                    Button::new(tr(lang, "dev.inspector.reveal"))
+                                        .variant(ButtonVariant::Outline)
+                                        .control_size(ControlSize::Small)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::RevealPath(reveal_path.clone()),
+                                            );
+                                        })
+                                        .build(k)
+                                        .key("dev-insp-reveal-btn"),
+                                )
+                                .child(
+                                    Button::new(tr(lang, "dev.inspector.copy_path"))
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Small)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::CopyPathToClipboard(copy_path.clone()),
+                                            );
+                                        })
+                                        .build(k)
+                                        .key("dev-insp-copy-btn"),
+                                ),
+                        );
+                }
+
+                let target_id = state.selected_dev_item_id.as_deref();
                 let wt_opt = target_id
                     .and_then(|id| rep.worktrees.iter().find(|w| w.clean_item_id() == id))
                     .or_else(|| {
@@ -2461,10 +2742,15 @@ fn render_dev_caches_inspector<S: GuiHost>(
                     .or_else(|| sorted_wts.first().copied());
                 if let Some(wt) = wt_opt {
                     let eco_color = theme.ecosystem_color_by_key("git");
+                    let wt_id = wt.clean_item_id();
+                    let wt_id_toggle = wt_id.clone();
+                    let wt_id_remove = wt_id.clone();
+                    let is_removable = wt.is_removable();
+                    let is_selected = is_removable && state.selected_worktree_ids.contains(&wt_id);
                     let path = wt.worktree_path.clone();
                     let reveal_path = path.clone();
                     let copy_path = path.clone();
-                    return col()
+                    let mut insp = col()
                         .key("dev-inspector-git-worktree")
                         .w_full()
                         .min_w(0.0)
@@ -2514,7 +2800,30 @@ fn render_dev_caches_inspector<S: GuiHost>(
                             tr(lang, "dev.inspector.reclaimable"),
                             format_bytes(wt.size_bytes),
                             true,
-                        ))
+                        ));
+                    if wt.dirty_count > 0 || wt.untracked_count > 0 || wt.ahead_count > 0 {
+                        insp = insp.child(kv_row(
+                            theme,
+                            "Git Status",
+                            format!(
+                                "dirty {} · untracked {} · ahead {}",
+                                wt.dirty_count, wt.untracked_count, wt.ahead_count
+                            ),
+                            true,
+                        ));
+                    }
+                    if wt.has_active_lock || !wt.active_git_pids.is_empty() {
+                        insp = insp.child(kv_row(
+                            theme,
+                            "Lock / Active Git",
+                            format!(
+                                "lock: {} · pids: {:?}",
+                                wt.has_active_lock, wt.active_git_pids
+                            ),
+                            true,
+                        ));
+                    }
+                    return insp
                         .child(kv_row(
                             theme,
                             tr(lang, "dev.inspector.safety_rationale"),
@@ -2530,6 +2839,51 @@ fn render_dev_caches_inspector<S: GuiHost>(
                                 .w_full()
                                 .gap(6.0)
                                 .flex_wrap()
+                                .child(
+                                    Button::new(tr(lang, "git_hygiene.remove_worktree_btn"))
+                                        .variant(if wt.is_dirty {
+                                            ButtonVariant::Danger
+                                        } else {
+                                            ButtonVariant::Submit
+                                        })
+                                        .control_size(ControlSize::Small)
+                                        .disabled(!is_removable)
+                                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::RequestCleanSingleWorktree(
+                                                    wt_id_remove.clone(),
+                                                ),
+                                            );
+                                        })
+                                        .build(k)
+                                        .key("dev-insp-wt-remove-btn"),
+                                )
+                                .child(
+                                    Button::new(tr(
+                                        lang,
+                                        if is_selected {
+                                            "git_hygiene.deselect_all"
+                                        } else {
+                                            "dev.group.select"
+                                        },
+                                    ))
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Small)
+                                    .disabled(!is_removable)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::ToggleWorktreeSelection(
+                                                wt_id_toggle.clone(),
+                                            ),
+                                        );
+                                    })
+                                    .build(k)
+                                    .key("dev-insp-wt-toggle-sel-btn"),
+                                )
                                 .child(
                                     Button::new(tr(lang, "dev.inspector.reveal"))
                                         .variant(ButtonVariant::Outline)

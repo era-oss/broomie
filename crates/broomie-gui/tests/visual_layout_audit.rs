@@ -669,6 +669,8 @@ async fn cleaner_post_clean_banner_and_row_outcomes_render_without_overflow() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }
     }
@@ -1806,6 +1808,8 @@ async fn shared_modals_nest_scrollable_lists_inside_viewports_and_keep_footers_b
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             })
             .collect();

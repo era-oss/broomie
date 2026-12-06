@@ -39,6 +39,7 @@ pub trait GuiHost: Sized + 'static {
     fn gui(&self) -> &GuiState;
     fn gui_mut(&mut self) -> &mut GuiState;
     fn dispatch_action(&mut self, tx: &mut Tx, action: GuiAction);
+    fn cancel_task_slot(&mut self, _slot: crate::state::TaskSlot) {}
 }
 
 impl GuiHost for GuiState {

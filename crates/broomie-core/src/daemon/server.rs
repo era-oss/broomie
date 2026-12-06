@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::daemon::build_id;
 use crate::daemon::protocol::{
     BackgroundJobInfo, BackgroundJobState, ClientFrame, DAEMON_PROTOCOL_VERSION, DaemonStatusInfo,
-    ServerFrame, read_frame, write_frame,
+    FrameWriteError, ServerFrame, read_frame, write_frame, write_frame_typed,
 };
 use crate::daemon::transport::{
     DaemonEndpoint, DaemonListener, DaemonStream, is_transient_accept_error,
@@ -335,6 +335,7 @@ pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
             | CoreCommand::AuditPrivacyPermissions
             | CoreCommand::ProbeVolumeSanitization { .. }
             | CoreCommand::InspectVolumeSpaceBreakdown { .. }
+            | CoreCommand::InspectCollectorBasketRisks { .. }
             | CoreCommand::PlanUniversalUpgrade { .. }
             | CoreCommand::ExportMachineBundle { out_path: None }
             | CoreCommand::DiffMachineBundles { .. }
@@ -350,6 +351,7 @@ pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
             | CoreCommand::EvaluateSmartCareContext { .. }
             | CoreCommand::ImportCleanerMlXml { .. }
             | CoreCommand::InspectPackageDiskOwnership { .. }
+            | CoreCommand::InspectActiveCleanBlockers { .. }
     )
 }
 
@@ -909,24 +911,64 @@ async fn handle_client_connection(
     };
     write_frame(&mut write_half, &welcome).await?;
 
+    let in_flight: Arc<Mutex<HashMap<u64, CancellationToken>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let (out_tx, mut out_rx) = mpsc::channel::<ServerFrame>(256);
-    let writer_shutdown = state.shutdown.child_token();
+    let conn_shutdown = state.shutdown.child_token();
+    let writer_shutdown = conn_shutdown.clone();
+    let writer_in_flight = Arc::clone(&in_flight);
     let writer_handle = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if write_frame(&mut write_half, &frame).await.is_err() {
+        let mut failed_reqs: HashSet<u64> = HashSet::new();
+        loop {
+            let frame = tokio::select! {
+                biased;
+                maybe_frame = out_rx.recv() => match maybe_frame {
+                    Some(f) => f,
+                    None => break,
+                },
+                _ = writer_shutdown.cancelled() => {
+                    while let Ok(f) = out_rx.try_recv() {
+                        if write_server_frame_isolated(
+                            &mut write_half,
+                            &f,
+                            &mut failed_reqs,
+                            &writer_in_flight,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            };
+            if write_server_frame_isolated(
+                &mut write_half,
+                &frame,
+                &mut failed_reqs,
+                &writer_in_flight,
+            )
+            .await
+            .is_err()
+            {
+                writer_shutdown.cancel();
                 break;
             }
         }
         drop(write_half.shutdown().await);
     });
 
-    let in_flight: Arc<Mutex<HashMap<u64, CancellationToken>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-
     loop {
         let next = tokio::select! {
-            _ = state.shutdown.cancelled() => break,
-            res = read_frame::<_, ClientFrame>(&mut reader) => res?,
+            _ = conn_shutdown.cancelled() => break,
+            res = read_frame::<_, ClientFrame>(&mut reader) => match res {
+                Ok(opt) => opt,
+                Err(err) => {
+                    tracing::warn!(%err, "daemon client read error; closing session");
+                    return Err(err);
+                }
+            },
         };
         let Some(frame) = next else {
             break;
@@ -934,33 +976,37 @@ async fn handle_client_connection(
 
         match frame {
             ClientFrame::Hello { .. } => {
-                drop(
-                    out_tx
-                        .send(ServerFrame::Error {
-                            req_id: None,
-                            message: "duplicate Hello frame".to_string(),
-                        })
-                        .await,
-                );
+                if out_tx
+                    .send(ServerFrame::Error {
+                        req_id: None,
+                        message: "duplicate Hello frame".to_string(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
             ClientFrame::Execute { req_id, cmd } => {
                 if is_elevated_ipc_rejected(&cmd) {
-                    drop(
-                        out_tx
-                            .send(ServerFrame::CommandDone {
-                                req_id,
-                                ok: false,
-                                error: Some(
-                                    "elevated operations are rejected over daemon IPC; execute locally"
-                                        .to_string(),
-                                ),
-                            })
-                            .await,
-                    );
+                    if out_tx
+                        .send(ServerFrame::CommandDone {
+                            req_id,
+                            ok: false,
+                            error: Some(
+                                "elevated operations are rejected over daemon IPC; execute locally"
+                                    .to_string(),
+                            ),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                     continue;
                 }
 
-                let req_cancel = state.shutdown.child_token();
+                let req_cancel = conn_shutdown.child_token();
                 in_flight.lock().await.insert(req_id, req_cancel.clone());
 
                 let req_state = Arc::clone(&state);
@@ -1035,26 +1081,40 @@ async fn handle_client_connection(
                     .await
                 {
                     Ok(job) => {
-                        drop(out_tx.send(ServerFrame::JobSubmitted { req_id, job }).await);
+                        if out_tx
+                            .send(ServerFrame::JobSubmitted { req_id, job })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     Err(err) => {
-                        drop(
-                            out_tx
-                                .send(ServerFrame::Error {
-                                    req_id: Some(req_id),
-                                    message: err.to_string(),
-                                })
-                                .await,
-                        );
+                        if out_tx
+                            .send(ServerFrame::Error {
+                                req_id: Some(req_id),
+                                message: err.to_string(),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
             ClientFrame::ListJobs { req_id } => {
                 let jobs = state.jobs.list_jobs().await;
-                drop(out_tx.send(ServerFrame::JobsList { req_id, jobs }).await);
+                if out_tx
+                    .send(ServerFrame::JobsList { req_id, jobs })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
             ClientFrame::AttachJob { req_id, job_id } => {
-                let req_cancel = state.shutdown.child_token();
+                let req_cancel = conn_shutdown.child_token();
                 in_flight.lock().await.insert(req_id, req_cancel.clone());
 
                 let req_state = Arc::clone(&state);
@@ -1068,19 +1128,27 @@ async fn handle_client_connection(
             }
             ClientFrame::CancelJob { req_id, job_id } => {
                 let cancelled = state.jobs.cancel_job(&job_id).await;
-                drop(
-                    out_tx
-                        .send(ServerFrame::JobCancelled {
-                            req_id,
-                            job_id,
-                            cancelled,
-                        })
-                        .await,
-                );
+                if out_tx
+                    .send(ServerFrame::JobCancelled {
+                        req_id,
+                        job_id,
+                        cancelled,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
             ClientFrame::DaemonStatus { req_id } => {
                 let status = state.status_info().await;
-                drop(out_tx.send(ServerFrame::Status { req_id, status }).await);
+                if out_tx
+                    .send(ServerFrame::Status { req_id, status })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
             ClientFrame::DaemonShutdown {
                 req_id,
@@ -1102,15 +1170,17 @@ async fn handle_client_connection(
                 } else {
                     (true, "daemon shutting down".to_string())
                 };
-                drop(
-                    out_tx
-                        .send(ServerFrame::ShutdownAck {
-                            req_id,
-                            accepted,
-                            reason,
-                        })
-                        .await,
-                );
+                if out_tx
+                    .send(ServerFrame::ShutdownAck {
+                        req_id,
+                        accepted,
+                        reason,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 if accepted {
                     state.shutdown.cancel();
                     break;
@@ -1127,10 +1197,114 @@ async fn handle_client_connection(
             tok.cancel();
         }
     }
-    writer_shutdown.cancel();
+    conn_shutdown.cancel();
     drop(out_tx);
     drop(writer_handle.await);
     Ok(())
+}
+
+const fn is_terminal_server_frame(frame: &ServerFrame) -> bool {
+    matches!(
+        frame,
+        ServerFrame::CommandDone { .. }
+            | ServerFrame::JobDone { .. }
+            | ServerFrame::JobSubmitted { .. }
+            | ServerFrame::JobsList { .. }
+            | ServerFrame::JobCancelled { .. }
+            | ServerFrame::Status { .. }
+            | ServerFrame::ShutdownAck { .. }
+            | ServerFrame::Error { .. }
+    )
+}
+
+async fn write_server_frame_isolated<W>(
+    write_half: &mut W,
+    frame: &ServerFrame,
+    failed_reqs: &mut HashSet<u64>,
+    in_flight: &Mutex<HashMap<u64, CancellationToken>>,
+) -> Result<(), ()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let req_id_opt = frame.req_id();
+    if let Some(req_id) = req_id_opt
+        && failed_reqs.contains(&req_id)
+    {
+        if is_terminal_server_frame(frame) {
+            failed_reqs.remove(&req_id);
+        }
+        return Ok(());
+    }
+
+    match write_frame_typed(write_half, frame).await {
+        Ok(()) => Ok(()),
+        Err(FrameWriteError::Transport(io_err)) => {
+            tracing::warn!(
+                req_id = ?req_id_opt,
+                %io_err,
+                "daemon IPC transport write error; closing client session"
+            );
+            Err(())
+        }
+        Err(FrameWriteError::RejectedBeforeWrite(reason)) => {
+            tracing::warn!(
+                req_id = ?req_id_opt,
+                %reason,
+                "daemon outgoing frame rejected before write; failing only the originating request"
+            );
+            let Some(req_id) = req_id_opt else {
+                return Ok(());
+            };
+            if let Some(tok) = in_flight.lock().await.get(&req_id) {
+                tok.cancel();
+            }
+            let fallback = match frame {
+                ServerFrame::Event { .. } => {
+                    failed_reqs.insert(req_id);
+                    ServerFrame::CommandDone {
+                        req_id,
+                        ok: false,
+                        error: Some(reason),
+                    }
+                }
+                ServerFrame::JobEvent { .. } => {
+                    failed_reqs.insert(req_id);
+                    ServerFrame::Error {
+                        req_id: Some(req_id),
+                        message: reason,
+                    }
+                }
+                ServerFrame::CommandDone { .. } => ServerFrame::CommandDone {
+                    req_id,
+                    ok: false,
+                    error: Some(reason),
+                },
+                _ => ServerFrame::Error {
+                    req_id: Some(req_id),
+                    message: reason,
+                },
+            };
+            match write_frame_typed(write_half, &fallback).await {
+                Ok(()) => Ok(()),
+                Err(FrameWriteError::Transport(io_err)) => {
+                    tracing::warn!(
+                        req_id,
+                        %io_err,
+                        "daemon IPC transport write error sending frame rejection; closing client session"
+                    );
+                    Err(())
+                }
+                Err(FrameWriteError::RejectedBeforeWrite(inner_reason)) => {
+                    tracing::warn!(
+                        req_id,
+                        reason = %inner_reason,
+                        "unexpected rejection writing minimal error frame"
+                    );
+                    Ok(())
+                }
+            }
+        }
+    }
 }
 
 async fn execute_command_on_server(

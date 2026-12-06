@@ -2268,7 +2268,45 @@ fn render_updates_about_tab<S: GuiHost>(
     layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
+    let k = &theme.kit;
     let lang = state.active_lang();
+    let draft = &state.settings_draft;
+
+    let mut update_pref_rows = vec![setting_row(
+        theme,
+        "settings-row-auto-check-updates",
+        tr(lang, "settings.auto_check_updates"),
+        Some(tr(lang, "settings.auto_check_updates_desc").to_string()),
+        Switch::new(draft.auto_check_updates)
+            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleAutoCheckUpdates);
+            })
+            .build(k)
+            .label(tr(lang, "settings.auto_check_updates"))
+            .key("settings-auto-check-updates-switch"),
+    )];
+    if let Some(skipped) = &state.config.skipped_update_version {
+        update_pref_rows.push(setting_row(
+            theme,
+            "settings-row-skipped-update-version",
+            tr(lang, "settings.skipped_update_version"),
+            Some(format!("v{skipped}")),
+            Button::new(tr(lang, "settings.clear_skipped_version_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ResetSkippedUpdateVersion);
+                })
+                .build(k)
+                .key("settings-clear-skipped-version-btn"),
+        ));
+    }
+    let update_prefs_group = grouped_section(
+        theme,
+        "settings-update-prefs",
+        tr(lang, "update.tab_title"),
+        update_pref_rows,
+    );
 
     let update_el = update::render(host, state, theme, cx, layer, dispatch);
 
@@ -2402,6 +2440,7 @@ fn render_updates_about_tab<S: GuiHost>(
         .w_full()
         .min_w(0.0)
         .gap(16.0)
+        .child(update_prefs_group)
         .child(update_el)
         .child(env_card)
         .child(about_card)

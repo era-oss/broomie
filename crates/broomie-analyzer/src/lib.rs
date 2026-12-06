@@ -24,13 +24,16 @@ pub mod upgrade;
 
 pub use browser_extensions::{BrowserExtensionInfo, list_browser_extensions};
 pub use btrfs::{
-    BtrfsBalanceStatus, BtrfsMetadataAllocation, BtrfsMountEntry, BtrfsSubvolumeEntry,
-    BtrfsVolumeAudit, SnapperConfigSummary, SnapperSnapshotEntry,
-    collect_btrfs_hidden_space_insights_from_audit, collect_live_btrfs_hidden_space_insights,
-    format_btrfs_binary_bytes, parse_btrfs_balance_status, parse_btrfs_subvolume_list_output,
+    BtrfsBalanceStatus, BtrfsMetadataAllocation, BtrfsMountEntry, BtrfsResizeSlack,
+    BtrfsSubvolumeEntry, BtrfsUsageMetrics, BtrfsUuidMount, BtrfsVolumeAudit, SnapperConfigSummary,
+    SnapperSnapshotEntry, collect_btrfs_hidden_space_insights_from_audit,
+    collect_live_btrfs_hidden_space_insights, collect_writable_btrfs_uuid_mounts,
+    collect_writable_btrfs_uuid_mounts_from_roots, format_btrfs_binary_bytes,
+    parse_btrfs_balance_status, parse_btrfs_subvolume_list_output, parse_btrfs_usage_bytes,
     parse_mountinfo_btrfs_mounts, parse_snapper_config, parse_snapper_list_output,
-    probe_btrfs_volume_audit, probe_btrfs_volume_audit_from_roots,
-    read_btrfs_metadata_allocation_at, read_snapper_configs_in, resolve_btrfs_sysfs_uuid_in,
+    probe_btrfs_resize_slack, probe_btrfs_resize_slack_from_roots, probe_btrfs_volume_audit,
+    probe_btrfs_volume_audit_from_roots, read_btrfs_metadata_allocation_at,
+    read_snapper_configs_in, resolve_btrfs_sysfs_uuid_in,
 };
 pub use disk_snapshot::{
     DiskPathDelta, DiskSnapshotDiff, NcduExportError, diff_disk_snapshots, export_ncdu_json,
@@ -40,11 +43,11 @@ pub use disk_snapshot::{
 pub use disk_tree::query_apfs_clone_info;
 pub use disk_tree::{
     ApfsCloneInfo, ApfsCloneTracker, DiskScanProgress, DiskTreeCloudStats, DiskTreeNode,
-    HiddenSpaceInsight, LargeFileEntry, LargeOldFilter, MftRecordEntry, NtfsBootSector,
-    NtfsDataRun, build_disk_tree_from_mft_records, collect_hidden_space_insights,
-    find_large_old_files, parse_mft_data_runs, parse_mft_records_from_slice,
-    parse_ntfs_boot_sector, scan_disk_tree, scan_disk_tree_with_cloud_stats,
-    scan_disk_tree_with_progress,
+    HiddenSpaceInsight, LargeFileEntry, LargeOldFilter, MAX_IPC_DISK_TREE_NODES, MftRecordEntry,
+    NtfsBootSector, NtfsDataRun, build_disk_tree_from_mft_records, collect_hidden_space_insights,
+    compact_disk_tree_for_ipc, count_disk_tree_nodes, find_large_old_files, parse_mft_data_runs,
+    parse_mft_records_from_slice, parse_ntfs_boot_sector, scan_disk_tree,
+    scan_disk_tree_with_cloud_stats, scan_disk_tree_with_progress,
 };
 pub use duplicates::{
     DuplicateGroup, DuplicateReport, HygieneScanReport, find_duplicates, find_empty_and_broken,

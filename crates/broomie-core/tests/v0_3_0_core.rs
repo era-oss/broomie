@@ -104,6 +104,8 @@ fn f02_safety_guard_cloud_dehydrate_validates_symlinks_dry_run_and_audits() {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 

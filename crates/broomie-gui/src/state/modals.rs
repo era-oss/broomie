@@ -1,14 +1,16 @@
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use broomie_core::analyzer::{AppRemnant, BasketItem, DedupeAction, InstalledApp, UpgradePlan};
-use broomie_core::cleaners::CleanItem;
+use broomie_core::cleaners::{CleanItem, GitRepoOptimizeRequest, ProjectActivityStatus};
 use broomie_core::monitor::ReapAction;
 use broomie_core::platform::{ElevationPlan, OsKind, PlatformProfile, PrivilegeLevel};
 use broomie_core::recovery::ConflictPolicy;
 use broomie_core::{
-    DeletionMode, HiddenSpaceInsightAction, Language, OptimizationAction,
-    OptimizationRecommendation, SlimCandidate, UpdateCheckResult, UpdateMethod,
-    build_slim_execution_plan, build_touchid_elevation_plan, render_sudo_local_with_tid,
+    ActiveCleanBlockersReport, DeletionMode, HiddenSpaceInsightAction, Language,
+    OptimizationAction, OptimizationRecommendation, QuitBlockingReport, QuitProcessTarget,
+    SlimCandidate, UpdateCheckResult, UpdateMethod, build_slim_execution_plan,
+    build_touchid_elevation_plan, render_sudo_local_with_tid,
 };
 use broomie_i18n::tr;
 use serde::{Deserialize, Serialize};
@@ -52,7 +54,13 @@ pub enum GuiConfirmAction {
         items: Vec<CleanItem>,
         dirty_names: Vec<String>,
         unmerged_names: Vec<String>,
+        untracked_names: Vec<String>,
         mode: DeletionMode,
+    },
+    OptimizeGitRepos {
+        targets: Vec<GitRepoOptimizeRequest>,
+        dry_run: bool,
+        estimated_git_bytes: u64,
     },
     CleanMediaDuplicates {
         items: Vec<CleanItem>,
@@ -202,7 +210,338 @@ pub struct GuiConfirmModal {
     pub action: GuiConfirmAction,
 }
 
+/// Pre-clean popup modal listing running applications/processes locking selected cleanup items.
+#[derive(Debug, Clone)]
+pub struct GuiRunningAppsModal {
+    pub pending_action: GuiConfirmAction,
+    pub allow_nested_project_markers: bool,
+    pub report: ActiveCleanBlockersReport,
+    pub selected_group_keys: BTreeSet<String>,
+    pub busy: bool,
+    pub last_quit_report: Option<QuitBlockingReport>,
+    pub status_error: Option<String>,
+}
+
+impl GuiRunningAppsModal {
+    /// Constructs a [`GuiRunningAppsModal`] selecting all terminable groups by default.
+    pub fn from_report(
+        pending_action: GuiConfirmAction,
+        allow_nested_project_markers: bool,
+        report: ActiveCleanBlockersReport,
+    ) -> Self {
+        let selected_group_keys = report
+            .groups
+            .iter()
+            .filter(|g| g.terminable)
+            .map(|g| g.group_key.clone())
+            .collect();
+        Self {
+            pending_action,
+            allow_nested_project_markers,
+            report,
+            selected_group_keys,
+            busy: false,
+            last_quit_report: None,
+            status_error: None,
+        }
+    }
+
+    /// Toggles selection of a terminable blocking process group.
+    pub fn toggle_group(&mut self, group_key: &str) {
+        let terminable = self
+            .report
+            .groups
+            .iter()
+            .any(|g| g.group_key == group_key && g.terminable);
+        if !terminable {
+            return;
+        }
+        if !self.selected_group_keys.remove(group_key) {
+            self.selected_group_keys.insert(group_key.to_string());
+        }
+    }
+
+    /// Updates the live blocker report while preserving user selections for previously known
+    /// groups (including explicit deselections) and auto-selecting only newly appeared groups.
+    pub fn refresh_report(&mut self, report: ActiveCleanBlockersReport) {
+        let previous_keys: BTreeSet<&str> = self
+            .report
+            .groups
+            .iter()
+            .map(|g| g.group_key.as_str())
+            .collect();
+        let valid_terminable: BTreeSet<String> = report
+            .groups
+            .iter()
+            .filter(|g| g.terminable)
+            .map(|g| g.group_key.clone())
+            .collect();
+        let mut next_selected: BTreeSet<String> = self
+            .selected_group_keys
+            .intersection(&valid_terminable)
+            .cloned()
+            .collect();
+        for key in &valid_terminable {
+            if !previous_keys.contains(key.as_str()) {
+                next_selected.insert(key.clone());
+            }
+        }
+        self.selected_group_keys = next_selected;
+
+        let active_pids: BTreeSet<u32> = report
+            .groups
+            .iter()
+            .flat_map(|g| g.processes.iter().map(|p| p.pid))
+            .collect();
+        let mut next_error = None;
+        if let Some(prev_quit) = &mut self.last_quit_report {
+            prev_quit
+                .still_running
+                .retain(|p| active_pids.contains(&p.pid));
+            prev_quit
+                .failed
+                .retain(|(pid, _)| active_pids.contains(pid));
+            next_error = format_quit_failures(&prev_quit.failed);
+            if prev_quit.still_running.is_empty() && prev_quit.failed.is_empty() {
+                self.last_quit_report = None;
+            }
+        }
+
+        self.report = report;
+        self.busy = false;
+        self.status_error = next_error;
+    }
+
+    /// Applies the outcome of a terminate/force-quit attempt while surfacing per-PID errors.
+    pub fn apply_quit_report(&mut self, report: QuitBlockingReport) {
+        self.status_error = format_quit_failures(&report.failed);
+        self.last_quit_report = Some(report);
+        self.busy = false;
+    }
+
+    /// Collects verified `(pid, name, start_time_secs)` targets across all checked terminable groups.
+    pub fn selected_quit_targets(&self) -> Vec<QuitProcessTarget> {
+        let mut out = Vec::new();
+        let mut seen_pids = BTreeSet::new();
+        for group in &self.report.groups {
+            if !group.terminable || !self.selected_group_keys.contains(&group.group_key) {
+                continue;
+            }
+            for proc_info in &group.processes {
+                if seen_pids.insert(proc_info.pid) {
+                    out.push(QuitProcessTarget {
+                        pid: proc_info.pid,
+                        name: proc_info.name.clone(),
+                        start_time_secs: proc_info.start_time_secs,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `true` when the last quit attempt reported surviving (`still_running`) or failed processes.
+    pub fn has_still_running_after_quit(&self) -> bool {
+        self.last_quit_report
+            .as_ref()
+            .is_some_and(|r| !r.still_running.is_empty() || !r.failed.is_empty())
+    }
+}
+
+fn format_quit_failures(failed: &[(u32, String)]) -> Option<String> {
+    if failed.is_empty() {
+        return None;
+    }
+    let summary: Vec<String> = failed
+        .iter()
+        .take(3)
+        .map(|(pid, reason)| format!("PID {pid}: {reason}"))
+        .collect();
+    if failed.len() > 3 {
+        Some(format!(
+            "{} (+{} more)",
+            summary.join("; "),
+            failed.len() - 3
+        ))
+    } else {
+        Some(summary.join("; "))
+    }
+}
+
+/// Preflight safety inspection state attached to [`GuiConfirmAction::CleanCollectorBasket`].
+#[derive(Debug, Clone, Default)]
+pub struct BasketRiskReviewState {
+    pub scanning: bool,
+    pub reports: Vec<broomie_core::BasketItemRiskReport>,
+    pub error: Option<String>,
+}
+
+impl BasketRiskReviewState {
+    /// Returns `true` when any staged item contains nested `.git`/`.env*` markers or hit scan truncation.
+    pub fn has_nested_project_markers_or_truncated(&self) -> bool {
+        self.reports
+            .iter()
+            .any(|r| r.has_nested_project_markers() || r.scan_truncated)
+    }
+
+    /// Returns `true` when at least one staged item is unconditionally hard-blocked.
+    pub fn any_hard_blocked(&self) -> bool {
+        self.reports.iter().any(|r| r.hard_blocked_reason.is_some())
+    }
+
+    /// Returns `true` when every staged item in `items` is hard-blocked.
+    pub fn all_hard_blocked(&self, items: &[BasketItem]) -> bool {
+        !items.is_empty()
+            && self.reports.len() == items.len()
+            && self.reports.iter().all(|r| r.hard_blocked_reason.is_some())
+    }
+
+    /// Looks up the preflight risk report matching `path`.
+    pub fn report_for_path(&self, path: &Path) -> Option<&broomie_core::BasketItemRiskReport> {
+        self.reports.iter().find(|r| r.path == path)
+    }
+
+    /// Returns `true` when preflight inspection succeeded without error and covers every `item`.
+    pub fn is_ready_for(&self, items: &[BasketItem]) -> bool {
+        !self.scanning
+            && self.error.is_none()
+            && !items.is_empty()
+            && self.reports.len() == items.len()
+            && items
+                .iter()
+                .all(|i| self.report_for_path(&i.path).is_some())
+    }
+}
+
 impl GuiConfirmAction {
+    /// Returns mutable/non-dry-run [`CleanItem`] slice when this action runs cleanup on `CleanItem`s.
+    pub fn clean_items_for_blocker_check(&self) -> Option<&[CleanItem]> {
+        match self {
+            Self::CleanItems { items, mode, .. }
+            | Self::CleanGitWorktrees { items, mode, .. }
+            | Self::CleanMediaDuplicates { items, mode }
+            | Self::CleanExactDuplicates { items, mode }
+            | Self::CleanHygiene { items, mode }
+            | Self::CleanBrokenFiles { items, mode }
+            | Self::CleanOrphans { items, mode }
+            | Self::CleanExternalVolume { items, mode }
+                if *mode != DeletionMode::DryRun =>
+            {
+                Some(items.as_slice())
+            }
+            Self::SmartCareApply {
+                items,
+                dry_run: false,
+            } => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when at least one item in this live clean action carries a process guard
+    /// (`guard_process_names`, scan-time `active_pids`, or `ProjectActivityStatus::Active`).
+    pub fn items_might_have_blockers(&self) -> bool {
+        self.clean_items_for_blocker_check().is_some_and(|items| {
+            items.iter().any(|item| {
+                !item.guard_process_names.is_empty()
+                    || !item.active_pids.is_empty()
+                    || matches!(item.activity, Some(ProjectActivityStatus::Active { .. }))
+            })
+        })
+    }
+
+    /// Clones this clean action excluding any item whose ID is in `excluded_ids`, returning
+    /// `None` if no items remain.
+    pub fn filter_excluding_item_ids(&self, excluded_ids: &[String]) -> Option<Self> {
+        let excluded: BTreeSet<&str> = excluded_ids.iter().map(String::as_str).collect();
+        let filter_vec = |items: &[CleanItem]| -> Vec<CleanItem> {
+            items
+                .iter()
+                .filter(|item| !excluded.contains(item.id.as_str()))
+                .cloned()
+                .collect()
+        };
+        match self {
+            Self::CleanItems {
+                section,
+                items,
+                mode,
+            } => {
+                let filtered = filter_vec(items);
+                (!filtered.is_empty()).then_some(Self::CleanItems {
+                    section: *section,
+                    items: filtered,
+                    mode: *mode,
+                })
+            }
+            Self::CleanGitWorktrees {
+                items,
+                dirty_names,
+                unmerged_names,
+                untracked_names,
+                mode,
+            } => {
+                let filtered = filter_vec(items);
+                (!filtered.is_empty()).then_some(Self::CleanGitWorktrees {
+                    items: filtered,
+                    dirty_names: dirty_names.clone(),
+                    unmerged_names: unmerged_names.clone(),
+                    untracked_names: untracked_names.clone(),
+                    mode: *mode,
+                })
+            }
+            Self::CleanMediaDuplicates { items, mode } => {
+                let filtered = filter_vec(items);
+                (!filtered.is_empty()).then_some(Self::CleanMediaDuplicates {
+                    items: filtered,
+                    mode: *mode,
+                })
+            }
+            Self::CleanExactDuplicates { items, mode } => {
+                let filtered = filter_vec(items);
+                (!filtered.is_empty()).then_some(Self::CleanExactDuplicates {
+                    items: filtered,
+                    mode: *mode,
+                })
+            }
+            Self::CleanHygiene { items, mode } => {
+                let filtered = filter_vec(items);
+                (!filtered.is_empty()).then_some(Self::CleanHygiene {
+                    items: filtered,
+                    mode: *mode,
+                })
+            }
+            Self::CleanBrokenFiles { items, mode } => {
+                let filtered = filter_vec(items);
+                (!filtered.is_empty()).then_some(Self::CleanBrokenFiles {
+                    items: filtered,
+                    mode: *mode,
+                })
+            }
+            Self::CleanOrphans { items, mode } => {
+                let filtered = filter_vec(items);
+                (!filtered.is_empty()).then_some(Self::CleanOrphans {
+                    items: filtered,
+                    mode: *mode,
+                })
+            }
+            Self::CleanExternalVolume { items, mode } => {
+                let filtered = filter_vec(items);
+                (!filtered.is_empty()).then_some(Self::CleanExternalVolume {
+                    items: filtered,
+                    mode: *mode,
+                })
+            }
+            Self::SmartCareApply { items, dry_run } => {
+                let filtered = filter_vec(items);
+                (!filtered.is_empty()).then_some(Self::SmartCareApply {
+                    items: filtered,
+                    dry_run: *dry_run,
+                })
+            }
+            other => Some(other.clone()),
+        }
+    }
+
     /// Returns `true` when executing this confirmed action requires administrator elevation.
     pub fn requires_elevation(
         &self,

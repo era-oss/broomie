@@ -41,6 +41,9 @@ pub(crate) fn is_daemon_ipc_disconnect_error(err: &BroomieError) -> bool {
         ),
         BroomieError::Other(msg) => {
             let lower = msg.to_ascii_lowercase();
+            if lower.contains("while mutating command was in flight") {
+                return false;
+            }
             lower.contains("daemon ipc connection closed")
                 || lower.contains("daemon execute response channel closed")
                 || lower.contains("daemon attach response channel closed")
@@ -192,6 +195,10 @@ impl GuiHost for RuneAppState {
 
     fn dispatch_action(&mut self, tx: &mut Tx, action: GuiAction) {
         dispatch_live(self, tx, action);
+    }
+
+    fn cancel_task_slot(&mut self, slot: crate::state::TaskSlot) {
+        self.cancel_slot(slot);
     }
 }
 
@@ -498,11 +505,13 @@ impl RuneAppState {
         let Some(ctrl) = self.backend.daemon_control() else {
             return;
         };
+        let backend = Arc::clone(&self.backend);
         let handle = self.app_handle.clone();
         self.rt_handle.spawn(async move {
             let status_res = ctrl.daemon_status().await;
             if let Err(err) = &status_res
                 && is_daemon_ipc_disconnect_error(err)
+                && !matches!(backend.runtime_info().mode, BackendMode::Daemon { .. })
             {
                 let msg = err.to_string();
                 handle.update(move |s: &mut RuneAppState, tx: &mut Tx| {
@@ -606,6 +615,8 @@ pub(crate) fn contextual_search_focus_key(gui: &GuiState) -> Option<&'static str
 
 fn has_blocking_modal_or_drawer(g: &GuiState) -> bool {
     g.confirm_modal.is_some()
+        || g.running_apps_modal.is_some()
+        || g.update_available_modal.is_some()
         || g.elevation_prompt.is_some()
         || g.onboarding_open
         || g.jobs_drawer_open
@@ -684,6 +695,14 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
             dispatch(host, tx, GuiAction::ConfirmModalCancel);
             return true;
         }
+        if g.running_apps_modal.is_some() {
+            dispatch(host, tx, GuiAction::RunningAppsCancel);
+            return true;
+        }
+        if g.update_available_modal.is_some() {
+            dispatch(host, tx, GuiAction::RemindLaterUpdatePopup);
+            return true;
+        }
         if let Some(prompt) = &g.elevation_prompt {
             if !prompt.submitting {
                 dispatch(host, tx, GuiAction::CancelElevation);
@@ -726,6 +745,8 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
 
     // `⌘1..8` (`Ctrl+1..8` on Linux/Windows) switch directly among the 8 top-level hubs.
     if host.gui().confirm_modal.is_none()
+        && host.gui().running_apps_modal.is_none()
+        && host.gui().update_available_modal.is_none()
         && host.gui().elevation_prompt.is_none()
         && !host.gui().onboarding_open
     {
@@ -750,6 +771,8 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
     }
 
     let no_overlay_blocking = g.confirm_modal.is_none()
+        && g.running_apps_modal.is_none()
+        && g.update_available_modal.is_none()
         && g.elevation_prompt.is_none()
         && !g.command_palette.open
         && !g.jobs_drawer_open

@@ -474,6 +474,8 @@ impl CleanerModule for MacosSystemCleaner {
                     requires_elevation: cand.requires_elevation,
                     active_pids: Vec::new(),
                     activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
                     notes: cand.notes,
                 });
             }

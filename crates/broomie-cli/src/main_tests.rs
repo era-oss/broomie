@@ -2230,6 +2230,8 @@ async fn dev_sweep_days_inspects_rust_target_roots() {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: Some(broomie_core::cleaners::ProjectActivityStatus::Recent { idle_days: 1 }),
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -6090,6 +6092,8 @@ async fn v0_3_0_cloud_summary_and_dehydrate() {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     }];
     let cloud_backend = Arc::new(probe);
@@ -9020,4 +9024,30 @@ fn cli_analyze_btrfs_audit_and_optimize_paccache_dry_run_helpers() {
     assert!(btrfs_detail.contains("manual-only"));
     assert!(btrfs_detail.contains("btrfs balance start -musage=50 /"));
     assert!(btrfs_detail.contains("btrfs balance status /"));
+
+    let btrfs_home_detail = crate::commands::optimize::format_optimize_dry_run_detail(
+        "opt.storage.btrfs_metadata_balance:/home",
+        &[],
+        "btrfs balance start -musage=50 /home",
+        None,
+    );
+    assert!(btrfs_home_detail.contains("btrfs balance status /home"));
+
+    let btrfs_health_detail = crate::commands::optimize::format_optimize_dry_run_detail(
+        "opt.storage.btrfs_health:/mnt/pool",
+        &[],
+        "btrfs balance start -dusage=50 -musage=50 /mnt/pool",
+        None,
+    );
+    assert!(btrfs_health_detail.contains("heavy-I/O"));
+    assert!(btrfs_health_detail.contains("btrfs balance status /mnt/pool"));
+
+    let btrfs_resize_detail = crate::commands::optimize::format_optimize_dry_run_detail(
+        "opt.storage.btrfs_resize_max",
+        &[],
+        "btrfs filesystem resize max /",
+        None,
+    );
+    assert!(btrfs_resize_detail.contains("btrfs balance status /"));
+    assert!(btrfs_resize_detail.contains("fstrim -v /"));
 }

@@ -766,6 +766,8 @@ fn make_cli_item(
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: Some(notes.to_string()),
     }
 }

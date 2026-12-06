@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use broomie_platform::{PlatformProfile, ProcessInfo, SupportStatus};
+use broomie_platform::{
+    PlatformProfile, ProcessInfo, SupportStatus, collect_mount_points_under,
+    is_container_or_vm_storage_path, is_read_only_filesystem, path_device_id,
+};
 use chrono::{DateTime, Utc};
 use jwalk::WalkDirGeneric;
 use rayon::prelude::*;
@@ -227,10 +230,11 @@ impl CleanerModule for HomeProjectScanner {
             .root_override
             .clone()
             .unwrap_or_else(|| ctx.paths.home.clone());
-        if !is_real_dir(&scan_root) {
+        if !is_real_dir(&scan_root) || is_read_only_filesystem(&scan_root) {
             return Ok(Vec::new());
         }
 
+        let home_dir = ctx.paths.home.clone();
         let processes = list_processes_blocking_safe(ctx.inspector)?;
         let excludes: Vec<String> = ctx.excludes.to_vec();
         let idle_threshold = ctx.idle_days_threshold;
@@ -239,21 +243,36 @@ impl CleanerModule for HomeProjectScanner {
         let cancel_bg = cancel.clone();
 
         run_blocking_scan(move || {
-            let mut artifacts = collect_project_artifacts(&scan_root, &excludes, &cancel_bg)?;
+            let mut artifacts = collect_project_artifacts(
+                &scan_root,
+                Some(&home_dir),
+                &excludes,
+                &cancel_bg,
+            )?;
 
             for wt_rel in AGENT_WORKTREE_ROOTS {
                 if cancel_bg.is_cancelled() {
                     return Err(CleanerError::Cancelled);
                 }
                 let wt_root = scan_root.join(wt_rel);
-                if is_real_dir(&wt_root) && !is_excluded(&wt_root, &excludes) {
-                    artifacts.extend(collect_project_artifacts(&wt_root, &excludes, &cancel_bg)?);
+                if is_real_dir(&wt_root)
+                    && !is_excluded(&wt_root, &excludes)
+                    && !is_read_only_filesystem(&wt_root)
+                {
+                    artifacts.extend(collect_project_artifacts(
+                        &wt_root,
+                        Some(&home_dir),
+                        &excludes,
+                        &cancel_bg,
+                    )?);
                 }
             }
 
             let mut seen_artifacts = HashSet::new();
             artifacts.retain(|a| {
                 !is_protected_cleaner_target(&a.artifact_path)
+                    && !is_container_or_vm_storage_path(&a.artifact_path, Some(&home_dir))
+                    && !is_read_only_filesystem(&a.artifact_path)
                     && seen_artifacts.insert(a.artifact_path.clone())
             });
 
@@ -391,6 +410,7 @@ impl CleanerModule for HomeProjectScanner {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "artifact".to_string());
 
+                    let guard_label = format!("Build process in {project_name}");
                     let mut emitted = vec![CleanItem {
                         id: make_item_id("dev.projects", &art.artifact_path.to_string_lossy()),
                         cleaner_id: "dev.projects".to_string(),
@@ -406,6 +426,8 @@ impl CleanerModule for HomeProjectScanner {
                         requires_elevation: None,
                         active_pids: active_pids.clone(),
                         activity: Some(activity),
+                        guard_process_names: Vec::new(),
+                        guard_app_label: Some(guard_label.clone()),
                         notes,
                     }];
 
@@ -417,9 +439,15 @@ impl CleanerModule for HomeProjectScanner {
                         )? {
                             if is_excluded(&sweep_item.path, &excludes)
                                 || is_protected_cleaner_target(&sweep_item.path)
+                                || is_container_or_vm_storage_path(
+                                    &sweep_item.path,
+                                    Some(&home_dir),
+                                )
+                                || is_read_only_filesystem(&sweep_item.path)
                             {
                                 continue;
                             }
+                            sweep_item.guard_app_label = Some(guard_label.clone());
                             if !active_pids.is_empty() {
                                 sweep_item.active_pids = active_pids.clone();
                                 sweep_item.selected_by_default = false;
@@ -464,12 +492,14 @@ impl CleanerModule for HomeProjectScanner {
 
 fn collect_project_artifacts(
     root: &Path,
+    home: Option<&Path>,
     excludes: &[String],
     cancel: &CancellationToken,
 ) -> Result<Vec<DetectedArtifact>, CleanerError> {
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     match collect_project_artifacts_with_parallelism(
         root,
+        home,
         excludes,
         cancel,
         jwalk::Parallelism::RayonNewPool(threads),
@@ -483,6 +513,7 @@ fn collect_project_artifacts(
             );
             collect_project_artifacts_with_parallelism(
                 root,
+                home,
                 excludes,
                 cancel,
                 jwalk::Parallelism::Serial,
@@ -494,18 +525,25 @@ fn collect_project_artifacts(
 
 fn collect_project_artifacts_with_parallelism(
     root: &Path,
+    home: Option<&Path>,
     excludes: &[String],
     cancel: &CancellationToken,
     parallelism: jwalk::Parallelism,
 ) -> Result<Vec<DetectedArtifact>, CleanerError> {
-    if !is_real_dir(root) {
+    if !is_real_dir(root)
+        || is_read_only_filesystem(root)
+        || is_container_or_vm_storage_path(root, home)
+    {
         return Ok(Vec::new());
     }
 
+    let root_dev = path_device_id(root);
+    let child_mounts = Arc::new(collect_mount_points_under(root));
     let collected: Arc<Mutex<Vec<DetectedArtifact>>> = Arc::new(Mutex::new(Vec::new()));
     let collected_cb = Arc::clone(&collected);
     let excludes_owned: Vec<String> = excludes.to_vec();
     let root_owned = root.to_path_buf();
+    let home_owned = home.map(Path::to_path_buf);
 
     let walker = WalkDirGeneric::<(Option<PathBuf>, ())>::new(root)
         .parallelism(parallelism)
@@ -516,7 +554,11 @@ fn collect_project_artifacts_with_parallelism(
             if depth.is_none() {
                 return;
             }
-            if dir_path != root_owned && is_excluded(dir_path, &excludes_owned) {
+            if dir_path != root_owned
+                && (is_excluded(dir_path, &excludes_owned)
+                    || is_protected_cleaner_target(dir_path)
+                    || is_container_or_vm_storage_path(dir_path, home_owned.as_deref()))
+            {
                 for child in children.iter_mut().flatten() {
                     child.read_children = None;
                 }
@@ -652,6 +694,8 @@ fn collect_project_artifacts_with_parallelism(
             if dir_path != root_owned
                 && has_cachedir_tag
                 && !is_protected_cleaner_target(dir_path)
+                && !is_container_or_vm_storage_path(dir_path, home_owned.as_deref())
+                && !is_read_only_filesystem(dir_path)
                 && is_valid_cachedir_tag(&dir_path.join("CACHEDIR.TAG"))
             {
                 if let Ok(mut guard) = collected_cb.lock() {
@@ -683,6 +727,9 @@ fn collect_project_artifacts_with_parallelism(
                 let child_path = child.path();
                 if is_excluded(&child_path, &excludes_owned)
                     || is_protected_cleaner_target(&child_path)
+                    || is_container_or_vm_storage_path(&child_path, home_owned.as_deref())
+                    || child_mounts.contains(&child_path)
+                    || !is_same_device_dir(child.metadata(), root_dev)
                 {
                     child.read_children = None;
                     continue;
@@ -701,30 +748,59 @@ fn collect_project_artifacts_with_parallelism(
                 } else if has_node
                     && matches!(
                         name.as_str(),
-                        "node_modules" | ".next" | ".turbo" | ".vite" | ".svelte-kit" | ".astro"
+                        "node_modules" | ".next" | ".vite" | ".svelte-kit" | ".astro"
                     )
                 {
                     artifact_label = Some(match name.as_str() {
                         "node_modules" => "Node dependencies",
                         ".next" => "Next.js build cache",
-                        ".turbo" => "Turborepo cache",
                         ".svelte-kit" => "SvelteKit build cache",
                         ".astro" => "Astro build cache",
                         _ => "Vite cache",
                     });
-                } else if name == ".turbo" && (has_turbo || is_real_dir(&child_path.join("cache")))
+                } else if name == ".turbo"
+                    && (has_node || has_turbo || is_real_dir(&child_path.join("cache")))
                 {
-                    artifact_label = Some("Turborepo cache");
+                    let cache_path = child_path.join("cache");
+                    if is_safe_subartifact_dir(
+                        &cache_path,
+                        root_dev,
+                        &child_mounts,
+                        &excludes_owned,
+                        home_owned.as_deref(),
+                    ) {
+                        artifact_label = Some("Turborepo cache");
+                        artifact_risk = RiskLevel::Safe;
+                        artifact_path_override = Some(cache_path);
+                    }
                 } else if (has_node || has_angular)
                     && name == ".angular"
-                    && child_path.join("cache").is_dir()
+                    && is_real_dir(&child_path.join("cache"))
                 {
-                    artifact_label = Some("Angular CLI cache");
-                    artifact_path_override = Some(child_path.join("cache"));
+                    let cache_path = child_path.join("cache");
+                    if is_safe_subartifact_dir(
+                        &cache_path,
+                        root_dev,
+                        &child_mounts,
+                        &excludes_owned,
+                        home_owned.as_deref(),
+                    ) {
+                        artifact_label = Some("Angular CLI cache");
+                        artifact_path_override = Some(cache_path);
+                    }
                 } else if name == ".moon" && is_real_dir(&child_path.join("cache")) {
-                    artifact_label = Some("Moonrepo build cache");
-                    artifact_risk = RiskLevel::Safe;
-                    artifact_path_override = Some(child_path.join("cache"));
+                    let cache_path = child_path.join("cache");
+                    if is_safe_subartifact_dir(
+                        &cache_path,
+                        root_dev,
+                        &child_mounts,
+                        &excludes_owned,
+                        home_owned.as_deref(),
+                    ) {
+                        artifact_label = Some("Moonrepo build cache");
+                        artifact_risk = RiskLevel::Safe;
+                        artifact_path_override = Some(cache_path);
+                    }
                 } else if name == ".nx" {
                     let _ = has_nx;
                     for (sub_name, sub_label) in [
@@ -732,10 +808,13 @@ fn collect_project_artifacts_with_parallelism(
                         ("workspace-data", "Nx workspace data cache"),
                     ] {
                         let sub_path = child_path.join(sub_name);
-                        if is_real_dir(&sub_path)
-                            && !is_excluded(&sub_path, &excludes_owned)
-                            && !is_protected_cleaner_target(&sub_path)
-                        {
+                        if is_safe_subartifact_dir(
+                            &sub_path,
+                            root_dev,
+                            &child_mounts,
+                            &excludes_owned,
+                            home_owned.as_deref(),
+                        ) {
                             local_detected.push(DetectedArtifact {
                                 project_dir: artifact_project_dir.clone(),
                                 artifact_path: sub_path,
@@ -836,21 +915,24 @@ fn collect_project_artifacts_with_parallelism(
                 }
 
                 if let Some(label) = artifact_label {
+                    let has_override = artifact_path_override.is_some();
                     let target_path = artifact_path_override.unwrap_or(child_path);
-                    local_detected.push(DetectedArtifact {
-                        project_dir: artifact_project_dir,
-                        artifact_path: target_path,
-                        label: label.to_string(),
-                        risk: artifact_risk,
-                        manifest_paths: manifests.clone(),
-                        is_rust_target,
-                    });
+                    if has_override || !is_read_only_filesystem(&target_path) {
+                        local_detected.push(DetectedArtifact {
+                            project_dir: artifact_project_dir,
+                            artifact_path: target_path,
+                            label: label.to_string(),
+                            risk: artifact_risk,
+                            manifest_paths: manifests.clone(),
+                            is_rust_target,
+                        });
+                    }
                     // Skip recursion inside matched artifact directories.
                     child.read_children = None;
                     continue;
                 }
 
-                if should_prune_dir(&child_path, &name) {
+                if should_prune_dir(&child_path, &name, home_owned.as_deref()) {
                     child.read_children = None;
                 }
             }
@@ -906,11 +988,55 @@ fn has_zig_cache_signature(dir: &Path) -> bool {
         || is_valid_cachedir_tag(&dir.join("CACHEDIR.TAG"))
 }
 
-fn should_prune_dir(path: &Path, name: &str) -> bool {
+fn is_same_device_dir(
+    meta_res: std::result::Result<std::fs::Metadata, jwalk::Error>,
+    root_dev: Option<u64>,
+) -> bool {
+    #[cfg(unix)]
+    if let Some(expected_dev) = root_dev {
+        use std::os::unix::fs::MetadataExt;
+        return meta_res
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.dev() == expected_dev);
+    }
+    #[cfg(not(unix))]
+    let _ = (meta_res, root_dev);
+    true
+}
+
+fn is_safe_subartifact_dir(
+    path: &Path,
+    root_dev: Option<u64>,
+    child_mounts: &HashSet<PathBuf>,
+    excludes: &[String],
+    home: Option<&Path>,
+) -> bool {
+    if !is_real_dir(path)
+        || is_excluded(path, excludes)
+        || is_protected_cleaner_target(path)
+        || is_container_or_vm_storage_path(path, home)
+        || child_mounts.contains(path)
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    if let Some(expected_dev) = root_dev
+        && path_device_id(path) != Some(expected_dev)
+    {
+        return false;
+    }
+    #[cfg(not(unix))]
+    let _ = root_dev;
+    !is_read_only_filesystem(path)
+}
+
+fn should_prune_dir(path: &Path, name: &str, home: Option<&Path>) -> bool {
     if path == Path::new("/mnt") || path.starts_with("/mnt/") {
         return true;
     }
     if name.starts_with('.') {
+        return true;
+    }
+    if is_container_or_vm_storage_path(path, home) {
         return true;
     }
     PRUNED_DIRS.contains(&name)
@@ -1032,6 +1158,7 @@ fn scan_recent_mtime_bounded(
     max_entries: usize,
     latest: &mut Option<SystemTime>,
 ) {
+    let root_dev = path_device_id(root);
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     let mut visited = 0usize;
 
@@ -1058,12 +1185,22 @@ fn scan_recent_mtime_bounded(
             {
                 update_latest(latest, mtime);
             }
-            if meta.is_dir()
-                && depth < max_depth
-                && !name_str.starts_with('.')
-                && !PRUNED_DIRS.contains(&name_str.as_ref())
-            {
-                stack.push((path, depth + 1));
+            if meta.is_dir() && depth < max_depth {
+                #[cfg(unix)]
+                if let Some(expected_dev) = root_dev {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.dev() != expected_dev {
+                        continue;
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = root_dev;
+                if !name_str.starts_with('.')
+                    && !PRUNED_DIRS.contains(&name_str.as_ref())
+                    && !is_container_or_vm_storage_path(&path, None)
+                {
+                    stack.push((path, depth + 1));
+                }
             }
         }
     }

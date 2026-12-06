@@ -10,8 +10,24 @@ use crate::events::{CoreCommand, CoreEvent};
 /// Current wire protocol version for the Broomie daemon NDJSON IPC channel.
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
 
-/// Maximum permitted size of a single NDJSON IPC frame (16 MiB).
-pub const MAX_DAEMON_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum permitted size of a single NDJSON IPC frame (64 MiB).
+pub const MAX_DAEMON_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// Typed write error separating pre-wire rejection (stream still healthy) from transport failure.
+#[derive(Debug)]
+pub(crate) enum FrameWriteError {
+    RejectedBeforeWrite(String),
+    Transport(std::io::Error),
+}
+
+impl From<FrameWriteError> for BroomieError {
+    fn from(err: FrameWriteError) -> Self {
+        match err {
+            FrameWriteError::RejectedBeforeWrite(msg) => Self::Other(msg),
+            FrameWriteError::Transport(io) => Self::Io(io),
+        }
+    }
+}
 
 /// Frontend kind reported during the daemon `Hello` handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +124,24 @@ pub enum ClientFrame {
     },
 }
 
+impl ClientFrame {
+    /// Returns the request ID associated with this client frame, if any.
+    #[must_use]
+    pub const fn req_id(&self) -> Option<u64> {
+        match self {
+            Self::Hello { .. } => None,
+            Self::Execute { req_id, .. }
+            | Self::Cancel { req_id }
+            | Self::SubmitJob { req_id, .. }
+            | Self::ListJobs { req_id }
+            | Self::AttachJob { req_id, .. }
+            | Self::CancelJob { req_id, .. }
+            | Self::DaemonStatus { req_id }
+            | Self::DaemonShutdown { req_id, .. } => Some(*req_id),
+        }
+    }
+}
+
 /// Daemon-to-client NDJSON frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -176,25 +210,64 @@ pub enum ServerFrame {
     },
 }
 
-/// Writes a single serialized NDJSON frame (newline-terminated) bounded by [`MAX_DAEMON_FRAME_BYTES`].
-pub async fn write_frame<W, T>(writer: &mut W, frame: &T) -> Result<(), BroomieError>
+impl ServerFrame {
+    /// Returns the request ID associated with this server frame, if any.
+    #[must_use]
+    pub const fn req_id(&self) -> Option<u64> {
+        match self {
+            Self::Welcome { .. } => None,
+            Self::Error { req_id, .. } => *req_id,
+            Self::Event { req_id, .. }
+            | Self::CommandDone { req_id, .. }
+            | Self::JobSubmitted { req_id, .. }
+            | Self::JobsList { req_id, .. }
+            | Self::JobEvent { req_id, .. }
+            | Self::JobDone { req_id, .. }
+            | Self::JobCancelled { req_id, .. }
+            | Self::Status { req_id, .. }
+            | Self::ShutdownAck { req_id, .. } => Some(*req_id),
+        }
+    }
+}
+
+/// Writes a single serialized NDJSON frame (newline-terminated), distinguishing pre-write framing
+/// rejection from transport I/O failures so callers can isolate oversized frames per request.
+pub(crate) async fn write_frame_typed<W, T>(
+    writer: &mut W,
+    frame: &T,
+) -> Result<(), FrameWriteError>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let mut line = serde_json::to_vec(frame)
-        .map_err(|e| BroomieError::Other(format!("failed to serialize daemon frame: {e}")))?;
+    let mut line = serde_json::to_vec(frame).map_err(|e| {
+        FrameWriteError::RejectedBeforeWrite(format!("failed to serialize daemon frame: {e}"))
+    })?;
     if line.len() >= MAX_DAEMON_FRAME_BYTES {
-        return Err(BroomieError::Other(format!(
+        return Err(FrameWriteError::RejectedBeforeWrite(format!(
             "daemon frame exceeds {} byte limit ({} bytes)",
             MAX_DAEMON_FRAME_BYTES,
             line.len()
         )));
     }
     line.push(b'\n');
-    writer.write_all(&line).await?;
-    writer.flush().await?;
+    writer
+        .write_all(&line)
+        .await
+        .map_err(FrameWriteError::Transport)?;
+    writer.flush().await.map_err(FrameWriteError::Transport)?;
     Ok(())
+}
+
+/// Writes a single serialized NDJSON frame (newline-terminated) bounded by [`MAX_DAEMON_FRAME_BYTES`].
+pub async fn write_frame<W, T>(writer: &mut W, frame: &T) -> Result<(), BroomieError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    write_frame_typed(writer, frame)
+        .await
+        .map_err(BroomieError::from)
 }
 
 /// Reads and deserializes one NDJSON frame, enforcing [`MAX_DAEMON_FRAME_BYTES`] before buffering.

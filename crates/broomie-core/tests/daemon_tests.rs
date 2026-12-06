@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
-use broomie_core::daemon::client::{connect_or_fallback_with_paths, connect_or_spawn_with_spawner};
+use broomie_core::daemon::client::{
+    connect_or_fallback_with_paths, connect_or_fallback_with_shared_spawner,
+    connect_or_spawn_with_shared_spawner, connect_or_spawn_with_spawner,
+};
 use broomie_core::daemon::protocol::{read_frame, write_frame};
 use broomie_core::daemon::server::{
     is_background_job_allowed, is_mutating_command, run_db_maintenance_once,
@@ -30,8 +33,8 @@ use broomie_core::{
     DaemonCoreBackend, DaemonEndpoint, DaemonServer, DaemonServerConfig, DaemonStatusInfo,
     DeletionMode, MAX_DAEMON_FRAME_BYTES, MockCoreBackend, OptimizationAction,
     OptimizationCategory, OptimizationRecommendation, OptimizationRisk, OptimizationSeverity,
-    OptimizationSummary, RealCoreBackend, ServerFrame, UpdatePackage, build_id, connect_existing,
-    daemon_protocol_schema, init_startup_exe, resolve_daemon_spawn_exe_with,
+    OptimizationSummary, RealCoreBackend, RecoveryTimings, ServerFrame, UpdatePackage, build_id,
+    connect_existing, daemon_protocol_schema, init_startup_exe, resolve_daemon_spawn_exe_with,
 };
 use chrono::Utc;
 use tempfile::TempDir;
@@ -1003,6 +1006,8 @@ async fn security_isolation_elevated_ipc_rejected_and_local_routing_plus_standal
         requires_elevation: Some(elev_plan.clone()),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -1580,6 +1585,8 @@ async fn create_disk_image_is_mutating_and_disconnect_fails_pending_and_new_rpcs
         }),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     let (elev_tx, _elev_rx) = mpsc::channel(8);
@@ -1868,6 +1875,90 @@ async fn newer_schema_db_degrades_gracefully_without_crashing_or_corrupting() {
         })
         .expect("query max version");
     assert_eq!(max_ver, future_version);
+
+    // Local elevated command via DaemonCoreBackend against a v9 DB also degrades cleanly
+    // without failing or mutating telemetry.db.
+    #[cfg(unix)]
+    {
+        let ep = isolated_endpoint(&tmp, "newer_schema_elevated");
+        let srv_sd = CancellationToken::new();
+        let srv_backend = Arc::new(
+            RealCoreBackend::new_with_paths(paths.clone()).expect("server backend degrades"),
+        );
+        let srv_handle = start_bound_server(ep.clone(), srv_backend, None, srv_sd.clone()).await;
+        let client = connect_existing(&ep, ClientKind::Gui)
+            .await
+            .expect("connect daemon")
+            .expect("daemon running");
+
+        let elev_item = CleanItem {
+            id: "elev-future-db".to_string(),
+            cleaner_id: "system.elev_future".to_string(),
+            label: "Elevated Future DB Item".to_string(),
+            path: tmp.path().join("missing_elev_target"),
+            allowed_root: None,
+            size_bytes: 128,
+            file_count: 1,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: Some(ElevationPlan {
+                tool: ElevationTool::Sudo,
+                command: "sudo".to_string(),
+                args: vec![
+                    "rm".to_string(),
+                    tmp.path().join("missing_elev_target").display().to_string(),
+                ],
+                description: "elevated future schema test".to_string(),
+                requires_tty: false,
+                target_program: "rm".to_string(),
+                target_args: vec![tmp.path().join("missing_elev_target").display().to_string()],
+                supports_password_stdin: false,
+            }),
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        client
+            .execute(
+                CoreCommand::CleanItemsElevated {
+                    items: vec![elev_item],
+                    mode: DeletionMode::DryRun,
+                    allow_active: false,
+                    credential: ElevationCredential::NativePrompt,
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("local elevated dry-run succeeds with newer schema db");
+        let mut seen_events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            seen_events.push(ev);
+        }
+        assert!(
+            seen_events
+                .iter()
+                .any(|ev| matches!(ev, CoreEvent::CleanCompleted(_))),
+            "expected CleanCompleted event from local elevated dry-run, got: {seen_events:?}"
+        );
+
+        drop(client);
+        srv_sd.cancel();
+        srv_handle.await.expect("join").expect("clean server exit");
+
+        let conn_after = rusqlite::Connection::open(&db_path).expect("reopen raw sqlite after");
+        let max_ver_after: i64 = conn_after
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .expect("query max version after");
+        assert_eq!(max_ver_after, future_version);
+    }
 }
 
 #[cfg(unix)]
@@ -1876,9 +1967,9 @@ async fn newer_daemon_version_or_schema_is_never_killed_by_older_client() {
     for (case_name, remote_version, remote_schema) in [
         ("newer_schema", "0.9.0", Some(LATEST_SCHEMA_VERSION + 1)),
         (
-            "exceeds_legacy_max_schema",
+            "newer_schema_current_semver",
             env!("CARGO_PKG_VERSION"),
-            Some(LEGACY_MAX_SCHEMA_VERSION + 1),
+            Some(LATEST_SCHEMA_VERSION + 1),
         ),
         ("newer_semver", "99.0.0", Some(LATEST_SCHEMA_VERSION)),
     ] {
@@ -2211,6 +2302,121 @@ async fn legacy_pre_squash_0_8_0_daemon_with_schema_v7_is_gracefully_replaced() 
     .expect("legacy 0.8.0 schema v7 daemon is replaced cleanly");
 
     old_srv_handle.await.expect("legacy server exited");
+    assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+    let status = client.daemon_status().await.expect("new daemon status");
+    assert_eq!(status.build_id, build_id());
+    assert_eq!(status.pid, std::process::id());
+
+    drop(client);
+    new_sd.cancel();
+    if let Some(j) = new_handle.lock().await.take() {
+        j.await.expect("join new").expect("clean new exit");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_v0_9_0_daemon_with_schema_v1_is_gracefully_replaced() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_paths, backend) = isolated_backend(&tmp);
+    let ep = isolated_endpoint(&tmp, "legacy_v1_090_replace");
+
+    let mut old_listener = DaemonListener::bind(&ep).await.expect("bind v0.9.0");
+    let old_ep = ep.clone();
+    let old_paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let old_srv_handle = tokio::spawn(async move {
+        let stream = old_listener.accept().await.expect("accept v0.9.0");
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+        let hello = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read hello")
+            .expect("hello");
+        assert!(matches!(hello, ClientFrame::Hello { .. }));
+
+        let welcome = ServerFrame::Welcome {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: "0.9.0".to_string(),
+            build_id: "core:0.9.0-squashed-v1".to_string(),
+            storage_schema_version: Some(1),
+            pid: 99_997,
+            uptime_secs: 7,
+            persistent: false,
+            idle_timeout_secs: Some(300),
+            active_jobs: 0,
+            active_mutating_tasks: 0,
+            socket_path: old_ep.socket_path.display().to_string(),
+            profile: Box::new(test_profile()),
+            config: Box::new(BroomieConfig::default()),
+            paths: Box::new(old_paths),
+            passwordless_elevation: false,
+        };
+        write_frame(&mut write_half, &welcome)
+            .await
+            .expect("write v0.9.0 welcome");
+
+        let shutdown_req = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read shutdown")
+            .expect("shutdown frame");
+        let req_id = match shutdown_req {
+            ClientFrame::DaemonShutdown { req_id, .. } => req_id,
+            other => panic!("expected DaemonShutdown, got {other:?}"),
+        };
+        write_frame(
+            &mut write_half,
+            &ServerFrame::ShutdownAck {
+                req_id,
+                accepted: true,
+                reason: "v0.9.0 daemon shutting down".to_string(),
+            },
+        )
+        .await
+        .expect("write shutdown ack");
+        old_listener.cleanup();
+        drop(old_listener);
+    });
+
+    let new_sd = CancellationToken::new();
+    let new_handle = Arc::new(tokio::sync::Mutex::new(None));
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let rt = tokio::runtime::Handle::current();
+
+    let cfg = DaemonClientConfig {
+        endpoint: ep.clone(),
+        client_kind: ClientKind::Gui,
+        auto_spawn: true,
+        idle_timeout_secs: None,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(3),
+    };
+    let spawns_c = Arc::clone(&spawn_count);
+    let new_sd_c = new_sd.clone();
+    let new_handle_c = Arc::clone(&new_handle);
+    let backend_c = Arc::clone(&backend);
+
+    let client = connect_or_spawn_with_spawner(cfg, build_id(), move |spawn_ep| {
+        spawns_c.fetch_add(1, Ordering::SeqCst);
+        let srv_cfg = DaemonServerConfig {
+            endpoint: spawn_ep.clone(),
+            idle_timeout_secs: None,
+            embed_sentinel: false,
+        };
+        let b = Arc::clone(&backend_c);
+        let s = new_sd_c.clone();
+        let nh = Arc::clone(&new_handle_c);
+        rt.spawn(async move {
+            let srv = DaemonServer::bind_with_options(srv_cfg, b, None, s)
+                .await
+                .expect("replacement bind succeeds");
+            *nh.lock().await = Some(tokio::spawn(async move { srv.serve().await }));
+        });
+        Ok(())
+    })
+    .await
+    .expect("0.9.0 schema v1 daemon is replaced cleanly");
+
+    old_srv_handle.await.expect("v0.9.0 server exited");
     assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
     let status = client.daemon_status().await.expect("new daemon status");
     assert_eq!(status.build_id, build_id());
@@ -2678,4 +2884,1086 @@ async fn prepare_daemon_waits_for_pid_exit_after_socket_unlink_and_escalates_on_
             (fake_pid_2, SignalKind::SigKill),
         ]
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn oversized_server_and_client_frames_are_isolated_per_request() {
+    use broomie_core::storage::AuditRecord;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let paths = StandardPaths::for_home(home);
+    let db = StorageDb::open(&paths.broomie_telemetry_db()).expect("open telemetry db");
+
+    // Seed 110 large audit records (~650 KiB each => > 70 MiB JSON, exceeding 64 MiB MAX_DAEMON_FRAME_BYTES).
+    let big_err = Some("E".repeat(650 * 1024));
+    let batch: Vec<AuditRecord> = (0..110usize)
+        .map(|i| AuditRecord {
+            id: None,
+            session_id: format!("oversize-sess-{i}"),
+            timestamp: Utc::now(),
+            cleaner_id: "test.oversize".to_string(),
+            path: format!("/tmp/oversize_{i}"),
+            size_bytes: 1024,
+            deletion_mode: "DryRun".to_string(),
+            risk_level: "Safe".to_string(),
+            outcome: "DryRun".to_string(),
+            error_msg: big_err.clone(),
+        })
+        .collect();
+    db.record_audits_batch(&batch).expect("seed huge audits");
+    let backend = Arc::new(
+        RealCoreBackend::with_context(test_profile(), paths, BroomieConfig::default(), Some(db))
+            .expect("real backend"),
+    );
+
+    let ep = isolated_endpoint(&tmp, "oversize_isolation");
+    let shutdown = CancellationToken::new();
+    let srv_handle = start_bound_server(ep.clone(), backend, None, shutdown.clone()).await;
+
+    let client = connect_existing(&ep, ClientKind::Cli)
+        .await
+        .expect("connect")
+        .expect("running");
+
+    // 1. Server-side oversized ServerFrame fails ONLY ListAuditLogs while concurrent DetectPlatform
+    //    and subsequent RPCs on the exact same socket succeed.
+    let (tx_big, _rx_big) = mpsc::channel(4);
+    let (tx_ok, mut rx_ok) = mpsc::channel(4);
+    let (res_big, res_ok) = tokio::join!(
+        client.execute(
+            CoreCommand::ListAuditLogs { limit: 150 },
+            tx_big,
+            CancellationToken::new(),
+        ),
+        client.execute(CoreCommand::DetectPlatform, tx_ok, CancellationToken::new()),
+    );
+    let big_err_msg = res_big
+        .expect_err("oversized ServerFrame must fail only that req")
+        .to_string();
+    assert!(
+        big_err_msg.contains("byte limit") || big_err_msg.contains("exceeds"),
+        "expected frame size rejection error, got: {big_err_msg}"
+    );
+    res_ok.expect("concurrent DetectPlatform must remain unharmed");
+    assert!(matches!(
+        rx_ok.recv().await,
+        Some(CoreEvent::PlatformDetected(_))
+    ));
+    let status = client.daemon_status().await.expect("socket still alive");
+    assert_eq!(status.connected_clients, 1);
+
+    // 2. Client-side oversized ClientFrame fails ONLY CleanItems without closing socket.
+    let huge_client_item = CleanItem {
+        id: "huge-client-item".to_string(),
+        cleaner_id: "test.oversize".to_string(),
+        label: "Huge".to_string(),
+        path: tmp.path().join("missing_clean_target"),
+        allowed_root: None,
+        size_bytes: 1,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: Some("N".repeat(MAX_DAEMON_FRAME_BYTES + 1024)),
+    };
+    let (tx_cbig, _rx_cbig) = mpsc::channel(4);
+    let (tx_cok, mut rx_cok) = mpsc::channel(4);
+    let (res_cbig, res_cok) = tokio::join!(
+        client.execute(
+            CoreCommand::CleanItems {
+                items: vec![huge_client_item],
+                mode: DeletionMode::DryRun,
+                allow_active: false,
+            },
+            tx_cbig,
+            CancellationToken::new(),
+        ),
+        client.execute(
+            CoreCommand::DetectPlatform,
+            tx_cok,
+            CancellationToken::new()
+        ),
+    );
+    let cbig_msg = res_cbig
+        .expect_err("oversized ClientFrame must fail only that req")
+        .to_string();
+    assert!(
+        cbig_msg.contains("byte limit") || cbig_msg.contains("exceeds"),
+        "expected client frame rejection error, got: {cbig_msg}"
+    );
+    res_cok.expect("concurrent DetectPlatform after client frame reject succeeds");
+    assert!(matches!(
+        rx_cok.recv().await,
+        Some(CoreEvent::PlatformDetected(_))
+    ));
+    assert_eq!(
+        client
+            .daemon_status()
+            .await
+            .expect("socket still alive after client rejection")
+            .connected_clients,
+        1
+    );
+
+    drop(client);
+    shutdown.cancel();
+    srv_handle.await.expect("join").expect("clean server exit");
+}
+
+#[cfg(unix)]
+async fn write_mock_welcome<W: tokio::io::AsyncWrite + Unpin>(
+    write_half: &mut W,
+    pid: u32,
+) -> Result<(), BroomieError> {
+    let welcome = ServerFrame::Welcome {
+        protocol_version: DAEMON_PROTOCOL_VERSION,
+        binary_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_id: build_id().to_string(),
+        storage_schema_version: Some(LATEST_SCHEMA_VERSION),
+        pid,
+        uptime_secs: 1,
+        persistent: false,
+        idle_timeout_secs: None,
+        active_jobs: 0,
+        active_mutating_tasks: 0,
+        socket_path: String::new(),
+        profile: Box::new(test_profile()),
+        config: Box::new(BroomieConfig::default()),
+        paths: Box::new(StandardPaths::for_home(PathBuf::from("/tmp/broomie-mock"))),
+        passwordless_elevation: false,
+    };
+    write_frame(write_half, &welcome).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transient_drop_reconnects_transparently_and_preserves_mutation_safety() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ep = isolated_endpoint(&tmp, "transient_reconnect");
+    let mut listener = DaemonListener::bind(&ep).await.expect("bind");
+
+    let detect_calls = Arc::new(AtomicUsize::new(0));
+    let save_calls = Arc::new(AtomicUsize::new(0));
+    let detect_srv = Arc::clone(&detect_calls);
+    let save_srv = Arc::clone(&save_calls);
+    let mock_pid = 11_111u32;
+
+    let srv_handle = tokio::spawn(async move {
+        // Session 1: accept DetectPlatform, drop socket mid-flight without replying.
+        {
+            let stream = listener.accept().await.expect("accept 1");
+            let (rh, mut wh) = tokio::io::split(stream);
+            let mut reader = BufReader::new(rh);
+            let _hello = read_frame::<_, ClientFrame>(&mut reader)
+                .await
+                .expect("read hello 1");
+            write_mock_welcome(&mut wh, mock_pid)
+                .await
+                .expect("write welcome 1");
+            if let Ok(Some(ClientFrame::Execute { .. })) =
+                read_frame::<_, ClientFrame>(&mut reader).await
+            {
+                detect_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // Session 2: answer retried DetectPlatform cleanly, then drop mid-flight on SaveConfig.
+        {
+            let stream = listener.accept().await.expect("accept 2");
+            let (rh, mut wh) = tokio::io::split(stream);
+            let mut reader = BufReader::new(rh);
+            let _hello = read_frame::<_, ClientFrame>(&mut reader)
+                .await
+                .expect("read hello 2");
+            write_mock_welcome(&mut wh, mock_pid)
+                .await
+                .expect("write welcome 2");
+
+            if let Ok(Some(ClientFrame::Execute { req_id, cmd })) =
+                read_frame::<_, ClientFrame>(&mut reader).await
+            {
+                assert!(matches!(*cmd, CoreCommand::DetectPlatform));
+                detect_srv.fetch_add(1, Ordering::SeqCst);
+                write_frame(
+                    &mut wh,
+                    &ServerFrame::Event {
+                        req_id,
+                        event: Box::new(CoreEvent::PlatformDetected(Box::new(test_profile()))),
+                    },
+                )
+                .await
+                .expect("write event 2");
+                write_frame(
+                    &mut wh,
+                    &ServerFrame::CommandDone {
+                        req_id,
+                        ok: true,
+                        error: None,
+                    },
+                )
+                .await
+                .expect("write done 2");
+            }
+
+            if let Ok(Some(ClientFrame::Execute { cmd, .. })) =
+                read_frame::<_, ClientFrame>(&mut reader).await
+            {
+                assert!(matches!(*cmd, CoreCommand::SaveConfig(_)));
+                save_srv.fetch_add(1, Ordering::SeqCst);
+                // Drop socket BEFORE sending CommandDone.
+            }
+        }
+
+        // Session 3: serves subsequent DetectPlatform, then closes cleanly so next call hits pre-send drop.
+        {
+            let stream = listener.accept().await.expect("accept 3");
+            let (rh, mut wh) = tokio::io::split(stream);
+            let mut reader = BufReader::new(rh);
+            let _hello = read_frame::<_, ClientFrame>(&mut reader)
+                .await
+                .expect("read hello 3");
+            write_mock_welcome(&mut wh, mock_pid)
+                .await
+                .expect("write welcome 3");
+            if let Ok(Some(ClientFrame::Execute { req_id, cmd })) =
+                read_frame::<_, ClientFrame>(&mut reader).await
+            {
+                assert!(matches!(*cmd, CoreCommand::DetectPlatform));
+                detect_srv.fetch_add(1, Ordering::SeqCst);
+                write_frame(
+                    &mut wh,
+                    &ServerFrame::Event {
+                        req_id,
+                        event: Box::new(CoreEvent::PlatformDetected(Box::new(test_profile()))),
+                    },
+                )
+                .await
+                .expect("write event 3");
+                write_frame(
+                    &mut wh,
+                    &ServerFrame::CommandDone {
+                        req_id,
+                        ok: true,
+                        error: None,
+                    },
+                )
+                .await
+                .expect("write done 3");
+            }
+        }
+
+        // Session 4: receives pre-send SaveConfig ONCE cleanly.
+        {
+            let stream = listener.accept().await.expect("accept 4");
+            let (rh, mut wh) = tokio::io::split(stream);
+            let mut reader = BufReader::new(rh);
+            let _hello = read_frame::<_, ClientFrame>(&mut reader)
+                .await
+                .expect("read hello 4");
+            write_mock_welcome(&mut wh, mock_pid)
+                .await
+                .expect("write welcome 4");
+            if let Ok(Some(ClientFrame::Execute { req_id, cmd })) =
+                read_frame::<_, ClientFrame>(&mut reader).await
+                && let CoreCommand::SaveConfig(cfg) = *cmd
+            {
+                save_srv.fetch_add(1, Ordering::SeqCst);
+                write_frame(
+                    &mut wh,
+                    &ServerFrame::Event {
+                        req_id,
+                        event: Box::new(CoreEvent::ConfigUpdated(cfg)),
+                    },
+                )
+                .await
+                .expect("write event 4");
+                write_frame(
+                    &mut wh,
+                    &ServerFrame::CommandDone {
+                        req_id,
+                        ok: true,
+                        error: None,
+                    },
+                )
+                .await
+                .expect("write done 4");
+            }
+        }
+    });
+
+    let cfg = DaemonClientConfig {
+        endpoint: ep.clone(),
+        client_kind: ClientKind::Cli,
+        auto_spawn: false,
+        idle_timeout_secs: None,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(2),
+    };
+    let client = connect_or_spawn_with_shared_spawner(cfg, build_id(), |_| Ok(()))
+        .await
+        .expect("connect mock daemon");
+    assert_eq!(client.daemon_pid(), mock_pid);
+
+    // 1. Mid-flight read-only DetectPlatform reconnects transparently and succeeds.
+    let (tx1, mut rx1) = mpsc::channel(4);
+    client
+        .execute(CoreCommand::DetectPlatform, tx1, CancellationToken::new())
+        .await
+        .expect("idempotent read-only retry succeeds");
+    assert!(matches!(
+        rx1.recv().await,
+        Some(CoreEvent::PlatformDetected(_))
+    ));
+    assert_eq!(detect_calls.load(Ordering::SeqCst), 2);
+
+    // 2. Mid-flight mutating SaveConfig NEVER double-executes and returns explicit error while
+    //    allowing Session 3 to recover for the next command.
+    let (tx_mut, _rx_mut) = mpsc::channel(4);
+    let mut_err = client
+        .execute(
+            CoreCommand::SaveConfig(BroomieConfig::default()),
+            tx_mut,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("mid-flight mutating disconnect must not auto-retry")
+        .to_string();
+    assert!(
+        mut_err.contains("mutating command was in flight"),
+        "expected explicit mid-flight mutating error, got: {mut_err}"
+    );
+    assert_eq!(save_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Subsequent DetectPlatform succeeds on recovered Session 3.
+    let (tx2, mut rx2) = mpsc::channel(4);
+    client
+        .execute(CoreCommand::DetectPlatform, tx2, CancellationToken::new())
+        .await
+        .expect("subsequent read-only succeeds");
+    assert!(matches!(
+        rx2.recv().await,
+        Some(CoreEvent::PlatformDetected(_))
+    ));
+
+    // Wait until client observes Session 3 close (pre-send state).
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while matches!(client.runtime_info().mode, BackendMode::Daemon { .. }) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client observed Session 3 EOF");
+
+    // 4. Pre-send stale connection BEFORE SaveConfig safely reconnects and runs SaveConfig once.
+    let (tx_pre, mut rx_pre) = mpsc::channel(4);
+    client
+        .execute(
+            CoreCommand::SaveConfig(BroomieConfig::default()),
+            tx_pre,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("pre-send SaveConfig succeeds cleanly on Session 4");
+    assert!(matches!(
+        rx_pre.recv().await,
+        Some(CoreEvent::ConfigUpdated(_))
+    ));
+    assert_eq!(save_calls.load(Ordering::SeqCst), 2);
+
+    drop(client);
+    srv_handle.await.expect("mock server task ok");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_death_auto_respawns_concurrent_single_flight_and_updates_pid() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ep = isolated_endpoint(&tmp, "respawn_coalesce");
+
+    // Server 1: pid = 20001
+    let mut listener1 = DaemonListener::bind(&ep).await.expect("bind srv1");
+    let srv1 = tokio::spawn(async move {
+        let stream = listener1.accept().await.expect("accept 1");
+        let (rh, mut wh) = tokio::io::split(stream);
+        let mut reader = BufReader::new(rh);
+        let _hello = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read hello srv1");
+        write_mock_welcome(&mut wh, 20_001)
+            .await
+            .expect("write welcome srv1");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        listener1.cleanup();
+        drop(listener1);
+    });
+
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let spawn_count_sp = Arc::clone(&spawn_count);
+    let rt = tokio::runtime::Handle::current();
+    let srv2_holder: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let srv2_holder_sp = Arc::clone(&srv2_holder);
+    let srv2_stop = CancellationToken::new();
+    let srv2_stop_sp = srv2_stop.clone();
+
+    let cfg = DaemonClientConfig {
+        endpoint: ep.clone(),
+        client_kind: ClientKind::Tui,
+        auto_spawn: true,
+        idle_timeout_secs: None,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(3),
+    };
+
+    let client = Arc::new(
+        connect_or_spawn_with_shared_spawner(cfg, build_id(), move |spawn_ep| {
+            spawn_count_sp.fetch_add(1, Ordering::SeqCst);
+            let ep_clone = spawn_ep.clone();
+            let stop = srv2_stop_sp.clone();
+            let holder = Arc::clone(&srv2_holder_sp);
+            let handle = rt.spawn(async move {
+                let mut listener2 = DaemonListener::bind(&ep_clone).await.expect("bind srv2");
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        acc = listener2.accept() => {
+                            let Ok(stream) = acc else { break; };
+                            let stop_conn = stop.clone();
+                            tokio::spawn(async move {
+                                let (rh, mut wh) = tokio::io::split(stream);
+                                let mut reader = BufReader::new(rh);
+                                if read_frame::<_, ClientFrame>(&mut reader).await.ok().flatten().is_none() {
+                                    return;
+                                }
+                                if write_mock_welcome(&mut wh, 20_002).await.is_err() {
+                                    return;
+                                }
+                                loop {
+                                    tokio::select! {
+                                        _ = stop_conn.cancelled() => break,
+                                        f = read_frame::<_, ClientFrame>(&mut reader) => {
+                                            let Ok(Some(frame)) = f else { break; };
+                                            if let ClientFrame::Execute { req_id, .. } = frame {
+                                                drop(write_frame(
+                                                    &mut wh,
+                                                    &ServerFrame::Event {
+                                                        req_id,
+                                                        event: Box::new(CoreEvent::PlatformDetected(Box::new(test_profile()))),
+                                                    },
+                                                ).await);
+                                                drop(write_frame(
+                                                    &mut wh,
+                                                    &ServerFrame::CommandDone {
+                                                        req_id,
+                                                        ok: true,
+                                                        error: None,
+                                                    },
+                                                ).await);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                listener2.cleanup();
+            });
+            *holder.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            Ok(())
+        })
+        .await
+        .expect("connect initial srv1"),
+    );
+
+    assert_eq!(client.daemon_pid(), 20_001);
+    srv1.await.expect("srv1 died");
+
+    // 10 concurrent in-flight tasks hit disconnected daemon simultaneously -> single respawn (`spawns == 1`).
+    let mut joins = Vec::new();
+    for _ in 0..10 {
+        let c = Arc::clone(&client);
+        joins.push(tokio::spawn(async move {
+            let (tx, mut rx) = mpsc::channel(4);
+            c.execute(CoreCommand::DetectPlatform, tx, CancellationToken::new())
+                .await?;
+            assert!(matches!(
+                rx.recv().await,
+                Some(CoreEvent::PlatformDetected(_))
+            ));
+            Ok::<(), BroomieError>(())
+        }));
+    }
+    for j in joins {
+        j.await.expect("join task").expect("task recovered");
+    }
+
+    assert_eq!(
+        spawn_count.load(Ordering::SeqCst),
+        1,
+        "10 concurrent reconnects must trigger exactly 1 respawn"
+    );
+    assert_eq!(client.daemon_pid(), 20_002);
+    assert!(matches!(
+        client.runtime_info().mode,
+        BackendMode::Daemon { pid: 20_002, .. }
+    ));
+
+    drop(client);
+    srv2_stop.cancel();
+    let srv2_task = srv2_holder.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = srv2_task {
+        h.await.expect("srv2 joined");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn flap_storm_opens_circuit_breaker_local_fallback_and_recovers_after_cooldown() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ep = isolated_endpoint(&tmp, "flap_breaker");
+
+    let mut listener = DaemonListener::bind(&ep).await.expect("bind");
+    let stop = CancellationToken::new();
+    let stop_srv = stop.clone();
+
+    let srv_handle = tokio::spawn(async move {
+        let mut conn_idx = 0usize;
+        loop {
+            tokio::select! {
+                _ = stop_srv.cancelled() => break,
+                acc = listener.accept() => {
+                    let Ok(stream) = acc else { break; };
+                    conn_idx += 1;
+                    let idx = conn_idx;
+                    tokio::spawn(async move {
+                        let (rh, mut wh) = tokio::io::split(stream);
+                        let mut reader = BufReader::new(rh);
+                        if read_frame::<_, ClientFrame>(&mut reader).await.ok().flatten().is_none() {
+                            return;
+                        }
+                        if write_mock_welcome(&mut wh, 25_000 + idx as u32).await.is_err() {
+                            return;
+                        }
+                        if idx <= 6 {
+                            // First 6 connections: answer one DetectPlatform then drop socket to induce flap storm.
+                            if let Ok(Some(ClientFrame::Execute { req_id, .. })) =
+                                read_frame::<_, ClientFrame>(&mut reader).await
+                            {
+                                drop(write_frame(
+                                    &mut wh,
+                                    &ServerFrame::Event {
+                                        req_id,
+                                        event: Box::new(CoreEvent::PlatformDetected(Box::new(test_profile()))),
+                                    },
+                                ).await);
+                                drop(write_frame(
+                                    &mut wh,
+                                    &ServerFrame::CommandDone { req_id, ok: true, error: None },
+                                ).await);
+                            }
+                            return;
+                        }
+                        // Post-cooldown healthy connection.
+                        while let Ok(Some(ClientFrame::Execute { req_id, .. })) =
+                            read_frame::<_, ClientFrame>(&mut reader).await
+                        {
+                            drop(write_frame(
+                                &mut wh,
+                                &ServerFrame::Event {
+                                    req_id,
+                                    event: Box::new(CoreEvent::PlatformDetected(Box::new(test_profile()))),
+                                },
+                            ).await);
+                            drop(write_frame(
+                                &mut wh,
+                                &ServerFrame::CommandDone { req_id, ok: true, error: None },
+                            ).await);
+                        }
+                    });
+                }
+            }
+        }
+        listener.cleanup();
+    });
+
+    let cfg = DaemonClientConfig {
+        endpoint: ep.clone(),
+        client_kind: ClientKind::Gui,
+        auto_spawn: true,
+        idle_timeout_secs: None,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(2),
+    };
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawns_c = Arc::clone(&spawns);
+    let client = connect_or_fallback_with_shared_spawner(cfg, build_id(), move |_| {
+        spawns_c.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })
+    .await
+    .expect("connect flap server");
+
+    client.set_recovery_timings_for_test(RecoveryTimings {
+        flap_window: Duration::from_secs(5),
+        flap_threshold: 5,
+        circuit_open_duration: Duration::from_millis(120),
+        backoff_ms: &[100],
+    });
+
+    // Perform 6 quick execute -> socket-drop -> reconnect cycles so `recent_reconnects` hits threshold (5).
+    for _ in 0..6 {
+        let (tx, mut rx) = mpsc::channel(4);
+        client
+            .execute(CoreCommand::DetectPlatform, tx, CancellationToken::new())
+            .await
+            .expect("flapping cycle executes");
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoreEvent::PlatformDetected(_))
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while matches!(client.runtime_info().mode, BackendMode::Daemon { .. }) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("wait drop");
+    }
+
+    // Next attempt trips flap circuit breaker -> enters `LocalFallback` (`Standalone`) and serves locally.
+    let (tx_fb, mut rx_fb) = mpsc::channel(4);
+    client
+        .execute(CoreCommand::DetectPlatform, tx_fb, CancellationToken::new())
+        .await
+        .expect("LocalFallback serves command locally during circuit breaker");
+    assert!(matches!(
+        rx_fb.recv().await,
+        Some(CoreEvent::PlatformDetected(_))
+    ));
+    assert_eq!(client.runtime_info().mode, BackendMode::Standalone);
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+    // Wait past the 120ms circuit cooldown, then confirm the next call probes reconnect back to Daemon.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (tx_rec, mut rx_rec) = mpsc::channel(4);
+    client
+        .execute(
+            CoreCommand::DetectPlatform,
+            tx_rec,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("post-cooldown probe reconnects back to daemon");
+    assert!(matches!(
+        rx_rec.recv().await,
+        Some(CoreEvent::PlatformDetected(_))
+    ));
+    assert!(
+        matches!(client.runtime_info().mode, BackendMode::Daemon { .. }),
+        "expected Daemon mode after cooldown recovery, got {:?}",
+        client.runtime_info().mode
+    );
+
+    drop(client);
+    stop.cancel();
+    srv_handle.await.expect("flap server exit");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_shutdown_never_respawns_on_fallback_client() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (_paths, real_backend) = isolated_backend(&tmp);
+    let ep = isolated_endpoint(&tmp, "explicit_shutdown_no_respawn");
+    let sd = CancellationToken::new();
+    let srv = start_bound_server(ep.clone(), real_backend, None, sd.clone()).await;
+
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawns_c = Arc::clone(&spawns);
+    let cfg = DaemonClientConfig {
+        endpoint: ep.clone(),
+        client_kind: ClientKind::Tui,
+        auto_spawn: true,
+        idle_timeout_secs: None,
+        spawn_exe: None,
+        connect_timeout: Duration::from_secs(2),
+    };
+    let client = connect_or_fallback_with_shared_spawner(cfg, build_id(), move |_| {
+        spawns_c.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })
+    .await
+    .expect("connect");
+
+    let ctrl = client.daemon_control().expect("control");
+    let (accepted, _) = ctrl
+        .request_shutdown(true, false)
+        .await
+        .expect("shutdown ok");
+    assert!(accepted);
+    assert_eq!(client.runtime_info().mode, BackendMode::Standalone);
+    assert!(ctrl.daemon_pid().is_none());
+    assert!(ctrl.daemon_status().await.is_err());
+
+    // Subsequent commands stay local and NEVER invoke spawner.
+    let (tx, mut rx) = mpsc::channel(4);
+    client
+        .execute(CoreCommand::DetectPlatform, tx, CancellationToken::new())
+        .await
+        .expect("fallback execute succeeds locally after explicit shutdown");
+    assert!(matches!(
+        rx.recv().await,
+        Some(CoreEvent::PlatformDetected(_))
+    ));
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+    srv.await.expect("join").expect("server exit");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_job_attach_and_cancel_never_retry_against_new_daemon_pid() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. AttachJob drops on Daemon 1 (pid 30001) and respawns Daemon 2 (pid 30002).
+    //    Daemon 2 must NEVER receive AttachJob("job-1").
+    let ep1 = isolated_endpoint(&tmp, "attach_no_retry_pid");
+    let mut l1 = DaemonListener::bind(&ep1).await.expect("bind l1");
+    let s1 = tokio::spawn(async move {
+        let stream = l1.accept().await.expect("accept");
+        let (rh, mut wh) = tokio::io::split(stream);
+        let mut reader = BufReader::new(rh);
+        let _ = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read hello attach");
+        write_mock_welcome(&mut wh, 30_001)
+            .await
+            .expect("write welcome attach");
+        let frame = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read attach frame");
+        assert!(matches!(frame, Some(ClientFrame::AttachJob { .. })));
+        l1.cleanup();
+        drop(l1);
+    });
+
+    let srv2_frames = Arc::new(std::sync::Mutex::new(Vec::<ClientFrame>::new()));
+    let srv2_frames_c = Arc::clone(&srv2_frames);
+    let srv2_stop = CancellationToken::new();
+    let srv2_stop_sp = srv2_stop.clone();
+    let rt = tokio::runtime::Handle::current();
+    let srv2_join: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let srv2_join_sp = Arc::clone(&srv2_join);
+
+    let client_attach = connect_or_spawn_with_shared_spawner(
+        DaemonClientConfig {
+            endpoint: ep1.clone(),
+            client_kind: ClientKind::Cli,
+            auto_spawn: true,
+            idle_timeout_secs: None,
+            spawn_exe: None,
+            connect_timeout: Duration::from_secs(2),
+        },
+        build_id(),
+        move |spawn_ep| {
+            let ep_c = spawn_ep.clone();
+            let rec = Arc::clone(&srv2_frames_c);
+            let st = srv2_stop_sp.clone();
+            let h = rt.spawn(async move {
+                let mut l2 = DaemonListener::bind(&ep_c).await.expect("bind l2");
+                if let Ok(stream) = l2.accept().await {
+                    let (rh, mut wh) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(rh);
+                    drop(read_frame::<_, ClientFrame>(&mut reader).await);
+                    drop(write_mock_welcome(&mut wh, 30_002).await);
+                    loop {
+                        tokio::select! {
+                            _ = st.cancelled() => break,
+                            res = read_frame::<_, ClientFrame>(&mut reader) => {
+                                let Ok(Some(f)) = res else { break; };
+                                rec.lock().unwrap_or_else(|e| e.into_inner()).push(f.clone());
+                                if let ClientFrame::Execute { req_id, .. } = f {
+                                    drop(write_frame(&mut wh, &ServerFrame::CommandDone { req_id, ok: true, error: None }).await);
+                                }
+                            }
+                        }
+                    }
+                }
+                l2.cleanup();
+            });
+            *srv2_join_sp.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+            Ok(())
+        },
+    )
+    .await
+    .expect("connect attach client");
+
+    let (jtx, _jrx) = mpsc::channel(4);
+    assert!(
+        client_attach
+            .attach_background_job("job-1", jtx, CancellationToken::new())
+            .await
+            .is_err()
+    );
+    drop(s1.await);
+    assert_eq!(client_attach.daemon_pid(), 30_002);
+    assert!(
+        !srv2_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|f| matches!(f, ClientFrame::AttachJob { .. })),
+        "respawned daemon must NEVER receive AttachJob from prior daemon pid"
+    );
+    drop(client_attach);
+    srv2_stop.cancel();
+    let j = srv2_join.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = j {
+        drop(h.await);
+    }
+
+    // 2. CancelJob drops on Daemon 1 (pid 31001) and respawns Daemon 2 (pid 31002).
+    //    Daemon 2 must NEVER receive CancelJob("job-1").
+    let ep2 = isolated_endpoint(&tmp, "cancel_no_retry_pid");
+    let mut l3 = DaemonListener::bind(&ep2).await.expect("bind l3");
+    let s3 = tokio::spawn(async move {
+        let stream = l3.accept().await.expect("accept");
+        let (rh, mut wh) = tokio::io::split(stream);
+        let mut reader = BufReader::new(rh);
+        let _ = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read hello cancel");
+        write_mock_welcome(&mut wh, 31_001)
+            .await
+            .expect("write welcome cancel");
+        let frame = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read cancel frame");
+        assert!(matches!(frame, Some(ClientFrame::CancelJob { .. })));
+        l3.cleanup();
+        drop(l3);
+    });
+
+    let srv4_frames = Arc::new(std::sync::Mutex::new(Vec::<ClientFrame>::new()));
+    let srv4_frames_c = Arc::clone(&srv4_frames);
+    let srv4_stop = CancellationToken::new();
+    let srv4_stop_sp = srv4_stop.clone();
+    let rt4 = tokio::runtime::Handle::current();
+    let srv4_join: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let srv4_join_sp = Arc::clone(&srv4_join);
+
+    let client_cancel = connect_or_spawn_with_shared_spawner(
+        DaemonClientConfig {
+            endpoint: ep2.clone(),
+            client_kind: ClientKind::Cli,
+            auto_spawn: true,
+            idle_timeout_secs: None,
+            spawn_exe: None,
+            connect_timeout: Duration::from_secs(2),
+        },
+        build_id(),
+        move |spawn_ep| {
+            let ep_c = spawn_ep.clone();
+            let rec = Arc::clone(&srv4_frames_c);
+            let st = srv4_stop_sp.clone();
+            let h = rt4.spawn(async move {
+                let mut l4 = DaemonListener::bind(&ep_c).await.expect("bind l4");
+                if let Ok(stream) = l4.accept().await {
+                    let (rh, mut wh) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(rh);
+                    drop(read_frame::<_, ClientFrame>(&mut reader).await);
+                    drop(write_mock_welcome(&mut wh, 31_002).await);
+                    loop {
+                        tokio::select! {
+                            _ = st.cancelled() => break,
+                            res = read_frame::<_, ClientFrame>(&mut reader) => {
+                                let Ok(Some(f)) = res else { break; };
+                                rec.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+                            }
+                        }
+                    }
+                }
+                l4.cleanup();
+            });
+            *srv4_join_sp.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+            Ok(())
+        },
+    )
+    .await
+    .expect("connect cancel client");
+
+    assert!(client_cancel.cancel_background_job("job-1").await.is_err());
+    drop(s3.await);
+    assert_eq!(client_cancel.daemon_pid(), 31_002);
+    assert!(
+        !srv4_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|f| matches!(f, ClientFrame::CancelJob { .. })),
+        "respawned daemon must NEVER receive CancelJob from prior daemon pid"
+    );
+
+    drop(client_cancel);
+    srv4_stop.cancel();
+    let j4 = srv4_join.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = j4 {
+        drop(h.await);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn caller_cancel_while_waiting_on_reconnect_does_not_abort_other_waiters() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ep = isolated_endpoint(&tmp, "cancel_waiter_isolation");
+
+    let mut l1 = DaemonListener::bind(&ep).await.expect("bind l1");
+    let s1 = tokio::spawn(async move {
+        let stream = l1.accept().await.expect("accept 1");
+        let (rh, mut wh) = tokio::io::split(stream);
+        let mut reader = BufReader::new(rh);
+        let _ = read_frame::<_, ClientFrame>(&mut reader)
+            .await
+            .expect("read hello caller cancel");
+        write_mock_welcome(&mut wh, 40_001)
+            .await
+            .expect("write welcome caller cancel");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        l1.cleanup();
+        drop(l1);
+    });
+
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawns_c = Arc::clone(&spawns);
+    let stop = CancellationToken::new();
+    let stop_sp = stop.clone();
+    let rt = tokio::runtime::Handle::current();
+    let srv2_join: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let srv2_join_sp = Arc::clone(&srv2_join);
+
+    let client = Arc::new(
+        connect_or_spawn_with_shared_spawner(
+            DaemonClientConfig {
+                endpoint: ep.clone(),
+                client_kind: ClientKind::Cli,
+                auto_spawn: true,
+                idle_timeout_secs: None,
+                spawn_exe: None,
+                connect_timeout: Duration::from_secs(3),
+            },
+            build_id(),
+            move |spawn_ep| {
+                spawns_c.fetch_add(1, Ordering::SeqCst);
+                let ep_c = spawn_ep.clone();
+                let st = stop_sp.clone();
+                let j = rt.spawn(async move {
+                    // Simulate slow daemon startup (150ms) so Caller A can cancel mid-reconnect.
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let mut l2 = DaemonListener::bind(&ep_c).await.expect("bind l2");
+                    loop {
+                        tokio::select! {
+                            _ = st.cancelled() => break,
+                            acc = l2.accept() => {
+                                let Ok(stream) = acc else { break; };
+                                let st_c = st.clone();
+                                tokio::spawn(async move {
+                                    let (rh, mut wh) = tokio::io::split(stream);
+                                    let mut reader = BufReader::new(rh);
+                                    if read_frame::<_, ClientFrame>(&mut reader).await.ok().flatten().is_none() {
+                                        return;
+                                    }
+                                    if write_mock_welcome(&mut wh, 40_002).await.is_err() {
+                                        return;
+                                    }
+                                    loop {
+                                        tokio::select! {
+                                            _ = st_c.cancelled() => break,
+                                            f = read_frame::<_, ClientFrame>(&mut reader) => {
+                                                let Ok(Some(frame)) = f else { break; };
+                                                if let ClientFrame::Execute { req_id, .. } = frame {
+                                                    drop(write_frame(&mut wh, &ServerFrame::Event {
+                                                        req_id,
+                                                        event: Box::new(CoreEvent::PlatformDetected(Box::new(test_profile()))),
+                                                    }).await);
+                                                    drop(write_frame(&mut wh, &ServerFrame::CommandDone {
+                                                        req_id,
+                                                        ok: true,
+                                                        error: None,
+                                                    }).await);
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    l2.cleanup();
+                });
+                *srv2_join_sp.lock().unwrap_or_else(|e| e.into_inner()) = Some(j);
+                Ok(())
+            },
+        )
+        .await
+        .expect("connect initial"),
+    );
+
+    s1.await.expect("s1 finished");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while matches!(client.runtime_info().mode, BackendMode::Daemon { .. }) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client observed s1 drop");
+
+    // Caller A cancels its token 25ms into the 150ms shared respawn; Caller B must still complete cleanly.
+    let cancel_a = CancellationToken::new();
+    let cancel_a_trigger = cancel_a.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        cancel_a_trigger.cancel();
+    });
+
+    let c_a = Arc::clone(&client);
+    let c_b = Arc::clone(&client);
+    let (tx_a, _rx_a) = mpsc::channel(4);
+    let (tx_b, mut rx_b) = mpsc::channel(4);
+    let (res_a, res_b) = tokio::join!(
+        c_a.execute(CoreCommand::DetectPlatform, tx_a, cancel_a),
+        c_b.execute(CoreCommand::DetectPlatform, tx_b, CancellationToken::new()),
+    );
+
+    assert!(
+        matches!(res_a, Err(BroomieError::Cancelled)),
+        "cancelled waiter must exit promptly with Cancelled, got: {res_a:?}"
+    );
+    res_b.expect("sibling waiter B must complete shared reconnect cleanly");
+    assert!(matches!(
+        rx_b.recv().await,
+        Some(CoreEvent::PlatformDetected(_))
+    ));
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    assert_eq!(client.daemon_pid(), 40_002);
+
+    drop(client);
+    stop.cancel();
+    let srv2_task = srv2_join.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = srv2_task {
+        h.await.expect("srv2 joined");
+    }
 }

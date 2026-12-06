@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use broomie_analyzer::{
@@ -46,8 +47,9 @@ use broomie_monitor::{
 };
 use broomie_platform::{
     BinaryTrustInfo, CloudProvider, DevToolchain, ElevationCredential, ElevationPassword,
-    ElevationPlan, ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile,
-    PrivilegeLevel, StandardPaths, TrustStatus, VolumeSanitizationProfile,
+    ElevationPlan, ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PackageManager,
+    PlatformProfile, PrivilegeLevel, ProcessInfo, ProcessInspector, StandardPaths, TrustStatus,
+    VolumeSanitizationProfile,
 };
 use broomie_recovery::{
     Mp4RepairReport, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VaultSnapshotItem,
@@ -123,6 +125,7 @@ pub struct MockCoreBackend {
     read_only: bool,
     simulated_daemon_busy: RwLock<Option<(usize, usize)>>,
     trash_emptied: RwLock<bool>,
+    process_backend: Arc<MockProcessBackend>,
 }
 
 impl Default for MockCoreBackend {
@@ -379,7 +382,25 @@ impl MockCoreBackend {
             read_only: false,
             simulated_daemon_busy: RwLock::new(None),
             trash_emptied: RwLock::new(false),
+            process_backend: Arc::new(MockProcessBackend::default()),
         }
+    }
+
+    /// Configures simulated running OS processes for pre-clean blocker inspection and quit flows.
+    pub fn with_mock_processes(mut self, procs: Vec<ProcessInfo>) -> Self {
+        self.process_backend = Arc::new(MockProcessBackend::new(procs, 9999));
+        self
+    }
+
+    /// Configures a custom [`MockProcessBackend`] (for stubborn PIDs, ancestors, or signal probes).
+    pub fn with_process_backend(mut self, backend: Arc<MockProcessBackend>) -> Self {
+        self.process_backend = backend;
+        self
+    }
+
+    /// Returns a reference to the underlying mock process inspector/signaler.
+    pub fn mock_process_backend(&self) -> &Arc<MockProcessBackend> {
+        &self.process_backend
     }
 
     /// Marks this mock backend as read-only so mutating commands fail like `RealCoreBackend::with_read_only(true)`.
@@ -492,6 +513,8 @@ impl MockCoreBackend {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
             CleanItem {
@@ -512,6 +535,8 @@ impl MockCoreBackend {
                 requires_elevation: journal_plan,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: Some("Requires elevation".to_string()),
             },
             CleanItem {
@@ -529,6 +554,8 @@ impl MockCoreBackend {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
             CleanItem {
@@ -546,6 +573,8 @@ impl MockCoreBackend {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
             CleanItem {
@@ -566,6 +595,8 @@ impl MockCoreBackend {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: Some("Domain-whitelisted SQLite prune".to_string()),
             },
             CleanItem {
@@ -583,6 +614,8 @@ impl MockCoreBackend {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
             CleanItem {
@@ -600,6 +633,8 @@ impl MockCoreBackend {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: Some(ProjectActivityStatus::Stale { idle_days: 34 }),
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: Some("[Stale] 34d idle".to_string()),
             },
             CleanItem {
@@ -617,6 +652,8 @@ impl MockCoreBackend {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: Some(ProjectActivityStatus::Recent { idle_days: 2 }),
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: Some("[Recent] 2d idle".to_string()),
             },
             CleanItem {
@@ -634,6 +671,8 @@ impl MockCoreBackend {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
         ]
@@ -972,6 +1011,7 @@ impl MockCoreBackend {
         &self,
         items: &[CleanItem],
         mode: DeletionMode,
+        allow_active: bool,
         events: &mpsc::Sender<CoreEvent>,
     ) -> CleanSummary {
         let session_id = format!("mock-clean-{}", Utc::now().timestamp_millis());
@@ -988,7 +1028,40 @@ impl MockCoreBackend {
         };
 
         for (idx, item) in items.iter().enumerate() {
-            if item.requires_elevation.is_some() && self.profile.privilege == PrivilegeLevel::User {
+            let blocker_report = if !allow_active {
+                Some(crate::process_quit::inspect_active_clean_blockers(
+                    std::slice::from_ref(item),
+                    self.process_backend.as_ref(),
+                ))
+            } else {
+                None
+            };
+            if let Some(report) = blocker_report
+                && !report.groups.is_empty()
+            {
+                let pids: Vec<u32> = report
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.processes.iter().map(|p| p.pid))
+                    .collect();
+                let err_msg = format!("Active process running (PIDs: {pids:?})");
+                skipped_count += 1;
+                self.diagnostics.record(
+                    DiagnosticLevel::Warn,
+                    "broomie_core::safety",
+                    format!("Skipped active item during clean: {}", item.id),
+                    Some(format!("path={}", item.path.display())),
+                );
+                outcomes.push(CleanItemOutcome {
+                    item_id: item.id.clone(),
+                    path: item.path.clone(),
+                    size_bytes: item.size_bytes,
+                    outcome: "Skipped".to_string(),
+                    error: Some(err_msg),
+                });
+            } else if item.requires_elevation.is_some()
+                && self.profile.privilege == PrivilegeLevel::User
+            {
                 skipped_count += 1;
                 self.diagnostics.record(
                     DiagnosticLevel::Warn,
@@ -1163,11 +1236,17 @@ impl CoreBackend for MockCoreBackend {
                 .await;
                 Ok(())
             }
-            CoreCommand::CleanItems { items, mode, .. } => {
+            CoreCommand::CleanItems {
+                items,
+                mode,
+                allow_active,
+            } => {
                 if self.read_only && mode != DeletionMode::DryRun {
                     return Err(BroomieError::Other("backend is read-only".to_string()));
                 }
-                let summary = self.mock_execute_clean(&items, mode, &events).await;
+                let summary = self
+                    .mock_execute_clean(&items, mode, allow_active, &events)
+                    .await;
                 RealCoreBackend::emit(&events, CoreEvent::CleanCompleted(summary)).await;
                 Ok(())
             }
@@ -1214,9 +1293,26 @@ impl CoreBackend for MockCoreBackend {
                         return Err(BroomieError::Cancelled);
                     }
 
+                    let has_live_mock_procs = !self
+                        .process_backend
+                        .list_processes_light()
+                        .unwrap_or_default()
+                        .is_empty();
                     let is_active = !allow_active
-                        && (!item.active_pids.is_empty()
-                            || matches!(item.activity, Some(ProjectActivityStatus::Active { .. })));
+                        && if has_live_mock_procs {
+                            !crate::process_quit::inspect_active_clean_blockers(
+                                std::slice::from_ref(item),
+                                self.process_backend.as_ref(),
+                            )
+                            .groups
+                            .is_empty()
+                        } else {
+                            !item.active_pids.is_empty()
+                                || matches!(
+                                    item.activity,
+                                    Some(ProjectActivityStatus::Active { .. })
+                                )
+                        };
 
                     if is_active {
                         let err_msg = "Active process running".to_string();
@@ -2176,7 +2272,9 @@ impl CoreBackend for MockCoreBackend {
                 } else {
                     DeletionMode::Trash
                 };
-                let clean_summary = self.mock_execute_clean(&safe_items, mode, &events).await;
+                let clean_summary = self
+                    .mock_execute_clean(&safe_items, mode, false, &events)
+                    .await;
                 let agents = self.fixture_agents();
                 let anomalies = agents.zombie_count + agents.orphan_count + agents.runaway_count;
                 let post_health = Some(self.fixture_resources().health_score(anomalies));
@@ -2233,6 +2331,9 @@ impl CoreBackend for MockCoreBackend {
                                     || item.path.file_name().and_then(|n| n.to_str())
                                         == Some(".zig-cache")
                                     || item.path.ends_with(".moon/cache")
+                                    || item.path.ends_with(".nx/cache")
+                                    || item.path.ends_with(".nx/workspace-data")
+                                    || item.path.ends_with(".turbo/cache")
                                     || item.cleaner_id == "dev.rust.sweep")
                         })
                         .cloned()
@@ -2241,7 +2342,9 @@ impl CoreBackend for MockCoreBackend {
                     select_hygiene_items(&self.items, &hygiene_profile)
                 };
                 let mode = hygiene_profile.effective_deletion_mode(dry_run);
-                let mut summary = self.mock_execute_clean(&selected, mode, &events).await;
+                let mut summary = self
+                    .mock_execute_clean(&selected, mode, false, &events)
+                    .await;
                 if hygiene_profile.is_dev_cache_sweep() {
                     let sim_outcome = if mode == DeletionMode::DryRun {
                         "DryRun"
@@ -2564,6 +2667,8 @@ impl CoreBackend for MockCoreBackend {
                     requires_elevation: None,
                     active_pids: Vec::new(),
                     activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
                     notes: Some("Mock external volume metadata debris".to_string()),
                 }];
                 let total_bytes = items.iter().map(|i| i.size_bytes).sum();
@@ -3258,6 +3363,8 @@ impl CoreBackend for MockCoreBackend {
                         safe_action_hint: "SQLite VACUUM when Cursor is closed".to_string(),
                         can_vacuum: true,
                         is_selected_by_default: false,
+                        active_pids: Vec::new(),
+                        guard_process_names: vec!["cursor".to_string(), "Cursor".to_string()],
                     },
                     AgentStorageEntry {
                         id: "agent.claude:transcripts".to_string(),
@@ -3270,6 +3377,8 @@ impl CoreBackend for MockCoreBackend {
                         safe_action_hint: "Trash stale >30d .jsonl transcripts".to_string(),
                         can_vacuum: false,
                         is_selected_by_default: true,
+                        active_pids: Vec::new(),
+                        guard_process_names: vec!["claude".to_string(), "claude-code".to_string()],
                     },
                 ];
                 let report = AgentStorageReport {
@@ -3304,6 +3413,13 @@ impl CoreBackend for MockCoreBackend {
                         recommendations: vec![
                             "Run `git gc --auto` (640 loose objects in .git/objects)".to_string(),
                         ],
+                        pack_bytes: 280 * 1024 * 1024,
+                        pack_count: 6,
+                        garbage_bytes: 12 * 1024 * 1024,
+                        has_commit_graph: false,
+                        has_active_lock: false,
+                        has_orphaned_worktrees: true,
+                        active_git_pids: Vec::new(),
                     }],
                     worktrees: vec![GitWorktreeInfo {
                         repo_root: repo_root.clone(),
@@ -3321,6 +3437,42 @@ impl CoreBackend for MockCoreBackend {
                     total_bloated_git_bytes: 320 * 1024 * 1024,
                 };
                 RealCoreBackend::emit(&events, CoreEvent::GitHygieneReady(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::OptimizeGitRepos { targets, dry_run } => {
+                use broomie_cleaners::{GitOptimizeSummary, GitRepoOptimizeOutcome};
+                let mut summary = GitOptimizeSummary {
+                    dry_run,
+                    ..Default::default()
+                };
+                for req in targets {
+                    summary.attempted += 1;
+                    let before = 320 * 1024 * 1024_u64;
+                    let reclaimed = 128 * 1024 * 1024_u64;
+                    let after = before.saturating_sub(reclaimed);
+                    summary.succeeded += 1;
+                    summary.total_before_bytes = summary.total_before_bytes.saturating_add(before);
+                    summary.total_after_bytes = summary.total_after_bytes.saturating_add(after);
+                    summary.total_reclaimed_bytes =
+                        summary.total_reclaimed_bytes.saturating_add(reclaimed);
+                    summary.outcomes.push(GitRepoOptimizeOutcome {
+                        repo_root: req.repo_root.clone(),
+                        preset: req.preset,
+                        succeeded: true,
+                        skipped_reason: None,
+                        error: None,
+                        before_git_bytes: before,
+                        after_git_bytes: after,
+                        reclaimed_bytes: reclaimed,
+                        loose_before: 640,
+                        loose_after: 0,
+                        commands_run: vec![format!(
+                            "git -C {} gc --prune=14.days.ago",
+                            req.repo_root.display()
+                        )],
+                    });
+                }
+                RealCoreBackend::emit(&events, CoreEvent::GitReposOptimized(summary)).await;
                 Ok(())
             }
             CoreCommand::ScanDevInfra => {
@@ -3785,10 +3937,23 @@ impl CoreBackend for MockCoreBackend {
                 .await;
                 Ok(())
             }
-            CoreCommand::CleanCollectorBasket { items, mode } => {
+            CoreCommand::InspectCollectorBasketRisks { items } => {
+                let guard =
+                    crate::safety::SafetyGuard::new(&self.paths(), self.profile().privilege);
+                let reports = guard.inspect_basket_item_risks(&items, &cancel)?;
+                RealCoreBackend::emit(&events, CoreEvent::CollectorBasketRisksReady(reports)).await;
+                Ok(())
+            }
+            CoreCommand::CleanCollectorBasket {
+                items,
+                mode,
+                allow_nested_project_markers: _,
+            } => {
                 let clean_items: Vec<CleanItem> =
                     items.iter().map(clean_item_from_basket_item).collect();
-                let summary = self.mock_execute_clean(&clean_items, mode, &events).await;
+                let summary = self
+                    .mock_execute_clean(&clean_items, mode, false, &events)
+                    .await;
                 RealCoreBackend::emit(&events, CoreEvent::CleanCompleted(summary)).await;
                 Ok(())
             }
@@ -4607,6 +4772,30 @@ impl CoreBackend for MockCoreBackend {
                     notes: Vec::new(),
                 };
                 RealCoreBackend::emit(&events, CoreEvent::PackageOwnershipReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::InspectActiveCleanBlockers { items } => {
+                let report = crate::process_quit::inspect_active_clean_blockers(
+                    &items,
+                    self.process_backend.as_ref(),
+                );
+                RealCoreBackend::emit(&events, CoreEvent::ActiveCleanBlockers(report)).await;
+                Ok(())
+            }
+            CoreCommand::QuitBlockingProcesses { targets, force } => {
+                if self.read_only {
+                    return Err(BroomieError::Other("backend is read-only".to_string()));
+                }
+                let report = crate::process_quit::quit_blocking_processes(
+                    &targets,
+                    force,
+                    Duration::from_millis(40),
+                    self.process_backend.as_ref(),
+                    self.process_backend.as_ref(),
+                )
+                .await;
+                RealCoreBackend::emit(&events, CoreEvent::QuitBlockingProcessesCompleted(report))
                     .await;
                 Ok(())
             }

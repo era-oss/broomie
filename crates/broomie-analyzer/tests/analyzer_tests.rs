@@ -13,7 +13,8 @@ use broomie_analyzer::uninstaller::{
 use broomie_analyzer::{
     AnalyzerError, ApfsCloneInfo, ApfsCloneTracker, AppRemnant, AppSource, ConfigReference,
     DiskTreeNode, DuplicateReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp,
-    LargeOldFilter, RemnantKind, StartupBackend, StartupEntry, collect_hidden_space_insights,
+    LargeOldFilter, MAX_IPC_DISK_TREE_NODES, RemnantKind, StartupBackend, StartupEntry,
+    collect_hidden_space_insights, compact_disk_tree_for_ipc, count_disk_tree_nodes,
     find_app_remnants, find_duplicates, find_empty_and_broken, find_large_old_files,
     is_system_scoped_path, list_startup_entries, matches_bundle_id_dot_boundary,
     official_uninstaller_warning, parse_lsbom_paths, scan_config_references, scan_disk_tree,
@@ -1405,4 +1406,123 @@ fn parallel_scan_large_nested_tree_verifies_exact_totals_hardlinks_rollup_and_pr
     assert_eq!(cloud_stats.placeholder_files, 0);
     assert!(elapsed_full < Duration::from_secs(10));
     assert!(elapsed_capped < Duration::from_secs(10));
+}
+
+#[test]
+fn compact_disk_tree_for_ipc_bounds_huge_trees_and_preserves_exact_totals() {
+    fn mk_file(path: &str, sz: u64) -> DiskTreeNode {
+        DiskTreeNode {
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            path: PathBuf::from(path),
+            size_bytes: sz,
+            apparent_bytes: sz.saturating_add(13),
+            file_count: 1,
+            dir_count: 0,
+            is_dir: false,
+            modified_at: None,
+            children: Vec::new(),
+        }
+    }
+
+    fn mk_dir(path: &str, children: Vec<DiskTreeNode>) -> DiskTreeNode {
+        let mut size_bytes = 0u64;
+        let mut apparent_bytes = 0u64;
+        let mut file_count = 0u64;
+        let mut dir_count = 0u64;
+        for c in &children {
+            size_bytes += c.size_bytes;
+            apparent_bytes += c.apparent_bytes;
+            file_count += c.file_count;
+            dir_count += c.dir_count + u64::from(c.is_dir);
+        }
+        DiskTreeNode {
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            path: PathBuf::from(path),
+            size_bytes,
+            apparent_bytes,
+            file_count,
+            dir_count,
+            is_dir: true,
+            modified_at: None,
+            children,
+        }
+    }
+
+    // 1. Small tree (<= MAX_IPC_DISK_TREE_NODES) is left completely untouched.
+    let mut small = mk_dir(
+        "/tmp/small",
+        vec![mk_dir(
+            "/tmp/small/sub",
+            vec![mk_file("/tmp/small/sub/f.bin", 1024)],
+        )],
+    );
+    let before_small = count_disk_tree_nodes(&small);
+    assert!(!compact_disk_tree_for_ipc(
+        &mut small,
+        MAX_IPC_DISK_TREE_NODES
+    ));
+    assert_eq!(count_disk_tree_nodes(&small), before_small);
+    assert_eq!(small.children[0].children.len(), 1);
+
+    // 2. Deep >32k-node tree (40k files across 400 leaf dirs under 4 buckets) compacts under budget
+    //    while preserving exact rolled-up totals on root and collapsed parent dirs.
+    let mut level1 = Vec::new();
+    for b in 0..4usize {
+        let mut level2 = Vec::new();
+        for d in 0..100usize {
+            let mut files = Vec::with_capacity(100);
+            for f in 0..100usize {
+                files.push(mk_file(
+                    &format!("/home/user/cache/b{b}/d{d}/file_{f}.dat"),
+                    ((b * 100 + d + f + 1) as u64) * 64,
+                ));
+            }
+            level2.push(mk_dir(&format!("/home/user/cache/b{b}/d{d}"), files));
+        }
+        level1.push(mk_dir(&format!("/home/user/cache/b{b}"), level2));
+    }
+    let mut huge = mk_dir("/home/user/cache", level1);
+    let orig_total_nodes = count_disk_tree_nodes(&huge);
+    assert!(orig_total_nodes > MAX_IPC_DISK_TREE_NODES);
+    let expected_size = huge.size_bytes;
+    let expected_apparent = huge.apparent_bytes;
+    let expected_files = huge.file_count;
+    let expected_dirs = huge.dir_count;
+
+    assert!(compact_disk_tree_for_ipc(
+        &mut huge,
+        MAX_IPC_DISK_TREE_NODES
+    ));
+    let compacted_nodes = count_disk_tree_nodes(&huge);
+    assert!(compacted_nodes <= MAX_IPC_DISK_TREE_NODES);
+    assert_eq!(huge.size_bytes, expected_size);
+    assert_eq!(huge.apparent_bytes, expected_apparent);
+    assert_eq!(huge.file_count, expected_files);
+    assert_eq!(huge.dir_count, expected_dirs);
+
+    // JSON payload must fit comfortably inside the 64 MiB daemon IPC limit (and 16 MiB too).
+    let json_bytes = serde_json::to_vec(&huge).expect("serialize compacted huge tree");
+    assert!(
+        json_bytes.len() < 16 * 1024 * 1024,
+        "compacted tree serialized to {} bytes",
+        json_bytes.len()
+    );
+
+    // 3. Extreme flat directory (>35k direct files) keeps top-N largest children and exact totals.
+    let flat_files: Vec<DiskTreeNode> = (0..35_000usize)
+        .map(|i| mk_file(&format!("/home/user/flat/item_{i:05}.bin"), (i as u64) + 1))
+        .collect();
+    let mut flat = mk_dir("/home/user/flat", flat_files);
+    let flat_expected_sz = flat.size_bytes;
+    let flat_expected_app = flat.apparent_bytes;
+    let flat_expected_files = flat.file_count;
+    assert!(compact_disk_tree_for_ipc(
+        &mut flat,
+        MAX_IPC_DISK_TREE_NODES
+    ));
+    assert_eq!(count_disk_tree_nodes(&flat), MAX_IPC_DISK_TREE_NODES);
+    assert_eq!(flat.size_bytes, flat_expected_sz);
+    assert_eq!(flat.apparent_bytes, flat_expected_app);
+    assert_eq!(flat.file_count, flat_expected_files);
+    assert_eq!(flat.children[0].size_bytes, 35_000);
 }

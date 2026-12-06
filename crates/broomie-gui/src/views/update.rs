@@ -2,7 +2,7 @@
 //! progress -> SHA-256 verify -> atomic install -> Restart Now), 12-hour cached GitHub
 //! Releases check, install-method detection, and release notes.
 
-use broomie_core::{Language, UpdateCheckResult, UpdateStage};
+use broomie_core::{Language, UpdateCheckResult, UpdateMethod, UpdateStage};
 use broomie_i18n::tr;
 use chrono::Utc;
 use rune::{Cx, El, Tx, col, row, text};
@@ -66,39 +66,54 @@ pub fn render<S: GuiHost>(
 
     let bg_work = state.active_background_work_for_update();
     let has_bg = !bg_work.is_empty();
+    let external_info = state.external_update_manager_details();
+    let is_external = external_info.is_some();
 
     if update_known {
-        hero_actions.push(
-            Button::new(tr(lang, "update.apply_btn"))
-                .variant(if has_bg {
-                    ButtonVariant::Outline
-                } else {
-                    ButtonVariant::Submit
-                })
-                .control_size(ControlSize::Small)
-                .disabled(busy)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ApplyVerifiedUpdate);
-                })
-                .build(k)
-                .key("update-apply-btn"),
-        );
-        hero_actions.push(
-            Button::new(tr(lang, "update.force_btn"))
-                .variant(if has_bg {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .disabled(state.update_applying)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ForceApplyUpdate);
-                })
-                .build(k)
-                .key("update-force-btn"),
-        );
-    } else {
+        if is_external {
+            hero_actions.push(
+                Button::new(tr(lang, "update.open_release_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenUpdateReleaseUrl);
+                    })
+                    .build(k)
+                    .key("update-open-release-btn"),
+            );
+        } else {
+            hero_actions.push(
+                Button::new(tr(lang, "update.apply_btn"))
+                    .variant(if has_bg {
+                        ButtonVariant::Outline
+                    } else {
+                        ButtonVariant::Submit
+                    })
+                    .control_size(ControlSize::Small)
+                    .disabled(busy)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ApplyVerifiedUpdate);
+                    })
+                    .build(k)
+                    .key("update-apply-btn"),
+            );
+            hero_actions.push(
+                Button::new(tr(lang, "update.force_btn"))
+                    .variant(if has_bg {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .disabled(state.update_applying)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ForceApplyUpdate);
+                    })
+                    .build(k)
+                    .key("update-force-btn"),
+            );
+        }
+    } else if !is_external {
         hero_actions.push(
             Button::new(tr(lang, "update.check_and_update_btn"))
                 .variant(ButtonVariant::Submit)
@@ -109,6 +124,17 @@ pub fn render<S: GuiHost>(
                 })
                 .build(k)
                 .key("update-check-and-update-btn"),
+        );
+    } else {
+        hero_actions.push(
+            Button::new(tr(lang, "update.open_release_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::OpenUpdateReleaseUrl);
+                })
+                .build(k)
+                .key("update-open-release-btn"),
         );
     }
 
@@ -222,11 +248,17 @@ pub fn render<S: GuiHost>(
                 )),
         );
 
+    let hero_subtitle = if is_external {
+        tr(lang, "update.external_pkg_hint").to_string()
+    } else {
+        tr(lang, "update.sha256_verified_note").to_string()
+    };
+
     let hero_card = section_card(
         theme,
         "update-hero-card",
         tr(lang, "update.tab_title"),
-        Some(tr(lang, "update.sha256_verified_note").to_string()),
+        Some(hero_subtitle),
         Some(k.c.info.fg),
         Some(&glyphs::SPARKLE),
         hero_actions,
@@ -240,7 +272,37 @@ pub fn render<S: GuiHost>(
         .gap(14.0)
         .child(hero_card);
 
-    if has_bg {
+    if let Some((mgr, pkg, cmd)) = &external_info {
+        content = content.child(callout_banner(
+            theme,
+            "update-external-pkg-banner",
+            format!("{}: {mgr} ({pkg})", tr(lang, "update.method_label")),
+            format!("{}\n{cmd}", tr(lang, "update.external_pkg_hint")),
+            k.c.info.fg,
+            k.c.info.bg,
+            k.c.info.border,
+            vec![
+                Button::new(tr(lang, "update.external_pkg_cmd_label"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CopyExternalUpgradeCommand);
+                    })
+                    .build(k)
+                    .key("update-external-copy-cmd-btn"),
+                Button::new(tr(lang, "update.open_release_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenUpdateReleaseUrl);
+                    })
+                    .build(k)
+                    .key("update-external-open-release-btn"),
+            ],
+        ));
+    }
+
+    if has_bg && !is_external {
         let mut banner_actions = Vec::new();
         if update_known && !state.update_applying {
             banner_actions.push(
@@ -531,7 +593,11 @@ pub fn render<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "update.verification_label"),
-                tr(lang, "update.sha256_verified_note"),
+                if is_external {
+                    tr(lang, UpdateMethod::ExternalPackageManager.i18n_key())
+                } else {
+                    tr(lang, "update.sha256_verified_note")
+                },
                 false,
             ))
             .child(kv_row(

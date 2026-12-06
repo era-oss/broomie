@@ -96,6 +96,8 @@ fn make_item(
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     }
 }
@@ -838,7 +840,7 @@ async fn dev_cache_sweep_executes_permanent_delete_never_trash_and_respects_guar
     std::fs::write(fresh_zig_proj.join("build.zig"), b"// zig").expect("write build.zig");
     std::fs::write(fresh_zig_cache.join("fresh.o"), vec![0xBBu8; 2048]).expect("write fresh zig");
 
-    // 2. Stale Moonrepo cache (10d old)
+    // 2. Stale Moonrepo & Turborepo caches (10d old) + fresh Turborepo cache (now)
     let moon_proj = home.join("code/moon-repo");
     let moon_cache = moon_proj.join(".moon/cache/outputs");
     std::fs::create_dir_all(&moon_cache).expect("mkdir moon");
@@ -848,6 +850,22 @@ async fn dev_cache_sweep_executes_permanent_delete_never_trash_and_respects_guar
     backdate_path(&moon_file, 10);
     backdate_path(&moon_cache, 10);
     backdate_path(&moon_proj.join(".moon/cache"), 10);
+
+    let stale_turbo_proj = home.join("code/turbo-old");
+    let stale_turbo_cache = stale_turbo_proj.join(".turbo/cache");
+    std::fs::create_dir_all(&stale_turbo_cache).expect("mkdir stale turbo");
+    std::fs::write(stale_turbo_proj.join("turbo.json"), b"{}\n").expect("write turbo.json");
+    let turbo_hash = stale_turbo_cache.join("abc123.tar.zst");
+    std::fs::write(&turbo_hash, vec![0xCDu8; 4096]).expect("write stale turbo cache");
+    backdate_path(&turbo_hash, 10);
+    backdate_path(&stale_turbo_cache, 10);
+
+    let fresh_turbo_proj = home.join("code/turbo-fresh");
+    let fresh_turbo_cache = fresh_turbo_proj.join(".turbo/cache");
+    std::fs::create_dir_all(&fresh_turbo_cache).expect("mkdir fresh turbo");
+    std::fs::write(fresh_turbo_proj.join("turbo.json"), b"{}\n").expect("write turbo.json");
+    std::fs::write(fresh_turbo_cache.join("new456.tar.zst"), vec![0xCEu8; 2048])
+        .expect("write fresh turbo cache");
 
     // 3. Rust target with stale incremental dir (10d) + fresh incremental dir (now) + Cargo.toml
     let rust_proj = home.join("code/rust-app");
@@ -999,6 +1017,11 @@ async fn dev_cache_sweep_executes_permanent_delete_never_trash_and_respects_guar
     // Stale targets are permanently deleted (and Trash remains untouched)
     assert!(!stale_zig_proj.join(".zig-cache").exists());
     assert!(!moon_proj.join(".moon/cache").exists());
+    assert!(!stale_turbo_proj.join(".turbo/cache").exists());
+    assert!(
+        stale_turbo_proj.join("turbo.json").exists(),
+        "turbo.json manifest preserved"
+    );
     assert!(!rust_old_inc.exists());
     assert!(!mise_cache.exists());
     assert!(!home.join(".cache/zig").exists());
@@ -1016,6 +1039,10 @@ async fn dev_cache_sweep_executes_permanent_delete_never_trash_and_respects_guar
     assert!(
         fresh_zig_proj.join(".zig-cache").exists(),
         "recent .zig-cache preserved"
+    );
+    assert!(
+        fresh_turbo_proj.join(".turbo/cache").exists(),
+        "recent .turbo/cache preserved"
     );
     assert!(rust_fresh_inc.exists(), "recent incremental preserved");
     assert!(

@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::BroomieError;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Built-in profile name for scheduled permanent developer cache hygiene sweeps.
 pub const DEV_CACHE_SWEEP_PROFILE_NAME: &str = "dev-cache-sweep";
 
@@ -300,6 +304,12 @@ pub struct BroomieConfig {
     /// Preferred authentication flow for elevated operations (`Auto`, `InAppPassword`, `NativePrompt`).
     #[serde(default)]
     pub elevation_preference: ElevationPreference,
+    /// Whether GUI and TUI automatically check GitHub Releases for updates on startup.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Normalized release version (e.g. `"0.10.0"`) explicitly skipped by the user in update popups.
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 impl std::fmt::Debug for BroomieConfig {
@@ -338,6 +348,8 @@ impl std::fmt::Debug for BroomieConfig {
             .field("smart_care_schedule", &self.smart_care_schedule)
             .field("onboarding_completed", &self.onboarding_completed)
             .field("elevation_preference", &self.elevation_preference)
+            .field("auto_check_updates", &self.auto_check_updates)
+            .field("skipped_update_version", &self.skipped_update_version)
             .finish()
     }
 }
@@ -370,6 +382,8 @@ impl Default for BroomieConfig {
             smart_care_schedule: broomie_monitor::SmartCareSchedulePolicy::default(),
             onboarding_completed: false,
             elevation_preference: ElevationPreference::default(),
+            auto_check_updates: true,
+            skipped_update_version: None,
         }
     }
 }
@@ -445,5 +459,16 @@ impl BroomieConfig {
         tmp.as_file().sync_all()?;
         tmp.persist(&cfg_path).map_err(|e| e.error)?;
         Ok(())
+    }
+
+    /// Returns `true` when `version` matches [`Self::skipped_update_version`] (ignoring leading `v`).
+    #[must_use]
+    pub fn is_update_version_skipped(&self, version: &str) -> bool {
+        let norm = crate::update::strip_v_prefix(version);
+        !norm.is_empty()
+            && self
+                .skipped_update_version
+                .as_deref()
+                .is_some_and(|s| crate::update::strip_v_prefix(s).eq_ignore_ascii_case(norm))
     }
 }

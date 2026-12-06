@@ -611,6 +611,7 @@ async fn v050_clean_collector_basket_enforces_safety_guard_and_read_only() {
                     category: FileVisualCategory::Archive,
                 }],
                 mode: DeletionMode::DryRun,
+                allow_nested_project_markers: false,
             },
             tx,
             CancellationToken::new(),
@@ -634,6 +635,7 @@ async fn v050_clean_collector_basket_enforces_safety_guard_and_read_only() {
                     category: FileVisualCategory::Other,
                 }],
                 mode: DeletionMode::Trash,
+                allow_nested_project_markers: false,
             },
             tx,
             CancellationToken::new(),
@@ -660,6 +662,7 @@ async fn v050_clean_collector_basket_enforces_safety_guard_and_read_only() {
                 category: FileVisualCategory::Archive,
             }],
             mode: DeletionMode::DryRun,
+            allow_nested_project_markers: false,
         },
     )
     .await;
@@ -685,6 +688,7 @@ async fn v050_clean_collector_basket_enforces_safety_guard_and_read_only() {
                 category: FileVisualCategory::Archive,
             }],
             mode: DeletionMode::Trash,
+            allow_nested_project_markers: false,
         },
     )
     .await;
@@ -729,6 +733,7 @@ async fn v050_clean_collector_basket_enforces_safety_guard_and_read_only() {
                 category: FileVisualCategory::Archive,
             }],
             mode: DeletionMode::Trash,
+            allow_nested_project_markers: false,
         },
     )
     .await;
@@ -1306,6 +1311,7 @@ fn v050_daemon_background_job_allowlist_and_mutating_classification() {
         CoreCommand::CleanCollectorBasket {
             items: Vec::new(),
             mode: DeletionMode::Trash,
+            allow_nested_project_markers: false,
         },
         CoreCommand::ApplyUniversalUpgrade {
             plan: Box::new(empty_plan),
@@ -1550,6 +1556,7 @@ async fn v050_clean_collector_basket_allows_env_example_and_isolates_safety_viol
                 category: FileVisualCategory::Other,
             }],
             mode: DeletionMode::DryRun,
+            allow_nested_project_markers: false,
         },
     )
     .await;
@@ -1573,6 +1580,7 @@ async fn v050_clean_collector_basket_allows_env_example_and_isolates_safety_viol
                 category: FileVisualCategory::Other,
             }],
             mode: DeletionMode::Permanent,
+            allow_nested_project_markers: false,
         },
     )
     .await;
@@ -1621,6 +1629,7 @@ async fn v050_clean_collector_basket_allows_env_example_and_isolates_safety_viol
                 },
             ],
             mode: DeletionMode::Permanent,
+            allow_nested_project_markers: false,
         },
     )
     .await;
@@ -1649,4 +1658,191 @@ async fn v050_clean_collector_basket_allows_env_example_and_isolates_safety_viol
     assert!(!good_a.exists());
     assert!(!good_b.exists());
     assert!(real_env.exists(), "real .env.production must remain intact");
+}
+
+#[tokio::test]
+async fn inspect_and_clean_collector_basket_enforces_confirmation_and_hard_floor() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let archive_repo = home.join("Projects/archived-repo");
+    let repo_git_head = archive_repo.join(".git/HEAD");
+    let repo_env = archive_repo.join("apps/web/.env.production");
+    std::fs::create_dir_all(repo_git_head.parent().expect("parent")).expect("mkdir git");
+    std::fs::create_dir_all(repo_env.parent().expect("parent")).expect("mkdir env");
+    std::fs::write(&repo_git_head, b"ref: refs/heads/main\n").expect("write HEAD");
+    std::fs::write(&repo_env, b"API_KEY=secret\n").expect("write env");
+
+    let ssh_folder = home.join("Projects/contains-ssh");
+    let ssh_key = ssh_folder.join(".ssh/id_ed25519");
+    std::fs::create_dir_all(ssh_key.parent().expect("parent")).expect("mkdir ssh");
+    std::fs::write(&ssh_key, b"PRIVATE KEY\n").expect("write ssh");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let db = StorageDb::open_in_memory().expect("db");
+    let backend =
+        RealCoreBackend::with_context(linux_profile(), paths, BroomieConfig::default(), Some(db))
+            .expect("backend");
+
+    // 1. InspectCollectorBasketRisks is a read-only background-eligible IPC command.
+    let inspect_cmd = CoreCommand::InspectCollectorBasketRisks {
+        items: vec![
+            BasketItem {
+                path: archive_repo.clone(),
+                size_bytes: 128,
+                is_dir: true,
+                category: FileVisualCategory::Other,
+            },
+            BasketItem {
+                path: ssh_folder.clone(),
+                size_bytes: 64,
+                is_dir: true,
+                category: FileVisualCategory::Other,
+            },
+            BasketItem {
+                path: home.clone(),
+                size_bytes: 256,
+                is_dir: true,
+                category: FileVisualCategory::Other,
+            },
+            BasketItem {
+                path: home.parent().expect("tmp parent").to_path_buf(),
+                size_bytes: 512,
+                is_dir: true,
+                category: FileVisualCategory::Other,
+            },
+        ],
+    };
+    assert!(is_background_job_allowed(&inspect_cmd));
+    assert!(!is_mutating_command(&inspect_cmd));
+
+    let evs = dispatch(&backend, inspect_cmd).await;
+    let reports: Vec<broomie_core::BasketItemRiskReport> = evs
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::CollectorBasketRisksReady(r) => Some(r),
+            _ => None,
+        })
+        .expect("CollectorBasketRisksReady");
+    assert_eq!(reports.len(), 4);
+    assert!(reports[0].hard_blocked_reason.is_none());
+    assert_eq!(reports[0].nested_git_count, 1);
+    assert_eq!(reports[0].nested_env_count, 1);
+    assert!(reports[0].has_nested_project_markers());
+    assert!(
+        reports[1].hard_blocked_reason.is_some(),
+        "nested .ssh must hard-block"
+    );
+    assert!(
+        reports[2].hard_blocked_reason.is_some(),
+        "$HOME must hard-block"
+    );
+    assert!(
+        reports[3].hard_blocked_reason.is_some(),
+        "ancestor of $HOME must hard-block"
+    );
+
+    // 2. Without confirmation (`allow_nested_project_markers: false`), Trash/Permanent refuse archived-repo.
+    let err_unconfirmed = backend
+        .execute(
+            CoreCommand::CleanCollectorBasket {
+                items: vec![BasketItem {
+                    path: archive_repo.clone(),
+                    size_bytes: 128,
+                    is_dir: true,
+                    category: FileVisualCategory::Other,
+                }],
+                mode: DeletionMode::Permanent,
+                allow_nested_project_markers: false,
+            },
+            tokio::sync::mpsc::channel(4).0,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("unconfirmed basket clean must reject nested .git/.env");
+    assert!(matches!(
+        err_unconfirmed,
+        BroomieError::SafetyViolation(SafetyError::ProtectedPath { .. })
+    ));
+    assert!(repo_env.exists());
+    assert!(repo_git_head.exists());
+
+    // 3. Even WITH `allow_nested_project_markers: true`, the hard floor MUST refuse `.ssh`, `$HOME`,
+    //    `$HOME` ancestors, direct `.git`, direct `.env`, and symlinks escaping to an outside `.env`.
+    let outside_env = home.join("Projects/live-app/.env");
+    std::fs::create_dir_all(outside_env.parent().expect("parent")).expect("mkdir live app");
+    std::fs::write(&outside_env, b"LIVE_SECRET=keep\n").expect("write live env");
+
+    #[cfg(unix)]
+    let escape_dir = {
+        use std::os::unix::fs::symlink;
+        let dir = home.join("Projects/escape-basket-dir");
+        std::fs::create_dir_all(&dir).expect("mkdir escape dir");
+        symlink(&outside_env, dir.join("leak")).expect("symlink outside env");
+        dir
+    };
+
+    for blocked_path in [
+        ssh_folder.clone(),
+        home.clone(),
+        home.parent().expect("tmp parent").to_path_buf(),
+        repo_env.clone(),
+        archive_repo.join(".git"),
+        #[cfg(unix)]
+        escape_dir.clone(),
+    ] {
+        let res = backend
+            .execute(
+                CoreCommand::CleanCollectorBasket {
+                    items: vec![BasketItem {
+                        path: blocked_path.clone(),
+                        size_bytes: 64,
+                        is_dir: true,
+                        category: FileVisualCategory::Other,
+                    }],
+                    mode: DeletionMode::Permanent,
+                    allow_nested_project_markers: true,
+                },
+                tokio::sync::mpsc::channel(4).0,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(
+                res,
+                Err(BroomieError::SafetyViolation(
+                    SafetyError::ProtectedPath { .. }
+                ))
+            ),
+            "expected ProtectedPath hard-floor error for {blocked_path:?}, got {res:?}"
+        );
+    }
+    assert!(ssh_key.exists());
+    assert!(outside_env.exists());
+
+    // 4. With explicit user confirmation (`allow_nested_project_markers: true`), cleaning
+    //    `archive_repo` succeeds cleanly in Permanent mode!
+    let confirmed_evs = dispatch(
+        &backend,
+        CoreCommand::CleanCollectorBasket {
+            items: vec![BasketItem {
+                path: archive_repo.clone(),
+                size_bytes: 128,
+                is_dir: true,
+                category: FileVisualCategory::Other,
+            }],
+            mode: DeletionMode::Permanent,
+            allow_nested_project_markers: true,
+        },
+    )
+    .await;
+    let sum = confirmed_evs
+        .iter()
+        .find_map(|ev| match ev {
+            CoreEvent::CleanCompleted(s) => Some(s),
+            _ => None,
+        })
+        .expect("CleanCompleted confirmed basket");
+    assert_eq!(sum.succeeded_count, 1);
+    assert_eq!(sum.failed_count, 0);
+    assert!(!archive_repo.exists());
 }

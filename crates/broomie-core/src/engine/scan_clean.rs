@@ -11,13 +11,15 @@ use broomie_cleaners::privacy::{
     inspect_file_metadata, scan_os_activity_traces, scrub_file_metadata,
 };
 use broomie_cleaners::{
-    CleanItem, CleanerCategory, CleanerProgress, ProjectActivityStatus, ScanContext, ScanFilter,
+    CleanItem, CleanerCategory, CleanerProgress, GitOptimizeSummary, GitRepoOptimizeOutcome,
+    GitRepoOptimizeRequest, ProjectActivityStatus, ScanContext, ScanFilter,
     cargo_sweep_items_for_target, inspect_browser_domain_storage_with_cancel,
-    probe_container_inventory, scan_agent_storage_with_inspector, scan_ai_models,
-    scan_android_gradle_inventory, scan_cloud_storage_summary, scan_external_volume,
-    scan_git_hygiene, scan_toolchains_inventory, scan_vm_disk_inventory, scan_xcode_inventory,
+    inspect_single_git_repo, plan_git_repo_optimize_commands, probe_container_inventory,
+    scan_agent_storage_with_inspector, scan_ai_models, scan_android_gradle_inventory,
+    scan_cloud_storage_summary, scan_external_volume, scan_git_hygiene_with_processes,
+    scan_toolchains_inventory, scan_vm_disk_inventory, scan_xcode_inventory,
 };
-use broomie_platform::ElevationCredential;
+use broomie_platform::{ElevationCredential, is_read_only_filesystem};
 use broomie_storage::AuditRecord;
 use chrono::Utc;
 use tokio::sync::mpsc;
@@ -265,6 +267,62 @@ impl RealCoreBackend {
             self.invalidate_disk_scan_metrics();
         }
         Self::emit(&events, CoreEvent::CleanCompleted(summary)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_inspect_active_clean_blockers(
+        &self,
+        items: Vec<CleanItem>,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        let inspector = self.inspector.clone();
+        let cancel_bg = cancel.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            if cancel_bg.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            Ok(crate::process_quit::inspect_active_clean_blockers(
+                &items,
+                inspector.as_ref(),
+            ))
+        })
+        .await
+        .map_err(|e| {
+            BroomieError::Other(format!("inspect active clean blockers join error: {e}"))
+        })??;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::ActiveCleanBlockers(report)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_quit_blocking_processes(
+        &self,
+        targets: Vec<crate::process_quit::QuitProcessTarget>,
+        force: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let report = crate::process_quit::quit_blocking_processes(
+            &targets,
+            force,
+            crate::process_quit::DEFAULT_QUIT_GRACE_TIMEOUT,
+            self.inspector.as_ref(),
+            self.signaler.as_ref(),
+        )
+        .await;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::QuitBlockingProcessesCompleted(report)).await;
         Ok(())
     }
 
@@ -1203,15 +1261,315 @@ impl RealCoreBackend {
         } else {
             roots
         };
+        let home_dir = self.paths.home.clone();
+        let inspector = std::sync::Arc::clone(&self.inspector);
         let cancel_bg = cancel.clone();
-        let report =
-            tokio::task::spawn_blocking(move || scan_git_hygiene(&effective_roots, &cancel_bg))
-                .await
-                .map_err(|e| BroomieError::Other(format!("scan git hygiene join error: {e}")))?;
+        let report = tokio::task::spawn_blocking(move || {
+            let processes = inspector.list_processes().unwrap_or_default();
+            scan_git_hygiene_with_processes(
+                &effective_roots,
+                Some(&home_dir),
+                &processes,
+                &cancel_bg,
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("scan git hygiene join error: {e}")))?;
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
         Self::emit(&events, CoreEvent::GitHygieneReady(Box::new(report))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_optimize_git_repos(
+        &self,
+        targets: Vec<GitRepoOptimizeRequest>,
+        dry_run: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if self.read_only && !dry_run {
+            return Err(BroomieError::Other("backend is read-only".to_string()));
+        }
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+
+        let guard = self.guard.clone();
+        let inspector = std::sync::Arc::clone(&self.inspector);
+        let storage = self.storage_arc();
+        let cancel_bg = cancel.clone();
+
+        let summary = tokio::task::spawn_blocking(move || -> Result<GitOptimizeSummary, BroomieError> {
+            let mut summary = GitOptimizeSummary {
+                dry_run,
+                ..Default::default()
+            };
+            let mut seen = HashSet::new();
+            let session_id = format!("git-opt-{}", Utc::now().timestamp_millis());
+            let mut pending_audits = Vec::new();
+
+            for req in targets {
+                if cancel_bg.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                let canonical_key =
+                    std::fs::canonicalize(&req.repo_root).unwrap_or_else(|_| req.repo_root.clone());
+                if !seen.insert(canonical_key) {
+                    continue;
+                }
+                summary.attempted += 1;
+
+                let git_dir = req.repo_root.join(".git");
+                if !req.repo_root.is_absolute()
+                    || req
+                        .repo_root
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    || guard.is_protected_path(&req.repo_root)
+                    || !git_dir.is_dir()
+                    || is_read_only_filesystem(&req.repo_root)
+                    || is_read_only_filesystem(&git_dir)
+                {
+                    let err_msg = if guard.is_protected_path(&req.repo_root)
+                        || !req.repo_root.is_absolute()
+                    {
+                        "invalid or protected repository root".to_string()
+                    } else if is_read_only_filesystem(&req.repo_root)
+                        || is_read_only_filesystem(&git_dir)
+                    {
+                        "repository resides on a read-only filesystem".to_string()
+                    } else {
+                        "target directory is not a valid Git repository".to_string()
+                    };
+                    summary.failed += 1;
+                    summary.outcomes.push(GitRepoOptimizeOutcome {
+                        repo_root: req.repo_root,
+                        preset: req.preset,
+                        succeeded: false,
+                        skipped_reason: None,
+                        error: Some(err_msg),
+                        before_git_bytes: 0,
+                        after_git_bytes: 0,
+                        reclaimed_bytes: 0,
+                        loose_before: 0,
+                        loose_after: 0,
+                        commands_run: Vec::new(),
+                    });
+                    continue;
+                }
+
+                let processes = inspector.list_processes().unwrap_or_default();
+                let Some(before_info) =
+                    inspect_single_git_repo(&req.repo_root, &processes, &cancel_bg)
+                else {
+                    summary.failed += 1;
+                    summary.outcomes.push(GitRepoOptimizeOutcome {
+                        repo_root: req.repo_root,
+                        preset: req.preset,
+                        succeeded: false,
+                        skipped_reason: None,
+                        error: Some("failed to inspect `.git` repository metadata".to_string()),
+                        before_git_bytes: 0,
+                        after_git_bytes: 0,
+                        reclaimed_bytes: 0,
+                        loose_before: 0,
+                        loose_after: 0,
+                        commands_run: Vec::new(),
+                    });
+                    continue;
+                };
+
+                let before_git_bytes = before_info.git_dir_bytes;
+                let loose_before = before_info.loose_objects_estimate;
+                summary.total_before_bytes =
+                    summary.total_before_bytes.saturating_add(before_git_bytes);
+
+                if before_info.has_active_lock || !before_info.active_git_pids.is_empty() {
+                    let reason = if before_info.has_active_lock {
+                        "Active `.git` lock or merge/rebase state detected; skipping safe optimization"
+                            .to_string()
+                    } else {
+                        format!(
+                            "Active git process(es) {:?} detected in repository; skipping optimization",
+                            before_info.active_git_pids
+                        )
+                    };
+                    summary.skipped += 1;
+                    summary.total_after_bytes =
+                        summary.total_after_bytes.saturating_add(before_git_bytes);
+                    summary.outcomes.push(GitRepoOptimizeOutcome {
+                        repo_root: req.repo_root,
+                        preset: req.preset,
+                        succeeded: false,
+                        skipped_reason: Some(reason),
+                        error: None,
+                        before_git_bytes,
+                        after_git_bytes: before_git_bytes,
+                        reclaimed_bytes: 0,
+                        loose_before,
+                        loose_after: loose_before,
+                        commands_run: Vec::new(),
+                    });
+                    continue;
+                }
+
+                let planned_cmds = plan_git_repo_optimize_commands(&before_info, req.preset);
+                let mut validation_error = None;
+                for cmd_args in &planned_cmds {
+                    if let Err(err) = crate::safety::validate_git_optimize_args(
+                        &guard,
+                        Some(&req.repo_root),
+                        cmd_args,
+                    ) {
+                        validation_error = Some(err.to_string());
+                        break;
+                    }
+                }
+                if let Some(err_msg) = validation_error {
+                    summary.failed += 1;
+                    summary.total_after_bytes =
+                        summary.total_after_bytes.saturating_add(before_git_bytes);
+                    summary.outcomes.push(GitRepoOptimizeOutcome {
+                        repo_root: req.repo_root,
+                        preset: req.preset,
+                        succeeded: false,
+                        skipped_reason: None,
+                        error: Some(err_msg),
+                        before_git_bytes,
+                        after_git_bytes: before_git_bytes,
+                        reclaimed_bytes: 0,
+                        loose_before,
+                        loose_after: loose_before,
+                        commands_run: Vec::new(),
+                    });
+                    continue;
+                }
+
+                let commands_run: Vec<String> = planned_cmds
+                    .iter()
+                    .map(|a| format!("git {}", a.join(" ")))
+                    .collect();
+
+                if dry_run {
+                    let est_reclaim = before_info.garbage_bytes;
+                    let after_git_bytes = before_git_bytes.saturating_sub(est_reclaim);
+                    summary.succeeded += 1;
+                    summary.total_after_bytes =
+                        summary.total_after_bytes.saturating_add(after_git_bytes);
+                    summary.total_reclaimed_bytes =
+                        summary.total_reclaimed_bytes.saturating_add(est_reclaim);
+                    summary.outcomes.push(GitRepoOptimizeOutcome {
+                        repo_root: req.repo_root,
+                        preset: req.preset,
+                        succeeded: true,
+                        skipped_reason: None,
+                        error: None,
+                        before_git_bytes,
+                        after_git_bytes,
+                        reclaimed_bytes: est_reclaim,
+                        loose_before,
+                        loose_after: loose_before,
+                        commands_run,
+                    });
+                    continue;
+                }
+
+                let mut exec_error = None;
+                let mut completed_cmds = Vec::new();
+                for (idx, cmd_args) in planned_cmds.iter().enumerate() {
+                    if cancel_bg.is_cancelled() {
+                        return Err(BroomieError::Cancelled);
+                    }
+                    match crate::safety::run_bounded_cli_command(
+                        "git",
+                        cmd_args,
+                        crate::safety::DEFAULT_CLI_TIMEOUT,
+                        Some(&req.repo_root),
+                        &cancel_bg,
+                    ) {
+                        Ok(_) => completed_cmds.push(commands_run[idx].clone()),
+                        Err(err) => {
+                            exec_error = Some(err.to_string());
+                            break;
+                        }
+                    }
+                }
+
+                let after_info =
+                    inspect_single_git_repo(&req.repo_root, &[], &cancel_bg);
+                let after_git_bytes = after_info
+                    .as_ref()
+                    .map(|i| i.git_dir_bytes)
+                    .unwrap_or(before_git_bytes);
+                let loose_after = after_info
+                    .as_ref()
+                    .map(|i| i.loose_objects_estimate)
+                    .unwrap_or(loose_before);
+                let reclaimed_bytes = before_git_bytes.saturating_sub(after_git_bytes);
+                let succeeded = exec_error.is_none();
+
+                if succeeded {
+                    summary.succeeded += 1;
+                } else {
+                    summary.failed += 1;
+                }
+                summary.total_after_bytes =
+                    summary.total_after_bytes.saturating_add(after_git_bytes);
+                summary.total_reclaimed_bytes = summary
+                    .total_reclaimed_bytes
+                    .saturating_add(reclaimed_bytes);
+
+                pending_audits.push(AuditRecord {
+                    id: None,
+                    session_id: session_id.clone(),
+                    timestamp: Utc::now(),
+                    cleaner_id: "dev.git_optimize".to_string(),
+                    path: req.repo_root.to_string_lossy().into_owned(),
+                    size_bytes: reclaimed_bytes,
+                    deletion_mode: format!("{:?}", req.preset),
+                    risk_level: "Safe".to_string(),
+                    outcome: if succeeded { "Optimized" } else { "Failed" }.to_string(),
+                    error_msg: exec_error.clone(),
+                });
+
+                summary.outcomes.push(GitRepoOptimizeOutcome {
+                    repo_root: req.repo_root,
+                    preset: req.preset,
+                    succeeded,
+                    skipped_reason: None,
+                    error: exec_error,
+                    before_git_bytes,
+                    after_git_bytes,
+                    reclaimed_bytes,
+                    loose_before,
+                    loose_after,
+                    commands_run: if completed_cmds.is_empty() {
+                        commands_run
+                    } else {
+                        completed_cmds
+                    },
+                });
+            }
+
+            if !dry_run && let Some(db) = &storage {
+                for rec in &pending_audits {
+                    if let Err(err) = db.record_audit(rec) {
+                        tracing::debug!(%err, path = %rec.path, "failed recording git optimize audit entry");
+                    }
+                }
+            }
+
+            Ok(summary)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("optimize git repos join error: {e}")))??;
+
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::GitReposOptimized(summary)).await;
         Ok(())
     }
 

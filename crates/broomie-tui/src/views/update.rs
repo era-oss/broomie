@@ -222,24 +222,35 @@ fn build_version_banner_lines(state: &AppState) -> Vec<Line<'static>> {
 
     let mut action_spans = Vec::new();
     if update_available {
-        action_spans.push(Span::styled(
-            format!(" [Enter/u] {} ", tr(lang, "update.apply_btn")),
-            if has_bg {
-                palette.elevated_surface_style()
-            } else {
-                palette.pill_accent_style()
-            },
-        ));
-        action_spans.push(Span::raw("  "));
-        action_spans.push(Span::styled(
-            format!(" [F] {} ", tr(lang, "update.force_btn")),
-            if has_bg {
-                palette.pill_danger_style()
-            } else {
-                palette.pill_warning_style()
-            },
-        ));
-        action_spans.push(Span::raw("  "));
+        if let Some((mgr, _, _)) = state.update_install_target.external_manager_info() {
+            action_spans.push(Span::styled(
+                format!(
+                    " [u] {} ({mgr}) ",
+                    tr(lang, "update.external_pkg_cmd_label")
+                ),
+                palette.pill_accent_style(),
+            ));
+            action_spans.push(Span::raw("  "));
+        } else {
+            action_spans.push(Span::styled(
+                format!(" [Enter/u] {} ", tr(lang, "update.apply_btn")),
+                if has_bg {
+                    palette.elevated_surface_style()
+                } else {
+                    palette.pill_accent_style()
+                },
+            ));
+            action_spans.push(Span::raw("  "));
+            action_spans.push(Span::styled(
+                format!(" [F] {} ", tr(lang, "update.force_btn")),
+                if has_bg {
+                    palette.pill_danger_style()
+                } else {
+                    palette.pill_warning_style()
+                },
+            ));
+            action_spans.push(Span::raw("  "));
+        }
     }
     action_spans.push(Span::styled(
         format!(" [r] {} ", tr(lang, "update.check_btn")),
@@ -326,7 +337,12 @@ fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     let packaging: InstallPackaging =
         detect_install_packaging(cached_current_exe(), &state.profile);
-    let packaging_label = format_install_packaging_label(packaging, lang);
+    let packaging_label =
+        if let Some((mgr, pkg, cmd)) = state.update_install_target.external_manager_info() {
+            format!("{mgr} ({pkg}): {cmd}")
+        } else {
+            format_install_packaging_label(packaging, lang).to_string()
+        };
 
     let asset_name = state
         .update_check

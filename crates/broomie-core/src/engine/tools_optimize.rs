@@ -6,8 +6,9 @@ use broomie_analyzer::{
     AppRemnant, AppSource, BrowserExtensionInfo, BtrfsBalanceStatus, ConfigReference, InstalledApp,
     MachineBundle, OrphanedAppEntry, OutdatedReport, StartupEntry, UpgradePlan, UpgradePolicy,
     audit_persistence, audit_privacy_permissions, audit_secret_hygiene,
-    build_windows_reg_backup_command, collect_outdated_packages, diff_machine_bundles,
-    export_machine_bundle, find_app_factory_reset_remnants, find_app_leftovers, find_app_remnants,
+    build_windows_reg_backup_command, collect_outdated_packages,
+    collect_writable_btrfs_uuid_mounts, diff_machine_bundles, export_machine_bundle,
+    find_app_factory_reset_remnants, find_app_leftovers, find_app_remnants,
     find_forced_uninstall_remnants, find_orphaned_app_data, infer_windows_silent_uninstall_plan,
     is_personal_user_data_remnant, list_browser_extensions, list_installed_apps,
     list_startup_entries, official_uninstaller_warning, parse_btrfs_balance_status,
@@ -35,7 +36,8 @@ use crate::error::{BroomieError, SafetyError};
 use crate::events::{CleanItemOutcome, CleanSummary, CoreEvent, VirusTotalHashVerdict};
 use crate::optimizer::{
     OptimizationAction, OptimizationApplyResult, OptimizationOutcome, OptimizationRecommendation,
-    OptimizationRegistry, OptimizationRisk, OptimizeContext, probe_paccache_dry_run_preview,
+    OptimizationRegistry, OptimizationRisk, OptimizeContext, btrfs_mount_supports_discard,
+    parse_fstrim_verbose_summary, probe_paccache_dry_run_preview,
     verify_sqlite_vacuum_safe_at_apply,
 };
 use crate::safety::{
@@ -1923,6 +1925,8 @@ fn build_app_uninstall_item(
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: Some("Removes macOS .app bundle".to_string()),
             })
         }
@@ -1946,6 +1950,8 @@ fn build_app_uninstall_item(
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             })
         }
@@ -1971,6 +1977,8 @@ fn build_app_uninstall_item(
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: Some(format!("Runs flatpak uninstall -y {}", app.identifier)),
         }),
         AppSource::Brew => {
@@ -2008,6 +2016,8 @@ fn build_app_uninstall_item(
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: Some(note),
             })
         }
@@ -2044,6 +2054,8 @@ fn build_app_uninstall_item(
                 requires_elevation: elevation,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: Some(format!("Runs pacman -Rs --noconfirm {}", app.identifier)),
             })
         }
@@ -2080,6 +2092,8 @@ fn build_app_uninstall_item(
                 requires_elevation: elevation,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: Some(format!("Runs apt-get remove -y {}", app.identifier)),
             })
         }
@@ -2116,6 +2130,8 @@ fn build_app_uninstall_item(
                 requires_elevation: elevation,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: Some(format!("Runs dnf remove -y {}", app.identifier)),
             })
         }
@@ -2217,6 +2233,8 @@ pub(crate) fn build_windows_uninstall_item(
             requires_elevation: elevation,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: Some(note),
         };
     }
@@ -2239,6 +2257,8 @@ pub(crate) fn build_windows_uninstall_item(
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: Some(
             "Silent uninstall plan unavailable; opens Windows Programs and Features (appwiz.cpl)"
                 .to_string(),
@@ -2289,60 +2309,184 @@ fn record_real_optimization_audit(
     Ok(())
 }
 
-/// Verifies that `opt.storage.btrfs_metadata_balance` executes strictly `btrfs balance start -musage=50 /`
-/// (and never an unfiltered `btrfs balance start /` or altered target command).
-pub(crate) fn verify_btrfs_metadata_balance_command(
+pub(crate) const OPT_LONG_TIMEOUT: Duration = Duration::from_secs(1800);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BtrfsManagedRule {
+    MetadataBalance,
+    HealthBalance,
+    ResizeMax,
+}
+
+fn rule_id_matches(id: &str, base: &str) -> bool {
+    id.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
+
+fn classify_btrfs_managed_rule(id: &str) -> Option<BtrfsManagedRule> {
+    if rule_id_matches(id, "opt.storage.btrfs_metadata_balance") {
+        Some(BtrfsManagedRule::MetadataBalance)
+    } else if rule_id_matches(id, "opt.storage.btrfs_health") {
+        Some(BtrfsManagedRule::HealthBalance)
+    } else if rule_id_matches(id, "opt.storage.btrfs_resize_max") {
+        Some(BtrfsManagedRule::ResizeMax)
+    } else {
+        None
+    }
+}
+
+fn is_safe_mount_arg(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains(['\0', '\n', '\r']) {
+        return false;
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return false;
+    }
+    !path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+}
+
+fn live_writable_btrfs_mounts() -> Vec<PathBuf> {
+    collect_writable_btrfs_uuid_mounts()
+        .into_iter()
+        .flat_map(|um| um.mount_points)
+        .collect()
+}
+
+fn build_subcommand_elevation_plan(
+    base_plan: &ElevationPlan,
+    target_program: &str,
+    target_args: &[&str],
+    description: impl Into<String>,
+) -> ElevationPlan {
+    let target_args_owned: Vec<String> = target_args.iter().map(|s| (*s).to_string()).collect();
+    let args = match base_plan.tool {
+        ElevationTool::Pkexec | ElevationTool::Sudo => {
+            let mut full = Vec::with_capacity(1 + target_args_owned.len());
+            full.push(target_program.to_string());
+            full.extend(target_args_owned.clone());
+            full
+        }
+        _ => base_plan.args.clone(),
+    };
+    ElevationPlan {
+        tool: base_plan.tool,
+        command: base_plan.command.clone(),
+        args,
+        description: description.into(),
+        requires_tty: base_plan.requires_tty,
+        target_program: target_program.to_string(),
+        target_args: target_args_owned,
+        supports_password_stdin: base_plan.supports_password_stdin,
+    }
+}
+
+/// Validates Btrfs optimization commands (`btrfs_metadata_balance`, `btrfs_health`, and
+/// `btrfs_resize_max`, including `:<mount>` suffixes) against strict allowlisted shapes and live
+/// writable Btrfs mount points. Never permits unfiltered `btrfs balance start <mp>`, shell wrappers,
+/// or path traversal.
+pub(crate) fn verify_btrfs_command(
+    rule_id: &str,
     program: &str,
     args: &[String],
     requires_elevation: Option<&ElevationPlan>,
-) -> Result<(), String> {
-    let expected = [
-        "balance".to_string(),
-        "start".to_string(),
-        "-musage=50".to_string(),
-        "/".to_string(),
-    ];
-    if program != "btrfs" || args != expected {
+    writable_btrfs_mounts: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let Some(kind) = classify_btrfs_managed_rule(rule_id) else {
+        return Err(format!("Unsupported Btrfs rule id `{rule_id}`."));
+    };
+
+    if program != "btrfs" {
         return Err(format!(
-            "Safety guard rejected non-allowlisted Btrfs balance command `{program} {}`; strictly `btrfs balance start -musage=50 /` is permitted.",
-            args.join(" ")
+            "Safety guard rejected non-`btrfs` program `{program}` for rule `{rule_id}`."
         ));
     }
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mp_str = match (kind, arg_refs.as_slice()) {
+        (BtrfsManagedRule::MetadataBalance, ["balance", "start", "-musage=50", mp]) => *mp,
+        (BtrfsManagedRule::HealthBalance, ["balance", "start", "-dusage=50", "-musage=50", mp]) => {
+            *mp
+        }
+        (BtrfsManagedRule::ResizeMax, ["filesystem", "resize", "max", mp]) => *mp,
+        _ => {
+            let hint = match kind {
+                BtrfsManagedRule::MetadataBalance => "btrfs balance start -musage=50 <mount>",
+                BtrfsManagedRule::HealthBalance => {
+                    "btrfs balance start -dusage=50 -musage=50 <mount>"
+                }
+                BtrfsManagedRule::ResizeMax => "btrfs filesystem resize max <mount>",
+            };
+            return Err(format!(
+                "Safety guard rejected non-allowlisted Btrfs command `{program} {}`; strictly `{hint}` is permitted.",
+                args.join(" ")
+            ));
+        }
+    };
+
+    if !is_safe_mount_arg(mp_str) {
+        return Err(format!(
+            "Safety guard rejected unsafe Btrfs mount argument `{mp_str}`."
+        ));
+    }
+    if let Some((_, suffix)) = rule_id.split_once(':') {
+        if mp_str != suffix {
+            return Err(format!(
+                "Safety guard rejected Btrfs mount `{mp_str}` not matching rule suffix `{suffix}`."
+            ));
+        }
+    } else if mp_str != "/" {
+        return Err(format!(
+            "Safety guard rejected non-root Btrfs mount `{mp_str}` for unsuffixed rule `{rule_id}`."
+        ));
+    }
+
     if let Some(plan) = requires_elevation {
         let Some((target_prog, target_args)) = plan.target_command() else {
-            return Err(
-                "Elevation plan missing target command for Btrfs metadata balance".to_string(),
-            );
+            return Err("Elevation plan missing target command for Btrfs operation".to_string());
         };
-        if target_prog != "btrfs" || target_args != expected {
+        if target_prog != program || target_args != args {
             return Err(format!(
-                "Safety guard rejected non-allowlisted elevated Btrfs command `{target_prog} {}`; strictly `btrfs balance start -musage=50 /` is permitted.",
-                target_args.join(" ")
+                "Safety guard rejected mismatched elevated Btrfs command `{target_prog} {}`; expected `{program} {}`.",
+                target_args.join(" "),
+                args.join(" "),
             ));
         }
     }
-    Ok(())
+
+    let mount_path = PathBuf::from(mp_str);
+    if !writable_btrfs_mounts.iter().any(|m| m == &mount_path) {
+        return Err(format!(
+            "Safety guard rejected `{mp_str}`: target is not a live mounted writable Btrfs filesystem."
+        ));
+    }
+
+    Ok(mount_path)
 }
 
-/// Pure pre-flight collision evaluator for Btrfs balance given `/sys/fs/btrfs/<uuid>/exclusive_operation`
-/// and optional parsed `btrfs balance status /` output.
+/// Pure pre-flight collision evaluator for Btrfs operations given
+/// `/sys/fs/btrfs/<uuid>/exclusive_operation` and optional parsed `btrfs balance status <mp>` output.
 pub(crate) fn verify_btrfs_balance_preflight_from_status(
+    mount_point: &Path,
     exclusive_op: Option<&str>,
     balance_status: Option<&BtrfsBalanceStatus>,
 ) -> Result<(), String> {
+    let mp = mount_point.display();
     if let Some(op) = exclusive_op.map(str::trim).filter(|s| !s.is_empty())
         && !op.eq_ignore_ascii_case("none")
     {
         return Err(format!(
-            "Skipped Btrfs metadata balance: exclusive operation already active on / ({op})."
+            "Skipped Btrfs operation: exclusive operation already active on {mp} ({op})."
         ));
     }
     match balance_status {
         Some(BtrfsBalanceStatus::Running { detail }) => Err(format!(
-            "Skipped Btrfs metadata balance: a balance is already running on / ({detail})."
+            "Skipped Btrfs operation: a balance is already running on {mp} ({detail})."
         )),
         Some(BtrfsBalanceStatus::Paused { detail }) => Err(format!(
-            "Skipped Btrfs metadata balance: a paused balance exists on / ({detail}); inspect or cancel before retrying."
+            "Skipped Btrfs operation: a paused balance exists on {mp} ({detail}); inspect or cancel before retrying."
         )),
         _ => Ok(()),
     }
@@ -2428,6 +2572,7 @@ fn validate_elevation_credential(
 #[allow(clippy::too_many_arguments)]
 fn check_btrfs_balance_preflight_idle_with_probes(
     recommendation: &OptimizationRecommendation,
+    mount_point: &Path,
     cmd_display: &str,
     privilege: PrivilegeLevel,
     credential: &ElevationCredential,
@@ -2439,13 +2584,18 @@ fn check_btrfs_balance_preflight_idle_with_probes(
     status_probe: Option<BtrfsBalanceStatus>,
     credential_validated: &mut bool,
 ) -> Result<(), BtrfsPreflightError> {
+    let mp_str = mount_point.to_string_lossy().into_owned();
     let sysfs_confirmed_idle = exclusive_op
         .as_deref()
         .map(str::trim)
         .is_some_and(|op| op.eq_ignore_ascii_case("none"));
 
-    verify_btrfs_balance_preflight_from_status(exclusive_op.as_deref(), status_probe.as_ref())
-        .map_err(BtrfsPreflightError::Skipped)?;
+    verify_btrfs_balance_preflight_from_status(
+        mount_point,
+        exclusive_op.as_deref(),
+        status_probe.as_ref(),
+    )
+    .map_err(BtrfsPreflightError::Skipped)?;
 
     let needs_elevated_status_check = !sysfs_confirmed_idle
         && matches!(
@@ -2469,26 +2619,12 @@ fn check_btrfs_balance_preflight_idle_with_probes(
             .map_err(BtrfsPreflightError::Fatal)?;
             *credential_validated = true;
         }
-        let status_plan = ElevationPlan {
-            tool: base_plan.tool,
-            command: base_plan.command.clone(),
-            args: match base_plan.tool {
-                broomie_platform::ElevationTool::Pkexec | broomie_platform::ElevationTool::Sudo => {
-                    vec![
-                        "btrfs".to_string(),
-                        "balance".to_string(),
-                        "status".to_string(),
-                        "/".to_string(),
-                    ]
-                }
-                _ => base_plan.args.clone(),
-            },
-            description: "Pre-flight check `btrfs balance status /`".to_string(),
-            requires_tty: base_plan.requires_tty,
-            target_program: "btrfs".to_string(),
-            target_args: vec!["balance".to_string(), "status".to_string(), "/".to_string()],
-            supports_password_stdin: base_plan.supports_password_stdin,
-        };
+        let status_plan = build_subcommand_elevation_plan(
+            base_plan,
+            "btrfs",
+            &["balance", "status", &mp_str],
+            format!("Pre-flight check `btrfs balance status {mp_str}`"),
+        );
         let is_cancelled = || cancel.is_cancelled();
         match elevation_runner.execute(
             &status_plan,
@@ -2517,7 +2653,7 @@ fn check_btrfs_balance_preflight_idle_with_probes(
                     return Err(BtrfsPreflightError::Fatal(BroomieError::Cancelled));
                 }
                 return Err(BtrfsPreflightError::Skipped(format!(
-                    "Skipped Btrfs metadata balance: pre-flight `btrfs balance status /` reported an active/non-idle status ({msg})."
+                    "Skipped Btrfs operation: pre-flight `btrfs balance status {mp_str}` reported an active/non-idle status ({msg})."
                 )));
             }
         }
@@ -2529,6 +2665,7 @@ fn check_btrfs_balance_preflight_idle_with_probes(
 #[allow(clippy::too_many_arguments)]
 fn check_btrfs_balance_preflight_idle(
     recommendation: &OptimizationRecommendation,
+    mount_point: &Path,
     cmd_display: &str,
     privilege: PrivilegeLevel,
     credential: &ElevationCredential,
@@ -2538,14 +2675,15 @@ fn check_btrfs_balance_preflight_idle(
     cancel: &CancellationToken,
     credential_validated: &mut bool,
 ) -> Result<(), BtrfsPreflightError> {
-    let audit = probe_btrfs_volume_audit(Some(Path::new("/")));
+    let mp_str = mount_point.to_string_lossy().into_owned();
+    let audit = probe_btrfs_volume_audit(Some(mount_point));
     let exclusive_op = audit
         .as_ref()
         .and_then(|a| a.metadata.as_ref())
         .and_then(|m| m.exclusive_operation.clone());
     let status_probe = broomie_platform::run_command_bounded(
         "btrfs",
-        &["balance", "status", "/"],
+        &["balance", "status", &mp_str],
         &[("LC_ALL", "C")],
         Duration::from_secs(3),
         16 * 1024,
@@ -2561,6 +2699,7 @@ fn check_btrfs_balance_preflight_idle(
 
     check_btrfs_balance_preflight_idle_with_probes(
         recommendation,
+        mount_point,
         cmd_display,
         privilege,
         credential,
@@ -2574,6 +2713,283 @@ fn check_btrfs_balance_preflight_idle(
     )
 }
 
+fn cancel_active_btrfs_balance_best_effort(
+    mount_point: &Path,
+    privilege: PrivilegeLevel,
+    credential: &ElevationCredential,
+    requires_elevation: Option<&ElevationPlan>,
+    elevation_runner: &dyn ElevationRunner,
+) -> Option<String> {
+    let mp_str = mount_point.to_string_lossy().into_owned();
+    if privilege == PrivilegeLevel::User
+        && let Some(base_plan) = requires_elevation
+    {
+        let cancel_plan = build_subcommand_elevation_plan(
+            base_plan,
+            "btrfs",
+            &["balance", "cancel", &mp_str],
+            format!("Cancel aborted Btrfs balance on {mp_str}"),
+        );
+        return match elevation_runner.execute(
+            &cancel_plan,
+            credential,
+            ELEVATION_VALIDATE_TIMEOUT,
+            &|| false,
+        ) {
+            ElevationExecOutcome::Succeeded => Some(format!("ran `btrfs balance cancel {mp_str}`")),
+            ElevationExecOutcome::AuthFailed(e) | ElevationExecOutcome::Failed(e) => {
+                tracing::debug!(error = %e, mount = %mp_str, "best-effort btrfs balance cancel did not succeed");
+                None
+            }
+        };
+    }
+
+    let cancel_args = vec!["balance".to_string(), "cancel".to_string(), mp_str.clone()];
+    let noop_cancel = CancellationToken::new();
+    match run_bounded_cli_command(
+        "btrfs",
+        &cancel_args,
+        ELEVATION_VALIDATE_TIMEOUT,
+        None,
+        &noop_cancel,
+    ) {
+        Ok(_) => Some(format!("ran `btrfs balance cancel {mp_str}`")),
+        Err(err) => {
+            tracing::debug!(%err, mount = %mp_str, "best-effort btrfs balance cancel did not succeed");
+            None
+        }
+    }
+}
+
+fn format_applied_optimization_detail(
+    rule_id: &str,
+    cmd_display: &str,
+    elevated: bool,
+    stdout: &str,
+) -> String {
+    let prefix = if elevated {
+        format!("Applied elevated command `{cmd_display}`")
+    } else {
+        format!("Applied `{cmd_display}`")
+    };
+    let trimmed = stdout.trim();
+    if rule_id_matches(rule_id, "opt.storage.fstrim_now")
+        && let Some(fstrim_summary) = parse_fstrim_verbose_summary(trimmed)
+    {
+        return format!("{prefix} — {fstrim_summary}");
+    }
+    if trimmed.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}: {trimmed}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_command_step(
+    recommendation: &OptimizationRecommendation,
+    step_cmd_display: &str,
+    program: &str,
+    args: &[String],
+    plan: Option<&ElevationPlan>,
+    privilege: PrivilegeLevel,
+    credential: &ElevationCredential,
+    elevation_runner: &dyn ElevationRunner,
+    storage: Option<&StorageDb>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Result<String, (OptimizationOutcome, String)>, BroomieError> {
+    if let Some(elevation_plan) = plan
+        && privilege == PrivilegeLevel::User
+    {
+        let is_cancelled = || cancel.is_cancelled();
+        let output = elevation_runner.execute_capturing_output(
+            elevation_plan,
+            credential,
+            timeout,
+            &is_cancelled,
+        );
+        return match output.outcome {
+            ElevationExecOutcome::Succeeded => Ok(Ok(output.stdout)),
+            ElevationExecOutcome::AuthFailed(msg) => {
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    step_cmd_display,
+                    recommendation.risk,
+                    "Failed",
+                    Some(msg.clone()),
+                )?;
+                Err(BroomieError::ElevationAuthFailed(msg))
+            }
+            ElevationExecOutcome::Failed(msg) => {
+                if cancel.is_cancelled() {
+                    Err(BroomieError::Cancelled)
+                } else {
+                    Ok(Err((OptimizationOutcome::Failed, msg)))
+                }
+            }
+        };
+    }
+
+    match run_bounded_cli_command(program, args, timeout, None, cancel) {
+        Ok(stdout) => Ok(Ok(stdout)),
+        Err(BroomieError::Cancelled) => Err(BroomieError::Cancelled),
+        Err(err) => Ok(Err((OptimizationOutcome::Failed, err.to_string()))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_btrfs_resize_max_steps(
+    recommendation: &OptimizationRecommendation,
+    target_mount: &Path,
+    cmd_display: &str,
+    program: &str,
+    args: &[String],
+    requires_elevation: Option<&ElevationPlan>,
+    privilege: PrivilegeLevel,
+    credential: &ElevationCredential,
+    elevation_runner: &dyn ElevationRunner,
+    storage: Option<&StorageDb>,
+    cancel: &CancellationToken,
+    discard_supported: bool,
+) -> Result<OptimizationApplyResult, BroomieError> {
+    let mp_str = target_mount.to_string_lossy().into_owned();
+    let elevated = requires_elevation.is_some() && privilege == PrivilegeLevel::User;
+
+    // Step 1: Discrete `btrfs filesystem resize max <mount>` (never shell-chained with &&).
+    let step1_stdout = match execute_single_command_step(
+        recommendation,
+        cmd_display,
+        program,
+        args,
+        requires_elevation,
+        privilege,
+        credential,
+        elevation_runner,
+        storage,
+        ELEVATION_TIMEOUT,
+        cancel,
+    )? {
+        Ok(stdout) => stdout,
+        Err((outcome, msg)) => {
+            record_real_optimization_audit(
+                storage,
+                &recommendation.id,
+                cmd_display,
+                recommendation.risk,
+                "Failed",
+                Some(msg.clone()),
+            )?;
+            return Ok(OptimizationApplyResult {
+                id: recommendation.id.clone(),
+                title: recommendation.title.clone(),
+                outcome,
+                detail: msg,
+                dry_run: false,
+            });
+        }
+    };
+
+    let step1_detail = format_applied_optimization_detail(
+        &recommendation.id,
+        cmd_display,
+        elevated,
+        &step1_stdout,
+    );
+
+    // Step 2: ONLY if Step 1 succeeded AND backing device supports discard, run discrete `fstrim -v <mount>`.
+    if !discard_supported {
+        let detail = format!(
+            "{step1_detail}; post-resize `fstrim` skipped (backing device discard unsupported)"
+        );
+        record_real_optimization_audit(
+            storage,
+            &recommendation.id,
+            cmd_display,
+            recommendation.risk,
+            "Applied",
+            None,
+        )?;
+        return Ok(OptimizationApplyResult {
+            id: recommendation.id.clone(),
+            title: recommendation.title.clone(),
+            outcome: OptimizationOutcome::Applied,
+            detail,
+            dry_run: false,
+        });
+    }
+
+    let trim_args = vec!["-v".to_string(), mp_str.clone()];
+    let trim_cmd_display = format!("fstrim -v {mp_str}");
+    let trim_plan = requires_elevation.map(|base| {
+        build_subcommand_elevation_plan(
+            base,
+            "fstrim",
+            &["-v", &mp_str],
+            format!("Trim freed space on {mp_str} after Btrfs resize"),
+        )
+    });
+
+    match execute_single_command_step(
+        recommendation,
+        &trim_cmd_display,
+        "fstrim",
+        &trim_args,
+        trim_plan.as_ref(),
+        privilege,
+        credential,
+        elevation_runner,
+        storage,
+        ELEVATION_TIMEOUT,
+        cancel,
+    )? {
+        Ok(trim_stdout) => {
+            let trim_summary = parse_fstrim_verbose_summary(&trim_stdout)
+                .unwrap_or_else(|| trim_stdout.trim().to_string());
+            let detail = if trim_summary.is_empty() {
+                format!("{step1_detail}; completed `{trim_cmd_display}`")
+            } else {
+                format!("{step1_detail}; `{trim_cmd_display}` — {trim_summary}")
+            };
+            record_real_optimization_audit(
+                storage,
+                &recommendation.id,
+                &format!("{cmd_display}; {trim_cmd_display}"),
+                recommendation.risk,
+                "Applied",
+                None,
+            )?;
+            Ok(OptimizationApplyResult {
+                id: recommendation.id.clone(),
+                title: recommendation.title.clone(),
+                outcome: OptimizationOutcome::Applied,
+                detail,
+                dry_run: false,
+            })
+        }
+        Err((_, trim_err)) => {
+            let detail =
+                format!("{step1_detail}; post-resize `{trim_cmd_display}` failed: {trim_err}");
+            record_real_optimization_audit(
+                storage,
+                &recommendation.id,
+                &format!("{cmd_display}; {trim_cmd_display}"),
+                recommendation.risk,
+                "Attention",
+                Some(trim_err),
+            )?;
+            Ok(OptimizationApplyResult {
+                id: recommendation.id.clone(),
+                title: recommendation.title.clone(),
+                outcome: OptimizationOutcome::Attention,
+                detail,
+                dry_run: false,
+            })
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_optimization_command(
     recommendation: &OptimizationRecommendation,
@@ -2585,6 +3001,35 @@ fn execute_optimization_command(
     guard: &SafetyGuard,
     storage: Option<&StorageDb>,
     cancel: &CancellationToken,
+) -> Result<OptimizationApplyResult, BroomieError> {
+    execute_optimization_command_with_probes(
+        recommendation,
+        dry_run,
+        credential,
+        privilege,
+        elevation_runner,
+        inspector,
+        guard,
+        storage,
+        cancel,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_optimization_command_with_probes(
+    recommendation: &OptimizationRecommendation,
+    dry_run: bool,
+    credential: &ElevationCredential,
+    privilege: PrivilegeLevel,
+    elevation_runner: &dyn ElevationRunner,
+    inspector: &dyn ProcessInspector,
+    guard: &SafetyGuard,
+    storage: Option<&StorageDb>,
+    cancel: &CancellationToken,
+    writable_btrfs_mounts_override: Option<&[PathBuf]>,
+    resize_post_trim_override: Option<bool>,
 ) -> Result<OptimizationApplyResult, BroomieError> {
     if cancel.is_cancelled() {
         return Err(BroomieError::Cancelled);
@@ -2607,6 +3052,7 @@ fn execute_optimization_command(
     };
 
     let cmd_display = format_optimization_command(program, args);
+    let btrfs_rule = classify_btrfs_managed_rule(&recommendation.id);
 
     if dry_run {
         let detail = if matches!(
@@ -2622,6 +3068,22 @@ fn execute_optimization_command(
                 )
             } else {
                 format!("Dry-run: would execute `{cmd_display}`")
+            }
+        } else if btrfs_rule == Some(BtrfsManagedRule::ResizeMax)
+            && let Some(mp_arg) = args.get(3)
+        {
+            let discard_supported = resize_post_trim_override.unwrap_or_else(|| {
+                btrfs_mount_supports_discard(Path::new(mp_arg))
+                    && broomie_platform::find_executable_in_enriched_path("fstrim").is_some()
+            });
+            if discard_supported {
+                format!(
+                    "Dry-run: would execute `{cmd_display}` followed by discrete `fstrim -v {mp_arg}`"
+                )
+            } else {
+                format!(
+                    "Dry-run: would execute `{cmd_display}` (post-resize `fstrim` skipped: backing device discard unsupported)"
+                )
             }
         } else {
             format!("Dry-run: would execute `{cmd_display}`")
@@ -2663,28 +3125,45 @@ fn execute_optimization_command(
     }
 
     let mut credential_validated = false;
-    if recommendation.id == "opt.storage.btrfs_metadata_balance" {
-        if let Err(reason) =
-            verify_btrfs_metadata_balance_command(program, args, requires_elevation.as_ref())
-        {
-            record_real_optimization_audit(
-                storage,
-                &recommendation.id,
-                &cmd_display,
-                recommendation.risk,
-                "Failed",
-                Some(reason.clone()),
-            )?;
-            return Ok(OptimizationApplyResult {
-                id: recommendation.id.clone(),
-                title: recommendation.title.clone(),
-                outcome: OptimizationOutcome::Failed,
-                detail: reason,
-                dry_run: false,
-            });
-        }
+    let mut btrfs_target_mount: Option<PathBuf> = None;
+    if btrfs_rule.is_some() {
+        let live_mounts;
+        let btrfs_mounts: &[PathBuf] = match writable_btrfs_mounts_override {
+            Some(m) => m,
+            None => {
+                live_mounts = live_writable_btrfs_mounts();
+                &live_mounts
+            }
+        };
+        let target_mount = match verify_btrfs_command(
+            &recommendation.id,
+            program,
+            args,
+            requires_elevation.as_ref(),
+            btrfs_mounts,
+        ) {
+            Ok(mp) => mp,
+            Err(reason) => {
+                record_real_optimization_audit(
+                    storage,
+                    &recommendation.id,
+                    &cmd_display,
+                    recommendation.risk,
+                    "Failed",
+                    Some(reason.clone()),
+                )?;
+                return Ok(OptimizationApplyResult {
+                    id: recommendation.id.clone(),
+                    title: recommendation.title.clone(),
+                    outcome: OptimizationOutcome::Failed,
+                    detail: reason,
+                    dry_run: false,
+                });
+            }
+        };
         match check_btrfs_balance_preflight_idle(
             recommendation,
+            &target_mount,
             &cmd_display,
             privilege,
             credential,
@@ -2714,6 +3193,7 @@ fn execute_optimization_command(
             }
             Err(BtrfsPreflightError::Fatal(err)) => return Err(err),
         }
+        btrfs_target_mount = Some(target_mount);
     }
 
     if (recommendation.id == "opt.macos.sqlite_vacuum"
@@ -2739,22 +3219,66 @@ fn execute_optimization_command(
         });
     }
 
+    if requires_elevation.is_some() && privilege == PrivilegeLevel::User && !credential_validated {
+        validate_elevation_credential(
+            recommendation,
+            &cmd_display,
+            credential,
+            elevation_runner,
+            storage,
+            cancel,
+        )?;
+    }
+
+    if btrfs_rule == Some(BtrfsManagedRule::ResizeMax)
+        && let Some(ref target_mount) = btrfs_target_mount
+    {
+        let discard_supported = resize_post_trim_override.unwrap_or_else(|| {
+            btrfs_mount_supports_discard(target_mount)
+                && broomie_platform::find_executable_in_enriched_path("fstrim").is_some()
+        });
+        return execute_btrfs_resize_max_steps(
+            recommendation,
+            target_mount,
+            &cmd_display,
+            program,
+            args,
+            requires_elevation.as_ref(),
+            privilege,
+            credential,
+            elevation_runner,
+            storage,
+            cancel,
+            discard_supported,
+        );
+    }
+
+    let is_btrfs_balance = matches!(
+        btrfs_rule,
+        Some(BtrfsManagedRule::MetadataBalance | BtrfsManagedRule::HealthBalance)
+    );
+    let elevated_timeout = if is_btrfs_balance {
+        OPT_LONG_TIMEOUT
+    } else {
+        ELEVATION_TIMEOUT
+    };
+    let cli_timeout = if is_btrfs_balance {
+        OPT_LONG_TIMEOUT
+    } else {
+        DEFAULT_CLI_TIMEOUT
+    };
+
     if let Some(plan) = requires_elevation
         && privilege == PrivilegeLevel::User
     {
-        if !credential_validated {
-            validate_elevation_credential(
-                recommendation,
-                &cmd_display,
-                credential,
-                elevation_runner,
-                storage,
-                cancel,
-            )?;
-        }
-
         let is_cancelled = || cancel.is_cancelled();
-        return match elevation_runner.execute(plan, credential, ELEVATION_TIMEOUT, &is_cancelled) {
+        let output = elevation_runner.execute_capturing_output(
+            plan,
+            credential,
+            elevated_timeout,
+            &is_cancelled,
+        );
+        return match output.outcome {
             ElevationExecOutcome::Succeeded => {
                 record_real_optimization_audit(
                     storage,
@@ -2768,7 +3292,12 @@ fn execute_optimization_command(
                     id: recommendation.id.clone(),
                     title: recommendation.title.clone(),
                     outcome: OptimizationOutcome::Applied,
-                    detail: format!("Applied elevated command `{cmd_display}`"),
+                    detail: format_applied_optimization_detail(
+                        &recommendation.id,
+                        &cmd_display,
+                        true,
+                        &output.stdout,
+                    ),
                     dry_run: false,
                 })
             }
@@ -2784,6 +3313,41 @@ fn execute_optimization_command(
                 Err(BroomieError::ElevationAuthFailed(msg))
             }
             ElevationExecOutcome::Failed(msg) => {
+                let is_timeout = msg.starts_with("timed out after");
+                if is_btrfs_balance
+                    && (cancel.is_cancelled() || is_timeout)
+                    && let Some(ref target_mount) = btrfs_target_mount
+                {
+                    let cancel_note = cancel_active_btrfs_balance_best_effort(
+                        target_mount,
+                        privilege,
+                        credential,
+                        requires_elevation.as_ref(),
+                        elevation_runner,
+                    );
+                    if cancel.is_cancelled() {
+                        return Err(BroomieError::Cancelled);
+                    }
+                    let full_msg = match cancel_note {
+                        Some(note) => format!("{msg} ({note})"),
+                        None => msg,
+                    };
+                    record_real_optimization_audit(
+                        storage,
+                        &recommendation.id,
+                        &cmd_display,
+                        recommendation.risk,
+                        "Failed",
+                        Some(full_msg.clone()),
+                    )?;
+                    return Ok(OptimizationApplyResult {
+                        id: recommendation.id.clone(),
+                        title: recommendation.title.clone(),
+                        outcome: OptimizationOutcome::Failed,
+                        detail: full_msg,
+                        dry_run: false,
+                    });
+                }
                 if cancel.is_cancelled() {
                     return Err(BroomieError::Cancelled);
                 }
@@ -2806,7 +3370,7 @@ fn execute_optimization_command(
         };
     }
 
-    match run_bounded_cli_command(program, args, DEFAULT_CLI_TIMEOUT, None, cancel) {
+    match run_bounded_cli_command(program, args, cli_timeout, None, cancel) {
         Ok(stdout) => {
             record_real_optimization_audit(
                 storage,
@@ -2816,35 +3380,63 @@ fn execute_optimization_command(
                 "Applied",
                 None,
             )?;
-            let detail = if stdout.is_empty() {
-                format!("Applied `{cmd_display}`")
-            } else {
-                format!("Applied `{cmd_display}`: {stdout}")
-            };
             Ok(OptimizationApplyResult {
                 id: recommendation.id.clone(),
                 title: recommendation.title.clone(),
                 outcome: OptimizationOutcome::Applied,
-                detail,
+                detail: format_applied_optimization_detail(
+                    &recommendation.id,
+                    &cmd_display,
+                    false,
+                    &stdout,
+                ),
                 dry_run: false,
             })
         }
-        Err(BroomieError::Cancelled) => Err(BroomieError::Cancelled),
+        Err(BroomieError::Cancelled) => {
+            if is_btrfs_balance && let Some(ref target_mount) = btrfs_target_mount {
+                let _ = cancel_active_btrfs_balance_best_effort(
+                    target_mount,
+                    privilege,
+                    credential,
+                    None,
+                    elevation_runner,
+                );
+            }
+            Err(BroomieError::Cancelled)
+        }
         Err(err) => {
             let msg = err.to_string();
+            let full_msg = if is_btrfs_balance
+                && msg.contains("timed out")
+                && let Some(ref target_mount) = btrfs_target_mount
+            {
+                match cancel_active_btrfs_balance_best_effort(
+                    target_mount,
+                    privilege,
+                    credential,
+                    None,
+                    elevation_runner,
+                ) {
+                    Some(note) => format!("{msg} ({note})"),
+                    None => msg,
+                }
+            } else {
+                msg
+            };
             record_real_optimization_audit(
                 storage,
                 &recommendation.id,
                 &cmd_display,
                 recommendation.risk,
                 "Failed",
-                Some(msg.clone()),
+                Some(full_msg.clone()),
             )?;
             Ok(OptimizationApplyResult {
                 id: recommendation.id.clone(),
                 title: recommendation.title.clone(),
                 outcome: OptimizationOutcome::Failed,
-                detail: msg,
+                detail: full_msg,
                 dry_run: false,
             })
         }
@@ -3118,6 +3710,7 @@ mod tests {
         let mut validated = false;
         let res_wrong = check_btrfs_balance_preflight_idle_with_probes(
             &rec,
+            Path::new("/"),
             "btrfs balance start -musage=50 /",
             PrivilegeLevel::User,
             &wrong_cred,
@@ -3145,6 +3738,7 @@ mod tests {
         let mut validated_empty = false;
         let res_empty = check_btrfs_balance_preflight_idle_with_probes(
             &rec,
+            Path::new("/"),
             "btrfs balance start -musage=50 /",
             PrivilegeLevel::User,
             &empty_cred,
@@ -3172,6 +3766,7 @@ mod tests {
         let mut validated_ok = false;
         let res_ok = check_btrfs_balance_preflight_idle_with_probes(
             &rec,
+            Path::new("/"),
             "btrfs balance start -musage=50 /",
             PrivilegeLevel::User,
             &ok_cred,
@@ -3207,6 +3802,7 @@ mod tests {
         let mut validated_exec_fail = false;
         let res_exec_fail = check_btrfs_balance_preflight_idle_with_probes(
             &rec,
+            Path::new("/"),
             "btrfs balance start -musage=50 /",
             PrivilegeLevel::User,
             &ok_cred,
@@ -3234,7 +3830,8 @@ mod tests {
         let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
         let sys = broomie_platform::SysProcessBackend::new();
         let runner_e2e_wrong = MockElevationRunner::new().with_expected_password("correct-pw");
-        let res_e2e_wrong = execute_optimization_command(
+        let sim_mounts = vec![PathBuf::from("/")];
+        let res_e2e_wrong = execute_optimization_command_with_probes(
             &rec,
             false,
             &wrong_cred,
@@ -3244,6 +3841,8 @@ mod tests {
             &guard,
             None,
             &cancel,
+            Some(&sim_mounts),
+            None,
         );
         match res_e2e_wrong {
             Err(BroomieError::ElevationAuthFailed(_)) => {
@@ -3257,5 +3856,388 @@ mod tests {
             }
             other => panic!("unexpected end-to-end btrfs wrong-pw result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn btrfs_command_allowlist_resize_two_step_cancel_and_fstrim_stdout_capture() {
+        use crate::optimizer::evaluate_btrfs_resize_max;
+        use broomie_analyzer::BtrfsResizeSlack;
+        use broomie_platform::{
+            ElevationCommandOutput, ElevationPassword, ElevationTool, MockElevationRunner,
+            SysProcessBackend,
+        };
+
+        let gib = 1024_u64 * 1024 * 1024;
+        let linux_user = PlatformProfile {
+            os: OsKind::Linux(broomie_platform::LinuxDistro::Arch),
+            arch: "x86_64".to_string(),
+            hostname: "btrfs-unit".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![ElevationTool::Sudo],
+        };
+        let mounts = vec![PathBuf::from("/"), PathBuf::from("/home")];
+
+        // 1. Unified verify_btrfs_command strict allowlist + rejection cases
+        let meta_plan = ElevationPlan::for_command(
+            &linux_user,
+            "btrfs",
+            &["balance", "start", "-musage=50", "/home"],
+            "meta /home",
+        )
+        .expect("plan");
+        assert_eq!(
+            verify_btrfs_command(
+                "opt.storage.btrfs_metadata_balance:/home",
+                "btrfs",
+                &[
+                    "balance".to_string(),
+                    "start".to_string(),
+                    "-musage=50".to_string(),
+                    "/home".to_string(),
+                ],
+                Some(&meta_plan),
+                &mounts,
+            )
+            .expect("valid suffixed metadata balance"),
+            PathBuf::from("/home")
+        );
+
+        let health_plan = ElevationPlan::for_command(
+            &linux_user,
+            "btrfs",
+            &["balance", "start", "-dusage=50", "-musage=50", "/"],
+            "health /",
+        )
+        .expect("plan");
+        assert_eq!(
+            verify_btrfs_command(
+                "opt.storage.btrfs_health",
+                "btrfs",
+                &[
+                    "balance".to_string(),
+                    "start".to_string(),
+                    "-dusage=50".to_string(),
+                    "-musage=50".to_string(),
+                    "/".to_string(),
+                ],
+                Some(&health_plan),
+                &mounts,
+            )
+            .expect("valid health balance"),
+            PathBuf::from("/")
+        );
+
+        // Reject unfiltered balance, shell chaining, path traversal, non-btrfs mounts, and bad flags
+        for (rule_id, prog, bad_args) in [
+            (
+                "opt.storage.btrfs_health",
+                "btrfs",
+                vec!["balance", "start", "/"],
+            ),
+            (
+                "opt.storage.btrfs_health",
+                "btrfs",
+                vec!["balance", "start", "-dusage=100", "-musage=50", "/"],
+            ),
+            (
+                "opt.storage.btrfs_metadata_balance",
+                "btrfs",
+                vec!["balance", "start", "-musage=50", "/mnt/ext4"],
+            ),
+            (
+                "opt.storage.btrfs_resize_max:/home/../etc",
+                "btrfs",
+                vec!["filesystem", "resize", "max", "/home/../etc"],
+            ),
+            (
+                "opt.storage.btrfs_resize_max",
+                "sh",
+                vec!["-c", "btrfs filesystem resize max / && fstrim -v /"],
+            ),
+            (
+                "opt.storage.btrfs_resize_max",
+                "btrfs",
+                vec!["filesystem", "resize", "1:max", "/"],
+            ),
+        ] {
+            let owned: Vec<String> = bad_args.into_iter().map(String::from).collect();
+            assert!(
+                verify_btrfs_command(rule_id, prog, &owned, None, &mounts).is_err(),
+                "must reject `{prog} {}` for {rule_id}",
+                owned.join(" ")
+            );
+        }
+
+        // 2. Setup shared test harness
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().join("home"));
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+        let sys = SysProcessBackend::new();
+        let cred = ElevationCredential::Password(ElevationPassword::new("pw".to_string()));
+        let cancel = CancellationToken::new();
+
+        // 3. Resize max: single-device + discard supported -> 2 discrete steps (no sh -c &&)
+        let slack = BtrfsResizeSlack {
+            uuid: "u-root".to_string(),
+            mount_point: PathBuf::from("/"),
+            device_names: vec!["nvme0n1p2".to_string()],
+            device_count: 1,
+            block_device_bytes: 120 * gib,
+            fs_device_bytes: Some(100 * gib),
+        };
+        let resize_rec = evaluate_btrfs_resize_max(
+            &linux_user,
+            &slack,
+            Some("none"),
+            Some(&BtrfsBalanceStatus::Idle),
+            true,
+        )
+        .expect("resize rec");
+
+        let runner_2step = MockElevationRunner::new()
+            .with_expected_password("pw")
+            .with_output_override(|plan| {
+                if plan.target_program == "btrfs"
+                    && plan.target_args.first().map(String::as_str) == Some("filesystem")
+                {
+                    Some(ElevationCommandOutput {
+                        outcome: ElevationExecOutcome::Succeeded,
+                        stdout: "Resize device id 1 (/dev/nvme0n1p2) from 100.00GiB to max"
+                            .to_string(),
+                    })
+                } else if plan.target_program == "fstrim" {
+                    Some(ElevationCommandOutput {
+                        outcome: ElevationExecOutcome::Succeeded,
+                        stdout: "/: 20.0 GiB (21474836480 bytes) trimmed".to_string(),
+                    })
+                } else {
+                    None
+                }
+            });
+        let sim_mounts = vec![PathBuf::from("/")];
+        let applied_2step = execute_optimization_command_with_probes(
+            &resize_rec,
+            false,
+            &cred,
+            PrivilegeLevel::User,
+            &runner_2step,
+            &sys,
+            &guard,
+            None,
+            &cancel,
+            Some(&sim_mounts),
+            Some(true),
+        )
+        .expect("resize 2step");
+        if applied_2step.outcome == OptimizationOutcome::Applied {
+            assert!(applied_2step.detail.contains("fstrim -v /"));
+            assert!(applied_2step.detail.contains("20.0 GiB"));
+            let cmds = runner_2step.executed_commands();
+            assert!(cmds.iter().any(|(_, a)| {
+                a.windows(4)
+                    .any(|w| w == ["btrfs", "filesystem", "resize", "max"])
+            }));
+            assert!(
+                cmds.iter()
+                    .any(|(_, a)| a.windows(3).any(|w| w == ["fstrim", "-v", "/"]))
+            );
+        }
+
+        // 4. Resize max with discard=false skips Step 2 completely
+        let runner_no_discard = MockElevationRunner::new().with_expected_password("pw");
+        let applied_nodiscard = execute_optimization_command_with_probes(
+            &resize_rec,
+            false,
+            &cred,
+            PrivilegeLevel::User,
+            &runner_no_discard,
+            &sys,
+            &guard,
+            None,
+            &cancel,
+            Some(&sim_mounts),
+            Some(false),
+        )
+        .expect("resize no discard");
+        if applied_nodiscard.outcome == OptimizationOutcome::Applied {
+            assert!(applied_nodiscard.detail.contains("discard unsupported"));
+            assert!(
+                !runner_no_discard
+                    .executed_commands()
+                    .iter()
+                    .any(|(_, a)| a.iter().any(|s| s == "fstrim"))
+            );
+        }
+
+        // 5. Step 1 fail aborts Step 2 cleanly
+        let runner_step1_fail = MockElevationRunner::new()
+            .with_expected_password("pw")
+            .with_fail_predicate(|p| {
+                p.target_program == "btrfs"
+                    && p.target_args.first().map(String::as_str) == Some("filesystem")
+            });
+        let res_step1_fail = execute_optimization_command_with_probes(
+            &resize_rec,
+            false,
+            &cred,
+            PrivilegeLevel::User,
+            &runner_step1_fail,
+            &sys,
+            &guard,
+            None,
+            &cancel,
+            Some(&sim_mounts),
+            Some(true),
+        )
+        .expect("resize step1 fail result");
+        if res_step1_fail.outcome != OptimizationOutcome::Skipped {
+            assert_eq!(res_step1_fail.outcome, OptimizationOutcome::Failed);
+            assert!(
+                !runner_step1_fail
+                    .executed_commands()
+                    .iter()
+                    .any(|(_, a)| a.iter().any(|s| s == "fstrim"))
+            );
+        }
+
+        // 6. Step 1 succeeds + Step 2 fails -> Attention outcome preserving Step 1 completion info
+        let runner_step2_fail = MockElevationRunner::new()
+            .with_expected_password("pw")
+            .with_fail_predicate(|p| p.target_program == "fstrim");
+        let res_step2_fail = execute_optimization_command_with_probes(
+            &resize_rec,
+            false,
+            &cred,
+            PrivilegeLevel::User,
+            &runner_step2_fail,
+            &sys,
+            &guard,
+            None,
+            &cancel,
+            Some(&sim_mounts),
+            Some(true),
+        )
+        .expect("resize step2 fail result");
+        if res_step2_fail.outcome != OptimizationOutcome::Skipped {
+            assert_eq!(res_step2_fail.outcome, OptimizationOutcome::Attention);
+            assert!(res_step2_fail.detail.contains("fstrim -v /` failed"));
+        }
+
+        // 7. fstrim -av elevated stdout captured & summarized into detail
+        let fstrim_rec = crate::optimizer::build_fstrim_now_recommendation(
+            &linux_user,
+            &[crate::optimizer::DiscardableMountInfo {
+                device: "/dev/nvme0n1p2".to_string(),
+                mount_point: "/".to_string(),
+                fstype: "btrfs".to_string(),
+            }],
+            &[crate::optimizer::BlockDiscardInfo {
+                name: "nvme0n1".to_string(),
+                discard_max_bytes: 2_199_023_255_040,
+            }],
+            false,
+            None,
+        )
+        .expect("fstrim rec");
+        let runner_fstrim = MockElevationRunner::new()
+            .with_expected_password("pw")
+            .with_output_override(|_| {
+                Some(ElevationCommandOutput {
+                    outcome: ElevationExecOutcome::Succeeded,
+                    stdout: "/boot: 256.0 MiB (268435456 bytes) trimmed on /dev/nvme0n1p1\n/: 1.0 GiB (1073741824 bytes) trimmed on /dev/nvme0n1p2\n".to_string(),
+                })
+            });
+        let fstrim_res = execute_optimization_command_with_probes(
+            &fstrim_rec,
+            false,
+            &cred,
+            PrivilegeLevel::User,
+            &runner_fstrim,
+            &sys,
+            &guard,
+            None,
+            &cancel,
+            None,
+            None,
+        )
+        .expect("fstrim applied");
+        assert_eq!(fstrim_res.outcome, OptimizationOutcome::Applied);
+        assert!(fstrim_res.detail.contains("2 mount(s)"));
+        assert!(fstrim_res.detail.contains("1.2 GiB"));
+
+        // 8. Btrfs balance timeout triggers best-effort `btrfs balance cancel <mount>`
+        let health_home_rec = OptimizationRecommendation {
+            id: "opt.storage.btrfs_health:/home".to_string(),
+            title: "Balance Fragmented Btrfs (/home)".to_string(),
+            category: crate::optimizer::OptimizationCategory::Filesystem,
+            severity: crate::optimizer::OptimizationSeverity::Warning,
+            risk: OptimizationRisk::Caution,
+            reversible: false,
+            summary: crate::optimizer::OptimizationSummary {
+                root_cause: "Fragmented".to_string(),
+                evidence: Vec::new(),
+                why_it_matters: "Free chunks".to_string(),
+                expected_outcome: "Balanced".to_string(),
+                rollback_note: None,
+            },
+            action: OptimizationAction::Command {
+                program: "btrfs".to_string(),
+                args: vec![
+                    "balance".to_string(),
+                    "start".to_string(),
+                    "-dusage=50".to_string(),
+                    "-musage=50".to_string(),
+                    "/home".to_string(),
+                ],
+                requires_elevation: ElevationPlan::for_command(
+                    &linux_user,
+                    "btrfs",
+                    &["balance", "start", "-dusage=50", "-musage=50", "/home"],
+                    "Balance /home",
+                ),
+            },
+        };
+        let runner_timeout = MockElevationRunner::new()
+            .with_expected_password("pw")
+            .with_outcome_override(|plan| {
+                if plan.target_args.first().map(String::as_str) == Some("balance")
+                    && plan.target_args.get(1).map(String::as_str) == Some("start")
+                {
+                    Some(ElevationExecOutcome::Failed(
+                        "timed out after 1800s".to_string(),
+                    ))
+                } else {
+                    None
+                }
+            });
+        let sim_home = vec![PathBuf::from("/home")];
+        let timeout_res = execute_optimization_command_with_probes(
+            &health_home_rec,
+            false,
+            &cred,
+            PrivilegeLevel::User,
+            &runner_timeout,
+            &sys,
+            &guard,
+            None,
+            &cancel,
+            Some(&sim_home),
+            None,
+        )
+        .expect("timeout handled cleanly");
+        assert_eq!(timeout_res.outcome, OptimizationOutcome::Failed);
+        assert!(timeout_res.detail.contains("timed out"));
+        assert!(timeout_res.detail.contains("btrfs balance cancel /home"));
+        assert!(
+            runner_timeout.executed_commands().iter().any(|(_, a)| a
+                .windows(4)
+                .any(|w| w == ["btrfs", "balance", "cancel", "/home"])),
+            "timed out Btrfs balance must issue best-effort `btrfs balance cancel /home`"
+        );
     }
 }

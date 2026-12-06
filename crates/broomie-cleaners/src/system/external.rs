@@ -1,5 +1,9 @@
 use std::path::{Component, Path, PathBuf};
 
+use broomie_platform::{
+    collect_mount_points_under, is_container_or_vm_storage_path, is_read_only_filesystem,
+    path_device_id,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CleanerError;
@@ -44,6 +48,14 @@ pub fn scan_external_volume(
 
     // Ensure the root itself is readable before walking.
     let _ = std::fs::read_dir(&canonical_root)?;
+    if is_read_only_filesystem(&canonical_root) {
+        return Err(CleanerError::InvalidTarget(format!(
+            "external volume is mounted read-only: {}",
+            canonical_root.display()
+        )));
+    }
+    let root_dev = path_device_id(&canonical_root);
+    let child_mounts = collect_mount_points_under(&canonical_root);
 
     let mut items = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.clone(), 0)];
@@ -69,6 +81,22 @@ pub fn scan_external_volume(
             if meta.file_type().is_symlink() {
                 continue;
             }
+            #[cfg(unix)]
+            if let Some(expected_dev) = root_dev {
+                use std::os::unix::fs::MetadataExt;
+                if meta.dev() != expected_dev {
+                    continue;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = root_dev;
+            if meta.is_dir()
+                && (child_mounts.contains(&path)
+                    || is_container_or_vm_storage_path(&path, None)
+                    || is_read_only_filesystem(&path))
+            {
+                continue;
+            }
 
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
@@ -92,6 +120,8 @@ pub fn scan_external_volume(
                     requires_elevation: None,
                     active_pids: Vec::new(),
                     activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
                     notes: Some(spec.notes.to_string()),
                 });
                 continue;
@@ -115,6 +145,8 @@ pub fn scan_external_volume(
                     requires_elevation: None,
                     active_pids: Vec::new(),
                     activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
                     notes: Some(spec.notes.to_string()),
                 });
                 continue;

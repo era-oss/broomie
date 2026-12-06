@@ -385,6 +385,8 @@ pub fn scan_hydratable_cloud_files_in(
                     requires_elevation: None,
                     active_pids: Vec::new(),
                     activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
                     notes: Some(format!(
                         "Evicts local SSD blocks via OS cloud provider ({}); authoritative cloud copy is preserved and re-downloads on demand ({size_mib:.1} MiB, >= {}d untouched)",
                         criteria.provider.display_name(),
@@ -692,6 +694,8 @@ impl CleanerModule for CloudDehydrationCleaner {
                     requires_elevation: None,
                     active_pids: Vec::new(),
                     activity: None,
+                    guard_process_names: Vec::new(),
+                    guard_app_label: None,
                     notes: Some(format!(
                         "Internal {} local cache only; authoritative cloud and synced user files are preserved",
                         cache.provider.display_name()

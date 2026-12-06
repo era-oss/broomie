@@ -53,8 +53,12 @@ pub use docker::{
     parse_docker_images_json, parse_docker_volumes_json, probe_container_inventory,
 };
 pub use git_hygiene::{
-    GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, git_worktree_to_clean_item,
-    git_worktrees_to_clean_items, git_worktrees_to_selected_clean_items, scan_git_hygiene,
+    GitHygieneReport, GitOptimizeSummary, GitRepoBloatInfo, GitRepoOptimizeOutcome,
+    GitRepoOptimizePreset, GitRepoOptimizeRequest, GitWorktreeInfo, find_active_git_pids_for_path,
+    git_worktree_to_clean_item, git_worktrees_to_clean_items,
+    git_worktrees_to_selected_clean_items, has_git_lock_markers, inspect_single_git_repo,
+    plan_git_repo_optimize_commands, scan_git_hygiene, scan_git_hygiene_with_home,
+    scan_git_hygiene_with_processes,
 };
 pub use go::GoDevCleaner;
 pub use jvm_mobile::JvmMobileDevCleaner;
@@ -151,12 +155,12 @@ pub(crate) async fn scan_dev_targets(
         return Err(CleanerError::Cancelled);
     }
 
-    let active_pids = if process_names.is_empty() {
+    let proc_names: Vec<String> = process_names.iter().map(|s| (*s).to_string()).collect();
+    let active_pids = if proc_names.is_empty() {
         Vec::new()
     } else {
         let procs = list_processes_blocking_safe(ctx.inspector)?;
-        let names: Vec<String> = process_names.iter().map(|s| (*s).to_string()).collect();
-        matching_process_pids(&procs, &names)
+        matching_process_pids(&procs, &proc_names)
     };
 
     let cleaner_id_owned = cleaner_id.to_string();
@@ -253,6 +257,8 @@ pub(crate) async fn scan_dev_targets(
                     requires_elevation: None,
                     active_pids: active_pids.clone(),
                     activity: None,
+                    guard_process_names: proc_names.clone(),
+                    guard_app_label: Some(spec.label.clone()),
                     notes,
                 });
             }

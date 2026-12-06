@@ -111,6 +111,10 @@ pub struct AgentStorageEntry {
     pub safe_action_hint: String,
     pub can_vacuum: bool,
     pub is_selected_by_default: bool,
+    #[serde(default)]
+    pub active_pids: Vec<u32>,
+    #[serde(default)]
+    pub guard_process_names: Vec<String>,
 }
 
 /// Aggregated report of AI coding agent storage bloat and configuration advisories.
@@ -286,6 +290,21 @@ fn scan_agent_storage_inner(
         return AgentStorageReport::default();
     }
 
+    for entry in &mut entries {
+        if entry.guard_process_names.is_empty() {
+            entry.guard_process_names = process_names_for_entry(entry)
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        }
+        if let Some(procs) = processes
+            && entry.active_pids.is_empty()
+            && !entry.guard_process_names.is_empty()
+        {
+            entry.active_pids = matching_process_pids(procs, &entry.guard_process_names);
+        }
+    }
+
     entries.sort_by(|a, b| {
         b.size_bytes
             .cmp(&a.size_bytes)
@@ -458,6 +477,8 @@ fn scan_ide_state_dbs_and_workspaces(
                             ),
                             can_vacuum: false,
                             is_selected_by_default: false,
+                            active_pids: Vec::new(),
+                            guard_process_names: Vec::new(),
                         });
                     }
                     continue;
@@ -533,6 +554,8 @@ fn record_state_vscdb(
         safe_action_hint,
         can_vacuum,
         is_selected_by_default,
+        active_pids: active_pids.to_vec(),
+        guard_process_names: Vec::new(),
     });
 }
 
@@ -795,6 +818,8 @@ fn scan_agent_sqlite_dbs(
                     safe_action_hint,
                     can_vacuum: true,
                     is_selected_by_default,
+                    active_pids: active_pids.clone(),
+                    guard_process_names: Vec::new(),
                 });
             }
         }
@@ -893,6 +918,8 @@ fn scan_claude_storage(
                     ),
                     can_vacuum: false,
                     is_selected_by_default: false,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
                 });
             }
         }
@@ -922,6 +949,8 @@ fn scan_claude_storage(
                     .to_string(),
             can_vacuum: false,
             is_selected_by_default,
+            active_pids: Vec::new(),
+            guard_process_names: Vec::new(),
         });
     }
 
@@ -946,6 +975,8 @@ fn scan_claude_storage(
             safe_action_hint: "Claude Code debug logs; safe to move to Trash when idle".to_string(),
             can_vacuum: false,
             is_selected_by_default,
+            active_pids: Vec::new(),
+            guard_process_names: Vec::new(),
         });
     }
 
@@ -1118,6 +1149,8 @@ fn scan_claude_native_versions(
                 ),
                 can_vacuum: false,
                 is_selected_by_default: !claude_running,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
             });
         }
     }
@@ -1327,6 +1360,8 @@ fn collect_unreferenced_plugin_cache_entries(
             safe_action_hint: "Unreferenced Claude Code plugin cache entry (not listed in installed_plugins.json); safe to move to Trash".to_string(),
             can_vacuum: false,
             is_selected_by_default: !claude_running,
+            active_pids: Vec::new(),
+            guard_process_names: Vec::new(),
         });
     }
 }
@@ -1397,6 +1432,8 @@ fn scan_antigravity_recordings(
             ),
             can_vacuum: false,
             is_selected_by_default: false,
+            active_pids: Vec::new(),
+            guard_process_names: Vec::new(),
         });
     }
 }
@@ -1471,6 +1508,8 @@ fn scan_antigravity_cli_scratch(
             ),
             can_vacuum: false,
             is_selected_by_default: !is_running,
+            active_pids: Vec::new(),
+            guard_process_names: Vec::new(),
         });
     }
 }
@@ -1662,6 +1701,8 @@ fn scan_devin_cli_versions(
                 ),
                 can_vacuum: false,
                 is_selected_by_default: !devin_running,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
             });
         }
     }
@@ -1855,6 +1896,8 @@ fn scan_shadow_checkpoints_and_snapshots(
                     safe_action_hint: hint,
                     can_vacuum: false,
                     is_selected_by_default,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
                 });
             }
         }
@@ -1965,6 +2008,8 @@ fn scan_playwright_revisions(
                     ),
                     can_vacuum: false,
                     is_selected_by_default: !playwright_running,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
                 });
             }
         }
@@ -2082,6 +2127,8 @@ fn scan_codex_opencode_aider(
                     safe_action_hint: spec.hint.to_string(),
                     can_vacuum: false,
                     is_selected_by_default,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
                 });
             }
         }
@@ -2195,13 +2242,20 @@ fn convert_entries_to_clean_items(
             continue;
         }
 
-        let proc_names = process_names_for_entry(entry);
-        let active_pids = processes
-            .map(|procs| {
-                let owned: Vec<String> = proc_names.iter().map(|s| (*s).to_string()).collect();
-                matching_process_pids(procs, &owned)
-            })
-            .unwrap_or_default();
+        let guard_process_names: Vec<String> = if !entry.guard_process_names.is_empty() {
+            entry.guard_process_names.clone()
+        } else {
+            process_names_for_entry(entry)
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        };
+        let active_pids = if let Some(procs) = processes {
+            matching_process_pids(procs, &guard_process_names)
+        } else {
+            entry.active_pids.clone()
+        };
+        let guard_app_label = Some(entry.agent_name.clone());
 
         let (method, risk, base_selected) = if entry.can_vacuum {
             (
@@ -2242,6 +2296,8 @@ fn convert_entries_to_clean_items(
             requires_elevation: None,
             active_pids,
             activity: None,
+            guard_process_names,
+            guard_app_label,
             notes: Some(notes),
         });
     }
@@ -2321,6 +2377,17 @@ fn process_names_for_entry(entry: &AgentStorageEntry) -> &'static [&'static str]
             ],
             "Kilo Code" => &["kilocode", "kilo-cli", "code", "Code", "cursor", "Cursor"],
             "Playwright Superseded Browser" => &["chrome-headless", "headless_shell", "playwright"],
+            _ if entry.agent_name.ends_with(" Orphan Workspace") => {
+                let base = entry
+                    .agent_name
+                    .strip_suffix(" Orphan Workspace")
+                    .unwrap_or(&entry.agent_name);
+                IDE_EDITOR_SPECS
+                    .iter()
+                    .find(|spec| spec.agent_name == base)
+                    .map(|spec| spec.process_names)
+                    .unwrap_or(&[])
+            }
             _ => &[],
         },
     }

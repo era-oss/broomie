@@ -67,6 +67,8 @@ fn make_dev_item(
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     }
 }
@@ -314,6 +316,7 @@ fn git_worktree_selection_dirty_warning_modal_primary_guard_and_removal_flow() {
             stash_count: 0,
             branch: Some("main".to_string()),
             recommendations: vec!["Run `git gc --auto`".to_string()],
+            ..Default::default()
         }],
         worktrees: vec![wt_primary.clone(), wt_clean.clone(), wt_dirty.clone()],
         total_orphaned_worktree_bytes: 0,
@@ -486,6 +489,8 @@ fn dev_caches_agent_storage_and_git_worktree_zero_overflow_en_and_vi_across_view
                         safe_action_hint: "Trash stale snapshots".to_string(),
                         can_vacuum: false,
                         is_selected_by_default: true,
+                        active_pids: Vec::new(),
+                        guard_process_names: Vec::new(),
                     }],
                     total_bytes: 128_000_000,
                     advisories: vec!["Large snapshot store detected".to_string()],
@@ -518,6 +523,7 @@ fn dev_caches_agent_storage_and_git_worktree_zero_overflow_en_and_vi_across_view
                         stash_count: 0,
                         branch: Some("main".to_string()),
                         recommendations: vec!["Run `git gc --auto`".to_string()],
+                        ..Default::default()
                     }],
                     worktrees: vec![wt],
                     total_orphaned_worktree_bytes: 0,
@@ -603,6 +609,8 @@ fn agent_storage_live_clean_prunes_entries_keeps_failures_and_shows_report_even_
             safe_action_hint: "Trash OpenCode cache".to_string(),
             can_vacuum: false,
             is_selected_by_default: true,
+            active_pids: Vec::new(),
+            guard_process_names: Vec::new(),
         }],
         total_bytes: 64_000_000,
         advisories: Vec::new(),
@@ -1186,6 +1194,8 @@ fn pass1_dev_subtabs_row_click_opens_inspector_and_agent_storage_badges_match_ki
                 safe_action_hint: "Trash stale checkpoints".to_string(),
                 can_vacuum: false,
                 is_selected_by_default: false,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
             },
             AgentStorageEntry {
                 id: "ag:codex-logs".to_string(),
@@ -1198,6 +1208,8 @@ fn pass1_dev_subtabs_row_click_opens_inspector_and_agent_storage_badges_match_ki
                 safe_action_hint: "Trash old logs".to_string(),
                 can_vacuum: false,
                 is_selected_by_default: false,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
             },
             AgentStorageEntry {
                 id: "ag:claude-tr".to_string(),
@@ -1210,6 +1222,8 @@ fn pass1_dev_subtabs_row_click_opens_inspector_and_agent_storage_badges_match_ki
                 safe_action_hint: "Trash old session transcripts".to_string(),
                 can_vacuum: false,
                 is_selected_by_default: false,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
             },
         ],
         total_bytes: 440_000_000,
@@ -1437,4 +1451,361 @@ fn dev_caches_default_permanent_uses_calm_modal_while_git_worktrees_stay_trash_a
     rt.frame(0.0);
     assert!(rt.find("confirm-danger-ack").is_some());
     assert!(find_key_disabled(&rt, "confirm-execute-btn"));
+}
+
+#[test]
+fn dev_caches_grouping_by_ecosystem_project_scope_flat_collapse_and_group_select() {
+    use broomie_core::cleaners::ProjectActivityStatus;
+    use broomie_gui::state::DevGroupBy;
+
+    let mut rust_global = make_dev_item(
+        "dev.rust:registry",
+        "dev.rust",
+        "Cargo Registry Cache",
+        "/tmp/cargo/registry",
+        900_000_000,
+        CleanMethod::FileDelete,
+        false,
+    );
+    rust_global.activity = None;
+
+    let mut rust_proj = make_dev_item(
+        "dev.rust.sweep:alpha",
+        "dev.rust.sweep",
+        "alpha-app: stale target/debug",
+        "/tmp/alpha-app/target",
+        1_200_000_000,
+        CleanMethod::FileDelete,
+        false,
+    );
+    rust_proj.category = CleanerCategory::DevProject;
+    rust_proj.activity = Some(ProjectActivityStatus::Stale { idle_days: 45 });
+
+    let go_global = make_dev_item(
+        "dev.go:modcache",
+        "dev.go",
+        "Go Module Cache",
+        "/tmp/go/pkg/mod",
+        300_000_000,
+        CleanMethod::FileDelete,
+        false,
+    );
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let mut state = GuiAdapter::new(backend).initial_state();
+    state.config.onboarding_completed = true;
+    state.section = GuiSection::DevCaches;
+    state.dev_caches_subview = DevCachesSubView::DevCaches;
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Dev,
+        items: vec![rust_global, rust_proj, go_global],
+        total_bytes: 2_400_000_000,
+        selected_bytes: 0,
+        duration_ms: 5,
+    }));
+
+    // Default grouping is Ecosystem, ordered by descending group bytes: Rust (2.1G) then Go (300M).
+    assert_eq!(state.dev_group_by, DevGroupBy::Ecosystem);
+    let eco_groups = state.grouped_dev_cache_items();
+    assert_eq!(eco_groups.len(), 2);
+    assert_eq!(eco_groups[0].group_key, "eco-rust");
+    assert_eq!(eco_groups[0].total_bytes, 2_100_000_000);
+    assert_eq!(eco_groups[1].group_key, "eco-go");
+
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+    rt.frame(0.0);
+    assert!(rt.find("dev-group-by-bar").is_some());
+    assert!(rt.find("dev-group-eco-rust").is_some());
+    assert!(rt.find("dev-group-eco-go").is_some());
+    assert!(rt.find("dev-item-0").is_some());
+    assert!(rt.find("dev-item-2").is_some());
+
+    // Select Go group via group header button -> selects only Go item.
+    let (gx, gy) = rt.find("dev-group-select-eco-go").expect("select go group");
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(0.0);
+    assert!(rt.state.selected_clean_ids.contains("dev.go:modcache"));
+    assert!(!rt.state.selected_clean_ids.contains("dev.rust:registry"));
+
+    // Collapse Rust group via header toggle -> hides Rust items from visual_dev_cache_items and UI!
+    let (tx, ty) = rt.find("dev-group-toggle-eco-rust").expect("toggle rust");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.0);
+    assert!(rt.state.collapsed_dev_groups.contains("eco-rust"));
+    assert_eq!(rt.state.visual_dev_cache_items().len(), 1);
+    assert!(rt.find("dev-item-0").is_some());
+    assert!(rt.find("dev-item-1").is_none());
+
+    // Collapse All -> all 3 items hidden behind headers, yet empty-state placeholder must NOT replace group cards!
+    let (cx, cy) = rt
+        .find("dev-groups-collapse-all-btn")
+        .expect("collapse all");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+    assert!(rt.find("dev-group-eco-rust").is_some());
+    assert!(rt.find("dev-group-eco-go").is_some());
+    assert!(rt.find("dev-groups-expand-all-btn").is_some());
+
+    // Expand All -> all 3 items visible again.
+    let (ex, ey) = rt.find("dev-groups-expand-all-btn").expect("expand all");
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    rt.frame(0.0);
+    assert!(rt.find("dev-item-2").is_some());
+
+    // Switch to Project grouping -> alpha-app group + Global Caches group.
+    let (px, py) = rt.find("dev-group-by-project").expect("group by project");
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.frame(0.0);
+    assert_eq!(rt.state.dev_group_by, DevGroupBy::Project);
+    assert!(rt.find("dev-group-project:alpha-app").is_some());
+    assert!(rt.find("dev-group-project:global").is_some());
+
+    // Switch to Flat List -> single flat list without collapsible group toggles.
+    let (fx, fy) = rt.find("dev-group-by-flat").expect("group by flat");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.dev_group_by, DevGroupBy::Flat);
+    assert!(rt.find("dev-groups-collapse-all-btn").is_none());
+    assert!(rt.find("dev-item-2").is_some());
+}
+
+#[test]
+fn git_hygiene_empty_worktrees_single_remove_inspector_and_repo_optimize_ui() {
+    use broomie_core::cleaners::{
+        GitOptimizeSummary, GitRepoOptimizeOutcome, GitRepoOptimizePreset,
+    };
+
+    let repo_bloated = PathBuf::from("/tmp/repo-bloated");
+    let repo_compact = PathBuf::from("/tmp/repo-compact");
+    let repo_locked = PathBuf::from("/tmp/repo-locked");
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let mut state = GuiAdapter::new(backend).initial_state();
+    state.config.onboarding_completed = true;
+    state.section = GuiSection::DevCaches;
+    state.dev_caches_subview = DevCachesSubView::GitHygiene;
+
+    // 1. When scanning with no report yet, skeleton renders instead of misleading empty state.
+    state
+        .running_tasks
+        .push(broomie_gui::state::RunningTaskInfo {
+            slot: broomie_gui::state::TaskSlot::DevGitHygiene,
+            label: "Scanning Git Hygiene".to_string(),
+            detail: String::new(),
+            total_steps: 1,
+            completed_steps: 0,
+            started_at_ms: 0,
+            progress_fraction: None,
+        });
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+    rt.frame(0.0);
+    assert!(rt.find("git-hygiene-skeleton").is_some());
+    assert!(rt.find("git-hygiene-empty").is_none());
+
+    // 2. Report with repos but 0 worktrees ALWAYS shows `git-worktrees-card` with empty explanation!
+    rt.update(|s, _| {
+        s.running_tasks.clear();
+        s.apply_event(CoreEvent::GitHygieneReady(Box::new(GitHygieneReport {
+            repos: vec![GitRepoBloatInfo {
+                repo_root: repo_bloated.clone(),
+                git_dir_bytes: 280 * 1024 * 1024,
+                objects_bytes: 260 * 1024 * 1024,
+                loose_objects_estimate: 500,
+                pack_bytes: 240 * 1024 * 1024,
+                pack_count: 6,
+                garbage_bytes: 20 * 1024 * 1024,
+                recommendations: vec!["Run `git gc`".to_string()],
+                ..Default::default()
+            }],
+            worktrees: Vec::new(),
+            total_orphaned_worktree_bytes: 0,
+            total_bloated_git_bytes: 280 * 1024 * 1024,
+        })));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("git-worktrees-card").is_some());
+    assert!(rt.find("git-worktrees-empty").is_some());
+    assert!(rt.find("git-hygiene-action-dock").is_some());
+    assert!(rt.find("git-hygiene-mode-dry-run").is_some());
+    assert!(rt.find("git-hygiene-mode-live").is_some());
+
+    // 3. Report with worktrees + multiple repos: test single-row Remove, untracked modal warning,
+    //    lock-file guard on worktrees/repos, inspector actions, Select Bloated Repos, and Repo Optimize UI.
+    let wt_untracked = GitWorktreeInfo {
+        repo_root: repo_bloated.clone(),
+        worktree_name: "wt-untracked".to_string(),
+        worktree_path: PathBuf::from("/tmp/wt-untracked"),
+        gitdir_admin_path: repo_bloated.join(".git/worktrees/wt-untracked"),
+        size_bytes: 8 * 1024 * 1024,
+        is_dirty: true,
+        dirty_count: 2,
+        untracked_count: 2,
+        ahead_count: 1,
+        branch: Some("feat/untracked".to_string()),
+        ..Default::default()
+    };
+    let wt_locked_git = GitWorktreeInfo {
+        repo_root: repo_bloated.clone(),
+        worktree_name: "wt-git-busy".to_string(),
+        worktree_path: PathBuf::from("/tmp/wt-git-busy"),
+        gitdir_admin_path: repo_bloated.join(".git/worktrees/wt-git-busy"),
+        size_bytes: 4 * 1024 * 1024,
+        has_active_lock: true,
+        active_git_pids: vec![8811],
+        ..Default::default()
+    };
+    assert!(!wt_locked_git.is_removable());
+
+    rt.update(|s, _| {
+        s.apply_event(CoreEvent::GitHygieneReady(Box::new(GitHygieneReport {
+            repos: vec![
+                GitRepoBloatInfo {
+                    repo_root: repo_bloated.clone(),
+                    git_dir_bytes: 280 * 1024 * 1024,
+                    objects_bytes: 260 * 1024 * 1024,
+                    loose_objects_estimate: 500,
+                    pack_bytes: 240 * 1024 * 1024,
+                    pack_count: 6,
+                    garbage_bytes: 20 * 1024 * 1024,
+                    recommendations: vec!["Run `git gc`".to_string()],
+                    ..Default::default()
+                },
+                GitRepoBloatInfo {
+                    repo_root: repo_locked.clone(),
+                    git_dir_bytes: 180 * 1024 * 1024,
+                    objects_bytes: 170 * 1024 * 1024,
+                    has_active_lock: true,
+                    ..Default::default()
+                },
+                GitRepoBloatInfo {
+                    repo_root: repo_compact.clone(),
+                    git_dir_bytes: 2 * 1024 * 1024,
+                    objects_bytes: 1_500_000,
+                    has_commit_graph: true,
+                    ..Default::default()
+                },
+            ],
+            worktrees: vec![wt_untracked.clone(), wt_locked_git.clone()],
+            total_orphaned_worktree_bytes: 0,
+            total_bloated_git_bytes: 460 * 1024 * 1024,
+        })));
+    });
+    rt.frame(0.0);
+
+    // Inline Remove on wt_untracked opens CleanGitWorktrees modal with untracked warning; locked row disabled.
+    assert!(rt.find("git-worktree-ahead-0").is_some());
+    assert!(rt.find("git-worktree-lock-1").is_some());
+    assert!(find_key_disabled(&rt, "git-worktree-remove-1"));
+    assert!(!find_key_disabled(&rt, "git-worktree-remove-0"));
+    let (rx, ry) = rt.find("git-worktree-remove-0").expect("wt remove 0");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.0);
+    assert!(rt.find("confirm-untracked-worktree-warning").is_some());
+    assert!(rt.find("confirm-dirty-worktree-warning").is_some());
+    let (canx, cany) = rt.find("confirm-cancel-btn").expect("cancel");
+    rt.pointer_down(canx, cany);
+    rt.pointer_up(canx, cany);
+    rt.frame(0.0);
+
+    // Inspect wt_untracked -> shows dev-insp-wt-remove-btn and dev-insp-wt-toggle-sel-btn.
+    let (wt_x, wt_y) = rt.find("git-worktree-item-0").expect("wt item 0");
+    rt.pointer_down(wt_x, wt_y);
+    rt.pointer_up(wt_x, wt_y);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("dev-inspector-git-worktree").is_some());
+    assert!(rt.find("dev-insp-wt-remove-btn").is_some());
+    assert!(rt.find("dev-insp-wt-toggle-sel-btn").is_some());
+
+    // Select Bloated Repos selects ONLY repo_bloated (skips repo_locked and repo_compact!).
+    let (sbx, sby) = rt
+        .find("git-repos-select-bloated-btn")
+        .expect("select bloated repos");
+    rt.pointer_down(sbx, sby);
+    rt.pointer_up(sbx, sby);
+    rt.frame(0.0);
+    assert!(rt.state.selected_git_repo_paths.contains(&repo_bloated));
+    assert!(!rt.state.selected_git_repo_paths.contains(&repo_locked));
+    assert!(!rt.state.selected_git_repo_paths.contains(&repo_compact));
+    assert!(find_key_disabled(&rt, "git-repo-check-1"));
+    assert!(find_key_disabled(&rt, "git-repo-optimize-1"));
+
+    // Click repo 0 -> opens dev-inspector-git-repo; select DeepRepack preset -> click Optimize -> opens modal!
+    let (r0x, r0y) = rt.find("git-repo-item-0").expect("repo item 0");
+    rt.pointer_down(r0x, r0y);
+    rt.pointer_up(r0x, r0y);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("dev-inspector-git-repo").is_some());
+    let (px, py) = rt
+        .find("dev-insp-repo-preset-deep")
+        .expect("deep preset btn");
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.git_repo_preset(&repo_bloated),
+        GitRepoOptimizePreset::DeepRepack
+    );
+
+    let (ox, oy) = rt.find("git-repo-optimize-0").expect("repo optimize 0");
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    rt.frame(0.0);
+    assert!(rt.find("confirm-git-repo-opt-list").is_some());
+    assert!(matches!(
+        rt.state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(GuiConfirmAction::OptimizeGitRepos { targets, dry_run: false, .. })
+            if targets.len() == 1
+                && targets[0].repo_root == repo_bloated
+                && targets[0].preset == GitRepoOptimizePreset::DeepRepack
+    ));
+    let (can2x, can2y) = rt.find("confirm-cancel-btn").expect("cancel");
+    rt.pointer_down(can2x, can2y);
+    rt.pointer_up(can2x, can2y);
+    rt.frame(0.0);
+
+    // Applying GitReposOptimized renders git-optimize-summary-card and flags rescan.
+    rt.update(|s, _| {
+        s.apply_event(CoreEvent::GitReposOptimized(GitOptimizeSummary {
+            dry_run: false,
+            attempted: 1,
+            succeeded: 1,
+            skipped: 0,
+            failed: 0,
+            total_before_bytes: 280 * 1024 * 1024,
+            total_after_bytes: 160 * 1024 * 1024,
+            total_reclaimed_bytes: 120 * 1024 * 1024,
+            outcomes: vec![GitRepoOptimizeOutcome {
+                repo_root: repo_bloated.clone(),
+                preset: GitRepoOptimizePreset::DeepRepack,
+                succeeded: true,
+                skipped_reason: None,
+                error: None,
+                before_git_bytes: 280 * 1024 * 1024,
+                after_git_bytes: 160 * 1024 * 1024,
+                reclaimed_bytes: 120 * 1024 * 1024,
+                loose_before: 500,
+                loose_after: 0,
+                commands_run: vec![format!(
+                    "git -C {} repack -a -d -f --depth=50 --window=250",
+                    repo_bloated.display()
+                )],
+            }],
+        }));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("git-optimize-summary-card").is_some());
+    assert_eq!(
+        rt.state.dev_clean_rescan_needed,
+        Some(DevCachesSubView::GitHygiene)
+    );
 }

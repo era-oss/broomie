@@ -3513,6 +3513,116 @@ pub fn scan_disk_tree_with_progress(
     Ok((tree, cloud_stats))
 }
 
+/// Default node budget for `DiskTreeNode` payloads sent over daemon IPC.
+///
+/// Compacts pathological trees (>32,000 nodes) below [`MAX_DAEMON_FRAME_BYTES`] while leaving
+/// typical scans untouched.
+pub const MAX_IPC_DISK_TREE_NODES: usize = 32_000;
+
+/// Counts the total number of nodes in `tree` iteratively.
+#[must_use]
+pub fn count_disk_tree_nodes(tree: &DiskTreeNode) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![tree];
+    while let Some(node) = stack.pop() {
+        count += 1;
+        for child in &node.children {
+            stack.push(child);
+        }
+    }
+    count
+}
+
+/// Progressively compacts `tree` so its total node count is at most `max_nodes`, collapsing the
+/// deepest and smallest subtrees first while preserving exact rolled-up `size_bytes`,
+/// `apparent_bytes`, `file_count`, and `dir_count` on `tree` and all retained directory nodes.
+///
+/// Returns `true` if the tree was modified; trees already within `max_nodes` are untouched.
+pub fn compact_disk_tree_for_ipc(tree: &mut DiskTreeNode, max_nodes: usize) -> bool {
+    let mut total_nodes = count_disk_tree_nodes(tree);
+    if total_nodes <= max_nodes {
+        return false;
+    }
+
+    if max_nodes <= 1 {
+        tree.children.clear();
+        return true;
+    }
+
+    let mut max_depth = 0usize;
+    {
+        let mut stack = vec![(tree as &DiskTreeNode, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if !node.children.is_empty() && depth > max_depth {
+                max_depth = depth;
+            }
+            for child in &node.children {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+
+    for target_depth in (1..=max_depth).rev() {
+        if total_nodes <= max_nodes {
+            break;
+        }
+        let mut candidates: Vec<(u64, Vec<usize>)> = Vec::new();
+        let mut stack: Vec<(&DiskTreeNode, Vec<usize>)> = vec![(tree, Vec::new())];
+        while let Some((node, path)) = stack.pop() {
+            if path.len() == target_depth {
+                if !node.children.is_empty() {
+                    candidates.push((node.size_bytes, path));
+                }
+                continue;
+            }
+            for (idx, child) in node.children.iter().enumerate() {
+                if child.is_dir && !child.children.is_empty() {
+                    let mut next = path.clone();
+                    next.push(idx);
+                    stack.push((child, next));
+                }
+            }
+        }
+        candidates.sort_by_key(|a| a.0);
+
+        for (_sz, idx_path) in candidates {
+            if total_nodes <= max_nodes {
+                break;
+            }
+            let mut cur = &mut *tree;
+            for idx in idx_path {
+                cur = &mut cur.children[idx];
+            }
+            let removed = count_disk_tree_nodes(cur).saturating_sub(1);
+            cur.children.clear();
+            total_nodes = total_nodes.saturating_sub(removed);
+        }
+    }
+
+    // Extreme flat directory fallback: keep only the largest top-level children within budget.
+    if total_nodes > max_nodes {
+        let keep_children = max_nodes.saturating_sub(1);
+        for child in &mut tree.children {
+            if !child.children.is_empty() {
+                let removed = count_disk_tree_nodes(child).saturating_sub(1);
+                child.children.clear();
+                total_nodes = total_nodes.saturating_sub(removed);
+            }
+        }
+        if total_nodes > max_nodes && tree.children.len() > keep_children {
+            tree.children.sort_by(|a, b| {
+                b.size_bytes
+                    .cmp(&a.size_bytes)
+                    .then_with(|| b.apparent_bytes.cmp(&a.apparent_bytes))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            tree.children.truncate(keep_children);
+        }
+    }
+
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_dir_rollup_parallel(
     start_dir: PathBuf,

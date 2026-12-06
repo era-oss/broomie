@@ -723,6 +723,8 @@ fn large_cleaner_list_pagination_caps_dom_and_pages() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         })
         .collect();
@@ -937,6 +939,8 @@ fn v0_3_0_zero_loss_dedupe_cloud_domains_snapshots_apps_sentinel_ui() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }],
         total_bytes: 512 * 1024 * 1024,
@@ -1315,6 +1319,8 @@ fn v0_4_0_dev_caches_subviews_render_and_dispatch() {
                     safe_action_hint: "SQLite VACUUM".to_string(),
                     can_vacuum: true,
                     is_selected_by_default: false,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
                 },
                 AgentStorageEntry {
                     id: "agent.claude:transcripts".to_string(),
@@ -1327,6 +1333,8 @@ fn v0_4_0_dev_caches_subviews_render_and_dispatch() {
                     safe_action_hint: "Trash stale transcripts".to_string(),
                     can_vacuum: false,
                     is_selected_by_default: true,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
                 },
             ],
             total_bytes: 250_000_000,
@@ -1360,6 +1368,7 @@ fn v0_4_0_dev_caches_subviews_render_and_dispatch() {
                 stash_count: 1,
                 branch: Some("main".to_string()),
                 recommendations: vec!["Run git gc --auto".to_string()],
+                ..Default::default()
             }],
             worktrees: vec![GitWorktreeInfo {
                 repo_root: PathBuf::from("/tmp/repo"),
@@ -4002,6 +4011,82 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
             s.gui.confirm_modal.as_ref().map(|m| &m.action),
             Some(GuiConfirmAction::CleanCollectorBasket { items, mode: DeletionMode::Trash }) if items.len() == 2
         ));
+        // Execute must fail closed while risk inspection is still scanning, and an unrelated
+        // CoreEvent::Error must NOT clear `scanning` prematurely.
+        s.gui
+            .apply_event(CoreEvent::Error("unrelated background failure".to_string()));
+        assert!(
+            s.gui
+                .basket_risk_review
+                .as_ref()
+                .is_some_and(|r| r.scanning && r.error.is_none())
+        );
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert!(s.gui.confirm_modal.is_some());
+
+        // A basket-specific inspection error clears `scanning` but keeps Confirm fail-closed.
+        s.gui.record_command_error(
+            "broomie_core::safety",
+            "Disk / Collector Basket -> InspectCollectorBasketRisks",
+            TaskSlot::BasketRisk,
+            "simulated probe failure",
+        );
+        assert!(
+            s.gui
+                .basket_risk_review
+                .as_ref()
+                .is_some_and(|r| !r.scanning && r.error.is_some())
+        );
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert!(
+            s.gui.confirm_modal.is_some(),
+            "basket risk probe failure must keep Confirm fail-closed"
+        );
+        // Reset scanning state for valid delivery check below.
+        if let Some(review) = &mut s.gui.basket_risk_review {
+            review.scanning = true;
+            review.error = None;
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !recorded.lock().expect("lock").is_empty() {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("InspectCollectorBasketRisks dispatched to backend");
+
+    {
+        let mut cmds = recorded.lock().expect("lock");
+        assert!(matches!(
+            cmds.as_slice(),
+            [CoreCommand::InspectCollectorBasketRisks { items }] if items.len() == 2
+        ));
+        cmds.clear();
+    }
+
+    rt.update(|s, tx| {
+        let reports = s
+            .gui
+            .collector_basket
+            .items()
+            .iter()
+            .map(|i| broomie_core::BasketItemRiskReport {
+                path: i.path.clone(),
+                hard_blocked_reason: None,
+                nested_git_samples: Vec::new(),
+                nested_git_count: 0,
+                nested_env_samples: Vec::new(),
+                nested_env_count: 0,
+                scan_truncated: false,
+            })
+            .collect();
+        s.gui
+            .apply_event(CoreEvent::CollectorBasketRisksReady(reports));
         dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
         assert!(s.tasks.slots.contains_key(&TaskSlot::Mutation));
         assert_eq!(s.gui.collector_basket.len(), 2);
@@ -4019,14 +4104,16 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
     .expect("CleanCollectorBasket dispatched to backend");
 
     {
-        let cmds = recorded.lock().expect("lock");
+        let mut cmds = recorded.lock().expect("lock");
         assert!(matches!(
             cmds.as_slice(),
             [CoreCommand::CleanCollectorBasket {
                 items,
-                mode: DeletionMode::Trash
+                mode: DeletionMode::Trash,
+                allow_nested_project_markers: false,
             }] if items.len() == 2
         ));
+        cmds.clear();
     }
 
     // Applying CleanCompleted prunes Trashed item and retains Failed item with error reason.
@@ -4061,6 +4148,68 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
             PathBuf::from("/tmp/broomie-disk-root/locked")
         );
     });
+
+    // Nested `.git` / `.env` report forces mandatory checkbox even in Trash mode and
+    // passes `allow_nested_project_markers = true` once acknowledged.
+    rt.update(|s, tx| {
+        s.gui.deletion_mode = DeletionMode::Trash;
+        dispatch_live(s, tx, GuiAction::RequestCleanCollectorBasket);
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !recorded.lock().expect("lock").is_empty() {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("InspectCollectorBasketRisks 2 dispatched");
+    recorded.lock().expect("lock").clear();
+
+    rt.update(|s, tx| {
+        s.gui.apply_event(CoreEvent::CollectorBasketRisksReady(vec![
+            broomie_core::BasketItemRiskReport {
+                path: PathBuf::from("/tmp/broomie-disk-root/locked"),
+                hard_blocked_reason: None,
+                nested_git_samples: vec![PathBuf::from("/tmp/broomie-disk-root/locked/.git")],
+                nested_git_count: 1,
+                nested_env_samples: vec![PathBuf::from("/tmp/broomie-disk-root/locked/.env")],
+                nested_env_count: 1,
+                scan_truncated: false,
+            },
+        ]));
+        let modal = s.gui.confirm_modal.as_ref().expect("modal open");
+        assert!(modal.requires_checkbox);
+        assert!(modal.is_danger);
+        assert!(!modal.danger_acknowledged);
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert!(
+            s.gui.confirm_modal.is_some(),
+            "must block execute without marker checkbox ack"
+        );
+        dispatch_live(s, tx, GuiAction::SetConfirmDangerAck(true));
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert!(s.gui.confirm_modal.is_none());
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !recorded.lock().expect("lock").is_empty() {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("CleanCollectorBasket confirmed dispatched");
+    assert!(matches!(
+        recorded.lock().expect("lock").as_slice(),
+        [CoreCommand::CleanCollectorBasket {
+            allow_nested_project_markers: true,
+            mode: DeletionMode::Trash,
+            ..
+        }]
+    ));
 }
 
 #[tokio::test]
@@ -4413,6 +4562,8 @@ async fn live_run_safe_fixes_and_clean_safe_items_dispatch_end_to_end() {
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }
     }
@@ -5247,6 +5398,8 @@ fn keyboard_list_nav_and_inspect_cleaner_item_semantics() {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
             CleanItem {
@@ -5264,6 +5417,8 @@ fn keyboard_list_nav_and_inspect_cleaner_item_semantics() {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             },
         ],
@@ -6279,6 +6434,8 @@ async fn pass1_gui_core_regressions_verified() {
                 requires_elevation: None,
                 active_pids: Vec::new(),
                 activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
                 notes: None,
             }],
             total_bytes: 2048,
@@ -6664,6 +6821,8 @@ fn dev_caches_permanent_default_and_scoped_deletion_modes_persist() {
         requires_elevation: None,
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
 
@@ -6848,6 +7007,8 @@ async fn live_elevation_always_confirms_then_auto_skips_toctou_fallback_and_nati
             requires_elevation: Some(plan),
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: None,
         }
     };
@@ -7325,6 +7486,8 @@ async fn gui_session_elevation_password_caching_and_lock() {
         requires_elevation: Some(plan.clone()),
         active_pids: Vec::new(),
         activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
     };
     let elev_opt = OptimizationRecommendation {
@@ -7990,6 +8153,8 @@ async fn request_elevate_item_in_dev_caches_uses_active_deletion_mode_and_headle
         selected_by_default: false,
         requires_elevation: Some(plan),
         active_pids: Vec::new(),
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
         activity: None,
     };
@@ -8152,6 +8317,8 @@ fn dev_caches_keyboard_nav_matches_global_then_project_visual_order() {
         selected_by_default: false,
         requires_elevation: None,
         active_pids: Vec::new(),
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
         activity: Some(ProjectActivityStatus::Stale { idle_days: 45 }),
     };
@@ -8169,6 +8336,8 @@ fn dev_caches_keyboard_nav_matches_global_then_project_visual_order() {
         selected_by_default: false,
         requires_elevation: None,
         active_pids: Vec::new(),
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
         notes: None,
         activity: None,
     };
@@ -8177,6 +8346,7 @@ fn dev_caches_keyboard_nav_matches_global_then_project_visual_order() {
     gui.config.onboarding_completed = true;
     gui.section = GuiSection::DevCaches;
     gui.dev_caches_subview = DevCachesSubView::DevCaches;
+    gui.dev_group_by = crate::state::DevGroupBy::Scope;
     gui.apply_event(CoreEvent::ScanCompleted(ScanSummary {
         profile: ScanProfile::Dev,
         items: vec![large_project, small_global],
@@ -8629,4 +8799,1372 @@ async fn dev_caches_scan_skeleton_tracks_dev_scan_and_empty_trash_post_completio
             "busy must reflect newly spawned follow-up tasks"
         );
     });
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use broomie_core::cleaners::{
+        AgentStorageEntry, AgentStorageKind, AgentStorageReport, CleanItem, CleanMethod,
+        CleanerCategory, RiskLevel,
+    };
+    use broomie_core::platform::{MockProcessBackend, ProcessInfo, ProcessStatus};
+    use broomie_core::{
+        BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode, MockCoreBackend,
+        ScanProfile, ScanSummary,
+    };
+    use rune::{App, AppSpec, Env};
+    use tokio::sync::{Notify, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    use super::dispatch::{dispatch_live, proceed_confirmed_action_after_blocker_check};
+    use super::tasks::handle_slot_post_completion;
+    use super::tray_poll::RuneAppState;
+    use super::{GuiTaskManager, TaskSlot, view_app_state};
+    use crate::state::{DevCachesSubView, GuiAction, GuiConfirmAction, GuiSection, GuiToastLevel};
+
+    struct BlockerRecordingBackend {
+        inner: MockCoreBackend,
+        commands: Arc<Mutex<Vec<CoreCommand>>>,
+        events: Arc<Mutex<Vec<CoreEvent>>>,
+        cmd_notify: Arc<Notify>,
+        ev_notify: Arc<Notify>,
+    }
+
+    impl CoreBackend for BlockerRecordingBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut log) = self.commands.lock() {
+                log.push(cmd.clone());
+            }
+            self.cmd_notify.notify_waiters();
+
+            let (cap_tx, mut cap_rx) = mpsc::channel::<CoreEvent>(64);
+            let captured = Arc::clone(&self.events);
+            let ev_notify = Arc::clone(&self.ev_notify);
+            let forward = async move {
+                while let Some(ev) = cap_rx.recv().await {
+                    if let Ok(mut list) = captured.lock() {
+                        list.push(ev.clone());
+                    }
+                    ev_notify.notify_waiters();
+                    if events.send(ev).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let exec_fut = self.inner.execute(cmd, cap_tx, cancel);
+            Box::pin(async move {
+                let (res, ()) = tokio::join!(exec_fut, forward);
+                res
+            })
+        }
+
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let devin_path = tmp.path().join("devin_old_ver");
+    let opencode_path = tmp.path().join("opencode_cache");
+    let dev_idle_path = tmp.path().join("dev_idle_cache");
+    let sys_busy_path = tmp.path().join("sys_busy_cache");
+    for dir in [&devin_path, &opencode_path, &dev_idle_path, &sys_busy_path] {
+        std::fs::create_dir_all(dir).expect("create test dir");
+        std::fs::write(dir.join("data.bin"), b"payload").expect("write test payload");
+    }
+
+    let mk_proc = |pid: u32, name: &str| ProcessInfo {
+        pid,
+        ppid: Some(1),
+        pgid: Some(pid),
+        name: name.to_string(),
+        cmd: vec![name.to_string()],
+        exe: Some(PathBuf::from(format!("/usr/local/bin/{name}"))),
+        cwd: None,
+        status: ProcessStatus::Running,
+        cpu_percent: 0.0,
+        memory_bytes: 1024,
+        written_bytes: 0,
+        start_time_secs: 1_700_000_000 + u64::from(pid),
+        run_time_secs: 30,
+        listening_ports: Vec::new(),
+    };
+
+    // PID 71964 (`opencode`) is stubborn: survives SIGTERM and requires Force Quit (SIGKILL).
+    let proc_backend = Arc::new(
+        MockProcessBackend::new(
+            vec![mk_proc(18299, "devin"), mk_proc(71964, "opencode")],
+            9999,
+        )
+        .with_stubborn_pids(vec![71964]),
+    );
+    let recorded_cmds = Arc::new(Mutex::new(Vec::new()));
+    let recorded_events = Arc::new(Mutex::new(Vec::new()));
+    let cmd_notify = Arc::new(Notify::new());
+    let ev_notify = Arc::new(Notify::new());
+    let backend: Arc<dyn CoreBackend> = Arc::new(BlockerRecordingBackend {
+        inner: MockCoreBackend::new().with_process_backend(Arc::clone(&proc_backend)),
+        commands: Arc::clone(&recorded_cmds),
+        events: Arc::clone(&recorded_events),
+        cmd_notify: Arc::clone(&cmd_notify),
+        ev_notify: Arc::clone(&ev_notify),
+    });
+
+    let devin_item = CleanItem {
+        id: "agent.storage:devin:3000.15.14".to_string(),
+        cleaner_id: "agent.storage".to_string(),
+        label: "Devin CLI — 3000.15.14".to_string(),
+        path: devin_path.clone(),
+        allowed_root: Some(tmp.path().to_path_buf()),
+        size_bytes: 4096,
+        file_count: 1,
+        category: CleanerCategory::AiAgent,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: vec![18299],
+        activity: None,
+        guard_process_names: vec!["devin".to_string()],
+        guard_app_label: Some("Devin CLI".to_string()),
+        notes: None,
+    };
+    let opencode_item = CleanItem {
+        id: "agent.opencode:cache".to_string(),
+        cleaner_id: "agent.opencode".to_string(),
+        label: "OpenCode Cache".to_string(),
+        path: opencode_path.clone(),
+        allowed_root: Some(tmp.path().to_path_buf()),
+        size_bytes: 2048,
+        file_count: 1,
+        category: CleanerCategory::AiAgent,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: vec![71964],
+        activity: None,
+        guard_process_names: vec!["opencode".to_string()],
+        guard_app_label: Some("opencode".to_string()),
+        notes: None,
+    };
+    let dev_idle_item = CleanItem {
+        id: "dev.nodejs:idle".to_string(),
+        cleaner_id: "dev.nodejs".to_string(),
+        label: "Idle Dev Cache".to_string(),
+        path: dev_idle_path.clone(),
+        allowed_root: Some(tmp.path().to_path_buf()),
+        size_bytes: 1024,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    let sys_busy_item = CleanItem {
+        id: "system.busy:opencode".to_string(),
+        cleaner_id: "system.cache".to_string(),
+        label: "Busy System Cache".to_string(),
+        path: sys_busy_path.clone(),
+        allowed_root: Some(tmp.path().to_path_buf()),
+        size_bytes: 512,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: vec![71964],
+        activity: None,
+        guard_process_names: vec!["opencode".to_string()],
+        guard_app_label: Some("opencode".to_string()),
+        notes: None,
+    };
+
+    let mut gui = GuiState::from_backend(backend.as_ref());
+    gui.dev_deletion_mode = DeletionMode::Trash;
+    gui.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Quick,
+        items: vec![
+            devin_item.clone(),
+            opencode_item.clone(),
+            dev_idle_item.clone(),
+            sys_busy_item.clone(),
+        ],
+        total_bytes: 7680,
+        selected_bytes: 0,
+        duration_ms: 5,
+    }));
+    gui.apply_event(CoreEvent::AgentStorageReady(Box::new(AgentStorageReport {
+        entries: vec![AgentStorageEntry {
+            id: devin_item.id.clone(),
+            agent_name: "Devin CLI".to_string(),
+            kind: AgentStorageKind::Other,
+            path: devin_path.clone(),
+            size_bytes: 4096,
+            item_count: 1,
+            age_days: 5,
+            safe_action_hint: "Remove old CLI version".to_string(),
+            can_vacuum: false,
+            is_selected_by_default: false,
+            active_pids: vec![18299],
+            guard_process_names: vec!["devin".to_string()],
+        }],
+        total_bytes: 4096,
+        advisories: Vec::new(),
+    })));
+
+    // 1. Verify active PID row badges render in Cleaner, DevCaches, and AgentStorage subviews.
+    {
+        let mut badge_gui = gui.clone();
+        badge_gui.section = GuiSection::Cleaner;
+        let mut cleaner_rt = new_headless_runtime(badge_gui.clone(), (1280.0, 900.0));
+        cleaner_rt.frame(0.0);
+        assert!(
+            cleaner_rt.find("cleaner-active-pids-0").is_some(),
+            "Cleaner row with active_pids must render Active PID badge"
+        );
+
+        badge_gui.section = GuiSection::DevCaches;
+        badge_gui.dev_caches_subview = DevCachesSubView::DevCaches;
+        let mut dev_rt = new_headless_runtime(badge_gui.clone(), (1280.0, 900.0));
+        dev_rt.frame(0.0);
+        assert!(
+            dev_rt.find("dev-active-pids-0").is_some(),
+            "DevCaches row with active_pids must render Active PID badge"
+        );
+
+        badge_gui.dev_caches_subview = DevCachesSubView::AgentStorage;
+        let mut agent_rt = new_headless_runtime(badge_gui, (1280.0, 900.0));
+        agent_rt.frame(0.0);
+        assert!(
+            agent_rt.find("agent-storage-active-pids-0").is_some(),
+            "AgentStorage row with active_pids must render Active PID badge"
+        );
+    }
+
+    let spec = AppSpec::new(
+        "test-running-apps-modal",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        app_handle,
+    };
+
+    let mut rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 900.0), Env::new(true, 1.0));
+
+    async fn next_event(
+        events: &Arc<Mutex<Vec<CoreEvent>>>,
+        notify: &Arc<Notify>,
+        pred: impl Fn(&CoreEvent) -> bool,
+    ) -> CoreEvent {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = notify.notified();
+                let pos = events.lock().expect("lock").iter().position(&pred);
+                if let Some(pos) = pos {
+                    return events.lock().expect("lock").remove(pos);
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("expected CoreEvent emitted")
+    }
+
+    async fn wait_for_cmd(
+        cmds: &Arc<Mutex<Vec<CoreCommand>>>,
+        notify: &Arc<Notify>,
+        pred: impl Fn(&CoreCommand) -> bool,
+    ) -> CoreCommand {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = notify.notified();
+                let found = cmds.lock().expect("lock").iter().find(|c| pred(c)).cloned();
+                if let Some(found) = found {
+                    return found;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("expected CoreCommand dispatched")
+    }
+
+    let apply_tasks_event = |s: &mut RuneAppState, slot: TaskSlot, ev: CoreEvent| {
+        let was_quit_completed = matches!(ev, CoreEvent::QuitBlockingProcessesCompleted(_));
+        s.gui.apply_event(ev);
+        handle_slot_post_completion(s, slot, false, false);
+        s.tasks.slots.remove(&slot);
+        s.sync_task_state();
+        if let Some((action, allow_markers)) = s.gui.ready_action_after_blocker_check.take() {
+            proceed_confirmed_action_after_blocker_check(s, action, allow_markers);
+        } else if was_quit_completed
+            && let Some(modal) = &mut s.gui.running_apps_modal
+            && let Some(items) = modal
+                .pending_action
+                .clean_items_for_blocker_check()
+                .map(|slice| slice.to_vec())
+        {
+            modal.busy = true;
+            s.spawn_command(
+                TaskSlot::BlockerInspect,
+                CoreCommand::InspectActiveCleanBlockers { items },
+            );
+        }
+    };
+
+    // 2. Selecting guarded Dev Caches items triggers InspectActiveCleanBlockers on ConfirmModalExecute.
+    rt.update(|s, tx| {
+        s.gui.section = GuiSection::DevCaches;
+        s.gui.selected_clean_ids.clear();
+        s.gui.selected_clean_ids.insert(devin_item.id.clone());
+        s.gui.selected_clean_ids.insert(opencode_item.id.clone());
+        s.gui.selected_clean_ids.insert(dev_idle_item.id.clone());
+        dispatch_live(s, tx, GuiAction::RequestCleanDevCaches);
+        assert!(s.gui.confirm_modal.is_some());
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert!(s.gui.confirm_modal.is_none());
+        assert!(s.tasks.slots.contains_key(&TaskSlot::BlockerInspect));
+    });
+
+    wait_for_cmd(
+        &recorded_cmds,
+        &cmd_notify,
+        |c| matches!(c, CoreCommand::InspectActiveCleanBlockers { items } if items.len() == 3),
+    )
+    .await;
+    let blockers_ev = next_event(&recorded_events, &ev_notify, |e| {
+        matches!(e, CoreEvent::ActiveCleanBlockers(_))
+    })
+    .await;
+    recorded_cmds.lock().expect("lock").clear();
+
+    rt.update(|s, _tx| {
+        apply_tasks_event(s, TaskSlot::BlockerInspect, blockers_ev);
+        let modal = s
+            .gui
+            .running_apps_modal
+            .as_ref()
+            .expect("running_apps_modal must open when devin + opencode are running");
+        assert_eq!(modal.report.groups.len(), 2);
+        assert_eq!(modal.selected_group_keys.len(), 2);
+        let devin_group = modal
+            .report
+            .groups
+            .iter()
+            .find(|g| g.display_name == "Devin CLI")
+            .expect("Devin CLI group present");
+        assert_eq!(devin_group.affected_item_ids, vec![devin_item.id.clone()]);
+        assert_eq!(devin_group.total_affected_bytes, 4096);
+    });
+
+    // Verify modal widgets render cleanly in headless Rune runtime.
+    {
+        let mut modal_rt = new_headless_runtime(rt.state.gui.clone(), (1280.0, 900.0));
+        modal_rt.frame(0.0);
+        assert!(modal_rt.find("running-apps-modal").is_some());
+        assert!(modal_rt.find("running-apps-list").is_some());
+        assert!(modal_rt.find("running-app-group-0").is_some());
+        assert!(modal_rt.find("running-app-group-1").is_some());
+        assert!(modal_rt.find("running-app-check-0").is_some());
+        assert!(modal_rt.find("running-app-check-1").is_some());
+        assert!(modal_rt.find("running-apps-quit-btn").is_some());
+        assert!(modal_rt.find("running-apps-skip-btn").is_some());
+        assert!(modal_rt.find("running-apps-recheck-btn").is_some());
+        assert!(modal_rt.find("running-apps-cancel-btn").is_some());
+        assert!(modal_rt.find("running-apps-still-running").is_none());
+        assert!(modal_rt.find("running-apps-force-quit-btn").is_none());
+    }
+
+    // 3. Toggle group works cleanly (single toggle) and Graceful Quit (`force: false`) kills `devin`
+    //    (18299); stubborn `opencode` (71964) survives and triggers Force Quit after auto-recheck.
+    rt.update(|s, tx| {
+        let first_key = s
+            .gui
+            .running_apps_modal
+            .as_ref()
+            .expect("modal open")
+            .report
+            .groups[0]
+            .group_key
+            .clone();
+        dispatch_live(s, tx, GuiAction::ToggleRunningAppGroup(first_key.clone()));
+        assert_eq!(
+            s.gui
+                .running_apps_modal
+                .as_ref()
+                .expect("modal open")
+                .selected_group_keys
+                .len(),
+            1
+        );
+        dispatch_live(s, tx, GuiAction::ToggleRunningAppGroup(first_key));
+        assert_eq!(
+            s.gui
+                .running_apps_modal
+                .as_ref()
+                .expect("modal open")
+                .selected_group_keys
+                .len(),
+            2
+        );
+        dispatch_live(s, tx, GuiAction::RunningAppsQuitSelected { force: false });
+    });
+    wait_for_cmd(&recorded_cmds, &cmd_notify, |c| {
+        matches!(
+            c,
+            CoreCommand::QuitBlockingProcesses { targets, force: false } if targets.len() == 2
+        )
+    })
+    .await;
+    let quit_ev = next_event(&recorded_events, &ev_notify, |e| {
+        matches!(e, CoreEvent::QuitBlockingProcessesCompleted(_))
+    })
+    .await;
+    recorded_cmds.lock().expect("lock").clear();
+
+    rt.update(|s, _tx| {
+        apply_tasks_event(s, TaskSlot::BlockerQuit, quit_ev);
+        assert!(
+            s.gui
+                .running_apps_modal
+                .as_ref()
+                .is_some_and(|m| m.has_still_running_after_quit()),
+            "stubborn PID must mark still_running"
+        );
+        assert!(s.tasks.slots.contains_key(&TaskSlot::BlockerInspect));
+    });
+
+    wait_for_cmd(&recorded_cmds, &cmd_notify, |c| {
+        matches!(c, CoreCommand::InspectActiveCleanBlockers { .. })
+    })
+    .await;
+    let recheck_ev = next_event(&recorded_events, &ev_notify, |e| {
+        matches!(e, CoreEvent::ActiveCleanBlockers(_))
+    })
+    .await;
+    recorded_cmds.lock().expect("lock").clear();
+
+    rt.update(|s, _tx| {
+        apply_tasks_event(s, TaskSlot::BlockerInspect, recheck_ev);
+        let modal = s
+            .gui
+            .running_apps_modal
+            .as_ref()
+            .expect("modal remains open with stubborn opencode");
+        assert_eq!(modal.report.groups.len(), 1);
+        assert_eq!(modal.report.groups[0].display_name, "opencode");
+        assert!(modal.has_still_running_after_quit());
+    });
+    {
+        let mut force_rt = new_headless_runtime(rt.state.gui.clone(), (1280.0, 900.0));
+        force_rt.frame(0.0);
+        assert!(force_rt.find("running-apps-still-running").is_some());
+        assert!(force_rt.find("running-apps-force-quit-btn").is_some());
+    }
+
+    // 4. Skip Running & Clean Rest removes blocked `opencode` item and cleans `[devin, dev_idle]`.
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::RunningAppsSkipRunningAndClean);
+        assert!(s.gui.running_apps_modal.is_none());
+        assert!(s.tasks.slots.contains_key(&TaskSlot::Mutation));
+    });
+    let skip_clean_cmd = wait_for_cmd(&recorded_cmds, &cmd_notify, |c| {
+        matches!(c, CoreCommand::CleanItems { .. })
+    })
+    .await;
+    let cleaned_ids: Vec<String> = match skip_clean_cmd {
+        CoreCommand::CleanItems { items, .. } => items.into_iter().map(|i| i.id).collect(),
+        other => panic!("unexpected command: {other:?}"),
+    };
+    assert_eq!(
+        cleaned_ids,
+        vec![devin_item.id.clone(), dev_idle_item.id.clone()]
+    );
+    let _ = next_event(&recorded_events, &ev_notify, |e| {
+        matches!(e, CoreEvent::CleanCompleted(_))
+    })
+    .await;
+    recorded_cmds.lock().expect("lock").clear();
+    rt.update(|s, _tx| {
+        s.tasks.slots.remove(&TaskSlot::Mutation);
+        s.sync_task_state();
+        s.gui.running_apps_modal = None;
+    });
+
+    // 5. Skip Running & Clean Rest with ZERO unblocked items warns cleanly and dispatches nothing.
+    rt.update(|s, tx| {
+        s.gui.toasts.clear();
+        s.gui.confirm_modal = Some(crate::state::GuiConfirmModal {
+            title: "Confirm Clean".to_string(),
+            message: "Clean opencode cache".to_string(),
+            is_danger: false,
+            requires_checkbox: false,
+            danger_acknowledged: true,
+            item_count: 1,
+            total_bytes: 2048,
+            mode: Some(DeletionMode::Trash),
+            action: GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                items: vec![opencode_item.clone()],
+                mode: DeletionMode::Trash,
+            },
+        });
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    wait_for_cmd(&recorded_cmds, &cmd_notify, |c| {
+        matches!(c, CoreCommand::InspectActiveCleanBlockers { .. })
+    })
+    .await;
+    let only_opencode_ev = next_event(&recorded_events, &ev_notify, |e| {
+        matches!(e, CoreEvent::ActiveCleanBlockers(_))
+    })
+    .await;
+    recorded_cmds.lock().expect("lock").clear();
+    rt.update(|s, tx| {
+        apply_tasks_event(s, TaskSlot::BlockerInspect, only_opencode_ev);
+        assert!(s.gui.running_apps_modal.is_some());
+        dispatch_live(s, tx, GuiAction::RunningAppsSkipRunningAndClean);
+        assert!(s.gui.running_apps_modal.is_none());
+        assert!(!s.tasks.slots.contains_key(&TaskSlot::Mutation));
+        assert!(
+            s.gui.toasts.iter().any(|t| t.level == GuiToastLevel::Warn),
+            "skipping all blocked items must warn instead of executing empty clean"
+        );
+    });
+    assert!(recorded_cmds.lock().expect("lock").is_empty());
+
+    // 6. Force Quit (`force: true`) terminates stubborn `opencode` (71964), re-inspect clears all
+    //    blockers, closes modal automatically, and dispatches CleanItems!
+    rt.update(|s, tx| {
+        s.gui.confirm_modal = Some(crate::state::GuiConfirmModal {
+            title: "Confirm Clean".to_string(),
+            message: "Clean opencode cache".to_string(),
+            is_danger: false,
+            requires_checkbox: false,
+            danger_acknowledged: true,
+            item_count: 1,
+            total_bytes: 2048,
+            mode: Some(DeletionMode::Trash),
+            action: GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                items: vec![opencode_item.clone()],
+                mode: DeletionMode::Trash,
+            },
+        });
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    wait_for_cmd(&recorded_cmds, &cmd_notify, |c| {
+        matches!(c, CoreCommand::InspectActiveCleanBlockers { .. })
+    })
+    .await;
+    let force_prompt_ev = next_event(&recorded_events, &ev_notify, |e| {
+        matches!(e, CoreEvent::ActiveCleanBlockers(_))
+    })
+    .await;
+    recorded_cmds.lock().expect("lock").clear();
+
+    rt.update(|s, tx| {
+        apply_tasks_event(s, TaskSlot::BlockerInspect, force_prompt_ev);
+        assert!(s.gui.running_apps_modal.is_some());
+        dispatch_live(s, tx, GuiAction::RunningAppsQuitSelected { force: true });
+    });
+    wait_for_cmd(&recorded_cmds, &cmd_notify, |c| {
+        matches!(c, CoreCommand::QuitBlockingProcesses { force: true, .. })
+    })
+    .await;
+    let force_quit_ev = next_event(&recorded_events, &ev_notify, |e| {
+        matches!(e, CoreEvent::QuitBlockingProcessesCompleted(_))
+    })
+    .await;
+    recorded_cmds.lock().expect("lock").clear();
+
+    rt.update(|s, _tx| {
+        apply_tasks_event(s, TaskSlot::BlockerQuit, force_quit_ev);
+    });
+    wait_for_cmd(&recorded_cmds, &cmd_notify, |c| {
+        matches!(c, CoreCommand::InspectActiveCleanBlockers { .. })
+    })
+    .await;
+    let cleared_ev = next_event(&recorded_events, &ev_notify, |e| {
+        matches!(e, CoreEvent::ActiveCleanBlockers(_))
+    })
+    .await;
+    recorded_cmds.lock().expect("lock").clear();
+
+    rt.update(|s, _tx| {
+        apply_tasks_event(s, TaskSlot::BlockerInspect, cleared_ev);
+        assert!(
+            s.gui.running_apps_modal.is_none(),
+            "cleared blockers after Force Quit must close modal and dispatch CleanItems"
+        );
+        assert!(s.tasks.slots.contains_key(&TaskSlot::Mutation));
+    });
+    let final_clean = wait_for_cmd(&recorded_cmds, &cmd_notify, |c| {
+        matches!(c, CoreCommand::CleanItems { .. })
+    })
+    .await;
+    assert!(matches!(
+        final_clean,
+        CoreCommand::CleanItems { items, .. } if items.len() == 1 && items[0].id == opencode_item.id
+    ));
+}
+
+#[tokio::test]
+async fn live_update_popup_queue_persistence_and_silent_startup_failure() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use broomie_core::{
+        BroomieConfig, CoreBackend, CoreCommand, CoreEvent, DiagnosticLevel, InstallPackaging,
+        MockCoreBackend, UpdateCheckResult, UpdateInstallTarget,
+    };
+    use rune::{App, AppSpec, Env};
+    use tokio::sync::{Notify, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    use super::dispatch::dispatch_live;
+    use super::tray_poll::RuneAppState;
+    use super::{GuiTaskManager, view_app_state};
+    use crate::state::{GuiAction, GuiConfirmAction, GuiRunningAppsModal, GuiSection};
+
+    struct SaveRecordingBackend {
+        inner: MockCoreBackend,
+        saved_configs: Arc<Mutex<Vec<BroomieConfig>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl CoreBackend for SaveRecordingBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let CoreCommand::SaveConfig(ref cfg) = cmd
+                && let Ok(mut guard) = self.saved_configs.lock()
+            {
+                guard.push(cfg.clone());
+                self.notify.notify_waiters();
+            }
+            self.inner.execute(cmd, events, cancel)
+        }
+
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+    }
+
+    let saved_configs = Arc::new(Mutex::new(Vec::new()));
+    let save_notify = Arc::new(Notify::new());
+    let backend: Arc<dyn CoreBackend> = Arc::new(SaveRecordingBackend {
+        inner: MockCoreBackend::new(),
+        saved_configs: Arc::clone(&saved_configs),
+        notify: Arc::clone(&save_notify),
+    });
+
+    let mut gui = GuiState::from_backend(backend.as_ref());
+    gui.section = GuiSection::Dashboard;
+    gui.update_install_target = UpdateInstallTarget::StandaloneBinary {
+        exe: PathBuf::from("/usr/local/bin/broomie-gui"),
+    };
+    gui.update_packaging = InstallPackaging::StandaloneBinary;
+    gui.onboarding_open = true;
+
+    let spec = AppSpec::new(
+        "test-update-popup-live",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        app_handle,
+    };
+
+    let mut rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 900.0), Env::new(true, 1.0));
+
+    let mk_release = |ver: &str| {
+        Box::new(UpdateCheckResult {
+            current_version: "0.1.1".to_string(),
+            latest_version: ver.to_string(),
+            update_available: true,
+            release_url: format!("https://github.com/era-oss/broomie/releases/tag/v{ver}"),
+            asset_name: Some("broomie-gui-x86_64-unknown-linux-gnu.tar.xz".to_string()),
+            asset_url: Some("https://example.test/broomie-gui.tar.xz".to_string()),
+            sha256_url: Some("https://example.test/SHA256SUMS".to_string()),
+            notes_excerpt: Some("- Fix #1".to_string()),
+            ..UpdateCheckResult::default()
+        })
+    };
+
+    // 1. Update arriving during onboarding stays queued until CompleteOnboarding closes it.
+    rt.update(|s, tx| {
+        s.gui
+            .apply_event(CoreEvent::UpdateCheckReady(mk_release("0.2.5")));
+        assert!(s.gui.update_available_modal.is_none());
+        assert!(s.gui.update_modal_pending);
+
+        dispatch_live(s, tx, GuiAction::CompleteOnboarding);
+        assert!(!s.gui.onboarding_open);
+        assert!(!s.gui.update_modal_pending);
+        assert_eq!(
+            s.gui
+                .update_available_modal
+                .as_ref()
+                .map(|r| r.latest_version.as_str()),
+            Some("0.2.5")
+        );
+
+        // Dismiss via RemindLaterUpdatePopup.
+        dispatch_live(s, tx, GuiAction::RemindLaterUpdatePopup);
+        assert!(s.gui.update_available_modal.is_none());
+        assert_eq!(s.gui.dismissed_update_version.as_deref(), Some("0.2.5"));
+    });
+
+    // 2. Update arriving while running_apps_modal is open queues and flushes on RunningAppsCancel.
+    rt.update(|s, tx| {
+        s.gui.running_apps_modal = Some(GuiRunningAppsModal::from_report(
+            GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                items: Vec::new(),
+                mode: DeletionMode::Trash,
+            },
+            false,
+            broomie_core::ActiveCleanBlockersReport {
+                groups: Vec::new(),
+                affected_item_ids: Vec::new(),
+                probe_error: None,
+            },
+        ));
+        s.gui
+            .apply_event(CoreEvent::UpdateCheckReady(mk_release("0.2.6")));
+        assert!(s.gui.update_available_modal.is_none());
+        assert!(s.gui.update_modal_pending);
+
+        dispatch_live(s, tx, GuiAction::RunningAppsCancel);
+        assert!(s.gui.running_apps_modal.is_none());
+        assert_eq!(
+            s.gui
+                .update_available_modal
+                .as_ref()
+                .map(|r| r.latest_version.as_str()),
+            Some("0.2.6")
+        );
+    });
+
+    // 3. SkipUpdateVersion persists SaveConfig AND preserves dirty settings_draft on ConfigUpdated.
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::ToggleAutoCheckUpdates);
+        assert!(s.gui.settings_dirty);
+        assert!(!s.gui.settings_draft.auto_check_updates);
+
+        dispatch_live(s, tx, GuiAction::SkipUpdateVersion);
+        assert!(s.gui.update_available_modal.is_none());
+        assert_eq!(
+            s.gui.config.skipped_update_version.as_deref(),
+            Some("0.2.6")
+        );
+    });
+
+    let saved = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let notified = save_notify.notified();
+            if let Some(cfg) = saved_configs.lock().expect("lock").last().cloned() {
+                return cfg;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("SaveConfig expected after SkipUpdateVersion");
+    assert_eq!(saved.skipped_update_version.as_deref(), Some("0.2.6"));
+
+    rt.update(|s, tx| {
+        let mut server_cfg = s.gui.config.clone();
+        server_cfg.auto_check_updates = true;
+        s.gui.apply_event(CoreEvent::ConfigUpdated(server_cfg));
+        assert!(
+            !s.gui.settings_draft.auto_check_updates,
+            "dirty draft value must survive ConfigUpdated"
+        );
+        assert_eq!(
+            s.gui.settings_draft.skipped_update_version.as_deref(),
+            Some("0.2.6")
+        );
+
+        dispatch_live(s, tx, GuiAction::ResetSkippedUpdateVersion);
+        assert!(s.gui.config.skipped_update_version.is_none());
+    });
+
+    // 4. Silent startup CheckUpdate failure does not increment error counter or overwrite status.
+    rt.update(|s, _tx| {
+        s.gui.status_message = "Ready".to_string();
+        let before_errors = s.gui.unread_error_count;
+        s.gui.record_silent_update_check_failure(
+            "broomie_core::update",
+            "Startup -> CheckUpdate",
+            "offline DNS failure",
+        );
+        assert_eq!(s.gui.status_message, "Ready");
+        assert_eq!(s.gui.unread_error_count, before_errors);
+        let last_diag = s.gui.diagnostic_logs.last().expect("diagnostic logged");
+        assert_eq!(last_diag.level, DiagnosticLevel::Info);
+        assert!(last_diag.message.contains("offline DNS failure"));
+    });
+}
+
+#[test]
+fn running_apps_modal_preserves_deselections_and_surfaces_quit_failures() {
+    use broomie_core::{
+        ActiveCleanBlockersReport, BlockingProcessGroup, BlockingProcessInstance,
+        BlockingProcessKind, QuitBlockingReport,
+    };
+
+    let make_report = |groups: Vec<(&str, &str, u32)>| ActiveCleanBlockersReport {
+        groups: groups
+            .into_iter()
+            .map(|(key, name, pid)| BlockingProcessGroup {
+                group_key: key.to_string(),
+                display_name: name.to_string(),
+                kind: BlockingProcessKind::CliOrBackground,
+                terminable: true,
+                non_terminable_reason: None,
+                processes: vec![BlockingProcessInstance {
+                    pid,
+                    name: name.to_string(),
+                    start_time_secs: 100,
+                    bundle_name: None,
+                    exe_path: None,
+                }],
+                affected_item_ids: vec!["dev.node:cache".to_string()],
+                affected_item_labels: vec!["Node Cache".to_string()],
+                total_affected_bytes: 1024,
+            })
+            .collect(),
+        affected_item_ids: vec!["dev.node:cache".to_string()],
+        probe_error: None,
+    };
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::from_backend(&backend);
+
+    // 1. Open modal with node (101) and cargo (202), both auto-selected.
+    let initial = make_report(vec![("cli:node", "node", 101), ("cli:cargo", "cargo", 202)]);
+    let mut modal = crate::state::GuiRunningAppsModal::from_report(
+        GuiConfirmAction::CleanItems {
+            section: GuiSection::DevCaches,
+            items: Vec::new(),
+            mode: DeletionMode::Trash,
+        },
+        false,
+        initial,
+    );
+    assert!(modal.selected_group_keys.contains("cli:node"));
+    assert!(modal.selected_group_keys.contains("cli:cargo"));
+
+    // User unchecks BOTH groups explicitly.
+    modal.toggle_group("cli:node");
+    modal.toggle_group("cli:cargo");
+    assert!(modal.selected_group_keys.is_empty());
+
+    // Re-checking with same groups + a new python (303) group must keep node/cargo unchecked
+    // and auto-select only the newly appeared python group.
+    let refreshed = make_report(vec![
+        ("cli:node", "node", 101),
+        ("cli:cargo", "cargo", 202),
+        ("cli:python", "python", 303),
+    ]);
+    modal.refresh_report(refreshed.clone());
+    assert!(!modal.selected_group_keys.contains("cli:node"));
+    assert!(!modal.selected_group_keys.contains("cli:cargo"));
+    assert!(modal.selected_group_keys.contains("cli:python"));
+
+    // Even when python exits later leaving only previously unchecked groups, they stay unchecked.
+    modal.refresh_report(make_report(vec![
+        ("cli:node", "node", 101),
+        ("cli:cargo", "cargo", 202),
+    ]));
+    assert!(modal.selected_group_keys.is_empty());
+
+    // 2. Quit failure (e.g. EPERM) populates status_error via CoreEvent and survives follow-up
+    //    ActiveCleanBlockers refresh while the failed PID still runs, then clears once it exits.
+    state.running_apps_modal = Some(modal);
+    state.apply_event(CoreEvent::QuitBlockingProcessesCompleted(
+        QuitBlockingReport {
+            terminated_pids: Vec::new(),
+            still_running: Vec::new(),
+            skipped_protected: Vec::new(),
+            failed: vec![(101, "Operation not permitted".to_string())],
+        },
+    ));
+    {
+        let m = state.running_apps_modal.as_ref().expect("modal open");
+        assert!(
+            m.status_error
+                .as_deref()
+                .is_some_and(|e| e.contains("PID 101") && e.contains("Operation not permitted"))
+        );
+        assert!(m.has_still_running_after_quit());
+    }
+
+    // Re-inspect while PID 101 is still alive retains the error message.
+    state.apply_event(CoreEvent::ActiveCleanBlockers(make_report(vec![(
+        "cli:node", "node", 101,
+    )])));
+    {
+        let m = state.running_apps_modal.as_ref().expect("modal open");
+        assert!(
+            m.status_error
+                .as_deref()
+                .is_some_and(|e| e.contains("PID 101"))
+        );
+    }
+
+    // Once PID 101 exits and only PID 202 remains, stale quit error clears automatically.
+    state.apply_event(CoreEvent::ActiveCleanBlockers(make_report(vec![(
+        "cli:cargo",
+        "cargo",
+        202,
+    )])));
+    {
+        let m = state.running_apps_modal.as_ref().expect("modal open");
+        assert!(m.status_error.is_none());
+        assert!(!m.has_still_running_after_quit());
+        assert!(m.last_quit_report.is_none());
+    }
+}
+
+#[tokio::test]
+async fn round1b_blocker_race_basket_cancel_failclose_and_external_pkg_dispatch() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+    use broomie_core::{
+        ActiveCleanBlockersReport, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
+        MockCoreBackend, UpdateCheckResult, UpdateInstallTarget, UpdateMethod,
+    };
+    use rune::{App, AppSpec, Env};
+    use tokio::sync::{Notify, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    use super::dispatch::{dispatch_live, proceed_confirmed_action_after_blocker_check};
+    use super::tasks::handle_slot_post_completion;
+    use super::tray_poll::RuneAppState;
+    use super::{GuiTaskManager, TaskSlot, view_app_state};
+    use crate::state::{
+        BasketRiskReviewState, GuiAction, GuiConfirmAction, GuiConfirmModal, GuiRunningAppsModal,
+        GuiSection,
+    };
+
+    struct CmdCapturingBackend {
+        inner: MockCoreBackend,
+        cmds: Arc<Mutex<Vec<CoreCommand>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl CoreBackend for CmdCapturingBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut guard) = self.cmds.lock() {
+                guard.push(cmd.clone());
+                self.notify.notify_waiters();
+            }
+            self.inner.execute(cmd, events, cancel)
+        }
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+    }
+
+    let cmds = Arc::new(Mutex::new(Vec::new()));
+    let cmd_notify = Arc::new(Notify::new());
+    let backend: Arc<dyn CoreBackend> = Arc::new(CmdCapturingBackend {
+        inner: MockCoreBackend::new(),
+        cmds: Arc::clone(&cmds),
+        notify: Arc::clone(&cmd_notify),
+    });
+
+    let gui = GuiState::from_backend(backend.as_ref());
+    let spec = AppSpec::new(
+        "test-round1b-guards",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        app_handle,
+    };
+
+    let mut rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 900.0), Env::new(true, 1.0));
+
+    let upd = UpdateCheckResult {
+        current_version: "0.9.0".to_string(),
+        latest_version: "0.9.5".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v0.9.5".to_string(),
+        ..UpdateCheckResult::default()
+    };
+    let guarded_item = CleanItem {
+        id: "agent.opencode:cache".to_string(),
+        cleaner_id: "agent.storage".to_string(),
+        label: "OpenCode Cache".to_string(),
+        path: PathBuf::from("/tmp/opencode"),
+        allowed_root: Some(PathBuf::from("/tmp")),
+        size_bytes: 2048,
+        file_count: 1,
+        category: CleanerCategory::AiAgent,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: vec!["opencode".to_string()],
+        guard_app_label: Some("OpenCode".to_string()),
+        notes: None,
+    };
+
+    // 1. Update popup stays queued across pending_blocker_check & ready_action_after_blocker_check,
+    //    flushing only once the post-blocker clean flow starts cleanly without stacking modals.
+    rt.update(|s, tx| {
+        s.gui.confirm_modal = Some(GuiConfirmModal {
+            title: "Clean".to_string(),
+            message: "Clean cache".to_string(),
+            is_danger: false,
+            requires_checkbox: false,
+            danger_acknowledged: false,
+            item_count: 1,
+            total_bytes: 2048,
+            mode: Some(DeletionMode::Trash),
+            action: GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                items: vec![guarded_item.clone()],
+                mode: DeletionMode::Trash,
+            },
+        });
+        s.gui
+            .apply_event(CoreEvent::UpdateCheckReady(Box::new(upd.clone())));
+        assert!(s.gui.update_modal_pending);
+        assert!(s.gui.update_available_modal.is_none());
+
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert!(s.gui.confirm_modal.is_none());
+        assert!(s.gui.pending_blocker_check.is_some());
+        assert!(s.gui.has_active_modal_for_update_popup());
+        assert!(
+            s.gui.update_available_modal.is_none(),
+            "update popup must not race open while BlockerInspect is in flight"
+        );
+
+        s.gui
+            .apply_event(CoreEvent::ActiveCleanBlockers(ActiveCleanBlockersReport {
+                groups: Vec::new(),
+                affected_item_ids: Vec::new(),
+                probe_error: None,
+            }));
+        assert!(s.gui.ready_action_after_blocker_check.is_some());
+        assert!(
+            s.gui.update_available_modal.is_none(),
+            "update popup must wait until ready_action_after_blocker_check is consumed"
+        );
+
+        let (action, allow) = s.gui.ready_action_after_blocker_check.take().unwrap();
+        proceed_confirmed_action_after_blocker_check(s, action, allow);
+        s.gui.maybe_flush_pending_update_popup();
+        assert_eq!(
+            s.gui
+                .update_available_modal
+                .as_ref()
+                .map(|u| u.latest_version.as_str()),
+            Some("0.9.5")
+        );
+
+        // DaemonBusy force-update modal defers an open update popup and re-queues it on cancel.
+        s.gui.apply_event(CoreEvent::Error(
+            broomie_core::BroomieError::DaemonBusy {
+                active_jobs: 1,
+                active_mutating_tasks: 0,
+            }
+            .to_string(),
+        ));
+        assert!(s.gui.update_available_modal.is_none());
+        assert!(s.gui.update_modal_pending);
+        assert!(s.gui.confirm_modal.is_some());
+
+        dispatch_live(s, tx, GuiAction::ConfirmModalCancel);
+        assert!(s.gui.confirm_modal.is_none());
+        assert_eq!(
+            s.gui
+                .update_available_modal
+                .as_ref()
+                .map(|u| u.latest_version.as_str()),
+            Some("0.9.5")
+        );
+        dispatch_live(s, tx, GuiAction::RemindLaterUpdatePopup);
+    });
+
+    // 2. ConfirmModalCancel cancels TaskSlot::BasketRisk and clears basket_risk_review;
+    //    slot completion without risks event fail-closes `scanning = false`.
+    rt.update(|s, tx| {
+        s.gui.basket_risk_review = Some(BasketRiskReviewState {
+            scanning: true,
+            reports: Vec::new(),
+            error: None,
+        });
+        s.spawn_command(
+            TaskSlot::BasketRisk,
+            CoreCommand::InspectCollectorBasketRisks { items: Vec::new() },
+        );
+        assert!(s.tasks.slots.contains_key(&TaskSlot::BasketRisk));
+        let basket_cancel = s.tasks.slots[&TaskSlot::BasketRisk].cancel.clone();
+
+        s.gui.confirm_modal = Some(GuiConfirmModal {
+            title: "Basket".to_string(),
+            message: "Basket".to_string(),
+            is_danger: false,
+            requires_checkbox: false,
+            danger_acknowledged: false,
+            item_count: 0,
+            total_bytes: 0,
+            mode: Some(DeletionMode::Trash),
+            action: GuiConfirmAction::CleanCollectorBasket {
+                items: Vec::new(),
+                mode: DeletionMode::Trash,
+            },
+        });
+        dispatch_live(s, tx, GuiAction::ConfirmModalCancel);
+        assert!(s.gui.basket_risk_review.is_none());
+        assert!(!s.tasks.slots.contains_key(&TaskSlot::BasketRisk));
+        assert!(basket_cancel.is_cancelled());
+
+        s.gui.basket_risk_review = Some(BasketRiskReviewState {
+            scanning: true,
+            reports: Vec::new(),
+            error: None,
+        });
+        handle_slot_post_completion(s, TaskSlot::BasketRisk, false, false);
+        let review = s.gui.basket_risk_review.as_ref().expect("review kept");
+        assert!(!review.scanning);
+        assert!(review.error.is_some());
+        s.gui.basket_risk_review = None;
+
+        // Unrelated CoreEvent::Error leaves running_apps_modal.busy intact; slot-scoped clears it.
+        s.gui.running_apps_modal = Some(GuiRunningAppsModal::from_report(
+            GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                items: vec![guarded_item],
+                mode: DeletionMode::Trash,
+            },
+            false,
+            ActiveCleanBlockersReport {
+                groups: Vec::new(),
+                affected_item_ids: Vec::new(),
+                probe_error: None,
+            },
+        ));
+        if let Some(m) = &mut s.gui.running_apps_modal {
+            m.busy = true;
+        }
+        s.gui
+            .apply_event(CoreEvent::Error("unrelated disk error".to_string()));
+        assert!(s.gui.running_apps_modal.as_ref().unwrap().busy);
+
+        s.gui
+            .apply_task_slot_error(TaskSlot::BlockerQuit, "quit timeout");
+        let modal = s.gui.running_apps_modal.as_ref().unwrap();
+        assert!(!modal.busy);
+        assert_eq!(modal.status_error.as_deref(), Some("quit timeout"));
+        s.gui.running_apps_modal = None;
+    });
+
+    // 3. ExternalPackageManager ForceApplyUpdate / CheckAndUpdate when update_check is None
+    //    navigates to Update section and dispatches CheckUpdate instead of silently no-oping.
+    cmds.lock().expect("lock").clear();
+    rt.update(|s, tx| {
+        s.gui.section = GuiSection::Dashboard;
+        s.gui.update_check = None;
+        s.gui.update_checking = false;
+        s.gui.update_method = UpdateMethod::ExternalPackageManager;
+        s.gui.update_install_target = UpdateInstallTarget::ExternalPackageManager {
+            manager: "pacman".to_string(),
+            package: "broomie".to_string(),
+            upgrade_command: "sudo pacman -Syu broomie".to_string(),
+        };
+
+        dispatch_live(s, tx, GuiAction::CheckAndUpdate);
+        assert_eq!(s.gui.section, GuiSection::Update);
+        assert!(s.gui.update_checking);
+        assert!(!s.gui.update_prompt_after_check);
+        assert!(!s.gui.update_force_after_check);
+    });
+
+    let dispatched = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let notified = cmd_notify.notified();
+            if cmds
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|c| matches!(c, CoreCommand::CheckUpdate { .. }))
+            {
+                return true;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("CheckUpdate expected for ExternalPackageManager CheckAndUpdate");
+    assert!(dispatched);
 }

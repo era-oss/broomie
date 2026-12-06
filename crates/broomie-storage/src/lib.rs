@@ -46,8 +46,9 @@ pub use smart_samples::SmartSampleRecord;
 pub use snapshots::{DirGrowthRecord, DirSnapshot, ProcessWriteSample, ProcessWriteSummary};
 pub use vault::VaultEntryRecord;
 
-/// Consolidated baseline SQLite schema (v1) covering all Broomie storage tables and indexes.
-const BASELINE_SCHEMA_V1: &str = r#"
+/// Consolidated baseline SQLite schema (v8, squashed from `v0.1.0`..`v0.8.0` `v1..=v7` and
+/// `v0.9.0` `v1`) covering all Broomie storage tables and indexes.
+const BASELINE_SCHEMA_V8: &str = r#"
 -- Migration metadata
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version     INTEGER PRIMARY KEY,
@@ -250,8 +251,12 @@ CREATE INDEX IF NOT EXISTS idx_vault_entries_created_at
     ON vault_entries (created_at DESC, id DESC);
 "#;
 
-/// Current SQLite schema version supported by this build (consolidated baseline v1).
-pub const LATEST_SCHEMA_VERSION: i64 = 1;
+/// Current SQLite schema version supported by this build.
+///
+/// Uses strictly monotonic numbering (`8`), above pre-squash `v0.1.0`..`v0.8.0` (`1..=7`)
+/// and `v0.9.0` (`1`), so older builds (`<= 7`) fail closed rather than re-applying legacy
+/// incremental migrations onto a newer database.
+pub const LATEST_SCHEMA_VERSION: i64 = 8;
 
 /// Highest pre-squash incremental schema version (`v0.1.0`..`v0.8.0`) recognized during upgrades.
 pub const LEGACY_MAX_SCHEMA_VERSION: i64 = 7;
@@ -1628,140 +1633,32 @@ fn read_user_version(conn: &Connection) -> Result<i64, StorageError> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SchemaMigrationsState {
-    Missing,
-    Empty {
-        is_canonical: bool,
-    },
-    Populated {
-        count: i64,
-        min_ver: i64,
-        max_ver: i64,
-        is_canonical: bool,
-    },
-}
-
-fn read_schema_migrations_state(conn: &Connection) -> Result<SchemaMigrationsState, StorageError> {
+fn read_max_migration_version(conn: &Connection) -> Result<Option<i64>, StorageError> {
     let cols = table_columns(conn, "schema_migrations")?;
-    if cols.is_empty() {
-        return Ok(SchemaMigrationsState::Missing);
+    if cols.is_empty() || !cols.contains("version") {
+        return Ok(None);
     }
-    let is_canonical = cols.len() == 2 && cols.contains("version") && cols.contains("applied_at");
-    let (count, min_ver, max_ver): (i64, Option<i64>, Option<i64>) = conn.query_row(
-        "SELECT COUNT(*), MIN(version), MAX(version) FROM schema_migrations",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    if count == 0 {
-        return Ok(SchemaMigrationsState::Empty { is_canonical });
-    }
-    Ok(SchemaMigrationsState::Populated {
-        count,
-        min_ver: min_ver.unwrap_or(0),
-        max_ver: max_ver.unwrap_or(0),
-        is_canonical,
-    })
-}
-
-fn all_baseline_tables_exist(conn: &Connection) -> Result<bool, StorageError> {
-    for table in BASELINE_TABLES {
-        let cols = table_columns(conn, table.name)?;
-        if cols.is_empty() || !table.columns.iter().all(|col| cols.contains(col.name)) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let max_ver: Option<i64> =
+        conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })?;
+    Ok(max_ver)
 }
 
 /// Detects whether a database on disk was written by a schema version newer than supported.
 ///
-/// Reconciliation policy:
-/// - Real pre-squash legacy releases (`v0.1.0`..`v0.8.0`) recorded versions `1..=7` in
-///   `schema_migrations` while leaving `PRAGMA user_version = 0`.
-/// - Simulated legacy snapshots with `PRAGMA user_version` in `2..=7` are only reconciled when
-///   they clearly carry pre-squash artifacts (non-canonical `schema_migrations` columns such as
-///   `name`/`checksum`, incomplete baseline tables without `schema_migrations`, or full `1..=7`
-///   legacy step rows with `user_version == 7`).
-/// - Any post-squash future database (`PRAGMA user_version >= 2` with canonical squashed/incremental
-///   migrations or complete baseline tables, `PRAGMA user_version == 1` paired with
-///   `MAX(schema_migrations.version) > 1`, or any version `> 7`) is rejected fail-closed so a
-///   newer schema is never downgraded or mutated.
+/// With monotonic versioning (`LATEST_SCHEMA_VERSION = 8`), pre-squash releases (`v0.1.0`..`v0.8.0`,
+/// `1..=7`), `v0.9.0` (`1`), and mixed `v0.9.0`/`v0.8.0` databases (`PRAGMA user_version = 1` with
+/// `schema_migrations` up to `7`) are all `<= 7 < 8` and upgrade cleanly, while any genuinely
+/// newer schema (`> LATEST_SCHEMA_VERSION`, i.e., `>= 9`) fails closed without mutating the DB.
 fn detect_newer_schema_version(conn: &Connection) -> Result<Option<i64>, StorageError> {
     let user_ver = read_user_version(conn)?;
-    if user_ver > LEGACY_MAX_SCHEMA_VERSION {
-        return Ok(Some(user_ver));
+    let mig_max = read_max_migration_version(conn)?;
+    let found_max = mig_max.map_or(user_ver, |m| user_ver.max(m));
+    if found_max > LATEST_SCHEMA_VERSION {
+        return Ok(Some(found_max));
     }
-
-    let mig_state = read_schema_migrations_state(conn)?;
-    if let SchemaMigrationsState::Populated { max_ver, .. } = mig_state
-        && max_ver > LEGACY_MAX_SCHEMA_VERSION
-    {
-        return Ok(Some(max_ver));
-    }
-
-    if user_ver == 0 {
-        return Ok(None);
-    }
-
-    if user_ver == LATEST_SCHEMA_VERSION {
-        if let SchemaMigrationsState::Populated { max_ver, .. } = mig_state
-            && max_ver > LATEST_SCHEMA_VERSION
-        {
-            return Ok(Some(max_ver));
-        }
-        return Ok(None);
-    }
-
-    // `LATEST_SCHEMA_VERSION < user_ver <= LEGACY_MAX_SCHEMA_VERSION` (`2..=7`):
-    // Distinguish simulated pre-squash legacy snapshots from post-squash `v2..=v7` DBs.
-    match mig_state {
-        SchemaMigrationsState::Missing => {
-            let has_audit_logs = !table_columns(conn, "audit_logs")?.is_empty();
-            if has_audit_logs && !all_baseline_tables_exist(conn)? {
-                return Ok(None);
-            }
-            Ok(Some(user_ver))
-        }
-        SchemaMigrationsState::Empty { is_canonical } => {
-            if !is_canonical {
-                return Ok(None);
-            }
-            let has_audit_logs = !table_columns(conn, "audit_logs")?.is_empty();
-            if has_audit_logs && !all_baseline_tables_exist(conn)? {
-                return Ok(None);
-            }
-            Ok(Some(user_ver))
-        }
-        SchemaMigrationsState::Populated {
-            count,
-            min_ver,
-            max_ver,
-            is_canonical,
-        } => {
-            if max_ver > user_ver {
-                return Ok(Some(max_ver));
-            }
-            if !is_canonical {
-                return Ok(None);
-            }
-            if user_ver == LEGACY_MAX_SCHEMA_VERSION
-                && count == LEGACY_MAX_SCHEMA_VERSION
-                && min_ver == 1
-                && max_ver == LEGACY_MAX_SCHEMA_VERSION
-            {
-                return Ok(None);
-            }
-            if min_ver == 1
-                && count == max_ver
-                && max_ver < LEGACY_MAX_SCHEMA_VERSION
-                && !all_baseline_tables_exist(conn)?
-            {
-                return Ok(None);
-            }
-            Ok(Some(user_ver.max(max_ver)))
-        }
-    }
+    Ok(None)
 }
 
 fn newer_schema_version_error(found_version: i64) -> StorageError {
@@ -1842,7 +1739,7 @@ fn reconcile_missing_columns(conn: &Connection) -> Result<(), StorageError> {
     for table in BASELINE_TABLES {
         let existing = table_columns(conn, table.name)?;
         if existing.is_empty() {
-            // Table does not exist yet; BASELINE_SCHEMA_V1 creates it with all columns.
+            // Table does not exist yet; BASELINE_SCHEMA_V8 creates it with all columns.
             continue;
         }
         for col in table.columns {
@@ -1930,7 +1827,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     check_not_newer_schema(&tx)?;
     reconcile_missing_columns(&tx)?;
-    tx.execute_batch(BASELINE_SCHEMA_V1)?;
+    tx.execute_batch(BASELINE_SCHEMA_V8)?;
     drop_legacy_deprecated_indexes(&tx)?;
     reconcile_schema_migrations(&tx)?;
     tx.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
@@ -2187,7 +2084,7 @@ mod tests {
 
     fn assert_squashed_v1_reconciled(db: &StorageDb) {
         let guard = db.conn.lock().expect("lock db");
-        assert_eq!(LATEST_SCHEMA_VERSION, 1);
+        assert_eq!(LATEST_SCHEMA_VERSION, 8);
         assert_eq!(
             read_user_version(&guard).expect("read user_version"),
             LATEST_SCHEMA_VERSION
@@ -2199,7 +2096,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .expect("query schema_migrations");
-        assert_eq!(count, 1, "squashed schema_migrations must hold 1 row");
+        assert_eq!(count, 1, "reconciled schema_migrations must hold 1 row");
         assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
         let mig_cols = table_columns(&guard, "schema_migrations").expect("mig cols");
         assert_eq!(mig_cols.len(), 2);
@@ -4431,118 +4328,224 @@ mod tests {
     }
 
     #[test]
+    fn mixed_v090_v080_db_with_user_version_1_and_migrations_1_to_7_upgrades_to_v8() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("mixed_v090_v080.db");
+        let now = utc_ms(Utc::now());
+        let ts_str = crate::install_traces::format_utc_rfc3339(now);
+        let exp_str = crate::install_traces::format_utc_rfc3339(now + Duration::days(7));
+
+        {
+            // Simulate v0.9.0 creating/reconciling user_version=1, then v0.8.0 opening it
+            // and re-applying SCHEMA_V2..V7 (leaving user_version=1, schema_migrations=[1..=7],
+            // and deprecated legacy indexes present).
+            let conn = Connection::open(&db_path).expect("open raw mixed");
+            seed_legacy_db_up_to(&conn, 7, false);
+            conn.pragma_update(None, "user_version", 1_i64)
+                .expect("set user_version=1");
+            conn.execute(
+                "INSERT INTO audit_logs (
+                    session_id, timestamp_ms, cleaner_id, path, size_bytes,
+                    deletion_mode, risk_level, outcome, error_msg
+                 ) VALUES ('mixed-s', ?1, 'c.mixed', '/tmp/mixed', 2048, 'Trash', 'Safe', 'Trashed', NULL)",
+                [now.timestamp_millis()],
+            )
+            .expect("seed audit");
+            conn.execute(
+                "INSERT INTO recovery_sessions (
+                    id, source_path, source_kind, filesystem, scan_mode,
+                    tier_mask, total_bytes, scanned_bytes, status,
+                    bad_ranges_json, candidate_count, created_at_ms, updated_at_ms, last_scanned_offset
+                 ) VALUES ('mixed-rec', '/dev/disk2', 'Volume', 'apfs', 'UnusedOnly',
+                           1, 4096, 2048, 'Paused', '[]', 0, ?1, ?1, 2048)",
+                [now.timestamp_millis()],
+            )
+            .expect("seed recovery session");
+            conn.execute(
+                "INSERT INTO vault_entries (
+                    id, original_path, vault_path, size_bytes, blake3_hex,
+                    created_at, expires_at, watched_root, used_cow_clone
+                 ) VALUES ('mixed-vault', '/tmp/orig', '/tmp/v', 64, 'abcd', ?1, ?2, '/tmp', 1)",
+                [&ts_str, &exp_str],
+            )
+            .expect("seed vault entry");
+        }
+
+        // Read-only open before RW upgrade succeeds without mutating user_version.
+        let ro_before = StorageDb::open_read_only(&db_path)
+            .expect("ro open mixed db")
+            .expect("exists");
+        assert_eq!(ro_before.list_audit_logs(10).expect("ro audits").len(), 1);
+        assert!(
+            ro_before
+                .get_recovery_session("mixed-rec")
+                .expect("ro rec")
+                .is_some()
+        );
+        assert!(
+            ro_before
+                .get_vault_entry("mixed-vault")
+                .expect("ro vault")
+                .is_some()
+        );
+        drop(ro_before);
+
+        // RW open heals the mixed v0.9.0/v0.8.0 state to v8 in-place with zero data loss.
+        let rw = StorageDb::open(&db_path).expect("upgrade mixed db to v8");
+        assert_squashed_v1_reconciled(&rw);
+        assert_eq!(rw.list_audit_logs(10).expect("audits").len(), 1);
+        assert!(
+            rw.get_recovery_session("mixed-rec")
+                .expect("rec")
+                .is_some_and(|s| s.last_scanned_offset == 2048)
+        );
+        assert!(rw.get_vault_entry("mixed-vault").expect("vault").is_some());
+        drop(rw);
+
+        // Simulate pre-squash v0.8.0 (`MAX(version) > 7`) and v0.9.0 (`user_version > 7 || max_ver > 7`)
+        // schema checks against the upgraded v8 database: both must see v8 > 7 and refuse mutation.
+        let conn = Connection::open(&db_path).expect("raw inspect v8");
+        let uv = read_user_version(&conn).expect("uv");
+        let max_mig = read_max_migration_version(&conn)
+            .expect("max mig")
+            .expect("populated");
+        assert_eq!(uv, 8);
+        assert_eq!(max_mig, 8);
+        assert!(max_mig > LEGACY_MAX_SCHEMA_VERSION);
+        assert!(uv > LEGACY_MAX_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn v090_v1_db_upgrades_to_v8_preserving_data() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("v090_v1.db");
+        let now = utc_ms(Utc::now());
+
+        {
+            let conn = Connection::open(&db_path).expect("open raw v0.9.0 v1");
+            conn.execute_batch(BASELINE_SCHEMA_V8).expect("baseline");
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
+                .expect("insert v1");
+            conn.pragma_update(None, "user_version", 1_i64)
+                .expect("set user_version=1");
+            conn.execute(
+                "INSERT INTO audit_logs (
+                    session_id, timestamp_ms, cleaner_id, path, size_bytes,
+                    deletion_mode, risk_level, outcome, error_msg
+                 ) VALUES ('v090-s', ?1, 'c.090', '/tmp/090', 512, 'Trash', 'Safe', 'Trashed', NULL)",
+                [now.timestamp_millis()],
+            )
+            .expect("seed v0.9.0 audit");
+        }
+
+        let db = StorageDb::open(&db_path).expect("upgrade v0.9.0 v1 -> v8");
+        assert_squashed_v1_reconciled(&db);
+        let audits = db.list_audit_logs(10).expect("audits");
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].session_id, "v090-s");
+    }
+
+    #[test]
     fn future_schema_versions_fail_closed_without_mutating_db() {
         let tmp = TempDir::new().expect("tempdir");
+        let future_ver = LATEST_SCHEMA_VERSION + 1;
 
-        // 1. Squashed baseline v1 DB bumped to version 2 (mirrors daemon_tests).
-        let post_squash_future = tmp.path().join("future_v2.db");
+        // 1. Current baseline v8 DB bumped via schema_migrations to v9 (mirrors daemon_tests).
+        let future_mig_only = tmp.path().join("future_v9_mig.db");
         {
-            let db = StorageDb::open(&post_squash_future).expect("seed squashed v1");
+            let db = StorageDb::open(&future_mig_only).expect("seed baseline v8");
             drop(db);
-            let conn = Connection::open(&post_squash_future).expect("raw open");
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])
-                .expect("insert v2");
+            let conn = Connection::open(&future_mig_only).expect("raw open");
+            conn.execute(
+                "INSERT INTO schema_migrations (version) VALUES (?1)",
+                [future_ver],
+            )
+            .expect("insert v9");
         }
-        let err = StorageDb::open(&post_squash_future).expect_err("must reject post-squash v2");
+        let err = StorageDb::open(&future_mig_only).expect_err("must reject v9 migration");
         assert!(err.is_newer_schema_version());
-        let ro_err = StorageDb::open_read_only(&post_squash_future)
-            .expect_err("ro must reject post-squash v2");
+        let ro_err =
+            StorageDb::open_read_only(&future_mig_only).expect_err("ro must reject v9 migration");
         assert!(ro_err.is_newer_schema_version());
-
-        // 2. Database with version > legacy max (8) in schema_migrations or user_version.
-        let future_mig = tmp.path().join("future_v8_mig.db");
         {
-            let conn = Connection::open(&future_mig).expect("raw open");
-            seed_legacy_db_up_to(&conn, 7, false);
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (8)", [])
-                .expect("insert v8");
+            let conn = Connection::open(&future_mig_only).expect("verify untouched");
+            assert_eq!(read_user_version(&conn).expect("uv"), LATEST_SCHEMA_VERSION);
+            assert_eq!(
+                read_max_migration_version(&conn).expect("max mig"),
+                Some(future_ver)
+            );
         }
-        assert!(
-            StorageDb::open(&future_mig)
-                .expect_err("must reject v8 migration")
-                .is_newer_schema_version()
-        );
-        assert!(
-            StorageDb::open_read_only(&future_mig)
-                .expect_err("ro must reject v8 migration")
-                .is_newer_schema_version()
-        );
 
-        let future_uv = tmp.path().join("future_v8_uv.db");
+        // 2. Reconciled future v9 DB (`user_version = 9`, `schema_migrations = [9]`) and
+        //    incremental `[8, 9]` DB must fail closed without downgrading `user_version`.
+        let future_v9_reconciled = tmp.path().join("future_v9_reconciled.db");
         {
-            let conn = Connection::open(&future_uv).expect("raw open");
-            conn.pragma_update(None, "user_version", 8_i64)
-                .expect("set user_version=8");
-        }
-        assert!(
-            StorageDb::open(&future_uv)
-                .expect_err("must reject user_version=8")
-                .is_newer_schema_version()
-        );
-        assert!(
-            StorageDb::open_read_only(&future_uv)
-                .expect_err("ro must reject user_version=8")
-                .is_newer_schema_version()
-        );
-
-        // 3. Post-squash future v2 databases (both reconciled `[2]` and incremental `[1, 2]` with user_version=2,
-        //    plus bare `user_version=2`) must fail closed without downgrading `user_version` back to 1.
-        let future_v2_reconciled = tmp.path().join("future_post_squash_v2_reconciled.db");
-        {
-            let db = StorageDb::open(&future_v2_reconciled).expect("seed squashed v1");
+            let db = StorageDb::open(&future_v9_reconciled).expect("seed baseline v8");
             drop(db);
-            let conn = Connection::open(&future_v2_reconciled).expect("raw open");
+            let conn = Connection::open(&future_v9_reconciled).expect("raw open");
             conn.execute("DELETE FROM schema_migrations", [])
-                .expect("clear v1 row");
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])
-                .expect("insert post-squash v2");
-            conn.pragma_update(None, "user_version", 2_i64)
-                .expect("set user_version=2");
+                .expect("clear v8 row");
+            conn.execute(
+                "INSERT INTO schema_migrations (version) VALUES (?1)",
+                [future_ver],
+            )
+            .expect("insert v9");
+            conn.pragma_update(None, "user_version", future_ver)
+                .expect("set user_version=9");
         }
         assert!(
-            StorageDb::open(&future_v2_reconciled)
-                .expect_err("must reject post-squash user_version=2 + [2]")
+            StorageDb::open(&future_v9_reconciled)
+                .expect_err("must reject user_version=9 + [9]")
                 .is_newer_schema_version()
         );
         assert!(
-            StorageDb::open_read_only(&future_v2_reconciled)
-                .expect_err("ro must reject post-squash user_version=2 + [2]")
+            StorageDb::open_read_only(&future_v9_reconciled)
+                .expect_err("ro must reject user_version=9 + [9]")
                 .is_newer_schema_version()
         );
         {
-            let conn = Connection::open(&future_v2_reconciled).expect("verify untouched");
-            assert_eq!(read_user_version(&conn).expect("uv"), 2);
+            let conn = Connection::open(&future_v9_reconciled).expect("verify untouched");
+            assert_eq!(read_user_version(&conn).expect("uv"), future_ver);
         }
 
-        let future_v2_incremental = tmp.path().join("future_post_squash_v2_inc.db");
+        let future_v9_incremental = tmp.path().join("future_v9_inc.db");
         {
-            let db = StorageDb::open(&future_v2_incremental).expect("seed squashed v1");
+            let db = StorageDb::open(&future_v9_incremental).expect("seed baseline v8");
             drop(db);
-            let conn = Connection::open(&future_v2_incremental).expect("raw open");
-            conn.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])
-                .expect("append v2");
-            conn.pragma_update(None, "user_version", 2_i64)
-                .expect("set user_version=2");
+            let conn = Connection::open(&future_v9_incremental).expect("raw open");
+            conn.execute(
+                "INSERT INTO schema_migrations (version) VALUES (?1)",
+                [future_ver],
+            )
+            .expect("append v9");
+            conn.pragma_update(None, "user_version", future_ver)
+                .expect("set user_version=9");
         }
         assert!(
-            StorageDb::open(&future_v2_incremental)
-                .expect_err("must reject post-squash user_version=2 + [1,2]")
+            StorageDb::open(&future_v9_incremental)
+                .expect_err("must reject user_version=9 + [8,9]")
                 .is_newer_schema_version()
         );
         {
-            let conn = Connection::open(&future_v2_incremental).expect("verify untouched");
-            assert_eq!(read_user_version(&conn).expect("uv"), 2);
+            let conn = Connection::open(&future_v9_incremental).expect("verify untouched");
+            assert_eq!(read_user_version(&conn).expect("uv"), future_ver);
         }
 
-        let future_v2_bare_uv = tmp.path().join("future_post_squash_v2_bare_uv.db");
+        // 3. Bare `user_version = 9` without `schema_migrations` table must fail closed.
+        let future_v9_bare_uv = tmp.path().join("future_v9_bare_uv.db");
         {
-            let conn = Connection::open(&future_v2_bare_uv).expect("raw open");
-            conn.pragma_update(None, "user_version", 2_i64)
-                .expect("set user_version=2");
+            let conn = Connection::open(&future_v9_bare_uv).expect("raw open");
+            conn.pragma_update(None, "user_version", future_ver)
+                .expect("set user_version=9");
         }
         assert!(
-            StorageDb::open(&future_v2_bare_uv)
-                .expect_err("must reject bare user_version=2")
+            StorageDb::open(&future_v9_bare_uv)
+                .expect_err("must reject bare user_version=9")
+                .is_newer_schema_version()
+        );
+        assert!(
+            StorageDb::open_read_only(&future_v9_bare_uv)
+                .expect_err("ro must reject bare user_version=9")
                 .is_newer_schema_version()
         );
     }

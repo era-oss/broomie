@@ -409,6 +409,8 @@ pub fn android_gradle_to_clean_items(inventory: &AndroidGradleInventory) -> Vec<
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
             notes: Some(e.note.clone()),
         })
         .collect()

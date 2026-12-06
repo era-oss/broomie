@@ -422,6 +422,8 @@ impl CleanerModule for ServiceWorkerCacheCleaner {
                                 requires_elevation: None,
                                 active_pids,
                                 activity: None,
+                                guard_process_names: proc_names.clone(),
+                                guard_app_label: Some(spec.name.to_string()),
                                 notes: Some(notes),
                             });
                         }

@@ -201,6 +201,8 @@ pub fn cargo_sweep_items_for_target_with_cancel(
             requires_elevation: None,
             active_pids: Vec::new(),
             activity: Some(ProjectActivityStatus::Stale { idle_days }),
+            guard_process_names: Vec::new(),
+            guard_app_label: Some(format!("Build process in {project_name}")),
             notes: Some(format!(
                 "Cargo incremental artifact older than {} days (preserves recent build outputs)",
                 scanned.max_age_days

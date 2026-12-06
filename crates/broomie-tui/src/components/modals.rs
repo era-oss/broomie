@@ -161,13 +161,24 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let has_uninstall_review = state.uninstall_review.is_some();
     let is_update_modal = matches!(
         modal.action,
-        ConfirmAction::ApplyUpdate | ConfirmAction::ForceApplyUpdate
+        ConfirmAction::ApplyUpdate
+            | ConfirmAction::ForceApplyUpdate
+            | ConfirmAction::UpdateAvailablePrompt
     );
     let has_bg_warning = matches!(modal.action, ConfirmAction::ApplyUpdate)
         && state.has_active_background_for_update();
+    let is_basket_modal = matches!(modal.action, ConfirmAction::CleanCollectorBasket { .. });
+    let basket_has_danger = is_basket_modal
+        && state
+            .basket_risk_review
+            .as_ref()
+            .is_some_and(|r| r.any_hard_blocked() || r.has_nested_project_markers_or_truncated());
     let popup = if has_uninstall_review {
         adaptive_modal_rect(area, 78, 72, 60, 16)
-    } else if matches!(modal.action, ConfirmAction::ApplyOptimization(_)) || is_update_modal {
+    } else if matches!(modal.action, ConfirmAction::ApplyOptimization(_))
+        || is_update_modal
+        || is_basket_modal
+    {
         adaptive_modal_rect(area, 76, 62, 58, 13)
     } else {
         adaptive_modal_rect(area, 64, 42, 54, 10)
@@ -183,14 +194,19 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             profile_name,
             dry_run: false,
         } if profile_name == broomie_core::DEV_CACHE_SWEEP_PROFILE_NAME
-    ) || has_bg_warning;
+    ) || has_bg_warning
+        || basket_has_danger;
     let border_color = if is_danger_modal {
         palette.danger
+    } else if matches!(modal.action, ConfirmAction::UpdateAvailablePrompt) {
+        palette.info
     } else {
         palette.warning
     };
     let title_color = if is_danger_modal {
         palette.danger
+    } else if matches!(modal.action, ConfirmAction::UpdateAvailablePrompt) {
+        palette.info
     } else {
         palette.warning
     };
@@ -374,6 +390,93 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .split(inner);
 
     let mut body_text = ratatui::text::Text::from(modal.message.clone());
+    if let (ConfirmAction::CleanCollectorBasket { .. }, Some(review)) =
+        (&modal.action, &state.basket_risk_review)
+    {
+        body_text.lines.push(Line::from(""));
+        if review.scanning {
+            body_text.lines.push(Line::from(Span::styled(
+                tr(state.language, "space_lens.basket_risk_scanning"),
+                Style::default().fg(palette.info),
+            )));
+        }
+        if review.any_hard_blocked() {
+            body_text.lines.push(Line::from(Span::styled(
+                format!(
+                    "! {}",
+                    tr(state.language, "space_lens.basket_risk_blocked_title")
+                ),
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for rep in review
+                .reports
+                .iter()
+                .filter(|r| r.hard_blocked_reason.is_some())
+                .take(4)
+            {
+                if let Some(reason) = &rep.hard_blocked_reason {
+                    body_text.lines.push(Line::from(Span::styled(
+                        format!("  • {} ({reason})", rep.path.display()),
+                        Style::default().fg(palette.danger),
+                    )));
+                }
+            }
+        }
+        if review.has_nested_project_markers_or_truncated() {
+            body_text.lines.push(Line::from(Span::styled(
+                format!(
+                    "⚠ {}",
+                    tr(state.language, "space_lens.basket_risk_markers_title")
+                ),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for sample in review
+                .reports
+                .iter()
+                .flat_map(|r| {
+                    r.nested_git_samples
+                        .iter()
+                        .chain(r.nested_env_samples.iter())
+                })
+                .take(5)
+            {
+                body_text.lines.push(Line::from(Span::styled(
+                    format!("  • {}", sample.display()),
+                    Style::default().fg(palette.warning),
+                )));
+            }
+            if review.reports.iter().any(|r| r.scan_truncated) {
+                body_text.lines.push(Line::from(Span::styled(
+                    tr(state.language, "space_lens.basket_risk_truncated"),
+                    Style::default().fg(palette.warning),
+                )));
+            }
+            let box_mark = if review.acknowledged { "[x]" } else { "[ ]" };
+            body_text.lines.push(Line::from(Span::styled(
+                format!(
+                    "{box_mark} [Space] {}",
+                    tr(state.language, "space_lens.basket_risk_checkbox")
+                ),
+                Style::default()
+                    .fg(if review.acknowledged {
+                        palette.success
+                    } else {
+                        palette.warning
+                    })
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        if let Some(err) = &review.error {
+            body_text.lines.push(Line::from(Span::styled(
+                err.clone(),
+                Style::default().fg(palette.warning),
+            )));
+        }
+    }
     if let Some((level, badge)) = state.confirm_modal_elevation_badge() {
         let badge_style = match level {
             StatusLevel::Success => palette.pill_success_style(),
@@ -397,6 +500,17 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(body, chunks[0]);
 
     let footer_spans = match modal.action {
+        ConfirmAction::UpdateAvailablePrompt => {
+            let key = if state.update_install_target.supports_in_app_update() {
+                "update.tui_popup_actions"
+            } else {
+                "update.tui_external_popup_actions"
+            };
+            vec![Span::styled(
+                format!(" {} ", tr(state.language, key)),
+                palette.pill_accent_style(),
+            )]
+        }
         ConfirmAction::ForceApplyUpdate => vec![
             Span::styled(
                 format!(" [Enter/y] {} ", tr(state.language, "update.force_btn")),
@@ -439,6 +553,31 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             };
             vec![
                 Span::styled(format!(" {danger_btn} "), palette.pill_danger_style()),
+                Span::raw("  "),
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                    palette.pill_secondary_style(),
+                ),
+            ]
+        }
+        ConfirmAction::CleanCollectorBasket { ref items } => {
+            let blocked_or_pending = state.basket_risk_review.as_ref().is_some_and(|r| {
+                r.scanning
+                    || !r.is_ready_for(items)
+                    || r.all_hard_blocked(items)
+                    || (r.requires_acknowledgment() && !r.acknowledged)
+            });
+            vec![
+                Span::styled(
+                    format!(" {} ", tr(state.language, "modal.btn_confirm")),
+                    if blocked_or_pending {
+                        palette.muted_style()
+                    } else if basket_has_danger {
+                        palette.pill_danger_style()
+                    } else {
+                        palette.pill_success_style()
+                    },
+                ),
                 Span::raw("  "),
                 Span::styled(
                     format!(" {} ", tr(state.language, "modal.btn_cancel")),

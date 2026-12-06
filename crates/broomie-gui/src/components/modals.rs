@@ -1,8 +1,9 @@
 //! Global overlay modals: ConfirmModal, ElevationModal, CommandPalette, BackgroundJobsDrawer,
 //! and Linux in-window PopupMenu / FieldMenu fallbacks.
 
+use broomie_core::cleaners::{GitRepoOptimizePreset, plan_git_repo_optimize_commands};
 use broomie_core::platform::OsKind;
-use broomie_core::{BackgroundJobState, DeletionMode, Language, ThemeKind};
+use broomie_core::{BackgroundJobState, BlockingProcessKind, DeletionMode, Language, ThemeKind};
 use broomie_i18n::tr;
 use rune::{
     El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, el, row, spacer, text,
@@ -44,6 +45,8 @@ pub fn mount_global_overlays<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) {
     mount_confirm_modal(state, theme, lang, reduced_motion, layer, dispatch);
+    mount_running_apps_modal(state, theme, lang, layer, dispatch);
+    mount_update_available_modal(state, theme, lang, layer, dispatch);
     mount_elevation_modal(state, theme, lang, layer, dispatch);
     mount_command_palette(state, theme, lang, layer, dispatch);
     mount_shortcuts_modal(state, theme, lang, layer, dispatch);
@@ -141,6 +144,10 @@ fn mount_confirm_modal<S: GuiHost>(
         || matches!(
             &modal.action,
             GuiConfirmAction::CleanGitWorktrees { items, .. } if !items.is_empty()
+        )
+        || matches!(
+            &modal.action,
+            GuiConfirmAction::OptimizeGitRepos { targets, .. } if !targets.is_empty()
         )
         || matches!(
             &modal.action,
@@ -717,6 +724,19 @@ fn mount_confirm_modal<S: GuiHost>(
     }
 
     if let GuiConfirmAction::CleanCollectorBasket { items, .. } = &modal.action {
+        let risk_review = state.basket_risk_review.as_ref();
+        if risk_review.is_some_and(|r| r.scanning) {
+            content = content.child(callout_banner(
+                theme,
+                "confirm-basket-risk-scanning",
+                tr(lang, "space_lens.basket_confirm_title"),
+                tr(lang, "space_lens.basket_risk_scanning"),
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+                Vec::new(),
+            ));
+        }
         let mut basket_list = col()
             .key("confirm-basket-items-list")
             .w_full()
@@ -736,18 +756,37 @@ fn mount_confirm_modal<S: GuiHost>(
                 (Language::Vi, true) => "Thư mục",
                 (Language::Vi, false) => "Tệp",
             };
+            let report = risk_review.and_then(|r| r.report_for_path(&item.path));
+            let mut item_row = row()
+                .key(format!("confirm-basket-item-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.xs)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_weak)
+                .child(neutral_badge(theme, kind_label));
+            if report.is_some_and(|r| r.hard_blocked_reason.is_some()) {
+                item_row = item_row.child(status_pill(
+                    theme,
+                    tr(lang, "space_lens.basket_badge_blocked"),
+                    k.c.danger.fg,
+                    k.c.danger.bg,
+                    k.c.danger.border,
+                ));
+            } else if report.is_some_and(|r| r.has_nested_project_markers() || r.scan_truncated) {
+                item_row = item_row.child(status_pill(
+                    theme,
+                    tr(lang, "space_lens.basket_badge_markers"),
+                    k.c.warning.fg,
+                    k.c.warning.bg,
+                    k.c.warning.border,
+                ));
+            }
             basket_list = basket_list.child(
-                row()
-                    .key(format!("confirm-basket-item-{idx}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .padding(6.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(k.radius.xs)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_weak)
-                    .child(neutral_badge(theme, kind_label))
+                item_row
                     .child(
                         text(item.path.display().to_string())
                             .font(k.ty.mono)
@@ -778,12 +817,92 @@ fn mount_confirm_modal<S: GuiHost>(
                 .border(1.0, k.c.border_muted)
                 .child(basket_list.scroll_bar_styled(modal_scroll_style(k))),
         );
+        if let Some(review) = risk_review {
+            if review.any_hard_blocked() {
+                let mut blocked_lines: Vec<String> = review
+                    .reports
+                    .iter()
+                    .filter_map(|r| {
+                        r.hard_blocked_reason
+                            .as_ref()
+                            .map(|reason| format!("• {} ({reason})", r.path.display()))
+                    })
+                    .take(4)
+                    .collect();
+                blocked_lines.insert(
+                    0,
+                    tr(lang, "space_lens.basket_risk_blocked_note").to_string(),
+                );
+                content = content.child(callout_banner(
+                    theme,
+                    "confirm-basket-hard-blocked-warning",
+                    tr(lang, "space_lens.basket_risk_blocked_title"),
+                    blocked_lines.join("\n"),
+                    k.c.danger.fg,
+                    k.c.danger.bg,
+                    k.c.danger.border,
+                    Vec::new(),
+                ));
+            }
+            if review.has_nested_project_markers_or_truncated() {
+                let total_git: usize = review.reports.iter().map(|r| r.nested_git_count).sum();
+                let total_env: usize = review.reports.iter().map(|r| r.nested_env_count).sum();
+                let any_truncated = review.reports.iter().any(|r| r.scan_truncated);
+                let mut detail_lines = Vec::new();
+                if total_git > 0 || total_env > 0 {
+                    let count_summary = match lang {
+                        Language::En => format!(
+                            "Found {total_git} nested .git repository marker(s) and {total_env} nested .env file(s):"
+                        ),
+                        Language::Vi => format!(
+                            "Phát hiện {total_git} dấu vết kho .git và {total_env} tệp .env lồng bên trong:"
+                        ),
+                    };
+                    detail_lines.push(count_summary);
+                }
+                for sample in review
+                    .reports
+                    .iter()
+                    .flat_map(|r| {
+                        r.nested_git_samples
+                            .iter()
+                            .chain(r.nested_env_samples.iter())
+                    })
+                    .take(5)
+                {
+                    detail_lines.push(format!("• {}", sample.display()));
+                }
+                if any_truncated {
+                    detail_lines.push(tr(lang, "space_lens.basket_risk_truncated").to_string());
+                }
+                content = content.child(callout_banner(
+                    theme,
+                    "confirm-basket-marker-warning",
+                    tr(lang, "space_lens.basket_risk_markers_title"),
+                    detail_lines.join("\n"),
+                    k.c.warning.fg,
+                    k.c.warning.bg,
+                    k.c.warning.border,
+                    Vec::new(),
+                ));
+            }
+            if let Some(err) = &review.error {
+                content = content.child(
+                    text(err.clone())
+                        .font(k.ty.small)
+                        .color(k.c.warning.fg)
+                        .wrap()
+                        .w_full(),
+                );
+            }
+        }
     }
 
     if let GuiConfirmAction::CleanGitWorktrees {
         items,
         dirty_names,
         unmerged_names,
+        untracked_names,
         ..
     } = &modal.action
     {
@@ -796,6 +915,22 @@ fn mount_confirm_modal<S: GuiHost>(
                     "{} {}",
                     tr(lang, "git_hygiene.confirm_dirty_warn"),
                     dirty_names.join(", ")
+                ),
+                k.c.danger.fg,
+                k.c.danger.bg,
+                k.c.danger.border,
+                Vec::new(),
+            ));
+        }
+        if !untracked_names.is_empty() {
+            content = content.child(callout_banner(
+                theme,
+                "confirm-untracked-worktree-warning",
+                tr(lang, "git_hygiene.badge_dirty"),
+                format!(
+                    "{} {}",
+                    tr(lang, "git_hygiene.confirm_untracked_warn"),
+                    untracked_names.join(", ")
                 ),
                 k.c.danger.fg,
                 k.c.danger.bg,
@@ -892,6 +1027,94 @@ fn mount_confirm_modal<S: GuiHost>(
                     ),
             );
         }
+    } else if let GuiConfirmAction::OptimizeGitRepos { targets, .. } = &modal.action
+        && !targets.is_empty()
+    {
+        let mut list = col().w_full().min_w(0.0).gap(6.0);
+        for (idx, req) in targets.iter().take(40).enumerate() {
+            let repo_info = state
+                .git_hygiene
+                .as_ref()
+                .and_then(|r| r.repos.iter().find(|repo| repo.repo_root == req.repo_root));
+            let repo_bytes = repo_info.map(|r| r.git_dir_bytes).unwrap_or(0);
+            let preset_key = match req.preset {
+                GitRepoOptimizePreset::StandardSafe => "git_hygiene.repo.preset.standard",
+                GitRepoOptimizePreset::DeepRepack => "git_hygiene.repo.preset.deep",
+                GitRepoOptimizePreset::LfsPrune => "git_hygiene.repo.preset.lfs",
+            };
+            let cmds_preview = repo_info
+                .map(|info| {
+                    plan_git_repo_optimize_commands(info, req.preset)
+                        .into_iter()
+                        .map(|a| format!("$ git {}", a.join(" ")))
+                        .collect::<Vec<_>>()
+                        .join("  &&  ")
+                })
+                .unwrap_or_else(|| format!("$ git -C {} gc", req.repo_root.display()));
+            list = list.child(
+                col()
+                    .key(format!("confirm-git-repo-opt-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(6.0)
+                    .gap(3.0)
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_01)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text(req.repo_root.display().to_string())
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .wrap()
+                                    .grow(1.0),
+                            )
+                            .child(neutral_badge(theme, tr(lang, preset_key)))
+                            .child(
+                                text(format_bytes(repo_bytes))
+                                    .font(k.ty.mono)
+                                    .color(k.c.text_accent),
+                            ),
+                    )
+                    .child(
+                        text(cmds_preview)
+                            .font(k.ty.mono)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                    ),
+            );
+        }
+        content = content.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .shrink()
+                .min_h(0.0)
+                .padding(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    col()
+                        .key("confirm-git-repo-opt-list")
+                        .w_full()
+                        .min_w(0.0)
+                        .shrink()
+                        .min_h(0.0)
+                        .max_h(190.0)
+                        .pr(12.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(list)
+                        .scroll_bar_styled(modal_scroll_style(k)),
+                ),
+        );
     } else if let GuiConfirmAction::CleanItems {
         section: GuiSection::DevCaches,
         items,
@@ -1044,6 +1267,13 @@ fn mount_confirm_modal<S: GuiHost>(
     if modal.requires_checkbox {
         let checkbox_key = if matches!(modal.action, GuiConfirmAction::EmptyTrash) {
             "recovery.trash.empty_confirm_checkbox"
+        } else if is_basket_confirm
+            && state
+                .basket_risk_review
+                .as_ref()
+                .is_some_and(|r| r.has_nested_project_markers_or_truncated())
+        {
+            "space_lens.basket_risk_checkbox"
         } else {
             "delete_mode.confirm_checkbox"
         };
@@ -1075,15 +1305,34 @@ fn mount_confirm_modal<S: GuiHost>(
                 ) && r.selected_leftover_totals().0 == 0)
         });
     let normal_update_blocked = update_modal && !update_force && update_has_bg;
+    let basket_blocked = is_basket_confirm
+        && state.basket_risk_review.as_ref().is_some_and(|r| {
+            r.scanning
+                || matches!(
+                    &modal.action,
+                    GuiConfirmAction::CleanCollectorBasket { items, .. }
+                        if !r.is_ready_for(items) || r.all_hard_blocked(items)
+                )
+        });
     let can_execute = (!modal.requires_checkbox || modal.danger_acknowledged)
         && !uninstall_blocked_by_scan
-        && !normal_update_blocked;
+        && !normal_update_blocked
+        && !basket_blocked;
     let exec_label = if is_uninstall_review {
         tr(lang, "gui.apps.uninstall_confirm_btn")
     } else if matches!(modal.action, GuiConfirmAction::EmptyTrash) {
         tr(lang, "recovery.trash.empty_btn_danger")
     } else if update_force {
         tr(lang, "update.force_btn")
+    } else if let GuiConfirmAction::OptimizeGitRepos { dry_run, .. } = &modal.action {
+        tr(
+            lang,
+            if *dry_run {
+                "git_hygiene.repo.confirm_dry_run_btn"
+            } else {
+                "git_hygiene.repo.confirm_live_btn"
+            },
+        )
     } else if modal.is_danger {
         tr(lang, "gui.modal.btn_execute_danger")
     } else if is_dev_caches_permanent {
@@ -1185,8 +1434,525 @@ fn mount_confirm_modal<S: GuiHost>(
         .fit()
         .close_button(false)
         .on_close(|s: &mut S| {
-            s.gui_mut().confirm_modal = None;
-            s.gui_mut().uninstall_review = None;
+            s.cancel_task_slot(crate::state::TaskSlot::BasketRisk);
+            let gui = s.gui_mut();
+            gui.clear_confirm_modal_state();
+            gui.maybe_flush_pending_update_popup();
+        })
+        .child(body)
+        .build(k, layer);
+}
+
+fn mount_running_apps_modal<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    layer: &mut Vec<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) {
+    let Some(modal) = &state.running_apps_modal else {
+        return;
+    };
+    let k = &theme.kit;
+
+    let mut content = col().w_full().min_w(0.0).shrink().min_h(0.0).gap(10.0);
+
+    content = content.child(
+        text(tr(lang, "running_apps.modal_desc"))
+            .font(k.ty.ui)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+    );
+
+    if let Some(probe_err) = &modal.report.probe_error {
+        content = content.child(callout_banner(
+            theme,
+            "running-apps-probe-error",
+            tr(lang, "running_apps.probe_error"),
+            probe_err,
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            Vec::new(),
+        ));
+    }
+    if modal.has_still_running_after_quit() {
+        content = content.child(callout_banner(
+            theme,
+            "running-apps-still-running",
+            tr(lang, "running_apps.still_running_warn"),
+            modal
+                .last_quit_report
+                .as_ref()
+                .map(|r| {
+                    r.still_running
+                        .iter()
+                        .map(|p| format!("{} (PID {})", p.name, p.pid))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default(),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            Vec::new(),
+        ));
+    }
+    if let Some(err) = &modal.status_error {
+        content = content.child(callout_banner(
+            theme,
+            "running-apps-status-error",
+            err.as_str(),
+            "",
+            k.c.danger.fg,
+            k.c.danger.bg,
+            k.c.danger.border,
+            Vec::new(),
+        ));
+    }
+
+    let mut groups_col = col()
+        .key("running-apps-list")
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
+        .max_h(260.0)
+        .pr(10.0)
+        .gap(6.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    for (idx, group) in modal.report.groups.iter().enumerate() {
+        let checked = group.terminable && modal.selected_group_keys.contains(&group.group_key);
+        let toggle_key = group.group_key.clone();
+        let kind_label = match group.kind {
+            BlockingProcessKind::GuiApp => tr(lang, "running_apps.badge_gui_app"),
+            BlockingProcessKind::CliOrBackground => tr(lang, "running_apps.badge_cli"),
+            BlockingProcessKind::BuildProcess => tr(lang, "running_apps.badge_build"),
+            BlockingProcessKind::ProtectedAncestor => tr(lang, "running_apps.badge_protected"),
+            BlockingProcessKind::SystemService => tr(lang, "running_apps.badge_system"),
+        };
+        let pids_preview = group
+            .processes
+            .iter()
+            .take(3)
+            .map(|p| p.pid.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra_pids = group.processes.len().saturating_sub(3);
+        let pid_suffix = if extra_pids > 0 {
+            format!("{} (+{extra_pids})", pids_preview)
+        } else {
+            pids_preview
+        };
+        let detail_line = match lang {
+            Language::En => format!(
+                "{} item(s) ({}) • PID {pid_suffix}",
+                group.affected_item_ids.len(),
+                format_bytes(group.total_affected_bytes)
+            ),
+            Language::Vi => format!(
+                "{} mục ({}) • PID {pid_suffix}",
+                group.affected_item_ids.len(),
+                format_bytes(group.total_affected_bytes)
+            ),
+        };
+        let kind_pill = if group.terminable {
+            neutral_badge(theme, kind_label)
+        } else {
+            status_pill(
+                theme,
+                kind_label,
+                k.c.warning.fg,
+                k.c.warning.bg,
+                k.c.warning.border,
+            )
+        };
+        let mut info_col = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(3.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text(&group.display_name)
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .truncate(),
+                    )
+                    .child(kind_pill)
+                    .child(neutral_badge(
+                        theme,
+                        format!("{} PID", group.processes.len()),
+                    )),
+            )
+            .child(
+                text(detail_line)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            );
+        if !group.terminable {
+            let reason = group
+                .non_terminable_reason
+                .as_deref()
+                .unwrap_or_else(|| tr(lang, "running_apps.non_terminable_hint"));
+            info_col = info_col.child(
+                text(reason)
+                    .font(k.ty.small)
+                    .color(k.c.warning.fg)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+
+        groups_col = groups_col.child(
+            row()
+                .key(format!("running-app-group-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.xs)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    Checkbox::new(checked)
+                        .label("")
+                        .disabled(!group.terminable || modal.busy)
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleRunningAppGroup(toggle_key.clone()));
+                        })
+                        .build(k)
+                        .key(format!("running-app-check-{idx}")),
+                )
+                .child(info_col),
+        );
+    }
+
+    content = content.child(groups_col.scroll_bar_styled(modal_scroll_style(k)));
+
+    let selected_targets_count = modal.selected_quit_targets().len();
+    let mut footer = row()
+        .key("running-apps-modal-footer")
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .justify_end()
+        .child(
+            Button::new(tr(lang, "modal.btn_cancel"))
+                .variant(ButtonVariant::Ghost)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunningAppsCancel);
+                })
+                .build(k)
+                .key("running-apps-cancel-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "running_apps.btn_recheck"))
+                .variant(ButtonVariant::Ghost)
+                .disabled(modal.busy)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunningAppsRecheck);
+                })
+                .build(k)
+                .key("running-apps-recheck-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "running_apps.btn_skip_clean"))
+                .variant(ButtonVariant::Outline)
+                .disabled(modal.busy)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunningAppsSkipRunningAndClean);
+                })
+                .build(k)
+                .key("running-apps-skip-btn"),
+        );
+
+    if modal.has_still_running_after_quit() {
+        footer = footer.child(
+            Button::new(tr(lang, "running_apps.btn_force_quit"))
+                .variant(ButtonVariant::Danger)
+                .disabled(modal.busy || selected_targets_count == 0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunningAppsQuitSelected { force: true });
+                })
+                .build(k)
+                .key("running-apps-force-quit-btn"),
+        );
+    }
+
+    footer = footer.child(
+        Button::new(tr(lang, "running_apps.btn_quit_clean"))
+            .variant(ButtonVariant::Submit)
+            .disabled(modal.busy || selected_targets_count == 0)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RunningAppsQuitSelected { force: false });
+            })
+            .build(k)
+            .key("running-apps-quit-btn"),
+    );
+
+    let body = col()
+        .key("running-apps-modal")
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
+        .px(16.0)
+        .pb(16.0)
+        .gap(12.0)
+        .child(content)
+        .child(footer);
+
+    Dialog::new("running-apps", tr(lang, "running_apps.modal_title"))
+        .open(true)
+        .width(580.0)
+        .fit()
+        .close_button(false)
+        .on_close(|s: &mut S| {
+            let gui = s.gui_mut();
+            gui.running_apps_modal = None;
+            gui.pending_blocker_check = None;
+            gui.ready_action_after_blocker_check = None;
+            gui.busy = false;
+            gui.maybe_flush_pending_update_popup();
+        })
+        .child(body)
+        .build(k, layer);
+}
+
+fn mount_update_available_modal<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    layer: &mut Vec<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) {
+    let Some(upd) = &state.update_available_modal else {
+        return;
+    };
+    let k = &theme.kit;
+    let cur = broomie_core::strip_v_prefix(&upd.current_version);
+    let lat = broomie_core::strip_v_prefix(&upd.latest_version);
+    let external_info = state.external_update_manager_details();
+    let is_external = external_info.is_some();
+
+    let mut content = col().w_full().min_w(0.0).shrink().min_h(0.0).gap(12.0);
+    content = content.child(
+        text(tr(lang, "update.popup_subtitle"))
+            .font(k.ty.ui)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+    );
+
+    let mut version_card = col()
+        .key("update-popup-summary")
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_muted)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(status_pill(
+                    theme,
+                    format!("v{cur} -> v{lat}"),
+                    k.c.warning.fg,
+                    k.c.warning.bg,
+                    k.c.warning.border,
+                ))
+                .child(neutral_badge(
+                    theme,
+                    tr(lang, state.update_method.i18n_key()),
+                )),
+        );
+
+    if let Some((mgr, pkg, cmd)) = &external_info {
+        version_card = version_card
+            .child(callout_banner(
+                theme,
+                "update-popup-external-banner",
+                format!("{}: {mgr} ({pkg})", tr(lang, "update.method_label")),
+                tr(lang, "update.external_pkg_hint"),
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+                Vec::new(),
+            ))
+            .child(
+                text(tr(lang, "update.external_pkg_cmd_label"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            )
+            .child(copyable_command_box_localized(
+                theme,
+                lang,
+                "update-popup-external-cmd",
+                cmd,
+                tr(lang, "update.external_pkg_copied"),
+                dispatch,
+            ));
+    } else if let Some(asset_name) = upd.asset_name.as_deref().filter(|a| !a.is_empty()) {
+        version_card = version_card.child(kv_row(
+            theme,
+            tr(lang, "update.asset_label"),
+            asset_name,
+            true,
+        ));
+    }
+    content = content.child(version_card);
+
+    let notes_body = if let Some(notes) = upd
+        .notes_excerpt
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        render_markdown_compact(theme, "update-popup-changelog-md", notes)
+    } else {
+        text(tr(lang, "update.no_release_notes"))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+    };
+
+    content = content.child(
+        col()
+            .key("update-popup-changelog")
+            .w_full()
+            .min_w(0.0)
+            .shrink()
+            .min_h(0.0)
+            .padding(10.0)
+            .gap(8.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_muted)
+            .child(
+                text(tr(lang, "update.release_notes"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                col()
+                    .key("update-popup-changelog-scroll")
+                    .w_full()
+                    .min_w(0.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .max_h(220.0)
+                    .pr(10.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(notes_body)
+                    .scroll_bar_styled(modal_scroll_style(k)),
+            ),
+    );
+
+    let mut footer = row()
+        .key("update-popup-footer")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            Button::new(tr(lang, "update.skip_version_btn"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SkipUpdateVersion);
+                })
+                .build(k)
+                .key("update-popup-skip-btn"),
+        )
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "update.remind_later_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RemindLaterUpdatePopup);
+                })
+                .build(k)
+                .key("update-popup-later-btn"),
+        );
+
+    if is_external {
+        footer = footer.child(
+            Button::new(tr(lang, "update.open_release_btn"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::OpenUpdateReleaseUrl);
+                })
+                .build(k)
+                .key("update-popup-open-release-btn"),
+        );
+    } else {
+        footer = footer
+            .child(
+                Button::new(tr(lang, "update.open_release_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenUpdateReleaseUrl);
+                    })
+                    .build(k)
+                    .key("update-popup-open-release-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "update.apply_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(state.update_applying)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ApplyVerifiedUpdate);
+                    })
+                    .build(k)
+                    .key("update-popup-update-btn"),
+            );
+    }
+
+    let body = col()
+        .key("update-available-modal")
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
+        .px(16.0)
+        .pb(16.0)
+        .gap(12.0)
+        .child(content)
+        .child(footer);
+
+    Dialog::new("update-available", tr(lang, "update.popup_title"))
+        .open(true)
+        .width(560.0)
+        .fit()
+        .close_button(false)
+        .on_close(|s: &mut S| {
+            s.gui_mut().remind_later_update_popup();
         })
         .child(body)
         .build(k, layer);
@@ -1895,9 +2661,11 @@ fn mount_command_palette<S: GuiHost>(
         .child(search_box)
         .child(rows_col.scroll_bar_styled(modal_scroll_style(k)))
         .modal(true, |s: &mut S| {
-            s.gui_mut().command_palette.open = false;
-            s.gui_mut().command_palette.query.clear();
-            s.gui_mut().widgets.palette_edit.clear();
+            let gui = s.gui_mut();
+            gui.command_palette.open = false;
+            gui.command_palette.query.clear();
+            gui.widgets.palette_edit.clear();
+            gui.maybe_flush_pending_update_popup();
         })
         .modal_click_outside(true);
 
@@ -2080,7 +2848,9 @@ fn mount_shortcuts_modal<S: GuiHost>(
         .width(660.0)
         .fit()
         .on_close(|s: &mut S| {
-            s.gui_mut().shortcuts_modal_open = false;
+            let gui = s.gui_mut();
+            gui.shortcuts_modal_open = false;
+            gui.maybe_flush_pending_update_popup();
         })
         .child(body)
         .build(k, layer);
@@ -2863,7 +3633,9 @@ fn mount_jobs_drawer<S: GuiHost>(
         .width(560.0)
         .fit()
         .on_close(|s: &mut S| {
-            s.gui_mut().jobs_drawer_open = false;
+            let gui = s.gui_mut();
+            gui.jobs_drawer_open = false;
+            gui.maybe_flush_pending_update_popup();
         })
         .child(body)
         .build(k, layer);

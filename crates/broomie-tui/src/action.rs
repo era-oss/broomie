@@ -100,6 +100,9 @@ pub enum Action {
     ApplyUpdate,
     ForceUpdate,
     ConfirmForceUpdate,
+    SkipUpdateVersion,
+    RemindLaterUpdate,
+    OpenUpdateNotesFromModal,
     ClearDiagnosticLogs,
     DismissToasts,
     CycleLargeThreshold,
@@ -322,12 +325,42 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         if let Some(modal) = &state.confirm_modal
             && matches!(
                 modal.action,
+                crate::app::ConfirmAction::UpdateAvailablePrompt
+            )
+        {
+            return match key.code {
+                KeyCode::Enter
+                | KeyCode::Char('y')
+                | KeyCode::Char('Y')
+                | KeyCode::Char('u')
+                | KeyCode::Char('U') => Action::Confirm,
+                KeyCode::Char('s') | KeyCode::Char('S') => Action::SkipUpdateVersion,
+                KeyCode::Char('l') | KeyCode::Char('L') => Action::RemindLaterUpdate,
+                KeyCode::Char('0') => Action::OpenUpdateNotesFromModal,
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                    Action::RemindLaterUpdate
+                }
+                _ => Action::Noop,
+            };
+        }
+        if let Some(modal) = &state.confirm_modal
+            && matches!(
+                modal.action,
                 crate::app::ConfirmAction::ApplyUpdate
                     | crate::app::ConfirmAction::ForceApplyUpdate
             )
             && matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F'))
         {
             return Action::ConfirmForceUpdate;
+        }
+        if let Some(modal) = &state.confirm_modal
+            && matches!(
+                modal.action,
+                crate::app::ConfirmAction::CleanCollectorBasket { .. }
+            )
+            && key.code == KeyCode::Char(' ')
+        {
+            return Action::ToggleSelect;
         }
         return match key.code {
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => Action::Confirm,

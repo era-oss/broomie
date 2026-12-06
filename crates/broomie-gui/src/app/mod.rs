@@ -12,7 +12,8 @@ use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use broomie_core::{
-    CoreBackend, CoreCommand, DEFAULT_UPDATE_REPO, ThemeKind, UpdatePackage, global_diagnostics,
+    CoreBackend, CoreCommand, DEFAULT_UPDATE_REPO, ThemeKind, UpdateMethod, UpdatePackage,
+    global_diagnostics,
 };
 use broomie_i18n::tr;
 use rune::{
@@ -194,6 +195,26 @@ fn render_shell<S: GuiHost>(
             tr(active_lang, "update.current_version"),
             upd.current_version
         );
+        let banner_primary_btn = if gui.update_method == UpdateMethod::ExternalPackageManager {
+            Button::new(tr(active_lang, "update.open_release_btn"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::OpenUpdateReleaseUrl);
+                })
+                .build(k)
+                .key("update-banner-open-release-btn")
+        } else {
+            Button::new(tr(active_lang, "update.apply_btn"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(gui.update_applying)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ApplyVerifiedUpdate);
+                })
+                .build(k)
+                .key("update-banner-update-btn")
+        };
         let banner = row()
             .key("update-available-banner")
             .role("status")
@@ -213,17 +234,7 @@ fn render_shell<S: GuiHost>(
                     .grow(1.0)
                     .a11y_hidden(),
             )
-            .child(
-                Button::new(tr(active_lang, "update.apply_btn"))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .disabled(gui.update_applying)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ApplyVerifiedUpdate);
-                    })
-                    .build(k)
-                    .key("update-banner-update-btn"),
-            )
+            .child(banner_primary_btn)
             .child(
                 Button::new(tr(active_lang, "update.banner_action"))
                     .variant(ButtonVariant::Outline)
@@ -674,16 +685,19 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                     build_section_commands(&state.gui, &state.home_dir, GuiSection::Dashboard);
                 state.gui.busy = true;
                 state.spawn_commands(slot, cmds);
-                state.spawn_command(
-                    TaskSlot::Update,
-                    CoreCommand::CheckUpdate {
-                        repo: DEFAULT_UPDATE_REPO.to_string(),
-                        target_package: UpdatePackage::Gui,
-                        force: false,
-                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                    },
-                );
-                state.gui.update_checking = true;
+                if state.gui.config.auto_check_updates {
+                    state.gui.update_silent_auto_check = true;
+                    state.gui.update_checking = true;
+                    state.spawn_command(
+                        TaskSlot::Update,
+                        CoreCommand::CheckUpdate {
+                            repo: DEFAULT_UPDATE_REPO.to_string(),
+                            target_package: UpdatePackage::Gui,
+                            force: false,
+                            current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                        },
+                    );
+                }
                 state.sync_task_state();
                 state.refresh_daemon_jobs_async();
                 tx.instant();
