@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1](https://github.com/era-oss/broomie/releases/tag/v0.9.1) - 2026-12-06
+
+### Fixed
+
+- **workspace:** Harden storage schema, safety guards, daemon IPC, blocker UX, and updates ([fc1250c](https://github.com/era-oss/broomie/commit/fc1250ce53dd3917b2a18890d10562bbbd1b19c7))
+- **ci,cleaners:** Avoid let_underscore_must_use on Windows in is_same_device_dir ([d73f6de](https://github.com/era-oss/broomie/commit/d73f6de45c5517e789416e6246efbacee9f51b25))
+- **ci,tests:** Gate unix-only daemon_tests imports under cfg(unix) ([97c7d87](https://github.com/era-oss/broomie/commit/97c7d87dd2e8ef439af41487bc2f8c4de54ce5b9))
+- **ci,cross-platform:** Fix Windows Btrfs/blocker test parity and isolate macOS git-optimize test ([1971e6d](https://github.com/era-oss/broomie/commit/1971e6d2ec084dfdbd921bc8ddad74c4e0d2cec5))
 ## [0.9.0](https://github.com/era-oss/broomie/releases/tag/v0.9.0) - 2026-12-05
 
 ### Added
