@@ -5,10 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use broomie_core::RecoveryTimings;
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+use broomie_core::daemon::client::{connect_or_fallback_with_paths, connect_or_spawn_with_spawner};
+#[cfg(unix)]
 use broomie_core::daemon::client::{
-    connect_or_fallback_with_paths, connect_or_fallback_with_shared_spawner,
-    connect_or_spawn_with_shared_spawner, connect_or_spawn_with_spawner,
+    connect_or_fallback_with_shared_spawner, connect_or_spawn_with_shared_spawner,
 };
 use broomie_core::daemon::protocol::{read_frame, write_frame};
 use broomie_core::daemon::server::{
@@ -33,8 +36,8 @@ use broomie_core::{
     DaemonCoreBackend, DaemonEndpoint, DaemonServer, DaemonServerConfig, DaemonStatusInfo,
     DeletionMode, MAX_DAEMON_FRAME_BYTES, MockCoreBackend, OptimizationAction,
     OptimizationCategory, OptimizationRecommendation, OptimizationRisk, OptimizationSeverity,
-    OptimizationSummary, RealCoreBackend, RecoveryTimings, ServerFrame, UpdatePackage, build_id,
-    connect_existing, daemon_protocol_schema, init_startup_exe, resolve_daemon_spawn_exe_with,
+    OptimizationSummary, RealCoreBackend, ServerFrame, UpdatePackage, build_id, connect_existing,
+    daemon_protocol_schema, init_startup_exe, resolve_daemon_spawn_exe_with,
 };
 use chrono::Utc;
 use tempfile::TempDir;
