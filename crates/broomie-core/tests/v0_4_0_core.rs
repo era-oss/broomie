@@ -898,9 +898,15 @@ async fn real_core_optimize_git_repos_honors_dry_run_locks_and_gc() {
 
     // Dry-run emits outcome with commands_run without mutating commit-graph.
     let db = StorageDb::open_in_memory().expect("in-memory db");
+    let proc_backend = std::sync::Arc::new(broomie_core::platform::MockProcessBackend::default());
     let backend =
         RealCoreBackend::with_context(linux_profile(), paths, BroomieConfig::default(), Some(db))
-            .expect("real backend");
+            .expect("real backend")
+            .with_process_backends(
+                std::sync::Arc::clone(&proc_backend)
+                    as std::sync::Arc<dyn broomie_core::platform::ProcessInspector>,
+                proc_backend,
+            );
     let dry_evs = dispatch(
         &backend,
         CoreCommand::OptimizeGitRepos {
@@ -914,9 +920,12 @@ async fn real_core_optimize_git_repos_honors_dry_run_locks_and_gc() {
     .await;
     match dry_evs.as_slice() {
         [CoreEvent::GitReposOptimized(summary)] => {
-            assert!(summary.dry_run);
-            assert_eq!(summary.succeeded, 1);
-            assert!(!summary.outcomes[0].commands_run.is_empty());
+            assert!(summary.dry_run, "dry-run summary: {summary:?}");
+            assert_eq!(summary.succeeded, 1, "dry-run summary: {summary:?}");
+            assert!(
+                !summary.outcomes[0].commands_run.is_empty(),
+                "dry-run summary: {summary:?}"
+            );
         }
         other => panic!("expected GitReposOptimized summary, got {other:?}"),
     }
@@ -938,8 +947,11 @@ async fn real_core_optimize_git_repos_honors_dry_run_locks_and_gc() {
     .await;
     match skipped_evs.as_slice() {
         [CoreEvent::GitReposOptimized(summary)] => {
-            assert_eq!(summary.skipped, 1);
-            assert!(summary.outcomes[0].skipped_reason.is_some());
+            assert_eq!(summary.skipped, 1, "locked summary: {summary:?}");
+            assert!(
+                summary.outcomes[0].skipped_reason.is_some(),
+                "locked summary: {summary:?}"
+            );
         }
         other => panic!("expected skipped GitReposOptimized summary, got {other:?}"),
     }
@@ -959,9 +971,9 @@ async fn real_core_optimize_git_repos_honors_dry_run_locks_and_gc() {
     .await;
     match live_evs.as_slice() {
         [CoreEvent::GitReposOptimized(summary)] => {
-            assert!(!summary.dry_run);
-            assert_eq!(summary.succeeded, 1);
-            assert_eq!(summary.failed, 0);
+            assert!(!summary.dry_run, "live summary: {summary:?}");
+            assert_eq!(summary.succeeded, 1, "live summary: {summary:?}");
+            assert_eq!(summary.failed, 0, "live summary: {summary:?}");
         }
         other => panic!("expected live GitReposOptimized summary, got {other:?}"),
     }

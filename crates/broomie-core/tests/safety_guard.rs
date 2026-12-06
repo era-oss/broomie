@@ -3562,9 +3562,18 @@ async fn preclean_blocker_inspection_live_safety_guard_and_safe_quit_flow() {
         &backend_with_live,
     )
     .await;
-    assert_eq!(graceful.terminated_pids, vec![501, 502]);
-    assert_eq!(graceful.still_running.len(), 1);
-    assert_eq!(graceful.still_running[0].pid, 601);
+    #[cfg(not(target_os = "windows"))]
+    {
+        assert_eq!(graceful.terminated_pids, vec![501, 502]);
+        assert_eq!(graceful.still_running.len(), 1);
+        assert_eq!(graceful.still_running[0].pid, 601);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Windows never falls back to TerminateProcess when force == false.
+        assert!(graceful.terminated_pids.is_empty());
+        assert_eq!(graceful.still_running.len(), 3);
+    }
 
     let forced = quit_blocking_processes(
         &[QuitProcessTarget {

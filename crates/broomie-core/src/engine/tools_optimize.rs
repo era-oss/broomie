@@ -2336,16 +2336,12 @@ fn classify_btrfs_managed_rule(id: &str) -> Option<BtrfsManagedRule> {
 }
 
 fn is_safe_mount_arg(raw: &str) -> bool {
-    if raw.is_empty() || raw.contains(['\0', '\n', '\r']) {
+    if raw.is_empty() || raw.contains(['\0', '\n', '\r', '\\']) || !raw.starts_with('/') {
         return false;
     }
-    let path = Path::new(raw);
-    if !path.is_absolute() {
-        return false;
-    }
-    !path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    // Validate POSIX mount points explicitly so Linux Btrfs paths like `/` and `/home` behave
+    // identically across cross-platform unit tests (where Windows `Path::is_absolute` rejects `/`).
+    !raw.split('/').any(|seg| seg == "." || seg == "..")
 }
 
 fn live_writable_btrfs_mounts() -> Vec<PathBuf> {

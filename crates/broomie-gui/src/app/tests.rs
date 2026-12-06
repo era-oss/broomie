@@ -9311,9 +9311,17 @@ async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges
             .gui
             .running_apps_modal
             .as_ref()
-            .expect("modal remains open with stubborn opencode");
-        assert_eq!(modal.report.groups.len(), 1);
-        assert_eq!(modal.report.groups[0].display_name, "opencode");
+            .expect("modal remains open with stubborn blockers");
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(modal.report.groups.len(), 1);
+            assert_eq!(modal.report.groups[0].display_name, "opencode");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Windows avoids TerminateProcess on graceful quit (`force: false`) without WM_CLOSE.
+            assert_eq!(modal.report.groups.len(), 2);
+        }
         assert!(modal.has_still_running_after_quit());
     });
     {
@@ -9323,7 +9331,7 @@ async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges
         assert!(force_rt.find("running-apps-force-quit-btn").is_some());
     }
 
-    // 4. Skip Running & Clean Rest removes blocked `opencode` item and cleans `[devin, dev_idle]`.
+    // 4. Skip Running & Clean Rest removes blocked items and cleans remaining idle items.
     rt.update(|s, tx| {
         dispatch_live(s, tx, GuiAction::RunningAppsSkipRunningAndClean);
         assert!(s.gui.running_apps_modal.is_none());
@@ -9337,10 +9345,13 @@ async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges
         CoreCommand::CleanItems { items, .. } => items.into_iter().map(|i| i.id).collect(),
         other => panic!("unexpected command: {other:?}"),
     };
+    #[cfg(not(target_os = "windows"))]
     assert_eq!(
         cleaned_ids,
         vec![devin_item.id.clone(), dev_idle_item.id.clone()]
     );
+    #[cfg(target_os = "windows")]
+    assert_eq!(cleaned_ids, vec![dev_idle_item.id.clone()]);
     let _ = next_event(&recorded_events, &ev_notify, |e| {
         matches!(e, CoreEvent::CleanCompleted(_))
     })
