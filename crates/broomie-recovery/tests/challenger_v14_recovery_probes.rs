@@ -20,7 +20,6 @@ use broomie_recovery::{
     stitch_camera_video_acr, stitch_camera_video_acr_from_reader, supported_carving_format_count,
     unlock_encrypted_source_in_ram,
 };
-#[cfg(unix)]
 use broomie_recovery::{DestinationCheck, check_destination};
 use tempfile::TempDir;
 
