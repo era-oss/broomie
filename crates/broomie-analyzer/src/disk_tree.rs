@@ -7158,6 +7158,33 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let big = tmp.path().join("disk.qcow2");
         let f = std::fs::File::create(&big).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::IO::DeviceIoControl;
+            use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+
+            let mut bytes_returned = 0u32;
+            // SAFETY: `f` is an open writable file handle and `FSCTL_SET_SPARSE` takes null buffers.
+            let ok = unsafe {
+                DeviceIoControl(
+                    f.as_raw_handle() as _,
+                    FSCTL_SET_SPARSE,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut bytes_returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(
+                ok,
+                0,
+                "FSCTL_SET_SPARSE failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
         f.set_len(1024 * 1024).unwrap(); // 1 MiB sparse file with 0 allocated blocks
 
         let normal = tmp.path().join("hello.txt");

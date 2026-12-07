@@ -4423,8 +4423,14 @@ fn verify_unix_dir_trust(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn is_unix_or_native_absolute(path: &Path) -> bool {
+    path.is_absolute() || path.to_str().is_some_and(|s| s.starts_with('/'))
+}
+
 fn verify_unix_existing_ancestors_trusted(path: &Path) -> Result<(), String> {
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if !is_unix_or_native_absolute(path)
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
         return Err(format!(
             "privileged Unix path must be absolute without '..': {}",
             path.display()
@@ -4462,7 +4468,9 @@ fn verify_unix_existing_ancestors_trusted(path: &Path) -> Result<(), String> {
 }
 
 fn verify_unix_trusted_binary_and_parents(path: &Path) -> Result<(), String> {
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if !is_unix_or_native_absolute(path)
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
         return Err(format!(
             "helper binary path must be absolute without '..': {}",
             path.display()

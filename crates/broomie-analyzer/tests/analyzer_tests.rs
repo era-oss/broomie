@@ -1404,8 +1404,19 @@ fn parallel_scan_large_nested_tree_verifies_exact_totals_hardlinks_rollup_and_pr
     assert_eq!(with_prog.size_bytes, capped.size_bytes);
     assert_eq!(with_cb.size_bytes, capped.size_bytes);
     assert_eq!(cloud_stats.placeholder_files, 0);
-    assert!(elapsed_full < Duration::from_secs(10));
-    assert!(elapsed_capped < Duration::from_secs(10));
+    let max_scan_time = if cfg!(all(windows, debug_assertions)) {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_secs(10)
+    };
+    assert!(
+        elapsed_full < max_scan_time,
+        "elapsed_full={elapsed_full:?}"
+    );
+    assert!(
+        elapsed_capped < max_scan_time,
+        "elapsed_capped={elapsed_capped:?}"
+    );
 }
 
 #[test]

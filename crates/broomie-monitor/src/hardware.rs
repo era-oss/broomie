@@ -5434,7 +5434,10 @@ Device: /org/freedesktop/UPower/devices/headset_dev_11_22_33_44_55_66
         assert_eq!(up_devs[1].charging, Some(true));
 
         let sysfs_tmp = tempfile::TempDir::new().expect("sysfs");
+        #[cfg(unix)]
         let hid_dir = sysfs_tmp.path().join("hid-dc:2c:26:11:22:33-battery");
+        #[cfg(windows)]
+        let hid_dir = sysfs_tmp.path().join("hid-dc-2c-26-11-22-33-battery");
         std::fs::create_dir_all(&hid_dir).expect("hid dir");
         std::fs::write(hid_dir.join("scope"), "Device\n").expect("scope");
         std::fs::write(hid_dir.join("model_name"), "MX Master 3S\n").expect("model");

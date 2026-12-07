@@ -274,12 +274,23 @@ fn f05_ollama_manifests_orphan_blobs_hf_dedup_and_cross_runtime_duplicates() {
     assert_eq!(hf_entry.quant.as_deref(), Some("q4_k_m"));
 
     // Verify orphan blobs in Ollama & HuggingFace
-    assert_eq!(inv.orphan_blobs.len(), 2);
-    assert!(inv.orphan_blobs.iter().all(|b| b.is_orphan));
-    assert_eq!(
-        inv.orphan_bytes,
-        (orphan_bytes.len() + b"hf-orphan-payload".len()) as u64
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(inv.orphan_blobs.len(), 2);
+        assert!(inv.orphan_blobs.iter().all(|b| b.is_orphan));
+        assert_eq!(
+            inv.orphan_bytes,
+            (orphan_bytes.len() + b"hf-orphan-payload".len()) as u64
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        // CLN-17: when HF Hub snapshots use regular files (non-symlink fallback), blobs/ is not
+        // misclassified as orphaned; only the Ollama orphan blob is flagged here.
+        assert_eq!(inv.orphan_blobs.len(), 1);
+        assert!(inv.orphan_blobs.iter().all(|b| b.is_orphan));
+        assert_eq!(inv.orphan_bytes, orphan_bytes.len() as u64);
+    }
 
     // Verify cross-runtime duplicate cluster (Ollama + LM Studio + HuggingFace = 3 copies)
     assert_eq!(inv.duplicate_clusters.len(), 1);

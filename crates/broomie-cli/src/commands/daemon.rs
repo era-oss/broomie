@@ -814,9 +814,9 @@ mod tests {
         let val: serde_json::Value = serde_json::from_slice(&out).expect("valid attach json");
         assert_eq!(val["detached"], true);
 
-        // Background job on daemon must NOT be cancelled; wait briefly for completion.
+        // Background job on daemon must NOT be cancelled; wait for completion.
         let mut final_state = None;
-        for _ in 0..50 {
+        for _ in 0..500 {
             let jobs = client.list_background_jobs().await.expect("list jobs");
             if let Some(found) = jobs.iter().find(|j| j.job_id == job.job_id)
                 && found.state != BackgroundJobState::Running

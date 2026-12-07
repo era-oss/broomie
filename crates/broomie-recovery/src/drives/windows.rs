@@ -538,6 +538,14 @@ pub fn check_destination(source: &Path, dest_dir: &Path) -> DestinationCheck {
         };
     };
 
+    if !crate::drives::is_raw_block_device_path(source)
+        && std::fs::symlink_metadata(source).is_err()
+    {
+        return DestinationCheck::Unknown {
+            reason: format!("source path {} does not exist", source.display()),
+        };
+    }
+
     if std::fs::metadata(source).is_ok_and(|m| m.is_file())
         && let (Some(src_vol), Some(dst_vol)) = (
             resolve_volume_root(source),

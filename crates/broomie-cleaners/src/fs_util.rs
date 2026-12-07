@@ -2498,7 +2498,7 @@ pub fn parse_systemd_service_working_dirs(unit_content: &str) -> Vec<PathBuf> {
             continue;
         }
         let p = PathBuf::from(cleaned);
-        if p.is_absolute() && !out.contains(&p) {
+        if (cleaned.starts_with('/') || p.is_absolute()) && !out.contains(&p) {
             out.push(p);
         }
     }
@@ -2535,13 +2535,16 @@ pub fn parse_launchd_working_dirs(plist_content: &str) -> Vec<PathBuf> {
                 rest = &rest[end + 9..];
                 if expect_working_dir {
                     let p = PathBuf::from(val);
-                    if p.is_absolute() && !out.contains(&p) {
+                    if (val.starts_with('/') || p.is_absolute()) && !out.contains(&p) {
                         out.push(p);
                     }
                     expect_working_dir = false;
                 } else if in_prog_args {
                     let p = PathBuf::from(val);
-                    if p.is_absolute() && !is_launchd_system_bin_path(&p) && !out.contains(&p) {
+                    if (val.starts_with('/') || p.is_absolute())
+                        && !is_launchd_system_bin_path(&p)
+                        && !out.contains(&p)
+                    {
                         out.push(p);
                     }
                 }

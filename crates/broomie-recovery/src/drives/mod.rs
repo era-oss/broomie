@@ -100,6 +100,8 @@ pub fn is_raw_block_device_path(path: &Path) -> bool {
         "/dev/mapper/",
         "/dev/md",
         "/dev/loop",
+        "/dev/null",
+        "/dev/zero",
     ];
     const WINDOWS_RAW_PREFIXES: &[&str] = &[r"\\.\", r"\\?\GLOBALROOT\", r"\\?\Volume"];
     UNIX_RAW_PREFIXES

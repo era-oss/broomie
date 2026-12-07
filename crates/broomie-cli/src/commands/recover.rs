@@ -126,7 +126,12 @@ const EXPORT_LOAD_PAGE_SIZE: usize = 500;
 
 fn resolve_recovery_source_path(path: PathBuf) -> miette::Result<PathBuf> {
     if let Some(s) = path.to_str()
-        && (s.starts_with("unlocked://") || s.starts_with("raid://"))
+        && (s.starts_with("unlocked://")
+            || s.starts_with("raid://")
+            || s.starts_with("virtual://")
+            || s.starts_with("/dev/")
+            || s.starts_with(r"\\.\")
+            || s.starts_with(r"\\?\"))
     {
         return Ok(path);
     }

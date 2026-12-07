@@ -484,7 +484,7 @@ pub fn parse_rustc_info_json(raw: &str) -> Option<RustcInfoSnapshot> {
                     && !trimmed.is_empty()
                     && !trimmed.starts_with("lib")
                     && !matches!(trimmed, "off" | "packed" | "unpacked")
-                    && Path::new(trimmed).is_absolute()
+                    && (trimmed.starts_with('/') || Path::new(trimmed).is_absolute())
                 {
                     sysroot = Some(PathBuf::from(trimmed));
                 }

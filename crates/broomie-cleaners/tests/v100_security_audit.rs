@@ -299,8 +299,8 @@ async fn v100_standard_paths_whitelist_isolation() -> TestResult {
     let paths_a = StandardPaths::for_home(home_a.to_path_buf());
     let paths_b = StandardPaths::for_home(home_b.to_path_buf());
 
-    let kept_a = home_a.join("projects/kept-project");
-    let stale_a = home_a.join("projects/stale-project");
+    let kept_a = home_a.join("projects").join("kept-project");
+    let stale_a = home_a.join("projects").join("stale-project");
     let old = SystemTime::now() - Duration::from_secs(40 * 86_400);
     for proj in [&kept_a, &stale_a] {
         write_bytes(&proj.join("package.json"), b"{}")?;
@@ -318,8 +318,23 @@ async fn v100_standard_paths_whitelist_isolation() -> TestResult {
             if fpath.is_file() {
                 let f = OpenOptions::new().write(true).open(&fpath)?;
                 f.set_modified(old)?;
-            } else if let Ok(d) = fs::File::open(&fpath) {
-                drop(d.set_modified(old));
+            } else {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                    if let Ok(d) = OpenOptions::new()
+                        .write(true)
+                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                        .open(&fpath)
+                    {
+                        drop(d.set_modified(old));
+                    }
+                }
+                #[cfg(not(windows))]
+                if let Ok(d) = fs::File::open(&fpath) {
+                    drop(d.set_modified(old));
+                }
             }
         }
     }

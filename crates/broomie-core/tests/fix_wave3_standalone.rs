@@ -865,6 +865,20 @@ fn backdate_dir_and_files(root: &Path, ts: SystemTime, keep_fresh: &[&Path]) {
                 .status(),
         );
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        for d in all_dirs.into_iter().rev() {
+            if let Ok(f) = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&d)
+            {
+                drop(f.set_modified(ts));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

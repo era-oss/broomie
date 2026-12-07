@@ -65,10 +65,25 @@ fn set_age_days_tree(root: &Path, days: u64) {
         if p.is_file() {
             let f = OpenOptions::new().write(true).open(&p).expect("open file");
             f.set_modified(target).expect("set file mtime");
-        } else if let Ok(f) = fs::File::open(&p)
-            && let Err(err) = f.set_modified(target)
-        {
-            eprintln!("skipping dir mtime update on {}: {err}", p.display());
+        } else {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                if let Ok(f) = OpenOptions::new()
+                    .write(true)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(&p)
+                {
+                    drop(f.set_modified(target));
+                }
+            }
+            #[cfg(not(windows))]
+            if let Ok(f) = fs::File::open(&p)
+                && let Err(err) = f.set_modified(target)
+            {
+                eprintln!("skipping dir mtime update on {}: {err}", p.display());
+            }
         }
     }
 }
@@ -129,7 +144,7 @@ async fn mole_whitelist_service_working_dir_and_cloud_mount_guards() {
     let paths = StandardPaths::for_home(home.to_path_buf());
 
     // 1. Plain-text whitelist via StandardPaths (paths.config_dir.join("whitelist")).
-    let kept_proj = home.join("projects/kept-by-whitelist");
+    let kept_proj = home.join("projects").join("kept-by-whitelist");
     write_bytes(&kept_proj.join("package.json"), b"{}");
     write_bytes(
         &kept_proj.join("node_modules/pkg/index.js"),
@@ -138,7 +153,7 @@ async fn mole_whitelist_service_working_dir_and_cloud_mount_guards() {
     set_age_days_tree(&kept_proj, 40);
 
     // Normal stale project (no whitelist, no service, no cloud sync).
-    let stale_proj = home.join("projects/normal-stale");
+    let stale_proj = home.join("projects").join("normal-stale");
     write_bytes(&stale_proj.join("package.json"), b"{}");
     write_bytes(
         &stale_proj.join("node_modules/pkg/index.js"),
@@ -147,7 +162,7 @@ async fn mole_whitelist_service_working_dir_and_cloud_mount_guards() {
     set_age_days_tree(&stale_proj, 40);
 
     // Project used as systemd user service WorkingDirectory.
-    let svc_proj = home.join("projects/active-systemd-api");
+    let svc_proj = home.join("projects").join("active-systemd-api");
     write_bytes(&svc_proj.join("package.json"), b"{}");
     write_bytes(
         &svc_proj.join("node_modules/pkg/index.js"),
@@ -156,7 +171,7 @@ async fn mole_whitelist_service_working_dir_and_cloud_mount_guards() {
     set_age_days_tree(&svc_proj, 40);
 
     // Project used as macOS LaunchAgent WorkingDirectory.
-    let launchd_proj = home.join("projects/active-launchd-worker");
+    let launchd_proj = home.join("projects").join("active-launchd-worker");
     write_bytes(
         &launchd_proj.join("Cargo.toml"),
         b"[package]\nname=\"w\"\nversion=\"0.1.0\"\n",
@@ -165,7 +180,7 @@ async fn mole_whitelist_service_working_dir_and_cloud_mount_guards() {
     set_age_days_tree(&launchd_proj, 40);
 
     // Project residing under a cloud-sync mount (OneDrive / Dropbox).
-    let cloud_proj = home.join("OneDrive/sync-project");
+    let cloud_proj = home.join("OneDrive").join("sync-project");
     write_bytes(&cloud_proj.join("package.json"), b"{}");
     write_bytes(
         &cloud_proj.join("node_modules/pkg/index.js"),

@@ -580,7 +580,11 @@ pub fn scan_linux_tmp_items_with_roots(
 fn escape_find_path_pattern(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+        #[cfg(unix)]
+        let needs_escape = matches!(ch, '\\' | '*' | '?' | '[' | ']');
+        #[cfg(not(unix))]
+        let needs_escape = matches!(ch, '*' | '?' | '[' | ']');
+        if needs_escape {
             out.push('\\');
         }
         out.push(ch);

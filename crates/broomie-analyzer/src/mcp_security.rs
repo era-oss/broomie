@@ -436,7 +436,10 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
 /// Deterministic identifier for an MCP server entry (`<config_path>::<server_name>`).
 #[must_use]
 pub fn make_mcp_server_id(config_path: &Path, server_name: &str) -> String {
-    format!("{}::{server_name}", config_path.display())
+    // Normalize mixed `/` and `\` components so callers passing `home.join(".cursor/mcp.json")`
+    // match `discover_mcp_configs`'s `home.join(".cursor").join("mcp.json")` on Windows.
+    let normalized: PathBuf = config_path.components().collect();
+    format!("{}::{server_name}", normalized.display())
 }
 
 /// Discovers candidate MCP configuration files across global coding-agent locations and
