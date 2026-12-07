@@ -843,16 +843,15 @@ fn nix_profile_needs_elevation(e: &SdkVersionedEntry, profile: &PlatformProfile)
     let Some(dir) = e.allowed_root.as_deref() else {
         return false;
     };
-    if dir == Path::new("/nix/var/nix/profiles") || dir.starts_with("/nix/var/nix/profiles/") {
-        return true;
-    }
+    let is_system_nix =
+        dir == Path::new("/nix/var/nix/profiles") || dir.starts_with("/nix/var/nix/profiles/");
     #[cfg(unix)]
     {
-        nix::unistd::access(dir, nix::unistd::AccessFlags::W_OK).is_err()
+        is_system_nix || nix::unistd::access(dir, nix::unistd::AccessFlags::W_OK).is_err()
     }
     #[cfg(not(unix))]
     {
-        false
+        is_system_nix
     }
 }
 

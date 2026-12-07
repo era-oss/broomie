@@ -1517,7 +1517,6 @@ fn summarize_ioreport_state_residencies(
 
 #[cfg(target_os = "windows")]
 mod win_dxgi {
-    use super::*;
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -1662,7 +1661,8 @@ fn query_windows_dxgi_gpus() -> Vec<GpuDeviceTelemetry> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use win_dxgi::*;
-    use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
     let mut lib_name: Vec<u16> = std::ffi::OsStr::new("dxgi.dll").encode_wide().collect();
     lib_name.push(0);
@@ -1900,7 +1900,8 @@ fn query_windows_pdh_gpu_engine() -> Option<PdhGpuUtilizationSummary> {
 fn query_windows_nvml_gpus() -> Option<Vec<GpuDeviceTelemetry>> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -2244,10 +2245,13 @@ fn query_macos_ioaccelerator_native() -> Vec<GpuDeviceTelemetry> {
                 let perf_val = unsafe { CFDictionaryGetValue(props, perf_key) };
                 // SAFETY: `perf_key` was created by `cf_str`.
                 unsafe { CFRelease(perf_key) };
-                // SAFETY: Verify `perf_val` is actually a CFDictionary before passing to `dict_get_i64`.
-                if !perf_val.is_null()
-                    && unsafe { CFGetTypeID(perf_val) == CFDictionaryGetTypeID() }
-                {
+                let perf_is_dict = if perf_val.is_null() {
+                    false
+                } else {
+                    // SAFETY: Verify `perf_val` is actually a CFDictionary before passing to `dict_get_i64`.
+                    unsafe { CFGetTypeID(perf_val) == CFDictionaryGetTypeID() }
+                };
+                if perf_is_dict {
                     // SAFETY: `perf_val` is the `PerformanceStatistics` CFDictionaryRef.
                     unsafe {
                         if let Some(pct) = dict_get_i64(perf_val, c"Device Utilization %")

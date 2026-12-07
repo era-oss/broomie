@@ -1305,7 +1305,7 @@ fn rename_no_clobber(src: &Path, dst: &Path, case_only_same_file: bool) -> std::
         if ok != 0 {
             return Ok(());
         }
-        return Err(std::io::Error::last_os_error());
+        Err(std::io::Error::last_os_error())
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

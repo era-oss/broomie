@@ -2240,7 +2240,7 @@ fn query_windows_weak_dacl(path: &Path) -> Vec<WindowsWeakDaclEntry> {
         // SAFETY: `GetNamedSecurityInfoW` succeeded and returned a valid non-null `PACL` inside
         // `sd_ptr`; we read `AclSize` (at least 8 bytes) before freeing `sd_ptr`.
         let acl_size = usize::from(unsafe { (*dacl_ptr).AclSize });
-        if acl_size >= 8 && acl_size <= 65_536 {
+        if (8..=65_536).contains(&acl_size) {
             // SAFETY: `dacl_ptr` points to `acl_size` contiguous readable bytes inside `sd_ptr`.
             let bytes = unsafe { std::slice::from_raw_parts(dacl_ptr.cast::<u8>(), acl_size) };
             inspect_windows_dacl_bytes(bytes)

@@ -2451,12 +2451,13 @@ fn default_macos_sparkle_app_dirs() -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn probe_macos_sparkle_outdated(
-    cancel: &CancellationToken,
-) -> Option<(
+type SparkleOutdatedBatch = (
     Vec<OutdatedPackage>,
     BTreeMap<(String, String), OutdatedPackageMeta>,
-)> {
+);
+
+#[cfg(target_os = "macos")]
+fn probe_macos_sparkle_outdated(cancel: &CancellationToken) -> Option<SparkleOutdatedBatch> {
     if cancel.is_cancelled() {
         return None;
     }

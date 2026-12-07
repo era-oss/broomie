@@ -2864,6 +2864,9 @@ fn atomic_write_preserving_permissions(
         let was_readonly = orig_perms.readonly();
         if was_readonly {
             let mut rw_perms = orig_perms.clone();
+            // Windows has no Unix mode bits (`PermissionsExt`); clearing `FILE_ATTRIBUTE_READONLY`
+            // requires `set_readonly(false)` before replacing the target file.
+            #[allow(clippy::permissions_set_readonly_false)]
             rw_perms.set_readonly(false);
             fs::set_permissions(path, rw_perms)?;
         }

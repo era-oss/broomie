@@ -3637,6 +3637,7 @@ pub fn parse_windows_fsutil_trim(raw: &str) -> Option<bool> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn linux_trim_block_candidates(device_id: &str) -> Vec<String> {
     let leaf = Path::new(device_id)
         .file_name()

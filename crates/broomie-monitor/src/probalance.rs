@@ -163,11 +163,11 @@ fn is_realtime_or_audio_hint(proc_info: &ProcessInfo) -> bool {
 }
 
 fn is_live_os_realtime(proc_info: &ProcessInfo) -> bool {
-    if !broomie_platform::is_process_realtime_scheduled(proc_info.pid) {
-        return false;
-    }
     #[cfg(target_os = "linux")]
     {
+        if !broomie_platform::is_process_realtime_scheduled(proc_info.pid) {
+            return false;
+        }
         if let Ok(comm) = std::fs::read_to_string(format!("/proc/{}/comm", proc_info.pid)) {
             let trimmed = comm.trim();
             if !trimmed.is_empty()
@@ -177,8 +177,12 @@ fn is_live_os_realtime(proc_info: &ProcessInfo) -> bool {
                 return false;
             }
         }
+        true
     }
-    true
+    #[cfg(not(target_os = "linux"))]
+    {
+        broomie_platform::is_process_realtime_scheduled(proc_info.pid)
+    }
 }
 
 /// Evaluates [`ProBalanceRestraintCandidate`]s at the current UTC timestamp.

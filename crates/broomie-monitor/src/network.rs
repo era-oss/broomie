@@ -2689,8 +2689,6 @@ fn collect_windows_iphelper_bandwidth_observations(
 
 #[cfg(target_os = "macos")]
 mod mac_libproc {
-    use super::*;
-
     pub const PROC_PIDLISTFDS: libc::c_int = 1;
     pub const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
     pub const PROX_FDTYPE_SOCKET: u32 = 2;

@@ -318,6 +318,9 @@ fn replace_target_atomically(
         let mut target_perms = target_meta.permissions();
         let was_readonly = target_perms.readonly();
         if was_readonly {
+            // Windows has no Unix mode bits (`PermissionsExt`); clearing `FILE_ATTRIBUTE_READONLY`
+            // requires `set_readonly(false)` before replacing the target file.
+            #[allow(clippy::permissions_set_readonly_false)]
             target_perms.set_readonly(false);
             if let Err(err) = fs::set_permissions(target, target_perms.clone()) {
                 tracing::debug!(path = %target.display(), error = %err, "failed clearing readonly permission on target");

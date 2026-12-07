@@ -2144,7 +2144,6 @@ where
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Ok(None);
     };
-    let root_ft = meta.file_type();
     if is_symlink_or_reparse_point(&meta)
         || is_protected_cleaner_target(path)
         || ctx.is_protected_resolved_path(path)
@@ -2156,6 +2155,7 @@ where
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
+        let root_ft = meta.file_type();
         if root_ft.is_socket()
             || root_ft.is_fifo()
             || root_ft.is_block_device()
