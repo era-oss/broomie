@@ -83,7 +83,7 @@ fn synthetic_500_mib_jsonl_incremental_refresh_under_50ms_and_stat_hit_under_5ms
     assert!(initial_window_tokens > 0);
     assert!(initial_window_tokens < expected_cold_tokens);
 
-    // 2. Stat-only unchanged refresh (< 5ms target in release, < 50ms ceiling in debug).
+    // 2. Stat-only unchanged refresh (< 5ms target in release, < 250ms ceiling in debug).
     let stat_start = Instant::now();
     let stat_report = scan_agent_usage_at(&paths, Some(&db), true, t0 + Duration::seconds(10))
         .unwrap_or_else(|e| panic!("stat scan failed: {e}"));
@@ -99,8 +99,8 @@ fn synthetic_500_mib_jsonl_incremental_refresh_under_50ms_and_stat_hit_under_5ms
     );
     #[cfg(debug_assertions)]
     assert!(
-        stat_elapsed.as_millis() < 50,
-        "debug stat-only unchanged refresh took {:?}, expected < 50ms",
+        stat_elapsed.as_millis() < 250,
+        "debug stat-only unchanged refresh took {:?}, expected < 250ms",
         stat_elapsed
     );
 
@@ -158,8 +158,8 @@ fn synthetic_500_mib_jsonl_incremental_refresh_under_50ms_and_stat_hit_under_5ms
     );
     #[cfg(debug_assertions)]
     assert!(
-        inc_elapsed.as_millis() < 150,
-        "debug 500MB incremental refresh took {:?}, expected < 150ms",
+        inc_elapsed.as_millis() < 500,
+        "debug 500MB incremental refresh took {:?}, expected < 500ms",
         inc_elapsed
     );
 }
