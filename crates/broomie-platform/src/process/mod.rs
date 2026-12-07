@@ -926,6 +926,18 @@ fn is_unix_realtime_scheduled(_pid: u32) -> bool {
     false
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn live_process_name_matches(expected: &str, observed: &str) -> bool {
+    let obs = observed.trim();
+    if obs.is_empty() {
+        return false;
+    }
+    let exp = expected.trim();
+    let exp_lower = exp.to_ascii_lowercase();
+    let obs_lower = obs.to_ascii_lowercase();
+    exp_lower == obs_lower || exp_lower.starts_with(&obs_lower) || obs_lower.starts_with(&exp_lower)
+}
+
 /// Returns `true` when `pid` uses a host real-time scheduling policy or priority class.
 pub fn is_process_realtime_scheduled(pid: u32) -> bool {
     #[cfg(unix)]
@@ -940,6 +952,33 @@ pub fn is_process_realtime_scheduled(pid: u32) -> bool {
     {
         let _ = pid;
         false
+    }
+}
+
+/// Returns `true` when `proc_info.pid` uses host real-time scheduling AND its live OS identity
+/// has not diverged from `proc_info` (preventing false positives from synthetic or reused PIDs).
+pub fn is_live_process_realtime_scheduled(proc_info: &ProcessInfo) -> bool {
+    if !is_process_realtime_scheduled(proc_info.pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(comm) = std::fs::read_to_string(format!("/proc/{}/comm", proc_info.pid)) {
+            let trimmed = comm.trim();
+            if !trimmed.is_empty() && !live_process_name_matches(&proc_info.name, trimmed) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::matches_live_process_identity(proc_info)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = proc_info;
+        true
     }
 }
 

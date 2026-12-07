@@ -163,26 +163,7 @@ fn is_realtime_or_audio_hint(proc_info: &ProcessInfo) -> bool {
 }
 
 fn is_live_os_realtime(proc_info: &ProcessInfo) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        if !broomie_platform::is_process_realtime_scheduled(proc_info.pid) {
-            return false;
-        }
-        if let Ok(comm) = std::fs::read_to_string(format!("/proc/{}/comm", proc_info.pid)) {
-            let trimmed = comm.trim();
-            if !trimmed.is_empty()
-                && !proc_info.name.eq_ignore_ascii_case(trimmed)
-                && !proc_info.name.starts_with(trimmed)
-            {
-                return false;
-            }
-        }
-        true
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        broomie_platform::is_process_realtime_scheduled(proc_info.pid)
-    }
+    broomie_platform::is_live_process_realtime_scheduled(proc_info)
 }
 
 /// Evaluates [`ProBalanceRestraintCandidate`]s at the current UTC timestamp.
@@ -439,21 +420,21 @@ mod tests {
 
         let procs = vec![
             mk_proc(1, "systemd", 80.0),
-            mk_proc(100, "zsh", 75.0),
-            mk_proc(200, "pipewire", 85.0),
-            mk_proc(201, "Hyprland", 85.0),
-            mk_proc(300, "foreground-ide", 90.0),
-            mk_proc(301, "custom-daw", 88.0),
-            mk_proc(400, "background-indexer", 92.0),
+            mk_proc(400_100, "zsh", 75.0),
+            mk_proc(400_200, "pipewire", 85.0),
+            mk_proc(400_201, "Hyprland", 85.0),
+            mk_proc(400_300, "foreground-ide", 90.0),
+            mk_proc(400_301, "custom-daw", 88.0),
+            mk_proc(400_400, "background-indexer", 92.0),
         ];
-        let protected = vec![0, 1, 100];
+        let protected = vec![0, 1, 400_100];
         let mut tracker = ProBalanceTracker::new();
         let t0 = Utc::now();
 
         // Initial sample starts sustained window -> 0 candidates yet.
         let c0 = evaluate_probalance_candidates_at(
             &procs,
-            Some(300),
+            Some(400_300),
             &protected,
             &policy,
             &mut tracker,
@@ -465,14 +446,14 @@ mod tests {
         // After sustained_secs -> only background-indexer qualifies, with nice=19.
         let c1 = evaluate_probalance_candidates_at(
             &procs,
-            Some(300),
+            Some(400_300),
             &protected,
             &policy,
             &mut tracker,
             t0 + Duration::seconds(12),
         );
         assert_eq!(c1.len(), 1);
-        assert_eq!(c1[0].pid, 400);
+        assert_eq!(c1[0].pid, 400_400);
         assert_eq!(c1[0].target_nice, 19);
 
         // Disabled policy yields empty.
@@ -481,7 +462,7 @@ mod tests {
         assert!(
             evaluate_probalance_candidates_at(
                 &procs,
-                Some(300),
+                Some(400_300),
                 &protected,
                 &disabled,
                 &mut tracker,
@@ -504,15 +485,15 @@ mod tests {
         let mut tracker = ProBalanceTracker::new();
         let t0 = Utc::now();
 
-        let p1 = vec![mk_proc(900, "worker-a", 80.0)];
+        let p1 = vec![mk_proc(400_900, "worker-a", 80.0)];
         assert!(
             evaluate_probalance_candidates_at(&p1, None, &[], &policy, &mut tracker, t0).is_empty()
         );
-        tracker.restrained_nice.insert((900, 100), 12);
-        assert_eq!(tracker.recorded_nice(900), Some(12));
+        tracker.restrained_nice.insert((400_900, 100), 12);
+        assert_eq!(tracker.recorded_nice(400_900), Some(12));
 
-        // Simulate PID 900 reused for a brand-new process with the same binary name but newer start_time_secs.
-        let mut new_proc = mk_proc(900, "worker-a", 85.0);
+        // Simulate PID reused for a brand-new process with the same binary name but newer start_time_secs.
+        let mut new_proc = mk_proc(400_900, "worker-a", 85.0);
         new_proc.start_time_secs = 250;
         let p2 = vec![new_proc];
         assert!(
@@ -528,9 +509,15 @@ mod tests {
             "reused PID with different start_time_secs must reset sustained hog_since window"
         );
         assert_eq!(
-            tracker.recorded_nice(900),
+            tracker.recorded_nice(400_900),
             None,
             "reused PID must NOT inherit prior process's restrained_nice"
         );
+    }
+
+    #[test]
+    fn synthetic_pid_1_with_mismatched_identity_is_not_treated_as_live_os_realtime() {
+        let mismatch = mk_proc(1, "synthetic-not-init-or-launchd", 90.0);
+        assert!(!is_live_os_realtime(&mismatch));
     }
 }

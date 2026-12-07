@@ -287,25 +287,25 @@ fn app_sleep_and_probalance_refuse_protected_pids_critical_targets_and_priority_
     let db = StorageDb::open(&tmp.path().join("sleep.db")).unwrap();
     let critical_procs = vec![
         mk_proc(1, None, "systemd", 10.0),
-        mk_proc(100, Some(1), "dbus-daemon", 10.0),
-        mk_proc(200, Some(1), "Hyprland", 80.0),
-        mk_proc(201, Some(1), "sway", 80.0),
-        mk_proc(202, Some(1), "kwin_wayland", 80.0),
-        mk_proc(203, Some(1), "gnome-shell", 80.0),
-        mk_proc(204, Some(1), "pipewire", 80.0),
-        mk_proc(205, Some(1), "wireplumber", 80.0),
-        mk_proc(206, Some(1), "pulseaudio", 80.0),
-        mk_proc(207, Some(1), "coreaudiod", 80.0),
-        mk_proc(208, Some(1), "WindowServer", 80.0),
-        mk_proc(209, Some(1), "dwm.exe", 80.0),
-        mk_proc(210, Some(1), "csrss.exe", 80.0),
-        mk_proc(300, Some(1), "fg-app", 95.0),
-        mk_proc(400, Some(1), "bg-hog", 90.0),
+        mk_proc(400_100, Some(1), "dbus-daemon", 10.0),
+        mk_proc(400_200, Some(1), "Hyprland", 80.0),
+        mk_proc(400_201, Some(1), "sway", 80.0),
+        mk_proc(400_202, Some(1), "kwin_wayland", 80.0),
+        mk_proc(400_203, Some(1), "gnome-shell", 80.0),
+        mk_proc(400_204, Some(1), "pipewire", 80.0),
+        mk_proc(400_205, Some(1), "wireplumber", 80.0),
+        mk_proc(400_206, Some(1), "pulseaudio", 80.0),
+        mk_proc(400_207, Some(1), "coreaudiod", 80.0),
+        mk_proc(400_208, Some(1), "WindowServer", 80.0),
+        mk_proc(400_209, Some(1), "dwm.exe", 80.0),
+        mk_proc(400_210, Some(1), "csrss.exe", 80.0),
+        mk_proc(400_300, Some(1), "fg-app", 95.0),
+        mk_proc(400_400, Some(1), "bg-hog", 90.0),
     ];
-    let mock = MockProcessBackend::new(critical_procs.clone(), 999);
+    let mock = MockProcessBackend::new(critical_procs.clone(), 400_999);
 
     for p in &critical_procs {
-        if p.pid <= 210 {
+        if p.pid == 1 || p.pid <= 400_210 {
             assert!(
                 ensure_not_critical_sleep_target(p).is_err(),
                 "expected critical sleep refusal for {}",
@@ -375,7 +375,7 @@ fn app_sleep_and_probalance_refuse_protected_pids_critical_targets_and_priority_
 
     // Realtime scheduling refusal in validate_unprivileged_renice
     let rt_err =
-        validate_unprivileged_renice(&mk_proc(500, Some(1), "worker", 90.0), &[], 0, 10, true)
+        validate_unprivileged_renice(&mk_proc(400_500, Some(1), "worker", 90.0), &[], 0, 10, true)
             .expect_err("realtime process must be refused");
     assert!(matches!(rt_err, PlatformError::ProtectedProcess { .. }));
 
@@ -394,7 +394,7 @@ fn app_sleep_and_probalance_refuse_protected_pids_critical_targets_and_priority_
     let t0 = Utc::now();
     let _ = evaluate_probalance_candidates_at(
         &critical_procs,
-        Some(300),
+        Some(400_300),
         &[0, 1],
         &policy,
         &mut tracker,
@@ -402,14 +402,14 @@ fn app_sleep_and_probalance_refuse_protected_pids_critical_targets_and_priority_
     );
     let cands = evaluate_probalance_candidates_at(
         &critical_procs,
-        Some(300),
+        Some(400_300),
         &[0, 1],
         &policy,
         &mut tracker,
         t0 + ChronoDuration::seconds(10),
     );
     assert_eq!(cands.len(), 1);
-    assert_eq!(cands[0].pid, 400);
+    assert_eq!(cands[0].pid, 400_400);
     assert_eq!(cands[0].target_nice, 5);
 }
 

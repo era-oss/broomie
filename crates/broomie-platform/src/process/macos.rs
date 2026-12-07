@@ -409,6 +409,72 @@ mod native {
         false
     }
 
+    pub fn matches_live_process_identity(proc_info: &ProcessInfo) -> bool {
+        let Ok(raw_pid) = i32::try_from(proc_info.pid) else {
+            return false;
+        };
+        if raw_pid <= 0 {
+            return false;
+        }
+
+        let mut bsd_info: libc::proc_bsdinfo =
+            // SAFETY: `proc_bsdinfo` is a C POD struct valid when zero-initialized.
+            unsafe { std::mem::zeroed() };
+        let bsd_size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(i32::MAX);
+        // SAFETY: `bsd_info` is writable for `bsd_size` bytes.
+        let bsd_ret = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut bsd_info as *mut libc::proc_bsdinfo).cast(),
+                bsd_size,
+            )
+        };
+        if bsd_ret == bsd_size {
+            if bsd_info.pbi_start_tvsec > 0
+                && proc_info.start_time_secs > 0
+                && bsd_info.pbi_start_tvsec.abs_diff(proc_info.start_time_secs) > 2
+            {
+                return false;
+            }
+            let live_name = c_char_array_to_string(&bsd_info.pbi_name);
+            let live_comm = c_char_array_to_string(&bsd_info.pbi_comm);
+            let any_name = !live_name.is_empty() || !live_comm.is_empty();
+            if any_name
+                && !crate::process::live_process_name_matches(&proc_info.name, &live_name)
+                && !crate::process::live_process_name_matches(&proc_info.name, &live_comm)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        let mut name_buf: [libc::c_char; 64] = [0; 64];
+        let buf_len = u32::try_from(name_buf.len()).unwrap_or(64);
+        // SAFETY: `name_buf` is writable for `buf_len` bytes.
+        let name_ret = unsafe { libc::proc_name(raw_pid, name_buf.as_mut_ptr().cast(), buf_len) };
+        if name_ret > 0 {
+            let live_name = c_char_array_to_string(&name_buf);
+            if !live_name.is_empty()
+                && !crate::process::live_process_name_matches(&proc_info.name, &live_name)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn c_char_array_to_string(buf: &[libc::c_char]) -> String {
+        let bytes: Vec<u8> = buf
+            .iter()
+            .copied()
+            .take_while(|&ch| ch != 0)
+            .map(|ch| ch.to_ne_bytes()[0])
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
     pub fn send_signal(pid: u32, signal: SignalKind) -> Result<(), PlatformError> {
         let raw_pid = i32::try_from(pid).map_err(|_| PlatformError::SignalFailed {
             pid,
@@ -475,7 +541,8 @@ mod native {
 pub use native::{
     inspect_process_light, inspect_process_light_with_system, is_process_alive,
     is_realtime_scheduled, list_processes, list_processes_light, list_processes_light_with_system,
-    list_processes_with_system, request_graceful_app_quit, send_signal, send_signal_pgid,
+    list_processes_with_system, matches_live_process_identity, request_graceful_app_quit,
+    send_signal, send_signal_pgid,
 };
 
 #[cfg(all(test, unix))]

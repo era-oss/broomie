@@ -63,8 +63,9 @@ pub use process::{
     ProcessInspector, ProcessSignaler, ProcessStatus, SignalKind, SysProcessBackend,
     classify_windows_app_group, compute_protected_ancestors, ensure_not_critical_sleep_target,
     extract_macos_app_bundle_name, is_critical_session_process, is_critical_sleep_target,
-    is_process_realtime_scheduled, lower_process_priority_unprivileged, parse_linux_cgroup_v2,
-    parse_macos_bundle_group, resolve_process_app_group, validate_unprivileged_renice,
+    is_live_process_realtime_scheduled, is_process_realtime_scheduled,
+    lower_process_priority_unprivileged, parse_linux_cgroup_v2, parse_macos_bundle_group,
+    resolve_process_app_group, validate_unprivileged_renice,
 };
 pub use trust::{
     BinaryTrustInfo, Sha256, TrustStatus, VolumeSanitizationProfile, normalize_usrmerge_path,

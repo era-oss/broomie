@@ -346,46 +346,60 @@ fn probalance_enforces_safety_exemptions_clamped_nice_and_dry_run_pass() {
 
     let procs = vec![
         mk_proc(1, "systemd", None, 95.0, 1000),
-        mk_proc(50, "pipewire", None, 95.0, 1000),
-        mk_proc(51, "sway", None, 95.0, 1000),
-        mk_proc(52, "coreaudiod", None, 95.0, 1000),
-        mk_proc(53, "my-editor", None, 95.0, 1000),
-        mk_proc(54, "foreground-game", None, 95.0, 1000),
-        mk_proc(900, "heavy-compiler", None, 75.0, 1000),
+        mk_proc(400_050, "pipewire", None, 95.0, 1000),
+        mk_proc(400_051, "sway", None, 95.0, 1000),
+        mk_proc(400_052, "coreaudiod", None, 95.0, 1000),
+        mk_proc(400_053, "my-editor", None, 95.0, 1000),
+        mk_proc(400_054, "foreground-game", None, 95.0, 1000),
+        mk_proc(400_900, "heavy-compiler", None, 75.0, 1000),
     ];
 
-    let protected = vec![0, 1, 999];
+    let protected = vec![0, 1, 400_999];
     let mut tracker = ProBalanceTracker::new();
     let t0 = Utc::now();
 
     assert!(
-        evaluate_probalance_candidates_at(&procs, Some(54), &protected, &policy, &mut tracker, t0)
-            .is_empty()
+        evaluate_probalance_candidates_at(
+            &procs,
+            Some(400_054),
+            &protected,
+            &policy,
+            &mut tracker,
+            t0
+        )
+        .is_empty()
     );
 
     let cands = evaluate_probalance_candidates_at(
         &procs,
-        Some(54),
+        Some(400_054),
         &protected,
         &policy,
         &mut tracker,
         t0 + Duration::seconds(20),
     );
     assert_eq!(cands.len(), 1);
-    assert_eq!(cands[0].pid, 900);
+    assert_eq!(cands[0].pid, 400_900);
     assert_eq!(cands[0].target_nice, 5);
 
     // Dry-run pass reports outcome without signaling OS processes.
     let mut tracker2 = ProBalanceTracker::new();
     let _ = evaluate_probalance_candidates_at(
         &procs,
-        Some(54),
+        Some(400_054),
         &protected,
         &policy,
         &mut tracker2,
         Utc::now() - Duration::seconds(30),
     );
-    let report = run_probalance_pass(&procs, Some(54), &protected, &policy, &mut tracker2, true);
+    let report = run_probalance_pass(
+        &procs,
+        Some(400_054),
+        &protected,
+        &policy,
+        &mut tracker2,
+        true,
+    );
     assert!(report.dry_run);
     assert_eq!(report.candidates.len(), 1);
     assert_eq!(report.outcomes.len(), 1);
