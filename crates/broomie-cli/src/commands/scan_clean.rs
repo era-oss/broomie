@@ -972,51 +972,123 @@ pub(crate) fn evaluate_dry_run_with_safety(
                 | CleanMethod::SqliteDomainPrune { .. }
         );
         if needs_path_validation {
-            match guard.validate_path(&item.path, item.allowed_root.as_deref()) {
-                Ok(()) => {}
-                Err(SafetyError::Io { ref source, .. })
-                    if source.kind() == std::io::ErrorKind::NotFound =>
+            // In synthetic `MockCoreBackend` environments (`!paths.home.exists()`), mock items
+            // use virtual POSIX paths under `paths.home` (e.g. `/home/mock-user/...`). On macOS
+            // `/home` symlinks into `/System/Volumes/Data/home`, so host-resolving nonexistent
+            // synthetic children triggers false `/System` blocks. Enforce protected-path,
+            // whitelist, traversal, and lexical `allowed_root` checks without resolving host
+            // root symlinks when both `paths.home` and `item.path` are virtual/absent.
+            let is_virtual_mock_target = is_synthetic_mock_env
+                && item.path.starts_with(&paths.home)
+                && std::fs::symlink_metadata(&item.path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+
+            if is_virtual_mock_target {
+                let path_str = item.path.to_string_lossy();
+                let has_parent_traversal = item
+                    .path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir));
+                let has_nul = item.path.as_os_str().is_empty() || path_str.contains('\0');
+                let safety_err = if guard.is_protected_path(&item.path) {
+                    Some(SafetyError::ProtectedPath {
+                        path: item.path.clone(),
+                        reason: "matches protected OS, home, credential, .git, or .env path"
+                            .to_string(),
+                    })
+                } else if guard.is_whitelisted_path(&item.path) {
+                    Some(SafetyError::ProtectedPath {
+                        path: item.path.clone(),
+                        reason: "matches user whitelist entry in <config_dir>/whitelist"
+                            .to_string(),
+                    })
+                } else if has_nul || has_parent_traversal {
+                    Some(SafetyError::InvalidPath {
+                        path: item.path.clone(),
+                        reason: "synthetic path contains invalid or parent-traversal component"
+                            .to_string(),
+                    })
+                } else if let Some(root) = item.allowed_root.as_deref()
+                    && !item.path.starts_with(root)
                 {
-                    if !is_synthetic_mock_env {
-                        skipped_count += 1;
-                        outcomes.push(CleanItemOutcome {
-                            item_id: item.id,
-                            path: item.path,
-                            size_bytes: item.size_bytes,
-                            outcome: "Skipped".to_string(),
-                            error: Some(
-                                "Target no longer exists (vanished after scan)".to_string(),
-                            ),
-                        });
-                        continue;
-                    }
-                }
-                Err(
-                    err @ (SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }),
-                ) => {
+                    Some(SafetyError::SymlinkEscape {
+                        path: item.path.clone(),
+                        target: item.path.clone(),
+                        allowed_root: root.to_path_buf(),
+                    })
+                } else {
+                    None
+                };
+                if let Some(err) = safety_err {
+                    let is_hard_safety = matches!(
+                        err,
+                        SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }
+                    );
                     failed_count += 1;
                     outcomes.push(CleanItemOutcome {
                         item_id: item.id,
                         path: item.path,
                         size_bytes: item.size_bytes,
                         outcome: "Failed".to_string(),
-                        error: Some(format!("safety violation: {err}")),
+                        error: Some(if is_hard_safety {
+                            format!("safety violation: {err}")
+                        } else {
+                            err.to_string()
+                        }),
                     });
-                    if first_safety_violation.is_none() {
+                    if is_hard_safety && first_safety_violation.is_none() {
                         first_safety_violation = Some(err);
                     }
                     continue;
                 }
-                Err(err) => {
-                    failed_count += 1;
-                    outcomes.push(CleanItemOutcome {
-                        item_id: item.id,
-                        path: item.path,
-                        size_bytes: item.size_bytes,
-                        outcome: "Failed".to_string(),
-                        error: Some(err.to_string()),
-                    });
-                    continue;
+            } else {
+                match guard.validate_path(&item.path, item.allowed_root.as_deref()) {
+                    Ok(()) => {}
+                    Err(SafetyError::Io { ref source, .. })
+                        if source.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        if !is_synthetic_mock_env {
+                            skipped_count += 1;
+                            outcomes.push(CleanItemOutcome {
+                                item_id: item.id,
+                                path: item.path,
+                                size_bytes: item.size_bytes,
+                                outcome: "Skipped".to_string(),
+                                error: Some(
+                                    "Target no longer exists (vanished after scan)".to_string(),
+                                ),
+                            });
+                            continue;
+                        }
+                    }
+                    Err(
+                        err @ (SafetyError::ProtectedPath { .. }
+                        | SafetyError::SymlinkEscape { .. }),
+                    ) => {
+                        failed_count += 1;
+                        outcomes.push(CleanItemOutcome {
+                            item_id: item.id,
+                            path: item.path,
+                            size_bytes: item.size_bytes,
+                            outcome: "Failed".to_string(),
+                            error: Some(format!("safety violation: {err}")),
+                        });
+                        if first_safety_violation.is_none() {
+                            first_safety_violation = Some(err);
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        failed_count += 1;
+                        outcomes.push(CleanItemOutcome {
+                            item_id: item.id,
+                            path: item.path,
+                            size_bytes: item.size_bytes,
+                            outcome: "Failed".to_string(),
+                            error: Some(err.to_string()),
+                        });
+                        continue;
+                    }
                 }
             }
         }

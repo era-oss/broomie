@@ -737,10 +737,17 @@ fn worktree_shared_dependency_clusters_and_worktrunk_create_prune_plans() {
         assert_eq!(cluster.members.len(), 3);
         assert!(cluster.has_blocked_members);
 
+        let same_wt = |a: &Path, b: &Path| -> bool {
+            a == b
+                || match (fs::canonicalize(a), fs::canonicalize(b)) {
+                    (Ok(ca), Ok(cb)) => ca == cb,
+                    _ => false,
+                }
+        };
         let busy_member = cluster
             .members
             .iter()
-            .find(|m| m.worktree_path == wt_busy_path)
+            .find(|m| same_wt(&m.worktree_path, &wt_busy_path))
             .expect("busy member");
         assert!(!busy_member.is_safe_to_dedupe);
         assert_eq!(busy_member.active_pids, vec![7777]);
@@ -749,7 +756,7 @@ fn worktree_shared_dependency_clusters_and_worktrunk_create_prune_plans() {
         let clean_member = cluster
             .members
             .iter()
-            .find(|m| m.worktree_path == wt_clean_path)
+            .find(|m| same_wt(&m.worktree_path, &wt_clean_path))
             .expect("clean member");
         assert!(!clean_member.is_safe_to_dedupe);
         assert!(clean_member.has_git_index_lock);
@@ -774,10 +781,17 @@ fn worktree_shared_dependency_clusters_and_worktrunk_create_prune_plans() {
     assert_eq!(prune_plan.prunable_count, 1);
     assert_eq!(prune_plan.protected_count, 1);
 
+    let same_wt = |a: &Path, b: &Path| -> bool {
+        a == b
+            || match (fs::canonicalize(a), fs::canonicalize(b)) {
+                (Ok(ca), Ok(cb)) => ca == cb,
+                _ => false,
+            }
+    };
     let clean_decision = prune_plan
         .candidates
         .iter()
-        .find(|d| d.worktree.worktree_path == wt_clean_path)
+        .find(|d| same_wt(&d.worktree.worktree_path, &wt_clean_path))
         .expect("clean decision");
     assert!(clean_decision.prune_eligible);
     assert!(clean_decision.protection_reasons.is_empty());
@@ -785,7 +799,7 @@ fn worktree_shared_dependency_clusters_and_worktrunk_create_prune_plans() {
     let busy_decision = prune_plan
         .candidates
         .iter()
-        .find(|d| d.worktree.worktree_path == wt_busy_path)
+        .find(|d| same_wt(&d.worktree.worktree_path, &wt_busy_path))
         .expect("busy decision");
     assert!(!busy_decision.prune_eligible);
     assert!(

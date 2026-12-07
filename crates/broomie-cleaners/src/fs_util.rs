@@ -1665,28 +1665,40 @@ pub(crate) struct ProtectedScanContext {
 
 const MAX_PROTECTED_SCAN_CONTEXT_CACHE: usize = 32;
 
-static PROTECTED_SCAN_CONTEXT_CACHE: OnceLock<RwLock<HashMap<PathBuf, Arc<ProtectedScanContext>>>> =
-    OnceLock::new();
+type ProtectedScanContextCacheKey = (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf);
+type ProtectedScanContextMap =
+    RwLock<HashMap<ProtectedScanContextCacheKey, Arc<ProtectedScanContext>>>;
 
-/// Returns a shared, per-`paths.home` cached [`ProtectedScanContext`] so cleaner modules (such as
+static PROTECTED_SCAN_CONTEXT_CACHE: OnceLock<ProtectedScanContextMap> = OnceLock::new();
+
+fn protected_scan_context_cache_key(paths: &StandardPaths) -> ProtectedScanContextCacheKey {
+    (
+        paths.home.clone(),
+        paths.cache_dir.clone(),
+        paths.data_dir.clone(),
+        paths.state_dir.clone(),
+        paths.config_dir.clone(),
+    )
+}
+
+/// Returns a shared, per-`StandardPaths` cached [`ProtectedScanContext`] so cleaner modules (such as
 /// `dev/python.rs` calling `scan_dev_targets` 8 times) do not repeatedly `canonicalize()` roots.
 pub(crate) fn shared_protected_scan_context(paths: &StandardPaths) -> Arc<ProtectedScanContext> {
     let cache = PROTECTED_SCAN_CONTEXT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Ok(read_guard) = cache.read()
-        && let Some(hit) = read_guard.get(&paths.home)
-    {
-        return Arc::clone(hit);
+    let key = protected_scan_context_cache_key(paths);
+    if let Some(hit) = cache.read().ok().and_then(|g| g.get(&key).cloned()) {
+        return hit;
     }
 
     let built = Arc::new(ProtectedScanContext::for_paths(paths));
     if let Ok(mut write_guard) = cache.write() {
-        if let Some(hit) = write_guard.get(&paths.home) {
+        if let Some(hit) = write_guard.get(&key) {
             return Arc::clone(hit);
         }
         if write_guard.len() >= MAX_PROTECTED_SCAN_CONTEXT_CACHE {
             write_guard.clear();
         }
-        write_guard.insert(paths.home.clone(), Arc::clone(&built));
+        write_guard.insert(key, Arc::clone(&built));
     }
     built
 }
@@ -1732,13 +1744,21 @@ impl ProtectedScanContext {
         let mut home_norm_lower = None;
         let mut canon_home_norm_lower = None;
         let strip_win = cfg!(windows);
+        let mut expanded_ephemeral_cache_roots =
+            Vec::with_capacity(ephemeral_cache_roots.len() * 2);
         let mut ephemeral_root_segments = Vec::new();
         for root in &ephemeral_cache_roots {
+            if !expanded_ephemeral_cache_roots.contains(root) {
+                expanded_ephemeral_cache_roots.push(root.clone());
+            }
             let segs = normal_path_segments(root, strip_win);
             if !segs.is_empty() && !ephemeral_root_segments.contains(&segs) {
                 ephemeral_root_segments.push(segs);
             }
             if let Ok(canon) = std::fs::canonicalize(root) {
+                if !expanded_ephemeral_cache_roots.contains(&canon) {
+                    expanded_ephemeral_cache_roots.push(canon.clone());
+                }
                 let canon_segs = normal_path_segments(&canon, strip_win);
                 if !canon_segs.is_empty() && !ephemeral_root_segments.contains(&canon_segs) {
                     ephemeral_root_segments.push(canon_segs);
@@ -1816,7 +1836,7 @@ impl ProtectedScanContext {
             exact_protected,
             prefix_protected,
             win_prefix_protected,
-            ephemeral_cache_roots,
+            ephemeral_cache_roots: expanded_ephemeral_cache_roots,
             ephemeral_root_segments,
             home_prefix_segments,
             home_norm_lower,
@@ -3067,27 +3087,54 @@ impl CompiledExcludes {
                     || (pat_norm.len() >= 2
                         && pat_norm.as_bytes()[0].is_ascii_alphabetic()
                         && pat_norm.as_bytes()[1] == b':');
-                let trimmed_norm = if pat_norm.len() > 1 {
-                    pat_norm.trim_end_matches('/')
-                } else {
-                    pat_norm.as_str()
+                let push_plain = |plain: &mut Vec<PlainExclude>, candidate: &str| {
+                    let trimmed_norm = if candidate.len() > 1 {
+                        candidate.trim_end_matches('/')
+                    } else {
+                        candidate
+                    };
+                    if trimmed_norm.is_empty() {
+                        return;
+                    }
+                    let cmp_norm = if case_insensitive {
+                        trimmed_norm.to_ascii_lowercase()
+                    } else {
+                        trimmed_norm.to_string()
+                    };
+                    if plain
+                        .iter()
+                        .any(|e| e.is_anchored == is_anchored && e.cmp_norm == cmp_norm)
+                    {
+                        return;
+                    }
+                    let segs: Vec<String> = cmp_norm
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    plain.push(PlainExclude {
+                        raw_path: PathBuf::from(candidate),
+                        cmp_norm,
+                        segs,
+                        is_anchored,
+                    });
                 };
-                let cmp_norm = if case_insensitive {
-                    trimmed_norm.to_ascii_lowercase()
-                } else {
-                    trimmed_norm.to_string()
-                };
-                let segs: Vec<String> = cmp_norm
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                plain.push(PlainExclude {
-                    raw_path: PathBuf::from(pat),
-                    cmp_norm,
-                    segs,
-                    is_anchored,
-                });
+
+                push_plain(&mut plain, &pat_norm);
+                if is_anchored && !pat_norm.split('/').any(|s| s == "..") {
+                    let canon = canonicalize_with_existing_prefix(Path::new(&pat_norm));
+                    let canon_norm =
+                        strip_windows_verbatim_prefix(&canon.to_string_lossy()).replace('\\', "/");
+                    push_plain(&mut plain, &canon_norm);
+                    #[cfg(target_os = "macos")]
+                    for prefix in ["/private/var/", "/private/tmp/", "/private/etc/"] {
+                        if let Some(rest) = canon_norm.strip_prefix("/private")
+                            && canon_norm.starts_with(prefix)
+                        {
+                            push_plain(&mut plain, rest);
+                        }
+                    }
+                }
             }
         }
 

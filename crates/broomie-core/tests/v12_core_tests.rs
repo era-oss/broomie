@@ -143,14 +143,14 @@ async fn flight_recorder_captures_isolated_vault_and_rewinds_with_cwd_containmen
     let workspace = paths.home.join("project");
     let outside_secret = paths.home.join("outside_secret.txt");
     fs::create_dir_all(&workspace).expect("create workspace");
-    let tracked_file = workspace.join("src_main.rs");
+    let canonical_ws = fs::canonicalize(&workspace).expect("canon ws");
+    let tracked_file = canonical_ws.join("src_main.rs");
     fs::write(&tracked_file, b"fn main() { println!(\"original\"); }\n").expect("write original");
     fs::write(&outside_secret, b"DO_NOT_OVERWRITE").expect("write outside secret");
 
     let backend = RealCoreBackend::new_with_paths(paths.clone()).expect("rw backend");
 
     // Seed a synthetic high-autonomy flight session checkpointing `workspace` via flight_vault.
-    let canonical_ws = fs::canonicalize(&workspace).expect("canon ws");
     let flight_vault_root = paths.data_dir.join("flight_vault");
     fs::create_dir_all(&flight_vault_root).expect("create flight_vault");
 

@@ -260,12 +260,25 @@ impl SafetyGuard {
         let win_prefix_protected =
             collect_windows_protected_prefixes_with(|var| std::env::var_os(var));
 
-        let ephemeral_cache_roots = collect_ephemeral_cache_roots(paths);
-        let ephemeral_root_segments = ephemeral_cache_roots
-            .iter()
-            .map(|p| normal_segments(p))
-            .filter(|segs| !segs.is_empty())
-            .collect();
+        let raw_ephemeral_roots = collect_ephemeral_cache_roots(paths);
+        let mut ephemeral_cache_roots = Vec::with_capacity(raw_ephemeral_roots.len() * 2);
+        for root in raw_ephemeral_roots {
+            if !ephemeral_cache_roots.contains(&root) {
+                ephemeral_cache_roots.push(root.clone());
+            }
+            if let Ok(canon) = std::fs::canonicalize(&root)
+                && !ephemeral_cache_roots.contains(&canon)
+            {
+                ephemeral_cache_roots.push(canon);
+            }
+        }
+        let mut ephemeral_root_segments = Vec::new();
+        for root in &ephemeral_cache_roots {
+            let segs = normal_segments(root);
+            if !segs.is_empty() && !ephemeral_root_segments.contains(&segs) {
+                ephemeral_root_segments.push(segs);
+            }
+        }
         let mut home_prefix_segments = Vec::new();
         let home_segs = normal_segments(&home_norm);
         if !home_segs.is_empty() {

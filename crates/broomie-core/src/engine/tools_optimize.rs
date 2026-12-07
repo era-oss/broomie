@@ -4701,6 +4701,7 @@ fn build_helper_install_plan(
             }
 
             let unit_dst = format!("/etc/systemd/system/{SYSTEMD_HELPER_UNIT_NAME}");
+            #[cfg(target_os = "linux")]
             verify_unix_existing_ancestors_trusted(Path::new(&unit_dst))
                 .map_err(BroomieError::Other)?;
 
@@ -4749,6 +4750,7 @@ fn build_helper_install_plan(
             }
 
             let plist_dst = format!("/Library/LaunchDaemons/{MACOS_HELPER_LABEL}.plist");
+            #[cfg(target_os = "macos")]
             verify_unix_existing_ancestors_trusted(Path::new(&plist_dst))
                 .map_err(BroomieError::Other)?;
 

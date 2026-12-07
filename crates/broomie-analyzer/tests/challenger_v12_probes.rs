@@ -174,16 +174,19 @@ fn challenger_worktree_reflink_1byte_diff_zero_hardlinks_cargo_lock_and_provenan
     // Verify Space Lens provenance flag `REFLINK_RECLAIMABLE`.
     let cancel = CancellationToken::new();
     let (_tree, extras) = scan_disk_tree_full(ws, None, &cancel, None).unwrap();
-    let wt_a_canon = fs::canonicalize(&wt_a).unwrap_or(wt_a);
+    let wt_a_canon = fs::canonicalize(&wt_a).unwrap_or_else(|_| wt_a.clone());
     for dep in ["node_modules", ".venv", "target"] {
-        let p = wt_a_canon.join(dep);
+        let p_canon = wt_a_canon.join(dep);
+        let p_raw = wt_a.join(dep);
         assert!(
             extras
                 .provenance_by_path
-                .get(&p)
+                .get(&p_canon)
+                .or_else(|| extras.provenance_by_path.get(&p_raw))
                 .is_some_and(|f| f.contains(NodeProvenanceFlags::REFLINK_RECLAIMABLE)),
-            "missing REFLINK_RECLAIMABLE on {}",
-            p.display()
+            "missing REFLINK_RECLAIMABLE on {} (raw {})",
+            p_canon.display(),
+            p_raw.display()
         );
     }
 }

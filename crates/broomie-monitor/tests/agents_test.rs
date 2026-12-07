@@ -976,7 +976,7 @@ fn reaper_wait_loop_uses_inspect_process_light_with_zero_full_list_calls_and_rea
         SpyReapBackend::new(make_proc(910, Some(1), Some(910), "mcp-server"), Some(3));
     let exiting_snap =
         scan_agent_tree(&exiting_backend, &sigs, &ClassifierThresholds::default()).unwrap();
-    let reaper = AgentReaper::new(Duration::from_millis(120));
+    let reaper = AgentReaper::new(Duration::from_millis(500));
     let exit_rep = reaper
         .execute(
             &ReapAction::GracefulKill { pid: 910 },

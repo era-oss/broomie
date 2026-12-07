@@ -15,8 +15,8 @@ use crate::model::{
     SnapshotInfo, SnapshotProvider,
 };
 use crate::safety::{
-    available_space_bytes, create_dir_all_nofollow, portable_name, validate_relative_subpath,
-    validate_safe_restore_target, write_atomic_noclobber,
+    available_space_bytes, canonicalize_safe_restore_prefix, create_dir_all_nofollow,
+    portable_name, validate_relative_subpath, validate_safe_restore_target, write_atomic_noclobber,
 };
 
 /// Discovers read-only snapshots on the current OS without mutating any mounts.
@@ -713,6 +713,7 @@ pub fn restore_snapshot_items(
     forbidden_prefixes: &[PathBuf],
 ) -> Result<RecoveryExportSummary, RecoveryError> {
     let safe_dest = validate_safe_restore_target(dest_dir, forbidden_prefixes)?;
+    let safe_dest = canonicalize_safe_restore_prefix(&safe_dest)?;
     let (canon_root, is_vss) = resolve_snapshot_root(snapshot_root)?;
 
     let mut summary = RecoveryExportSummary {

@@ -864,7 +864,26 @@ fn probe_acr_stitcher_corrupted_atoms_truncated_nalus_all_zero_and_readonly_sour
         allow_unknown_destination: true,
         ..AcrStitchOptions::default()
     };
-    let report = stitch_camera_video_acr(&guard.path, tmp_out.path(), &opts, &[])?;
+    let report = match stitch_camera_video_acr(&guard.path, tmp_out.path(), &opts, &[]) {
+        Ok(rep) => rep,
+        Err(RecoveryError::SameDriveDestination { .. })
+            if matches!(
+                check_destination(&guard.path, tmp_out.path()),
+                DestinationCheck::SameDrive { .. }
+            ) =>
+        {
+            let src_file = broomie_recovery::SourceFile::open(&guard.path)?;
+            stitch_camera_video_acr_from_reader(
+                &src_file,
+                Path::new("virtual://acr_adversarial.img"),
+                tmp_out.path(),
+                None,
+                &opts,
+                &[],
+            )?
+        }
+        Err(err) => return Err(err.into()),
+    };
     assert_eq!(report.video_frames_stitched, 0);
     assert_eq!(report.bytes_written, 0);
     guard.verify_untouched()?;

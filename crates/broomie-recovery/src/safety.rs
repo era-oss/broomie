@@ -668,3 +668,25 @@ pub(crate) fn create_dir_all_nofollow(target: &Path) -> Result<(), RecoveryError
     }
     Ok(())
 }
+
+/// Resolves the deepest existing ancestor of an already-validated restore target via `canonicalize`
+/// while preserving any not-yet-created trailing directory segments, so standard OS root symlinks
+/// (such as macOS `/var -> /private/var`) do not trip per-component `create_dir_all_nofollow`.
+pub(crate) fn canonicalize_safe_restore_prefix(path: &Path) -> Result<PathBuf, RecoveryError> {
+    let mut existing = path.to_path_buf();
+    let mut tail_segments = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            break;
+        };
+        tail_segments.push(name);
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut resolved = fs::canonicalize(&existing)?;
+    for seg in tail_segments.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(resolved)
+}

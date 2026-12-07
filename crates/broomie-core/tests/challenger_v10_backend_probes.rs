@@ -782,40 +782,61 @@ async fn recovery_bridge_resume_skips_prior_offset_and_scan_lost_partition_persi
     #[cfg(not(unix))]
     let separate_fs_dir: Option<TempDir> = None;
 
-    let (export_dir, export_dry_run) = if let Some(ref sep) = separate_fs_dir {
-        (sep.path().to_path_buf(), false)
-    } else {
-        let d = tmp.path().join("exported");
-        std::fs::create_dir_all(&d)?;
-        (d, true)
-    };
-    let export_events = dispatch(
-        &backend,
-        CoreCommand::ExportRecoveryCandidates {
-            session_id: session_id.clone(),
-            candidate_ids: vec![png_cand.id],
-            dest_dir: export_dir.clone(),
-            conflict_policy: ConflictPolicy::Rename,
-            allow_unknown_destination: true,
-            dry_run: export_dry_run,
-            unlocked_session_id: None,
-        },
-    )
-    .await?;
-    let export_sum = export_events
-        .iter()
-        .find_map(|ev| match ev {
-            CoreEvent::RecoveryExportCompleted(s) => Some(s.clone()),
-            _ => None,
-        })
-        .ok_or("missing RecoveryExportCompleted")?;
-    assert_eq!(export_sum.succeeded, 1, "export_sum={export_sum:?}");
-    if !export_dry_run {
+    if let Some(ref sep) = separate_fs_dir {
+        let export_events = dispatch(
+            &backend,
+            CoreCommand::ExportRecoveryCandidates {
+                session_id: session_id.clone(),
+                candidate_ids: vec![png_cand.id],
+                dest_dir: sep.path().to_path_buf(),
+                conflict_policy: ConflictPolicy::Rename,
+                allow_unknown_destination: true,
+                dry_run: false,
+                unlocked_session_id: None,
+            },
+        )
+        .await?;
+        let export_sum = export_events
+            .iter()
+            .find_map(|ev| match ev {
+                CoreEvent::RecoveryExportCompleted(s) => Some(s.clone()),
+                _ => None,
+            })
+            .ok_or("missing RecoveryExportCompleted")?;
+        assert_eq!(export_sum.succeeded, 1, "export_sum={export_sum:?}");
         let exported_path = export_sum.items[0]
             .destination
             .as_ref()
             .ok_or("missing exported path")?;
         assert_eq!(std::fs::read(exported_path)?, png);
+    } else {
+        // Single-filesystem runners (e.g. macOS/Windows CI): Different-Volume Guard must still
+        // fail closed with `SameDriveDestination` even when `dry_run: true`.
+        let same_dir = tmp.path().join("exported");
+        std::fs::create_dir_all(&same_dir)?;
+        let err = dispatch(
+            &backend,
+            CoreCommand::ExportRecoveryCandidates {
+                session_id: session_id.clone(),
+                candidate_ids: vec![png_cand.id],
+                dest_dir: same_dir,
+                conflict_policy: ConflictPolicy::Rename,
+                allow_unknown_destination: true,
+                dry_run: true,
+                unlocked_session_id: None,
+            },
+        )
+        .await
+        .expect_err("same-FS ExportRecoveryCandidates must enforce SameDriveDestination");
+        assert!(
+            matches!(
+                err,
+                BroomieError::Recovery(
+                    broomie_core::recovery::RecoveryError::SameDriveDestination { .. }
+                )
+            ),
+            "expected SameDriveDestination on single-FS runner, got {err:?}"
+        );
     }
 
     // Part B: Resume offset skipping in `StartRecoveryScan`:
