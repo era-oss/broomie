@@ -5,8 +5,8 @@ use std::path::Path;
 
 use broomie_cleaners::{
     CleanerModule, RuleCleaner, ScanContext, WipeFreeSpaceOptions, transpile_winapp2_ini,
-    validate_winapp2_target_pattern, wipe_free_space, wipe_free_space_with_profile,
-    wipe_free_space_with_progress,
+    validate_winapp2_target_pattern, wipe_free_space, wipe_free_space_with_observer,
+    wipe_free_space_with_profile,
 };
 use broomie_platform::{
     ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile, PrivilegeLevel,
@@ -360,13 +360,8 @@ fn wipe_free_space_caps_cancellation_cleanup_and_ssd_warning() {
     let mid_cancel = CancellationToken::new();
     let mid_cancel_clone = mid_cancel.clone();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let cancel_thread = std::thread::spawn(move || {
-        if rx.blocking_recv().is_some() {
-            mid_cancel_clone.cancel();
-        }
-    });
 
-    let cancelled_report = wipe_free_space_with_progress(
+    let cancelled_report = wipe_free_space_with_observer(
         &WipeFreeSpaceOptions {
             target_dir: wipe_dir.clone(),
             max_bytes: Some(64 * 1024 * 1024),
@@ -374,15 +369,19 @@ fn wipe_free_space_caps_cancellation_cleanup_and_ssd_warning() {
             zero_fill: false,
             dry_run: false,
         },
-        Some(&tx),
+        |progress| {
+            tx.send(progress).expect("send wipe progress");
+            mid_cancel_clone.cancel();
+        },
         &mid_cancel,
     )
     .expect("cancelled wipe");
     drop(tx);
-    cancel_thread.join().expect("join cancel thread");
+    assert!(rx.try_recv().is_ok());
 
     assert!(cancelled_report.aborted_or_cancelled);
     assert!(cancelled_report.cleaned_up_temp_file);
+    assert!(cancelled_report.bytes_written > 0);
     assert!(cancelled_report.bytes_written < 64 * 1024 * 1024);
     assert!(
         !fs::read_dir(&wipe_dir).unwrap().flatten().any(|e| e

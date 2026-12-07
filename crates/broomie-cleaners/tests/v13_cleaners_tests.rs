@@ -10,8 +10,8 @@ use broomie_cleaners::{
     ProjectActivityStatus, ScanContext, WipeFreeSpaceOptions, collect_active_service_working_dirs,
     is_active_service_working_dir_or_cloud_mount, is_cloud_sync_mount_path,
     load_plain_whitelist_file, load_rules, parse_launchd_working_dirs,
-    parse_systemd_service_working_dirs, wipe_free_space, wipe_free_space_with_profile,
-    wipe_free_space_with_progress,
+    parse_systemd_service_working_dirs, wipe_free_space, wipe_free_space_with_observer,
+    wipe_free_space_with_profile,
 };
 use broomie_platform::{
     ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PlatformProfile, PrivilegeLevel,
@@ -508,21 +508,22 @@ fn wipe_free_space_bounds_cancellation_cleanup_and_ssd_warning() {
     let mid_cancel = CancellationToken::new();
     let (tx, mut rx) = mpsc::unbounded_channel::<CleanerProgress>();
     let cancel_trigger = mid_cancel.clone();
-    let stopper = std::thread::spawn(move || {
-        if rx.blocking_recv().is_some() {
+    let mid_report = wipe_free_space_with_observer(
+        &mid_opts,
+        |progress| {
+            tx.send(progress).expect("send wipe progress");
             cancel_trigger.cancel();
-        }
-    });
-    let mid_report = wipe_free_space_with_progress(&mid_opts, Some(&tx), &mid_cancel)
-        .expect("mid-cancelled wipe");
+        },
+        &mid_cancel,
+    )
+    .expect("mid-cancelled wipe");
     drop(tx);
-    stopper.join().expect("join stopper");
+    assert!(rx.try_recv().is_ok());
+    assert!(mid_report.aborted_or_cancelled);
     assert!(mid_report.cleaned_up_temp_file);
+    assert!(mid_report.bytes_written > 0);
+    assert!(mid_report.bytes_written < big_cap);
     assert_no_wipe_temp_files(&target);
-    if mid_report.bytes_written > 0 {
-        assert!(mid_report.aborted_or_cancelled);
-        assert!(mid_report.bytes_written < big_cap);
-    }
 
     // 6. Excessive reserve_free_bytes writes 0 bytes safely.
     let huge_reserve = WipeFreeSpaceOptions {

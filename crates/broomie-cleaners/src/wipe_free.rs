@@ -284,6 +284,19 @@ pub fn wipe_free_space_with_progress(
     wipe_free_space_with_profile(options, &profile, progress_tx, cancel)
 }
 
+/// Variant of [`wipe_free_space`] invoking `on_progress` synchronously after each 1 MiB chunk.
+pub fn wipe_free_space_with_observer<F>(
+    options: &WipeFreeSpaceOptions,
+    on_progress: F,
+    cancel: &CancellationToken,
+) -> Result<WipeFreeSpaceReport, CleanerError>
+where
+    F: FnMut(CleanerProgress),
+{
+    let profile = probe_volume_sanitization_profile(&options.target_dir);
+    wipe_free_space_with_profile_observer(options, &profile, on_progress, cancel)
+}
+
 /// Executes [`wipe_free_space`] against an explicit [`VolumeSanitizationProfile`] (useful for
 /// deterministic testing of SSD/NVMe TRIM & wear warnings across storage backends).
 pub fn wipe_free_space_with_profile(
@@ -292,6 +305,31 @@ pub fn wipe_free_space_with_profile(
     progress_tx: Option<&UnboundedSender<CleanerProgress>>,
     cancel: &CancellationToken,
 ) -> Result<WipeFreeSpaceReport, CleanerError> {
+    wipe_free_space_with_profile_observer(
+        options,
+        volume_profile,
+        |progress| {
+            if let Some(tx) = progress_tx
+                && tx.send(progress).is_err()
+            {
+                tracing::trace!("wipe progress receiver dropped");
+            }
+        },
+        cancel,
+    )
+}
+
+/// Executes [`wipe_free_space`] against an explicit [`VolumeSanitizationProfile`] and synchronous
+/// per-chunk progress callback.
+pub fn wipe_free_space_with_profile_observer<F>(
+    options: &WipeFreeSpaceOptions,
+    volume_profile: &VolumeSanitizationProfile,
+    mut on_progress: F,
+    cancel: &CancellationToken,
+) -> Result<WipeFreeSpaceReport, CleanerError>
+where
+    F: FnMut(CleanerProgress),
+{
     if options.target_dir.as_os_str().is_empty() {
         return Err(CleanerError::InvalidTarget(
             "wipe_free_space target_dir cannot be empty".to_string(),
@@ -413,17 +451,11 @@ pub fn wipe_free_space_with_profile(
                 bytes_written = bytes_written.saturating_add(to_write as u64);
                 bytes_since_space_check = bytes_since_space_check.saturating_add(to_write as u64);
                 live_headroom = live_headroom.saturating_sub(to_write as u64);
-                if let Some(tx) = progress_tx
-                    && tx
-                        .send(CleanerProgress {
-                            module_id: "system.wipe_free".to_string(),
-                            scanned_files: 1,
-                            found_bytes: bytes_written,
-                        })
-                        .is_err()
-                {
-                    tracing::trace!("wipe progress receiver dropped");
-                }
+                on_progress(CleanerProgress {
+                    module_id: "system.wipe_free".to_string(),
+                    scanned_files: 1,
+                    found_bytes: bytes_written,
+                });
             }
             Err(err) if is_disk_full_error(&err) => {
                 aborted_or_cancelled = true;

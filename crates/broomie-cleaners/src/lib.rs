@@ -103,6 +103,7 @@ pub use winapp2::{
 };
 pub use wipe_free::{
     DEFAULT_WIPE_RESERVE_FREE_BYTES, WipeFreeSpaceOptions, WipeFreeSpaceReport,
-    build_ssd_wear_warning, wipe_free_space, wipe_free_space_with_profile,
+    build_ssd_wear_warning, wipe_free_space, wipe_free_space_with_observer,
+    wipe_free_space_with_profile, wipe_free_space_with_profile_observer,
     wipe_free_space_with_progress,
 };

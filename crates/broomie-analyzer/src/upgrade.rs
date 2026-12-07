@@ -3,11 +3,12 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use broomie_platform::{
-    OsKind, PlatformProfile, StandardPaths, is_real_home_dir, run_command_bounded,
+    OsKind, PlatformProfile, StandardPaths, is_real_home_dir, run_command_bounded_os_with_cancel,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,7 @@ use crate::outdated::{
 };
 use crate::uninstaller::extract_plist_string;
 
-const BUNDLE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const BUNDLE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const BUNDLE_PROBE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Discovered macOS `.app` bundle advertising a Sparkle `SUFeedURL` appcast feed.
@@ -1269,12 +1270,15 @@ pub fn export_machine_bundle(
                 if cancel.is_cancelled() {
                     return None;
                 }
-                let out = run_command_bounded(
+                let os_args: Vec<&OsStr> = spec.args.iter().map(OsStr::new).collect();
+                let out = run_command_bounded_os_with_cancel(
                     spec.bin,
-                    spec.args,
+                    &os_args,
                     &[],
+                    None,
                     BUNDLE_PROBE_TIMEOUT,
                     BUNDLE_PROBE_MAX_BYTES,
+                    Some(&|| cancel.is_cancelled()),
                 )
                 .ok()?;
                 if cancel.is_cancelled() || !out.status.success() {
