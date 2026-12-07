@@ -451,7 +451,7 @@ fn v11_wsl_vhdx_compaction_helpers_and_pipeline() {
     .expect_err("non-admin Windows profile must require elevation before wsl --shutdown");
     assert!(matches!(
         priv_err,
-        BroomieError::SafetyViolation(broomie_core::SafetyError::RequiresElevation { .. })
+        BroomieError::SafetyViolation(SafetyError::RequiresElevation { .. })
     ));
     assert_eq!(runner_shutdown_fail.calls.lock().unwrap().len(), 1);
 }
