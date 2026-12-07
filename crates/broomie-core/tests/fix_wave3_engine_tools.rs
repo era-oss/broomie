@@ -15,12 +15,13 @@ use broomie_core::platform::{
 use broomie_core::storage::StorageDb;
 use broomie_core::{
     AutoStartMode, BroomieConfig, CoreBackend, CoreCommand, CoreEvent, CustomDiskActionHook,
-    DeletionMode, PROPOSAL_DEFAULT_TTL_SECS, PROPOSAL_KEY_FILENAME, ProposalVerifyStatus,
-    RealCoreBackend, SIGNATURE_KIND_UNSIGNED_NO_KEY, SafetyGuard, ScanProfile,
-    SignedCleanupProposal, build_cleanup_plan, build_signed_cleanup_proposal,
-    clean_item_from_hygiene_path, ensure_proposal_device_key, load_proposal_device_key,
-    proposal_to_storage_record, verify_signed_cleanup_proposal,
+    DeletionMode, PROPOSAL_DEFAULT_TTL_SECS, ProposalVerifyStatus, RealCoreBackend,
+    SIGNATURE_KIND_UNSIGNED_NO_KEY, SafetyGuard, ScanProfile, SignedCleanupProposal,
+    build_cleanup_plan, build_signed_cleanup_proposal, clean_item_from_hygiene_path,
+    ensure_proposal_device_key, proposal_to_storage_record, verify_signed_cleanup_proposal,
 };
+#[cfg(unix)]
+use broomie_core::{PROPOSAL_KEY_FILENAME, load_proposal_device_key};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;

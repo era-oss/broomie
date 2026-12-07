@@ -13,18 +13,21 @@ use broomie_core::events::{CoreBackend, CoreCommand, CoreEvent, DatasetPackKind}
 use broomie_core::script_emit::{
     ScriptAction, ScriptFormat, emit_script, escape_posix_arg, escape_powershell_arg,
 };
+#[cfg(unix)]
 use broomie_core::sleep_mode::sleep_app;
-use broomie_monitor::{
-    ProBalancePolicy, ProBalanceTracker, evaluate_probalance_candidates_at,
-    validate_trigger_hook_target,
-};
+use broomie_monitor::validate_trigger_hook_target;
+#[cfg(unix)]
+use broomie_monitor::{ProBalancePolicy, ProBalanceTracker, evaluate_probalance_candidates_at};
+#[cfg(unix)]
 use broomie_platform::{
-    MockProcessBackend, PlatformError, ProcessInfo, ProcessSignaler, ProcessStatus, SignalKind,
-    StandardPaths, SysProcessBackend, ensure_not_critical_sleep_target,
-    lower_process_priority_unprivileged, validate_unprivileged_renice,
+    MockProcessBackend, PlatformError, ProcessSignaler, SignalKind, SysProcessBackend,
+    ensure_not_critical_sleep_target, lower_process_priority_unprivileged,
+    validate_unprivileged_renice,
 };
+use broomie_platform::{ProcessInfo, ProcessStatus, StandardPaths};
 use broomie_recovery::ConflictPolicy;
 use broomie_storage::{StorageDb, TriggerRuleRecord};
+#[cfg(unix)]
 use chrono::{Duration as ChronoDuration, Utc};
 use tempfile::TempDir;
 use tokio::sync::mpsc;

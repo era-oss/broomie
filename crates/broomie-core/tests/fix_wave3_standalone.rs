@@ -7,7 +7,9 @@ use std::time::{Duration, SystemTime};
 
 use broomie_cleaners::dev::vm_compact::{VmDiskImage, VmDiskKind};
 use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
-use broomie_core::config::{BroomieConfig, DeletionMode, default_dev_cache_sweep_profile};
+#[cfg(unix)]
+use broomie_core::config::DeletionMode;
+use broomie_core::config::{BroomieConfig, default_dev_cache_sweep_profile};
 use broomie_core::error::{BroomieError, SafetyError};
 use broomie_core::explainer::{ExplainerKind, explain_entity};
 use broomie_core::hygiene::{HygieneCliRunner, build_dev_cache_sweep_plan};
@@ -21,9 +23,9 @@ use broomie_core::remote_upgrade::{
     validate_remote_hook,
 };
 use broomie_core::safety::SafetyGuard;
-use broomie_core::script_emit::{
-    ScriptAction, ScriptFormat, clean_items_to_script_actions, emit_script, escape_powershell_arg,
-};
+#[cfg(unix)]
+use broomie_core::script_emit::clean_items_to_script_actions;
+use broomie_core::script_emit::{ScriptAction, ScriptFormat, emit_script, escape_powershell_arg};
 use broomie_core::sleep_mode::{sleep_app, wake_app};
 use broomie_platform::{
     MockProcessBackend, OsKind, PlatformError, PlatformProfile, PrivilegeLevel, ProcessInfo,

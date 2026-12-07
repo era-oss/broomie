@@ -2,18 +2,27 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::time::Duration;
 
+use broomie_core::CoreBackend;
+#[cfg(unix)]
 use broomie_core::platform::StandardPaths;
+#[cfg(unix)]
 use broomie_core::storage::StorageDb;
-use broomie_core::{BroomieConfig, CoreBackend, RealCoreBackend};
+#[cfg(unix)]
+use broomie_core::{BroomieConfig, RealCoreBackend};
+#[cfg(unix)]
+use broomie_mcp::TOOL_AGENT_USAGE_SUMMARY;
 use broomie_mcp::{
-    TOOL_AGENT_USAGE_SUMMARY, TOOL_AUDIT_SECRET_HYGIENE, TOOL_FILE_LOCKS, TOOL_MCP_SECURITY_AUDIT,
-    TOOL_PLAN_CLEANUP, TOOL_PROPOSE_CLEANUP_PLAN, TOOL_SMART_CARE_CONTEXT, error_codes,
-    handle_json_rpc_line, list_tools,
+    TOOL_AUDIT_SECRET_HYGIENE, TOOL_FILE_LOCKS, TOOL_MCP_SECURITY_AUDIT, TOOL_PLAN_CLEANUP,
+    TOOL_PROPOSE_CLEANUP_PLAN, TOOL_SMART_CARE_CONTEXT, error_codes, handle_json_rpc_line,
+    list_tools,
 };
 use serde_json::{Map, Value, json};
+#[cfg(unix)]
 use tempfile::TempDir;
 
 async fn rpc(backend: &Arc<dyn CoreBackend>, payload: Value) -> Value {

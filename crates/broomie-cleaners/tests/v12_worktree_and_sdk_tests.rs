@@ -5,6 +5,8 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(unix)]
+use broomie_cleaners::CleanMethod;
 use broomie_cleaners::dev::git_hygiene::{
     AgentWorktreeCreateRequest, GitWorktreeInfo, WorktreeDependencyKind,
     create_agent_worktree_plan, discover_worktree_shared_dependency_clusters_with_home,
@@ -19,9 +21,12 @@ use broomie_cleaners::dev::sdk_retention::{
     SdkFamily, SdkRetentionCleaner, compare_sdk_versions, scan_sdk_retention_report_with_nix_roots,
     sdk_retention_to_clean_items,
 };
-use broomie_cleaners::dev::toolchains::{NixProfileRoots, scan_nix_generations_with_roots};
+use broomie_cleaners::dev::toolchains::NixProfileRoots;
+#[cfg(unix)]
+use broomie_cleaners::dev::toolchains::scan_nix_generations_with_roots;
+#[cfg(unix)]
 use broomie_cleaners::system::linux::collect_nix_retention_candidates_with_roots;
-use broomie_cleaners::{CleanMethod, CleanerModule, CleanerRegistry, ScanContext};
+use broomie_cleaners::{CleanerModule, CleanerRegistry, ScanContext};
 use broomie_platform::{
     ElevationTool, LinuxDistro, MockProcessBackend, OsKind, PackageManager, PlatformProfile,
     PrivilegeLevel, ProcessInfo, ProcessStatus, StandardPaths,

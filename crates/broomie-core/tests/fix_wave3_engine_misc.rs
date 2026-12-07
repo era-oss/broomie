@@ -4,12 +4,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(feature = "test-support")]
 use broomie_core::MockCoreBackend;
 use broomie_core::analyzer::InstallSnapshot;
+#[cfg(unix)]
 use broomie_core::cleaners::fs_util::is_excluded;
+#[cfg(unix)]
 use broomie_core::cleaners::{GitRepoOptimizePreset, GitRepoOptimizeRequest};
 use broomie_core::config::BroomieConfig;
 use broomie_core::monitor::{

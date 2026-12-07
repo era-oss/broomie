@@ -2,14 +2,18 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::Arc;
 
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent, RealCoreBackend};
 use broomie_monitor::{
     FlightBlastRadiusInput, build_flight_session_record, compute_flight_blast_radius,
 };
-use broomie_platform::{MockProcessBackend, ProcessInfo, ProcessStatus, StandardPaths};
+use broomie_platform::StandardPaths;
+#[cfg(unix)]
+use broomie_platform::{MockProcessBackend, ProcessInfo, ProcessStatus};
 use broomie_recovery::{VaultConfig, VaultSnapshotItem, vault_protect_file_with_total};
 use broomie_storage::StorageDb;
 use chrono::Utc;

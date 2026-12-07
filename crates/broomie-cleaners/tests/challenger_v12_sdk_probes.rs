@@ -8,7 +8,9 @@ use broomie_cleaners::dev::sdk_retention::{
     SdkFamily, compare_sdk_versions, evaluate_sdk_process_protection,
     scan_sdk_retention_report_with_nix_roots,
 };
-use broomie_cleaners::dev::toolchains::{NixProfileRoots, scan_nix_generations_with_roots};
+use broomie_cleaners::dev::toolchains::NixProfileRoots;
+#[cfg(unix)]
+use broomie_cleaners::dev::toolchains::scan_nix_generations_with_roots;
 use broomie_platform::{ProcessInfo, ProcessStatus, StandardPaths};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;

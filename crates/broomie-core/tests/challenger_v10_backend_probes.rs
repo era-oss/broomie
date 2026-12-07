@@ -14,16 +14,19 @@ use broomie_core::recovery::carver::{CARVE_OVERLAP_BYTES, CARVE_WINDOW_BYTES, ca
 use broomie_core::recovery::io_engine::MemorySource;
 use broomie_core::recovery::{
     ConflictPolicy, MediaCategory, PreviewKind, RecoveryScanConfig, RecoverySourceKind, ScanMode,
-    ValidationLevel, VaultConfig, vault_protect_file_with_total,
+    ValidationLevel,
 };
+#[cfg(unix)]
+use broomie_core::recovery::{VaultConfig, vault_protect_file_with_total};
 use broomie_core::storage::{
     DiskSnapshotRecord, LATEST_SCHEMA_VERSION, RecoveryCandidateFilter, RecoveryCandidateRecord,
     RecoverySessionRecord, StorageDb,
 };
 use broomie_core::{
-    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    RealCoreBackend, SafetyError, SafetyGuard,
+    BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, RealCoreBackend,
 };
+#[cfg(unix)]
+use broomie_core::{DeletionMode, SafetyError, SafetyGuard};
 use chrono::Utc;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;

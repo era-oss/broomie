@@ -2,16 +2,22 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
+use broomie_core::BroomieConfig;
 use broomie_core::platform::StandardPaths;
 use broomie_core::recovery::{
     AcrStitchOptions, EmergencyEvacuationPlan, MdatStrategy, SecretRecoveryKey, UnlockCredential,
 };
 use broomie_core::storage::StorageDb;
-use broomie_core::{BroomieConfig, BroomieError, CoreBackend, CoreCommand, RealCoreBackend};
-use broomie_mcp::{TOOL_SYSTEM_HEALTH, handle_json_rpc_line, list_tools};
+use broomie_core::{BroomieError, CoreBackend, CoreCommand, RealCoreBackend};
+#[cfg(unix)]
+use broomie_mcp::TOOL_SYSTEM_HEALTH;
+use broomie_mcp::{handle_json_rpc_line, list_tools};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::mpsc;

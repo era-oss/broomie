@@ -1,16 +1,20 @@
 use std::error::Error;
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use broomie_core::platform::{
     LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths, sha256_bytes,
 };
+#[cfg(unix)]
+use broomie_core::recovery::check_destination;
 use broomie_core::recovery::crypto_unlock::{aes_xts_encrypt_sector, af_split, pbkdf2_hmac_sha256};
 use broomie_core::recovery::{
     AcrStitchOptions, ConflictPolicy, DdrescueOptions, DestinationCheck, NsrlBloomFilter,
     RecoveryError, RecoveryScanConfig, RecoverySourceKind, ScanCategories, ScanMode,
     SecretRecoveryKey, UnlockCredential, VirtualRaidConfig, VirtualRaidLayout, VirtualRaidLevel,
-    VirtualRaidMemberSpec, check_destination, compute_raid6_pq_into,
+    VirtualRaidMemberSpec, compute_raid6_pq_into,
 };
 use broomie_core::storage::{RecoveryCandidateRecord, RecoverySessionRecord, StorageDb};
 use broomie_core::{

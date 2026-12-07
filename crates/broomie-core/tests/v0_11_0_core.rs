@@ -17,9 +17,10 @@ use broomie_core::optimizer::{
 use broomie_core::platform::{
     OsKind, PlatformProfile, PrivilegeLevel, StandardPaths, SysProcessBackend,
 };
+#[cfg(unix)]
+use broomie_core::safety::MAX_CUSTOM_DISK_HOOK_OUTPUT_BYTES;
 use broomie_core::safety::{
-    MAX_CUSTOM_DISK_HOOK_OUTPUT_BYTES, SafetyGuard, build_custom_disk_hook_argv,
-    execute_custom_disk_hook, parse_custom_disk_hook_argv,
+    SafetyGuard, build_custom_disk_hook_argv, execute_custom_disk_hook, parse_custom_disk_hook_argv,
 };
 use broomie_core::{
     BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, CustomDiskActionHook,

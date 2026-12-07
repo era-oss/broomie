@@ -2,7 +2,9 @@
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
@@ -23,7 +25,9 @@ use broomie_cleaners::privacy::browser_privacy::{
     BrowserPrivacyCleaner, execute_sqlite_domain_prune,
 };
 use broomie_cleaners::privacy::domain_storage::inspect_browser_domain_storage;
-use broomie_cleaners::privacy::sqlite_vacuum::{SqliteVacuumCleaner, execute_sqlite_vacuum};
+use broomie_cleaners::privacy::sqlite_vacuum::SqliteVacuumCleaner;
+#[cfg(unix)]
+use broomie_cleaners::privacy::sqlite_vacuum::execute_sqlite_vacuum;
 use broomie_cleaners::privacy::{inspect_file_metadata, scrub_file_metadata};
 use broomie_cleaners::rule_engine::RuleCleaner;
 use broomie_cleaners::system::external::scan_external_volume;

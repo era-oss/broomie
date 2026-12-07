@@ -2,16 +2,21 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use broomie_core::CoreBackend;
+#[cfg(unix)]
 use broomie_core::platform::StandardPaths;
+#[cfg(unix)]
 use broomie_core::storage::{NetworkFlowRollupRecord, QuarantineEntryRecord, StorageDb};
-use broomie_core::{BroomieConfig, CoreBackend, RealCoreBackend};
-use broomie_mcp::{
-    TOOL_FILE_LOCKS, TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_QUARANTINE_LIST, error_codes,
-    handle_json_rpc_line, list_tools,
-};
+#[cfg(unix)]
+use broomie_core::{BroomieConfig, RealCoreBackend};
+use broomie_mcp::{TOOL_FILE_LOCKS, error_codes, handle_json_rpc_line, list_tools};
+#[cfg(unix)]
+use broomie_mcp::{TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_QUARANTINE_LIST};
 use serde_json::{Map, Value, json};
 
 async fn rpc(backend: &Arc<dyn CoreBackend>, payload: Value) -> Value {
