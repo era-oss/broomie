@@ -1108,7 +1108,6 @@ async fn agent_storage_precedes_rule_cleaner_and_preserves_age_gates() {
                 .expect("open target");
             file.set_times(fs::FileTimes::new().set_modified(old_ts))
                 .expect("set_times");
-            return;
         }
         #[cfg(not(windows))]
         {
