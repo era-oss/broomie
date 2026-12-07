@@ -1315,7 +1315,7 @@ async fn ddrescue_create_image_wires_config_thermal_threshold_and_live_probe()
     let src_path = tmp.path().join("src_disk.img");
     std::fs::write(&src_path, &src_bytes)?;
     // 1. Live `CreateDdrescueImage` via `create_ddrescue_image_with_thermal` keeps 0 source writes.
-    let mut dest_td_opt = None;
+    let mut dest_td_opt: Option<tempfile::TempDir> = None;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

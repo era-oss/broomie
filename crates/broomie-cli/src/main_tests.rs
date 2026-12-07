@@ -9280,16 +9280,11 @@ async fn cli_v11_analyze_import_ncdu2_and_wsl_compact_execution() {
 
 #[test]
 fn cli_v12_secret_run_validation_zero_leak_and_stdio_passthrough() {
-    use std::io::{Read, Write};
-    use std::process::Stdio;
-
     use broomie_core::platform::{KeychainBackend, MockKeychainBackend};
 
     use crate::cli::SecretRunArgs;
     use crate::commands::command_supports_update_notice;
-    use crate::commands::secret_run::{
-        run_secret_run_with_backend, spawn_secret_run_with_stdio, validate_env_var_name,
-    };
+    use crate::commands::secret_run::{run_secret_run_with_backend, validate_env_var_name};
 
     // 1. CLI parsing with --env and without --env (defaults to --key)
     let cli_with_env = Cli::try_parse_from([
@@ -9374,6 +9369,11 @@ fn cli_v12_secret_run_validation_zero_leak_and_stdio_passthrough() {
     // 3. Verify child receives secret via env ONLY and raw JSON-RPC/binary stdio passes cleanly
     #[cfg(unix)]
     {
+        use std::io::{Read, Write};
+        use std::process::Stdio;
+
+        use crate::commands::secret_run::spawn_secret_run_with_stdio;
+
         let tmp = tempfile::tempdir().expect("tempdir");
         let env_dump = tmp.path().join("child_env.txt");
         let cmdline_dump = tmp.path().join("child_cmdline.txt");
