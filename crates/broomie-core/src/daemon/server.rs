@@ -2101,6 +2101,7 @@ async fn stream_attached_job(
 mod tests {
     use super::*;
     use crate::config::BroomieConfig;
+    #[cfg(unix)]
     use crate::daemon::protocol::ClientKind;
     use broomie_platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
     use tempfile::TempDir;

@@ -281,6 +281,7 @@ fn is_additional_protected_process(proc_info: &ProcessInfo) -> bool {
 }
 
 /// Parses the effective UID (second `Uid:` column) from a Linux `/proc/<pid>/status` body.
+#[cfg(any(unix, test))]
 pub(crate) fn parse_proc_status_euid(status: &str) -> Option<u32> {
     status.lines().find_map(|line| {
         line.strip_prefix("Uid:")
@@ -1531,6 +1532,7 @@ mod tests {
         };
 
         let now = Utc::now();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut items = vec![
             VaultSnapshotItem {
                 id: "1".to_string(),

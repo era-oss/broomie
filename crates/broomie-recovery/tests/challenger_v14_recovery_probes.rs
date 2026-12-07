@@ -13,13 +13,15 @@ use broomie_recovery::crypto_unlock::{
     bitlocker_stretch_key, pbkdf2_hmac_sha256,
 };
 use broomie_recovery::{
-    AcrStitchOptions, DestinationCheck, MDADM_V12_MAGIC, MemorySource, ReadAt, RecoveryError,
-    SecretRecoveryKey, UnlockCredential, VirtualRaidConfig, VirtualRaidLayout, VirtualRaidLevel,
-    VirtualRaidMemberSpec, VirtualRaidReader, check_destination, compute_raid6_pq_into,
+    AcrStitchOptions, MDADM_V12_MAGIC, MemorySource, ReadAt, RecoveryError, SecretRecoveryKey,
+    UnlockCredential, VirtualRaidConfig, VirtualRaidLayout, VirtualRaidLevel,
+    VirtualRaidMemberSpec, VirtualRaidReader, compute_raid6_pq_into,
     loaded_external_carving_rule_count, parse_external_carving_rules, parse_mdadm_v12_superblock,
     stitch_camera_video_acr, stitch_camera_video_acr_from_reader, supported_carving_format_count,
     unlock_encrypted_source_in_ram,
 };
+#[cfg(unix)]
+use broomie_recovery::{DestinationCheck, check_destination};
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn Error>>;

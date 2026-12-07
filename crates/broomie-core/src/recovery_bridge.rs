@@ -758,19 +758,16 @@ where
 }
 
 fn is_volume_or_raw_block_device(path: &Path, source_kind: RecoverySourceKind) -> bool {
-    if source_kind == RecoverySourceKind::Volume || is_raw_block_device_path(path) {
-        return true;
-    }
+    let direct = source_kind == RecoverySourceKind::Volume || is_raw_block_device_path(path);
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
-        if let Ok(meta) = std::fs::metadata(path)
-            && meta.file_type().is_block_device()
-        {
-            return true;
-        }
+        direct || std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_block_device())
     }
-    false
+    #[cfg(not(unix))]
+    {
+        direct
+    }
 }
 
 fn enforce_smart_gate_with_probe<F>(

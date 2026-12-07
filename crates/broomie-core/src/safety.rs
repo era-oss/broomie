@@ -321,6 +321,7 @@ impl SafetyGuard {
         })
     }
 
+    #[cfg(unix)]
     fn has_active_whitelist(&self) -> bool {
         WHITELIST_SNAPSHOT.with(|cell| {
             cell.borrow()
@@ -413,6 +414,7 @@ impl SafetyGuard {
         }
     }
 
+    #[cfg(unix)]
     fn is_protected_path_lexical_with_policy(
         &self,
         normalized_path: &Path,

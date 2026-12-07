@@ -1,4 +1,6 @@
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -688,8 +690,11 @@ pub fn verify_signed_cleanup_proposal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::config::ScanProfile;
+    #[cfg(unix)]
     use crate::plan::build_cleanup_plan;
+    #[cfg(unix)]
     use crate::safety::clean_item_from_hygiene_path;
     use tempfile::TempDir;
 
