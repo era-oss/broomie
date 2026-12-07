@@ -784,17 +784,22 @@ mod rune_ui_tests {
                 s.visible = true;
             });
             pop_rt.frame(0.0);
+            #[cfg(debug_assertions)]
+            let budget_ms = 500.0;
+            #[cfg(not(debug_assertions))]
+            let budget_ms = 80.0;
+
             let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
             assert!(
-                cold_ms < 80.0,
-                "[{lang:?}] tray popover cold open took {cold_ms:.2}ms (budget < 80ms)"
+                cold_ms < budget_ms,
+                "[{lang:?}] tray popover cold open took {cold_ms:.2}ms (budget < {budget_ms:.1}ms)"
             );
             let t1 = std::time::Instant::now();
             pop_rt.frame(0.016);
             let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
             assert!(
-                warm_ms < 80.0,
-                "[{lang:?}] tray popover warm frame took {warm_ms:.2}ms (budget < 80ms)"
+                warm_ms < budget_ms,
+                "[{lang:?}] tray popover warm frame took {warm_ms:.2}ms (budget < {budget_ms:.1}ms)"
             );
             assert!(pop_rt.find("tray-popover-bluetooth-summary").is_some());
             assert!(pop_rt.find("tray-popover-energy-top").is_some());

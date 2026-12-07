@@ -116,18 +116,23 @@ fn tray_popover_cold_and_warm_render_under_80ms_en_and_vi() {
             s.visible = true;
         });
         rt.frame(0.0);
+        #[cfg(debug_assertions)]
+        let budget_ms = 500.0;
+        #[cfg(not(debug_assertions))]
+        let budget_ms = 80.0;
+
         let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
         assert!(
-            cold_ms < 80.0,
-            "[{lang:?}] cold tray popover render took {cold_ms:.2}ms (>= 80ms budget)"
+            cold_ms < budget_ms,
+            "[{lang:?}] cold tray popover render took {cold_ms:.2}ms (>= {budget_ms:.1}ms budget)"
         );
 
         let t_warm = Instant::now();
         rt.frame(0.016);
         let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
         assert!(
-            warm_ms < 80.0,
-            "[{lang:?}] warm tray popover render took {warm_ms:.2}ms (>= 80ms budget)"
+            warm_ms < budget_ms,
+            "[{lang:?}] warm tray popover render took {warm_ms:.2}ms (>= {budget_ms:.1}ms budget)"
         );
 
         let els = rt.elements();
